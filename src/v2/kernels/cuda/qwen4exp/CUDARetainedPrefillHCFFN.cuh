@@ -185,9 +185,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             {
                 if (cb == 26u)
                 {
+                    constexpr bool kUseW32Q20 =
+                        (Shard == PrefillHCFFNCodebookShard::ShardIQc) ||
+                        ((Shard == PrefillHCFFNCodebookShard::ShardIQ2) && (SubMode == 0));
                     if (sh_all.moe.args.M > 32 || sh_all.moe.args.w_blocks_per_row > 20u)
                         retained_prefill::persistentRoutedDownQ20FastBM64<kEp>(sh_all.moe, true);
-                    else if (sh_all.moe.args.M <= 4)
+                    else if (!kUseW32Q20 && sh_all.moe.args.M <= 4)
                         retained_prefill::persistentRoutedDownQ20Dp4a<kEp, 4>(sh_all.moe, true);
                     else if (sh_all.moe.args.M <= 16)
                         retained_prefill::persistentRoutedDownQ20Grouped<kEp, false>(sh_all.moe, true);
@@ -1260,6 +1263,20 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             else
                 return false;
         };
+        constexpr bool kShardUseW32Q20Dn =
+            !kCompat && kShardHasQ20Down &&
+            (((Shard == PrefillHCFFNCodebookShard::ShardIQ2) && (IQ2SubMode == 0)) ||
+             (Shard == PrefillHCFFNCodebookShard::ShardIQc));
+        auto use_w32_q20_dn = [&]() __attribute__((always_inline)) -> bool {
+            if constexpr (!kShardUseW32Q20Dn)
+                return false;
+            else
+                return (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26)) &&
+                       (inv.routed_intermediate > 0) &&
+                       (inv.routed_intermediate <= 320) &&
+                       ((inv.routed_intermediate & 31) == 0) &&
+                       (Shard != PrefillHCFFNCodebookShard::ShardIQc || inv.routed_gate_up_all_coded);
+        };
 
         // Phase 5a-prefix: 256-thread CTA-0 parallel active-expert directory & tile prefix sum (< 2 us vs 93.5 us!)
         if (cta_id == 0)
@@ -1426,7 +1443,12 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 : ((kShardUseBN160 && !kUseM16Tiles) ? ((cnt + 31u) / 32u) : ((cnt + 15u) / 16u));
                             gu_w = (tm_gu * gu_tn + gu_grp - 1u) / gu_grp;
                         }
-                        if (use_bm64_lq_dn())
+                        if (use_w32_q20_dn() && bkt == 3)
+                        {
+                            // Handled by zero-CTA-barrier warp-autonomous Q2_0 Down DP4A (Phase 8b) after CTA bkt 0..2!
+                            dn_w = 0u;
+                        }
+                        else if (use_bm64_lq_dn())
                         {
                             const std::uint32_t tm_dn = (cnt + 63u) / 64u;
                             dn_w = (tm_dn * dn_tn128 + dn_grp_hot - 1u) / dn_grp_hot;
@@ -1473,6 +1495,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 counters[1] = 0u;
                 counters[2] = 0u;
                 counters[4] = 0u;
+                counters[5] = 0u;
             }
         }
         if constexpr (!kCompat)
@@ -2198,7 +2221,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     if (retained_prefill::localTid() == 0)
                     {
                         auto *counters = reinterpret_cast<std::uint32_t *>(sptr(15));
-                        const int num_active = static_cast<int>(counters[0]);
+                        const int num_active = static_cast<int>(use_w32_q20_dn() ? counters[3] : counters[0]);
                         auto *dn_tile_off = counters + 8u + (inv.num_experts + 1);
                         const std::uint32_t total_dn_tiles = (num_active > 0) ? dn_tile_off[num_active] : 0u;
                         int status = 0;
@@ -2270,6 +2293,79 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     const bool use_bm32_dn = kShardHasQ20Down && (inv.routed_down_codebook_mask == (std::uint64_t{1} << 26));
                     detail::invokeRoutedDownBM16<Shard, 4, retained_prefill::PrefillEpilogueKind::RoutedDownScatter, IQ2SubMode>(
                         sh, static_cast<uint8_t>(st - 1), use_bm32_dn);
+                    __syncthreads();
+                }
+            }
+            // Phase 8b: Zero-CTA-barrier warp-autonomous Q2_0 Down DP4A for bkt 3 (1 <= cnt <= 4) experts!
+            if constexpr (kShardUseW32Q20Dn)
+            {
+                if (use_w32_q20_dn())
+                {
+                    struct alignas(16) Phase8bCtx
+                    {
+                        int n_cta_act;
+                        int strips_per_exp;
+                        int total_w_tasks;
+                        int pad;
+                    };
+                    static_assert(16384u + sizeof(Phase8bCtx) <= 21760u,
+                        "Phase8bCtx must fit strictly between per-warp SMEM [0..12288) and Q2_0 s_lut [21760..)");
+                    __syncthreads();
+                    if (retained_prefill::localTid() == 0)
+                    {
+                        const auto *counters = reinterpret_cast<const std::uint32_t *>(sptr(15));
+                        const int n_cta_act  = static_cast<int>(counters[3]);
+                        const int n_w32_exp  = static_cast<int>(counters[0]) - n_cta_act;
+                        const int strips_per_exp = (inv.hidden + 255) >> 8;
+                        auto &ctx = *reinterpret_cast<Phase8bCtx *>(sh.moe.raw + 16384u);
+                        ctx.n_cta_act      = n_cta_act;
+                        ctx.strips_per_exp = strips_per_exp;
+                        ctx.total_w_tasks  = (n_w32_exp > 0 && strips_per_exp > 0) ? (n_w32_exp * strips_per_exp) : 0;
+                    }
+                    __syncthreads();
+                    if (reinterpret_cast<const volatile Phase8bCtx *>(sh.moe.raw + 16384u)->total_w_tasks > 0)
+                    {
+                        const auto *rt_experts = inv.runtime_layer
+                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                        const float *pw_b = (inv.overlay != nullptr && inv.overlay->preweight_route_slots != 0u)
+                            ? inv.routing_weights_out : nullptr;
+#pragma unroll 1
+                        for (;;)
+                        {
+                            const int lane = retained_prefill::localTid() & 31;
+                            const auto &ctx = *reinterpret_cast<const volatile Phase8bCtx *>(sh.moe.raw + 16384u);
+                            std::uint32_t w_task = 0u;
+                            if (lane == 0)
+                                w_task = atomicAdd(&reinterpret_cast<std::uint32_t *>(sptr(15))[5], 1u);
+                            w_task = retained_prefill::ptxShflIdx32(w_task, 0);
+                            if (w_task >= static_cast<std::uint32_t>(ctx.total_w_tasks))
+                                break;
+                            const int strips_per_exp = ctx.strips_per_exp;
+                            const int local_e = static_cast<int>(w_task) / strips_per_exp;
+                            const int strip   = static_cast<int>(w_task) - local_e * strips_per_exp;
+                            const int32_t eid = reinterpret_cast<const std::int32_t *>(sptr(14))[ctx.n_cta_act + local_e];
+                            const auto *e_off = reinterpret_cast<const std::uint32_t *>(sptr(13));
+                            const std::uint32_t start_row = e_off[eid];
+                            const int cnt = static_cast<int>(e_off[eid + 1] - start_row);
+                            const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
+                            const int Fr = inv.routed_intermediate;
+                            const int blocks = Fr >> 5;
+                            retained_prefill::warp32RoutedDownQ20Dp4a<4, 256>(
+                                sh.moe,
+                                reinterpret_cast<const uint64_t *>(d_desc.payload),
+                                static_cast<const uint16_t *>(d_desc.scales),
+                                reinterpret_cast<const int8_t *>(sptr(22)) + static_cast<std::size_t>(start_row) * Fr,
+                                reinterpret_cast<const float *>(sptr(23)) + static_cast<std::size_t>(start_row) * blocks,
+                                reinterpret_cast<const std::int32_t *>(sptr(16)) + start_row,
+                                inv.route_partials,
+                                pw_b,
+                                cnt,
+                                strip * 256,
+                                inv.top_k,
+                                inv.hidden,
+                                blocks);
+                        }
+                    }
                     __syncthreads();
                 }
             }

@@ -1891,7 +1891,7 @@ namespace llaminar2::cuda::retained_prefill
                         s_w[sw_st][warp][32 + lane]  = rv4_0;
                         s_ws[sw_st][warp][32 + lane] = ws4;
                     }
-                    ptxWarpBarDyn(warp);
+                    ptxWarpSync();
                     const int row_ld = lane & 15;
                     const int swz_ld = ((row_ld & 1) ^ (lane >> 4)) * 4;
                     uint32_t af0[4], af1[4];
@@ -2140,7 +2140,6 @@ namespace llaminar2::cuda::retained_prefill
 
                 issue_4k_a_nc(0, 0);
                 cp_async_commit();
-                load_sb_d32_warp(0);
 
                 const uint64_t *p64_cur = fast8 ? reinterpret_cast<const uint64_t *>(wp0 + static_cast<std::size_t>(wc) * 9u) : nullptr;
                 const uint32_t *c32_cur = fast8 ? reinterpret_cast<const uint32_t *>(cp0 + wc) : nullptr;
@@ -2215,6 +2214,8 @@ namespace llaminar2::cuda::retained_prefill
                         if (lane < 8)
                             scb[32 + lane] = (wc + 32 + lane < l_N) ? __ldg(cp_row + 32 + lane) : uint8_t{0};
                     }
+                    if ((blk & 7) == 0)
+                        load_sb_d32_warp(blk >> 3);
                     ptxWarpSync();
 
                     uint32_t af0[4], af1[4];
@@ -2281,8 +2282,6 @@ namespace llaminar2::cuda::retained_prefill
                     }
                     if (kk == 3 && blk + 1 < l_blocks_k)
                     {
-                        if (((blk + 1) & 7) == 0)
-                            load_sb_d32_warp((blk + 1) >> 3);
                         cp_async_wait<0>();
                         __syncthreads();
                     }
@@ -3477,6 +3476,136 @@ namespace llaminar2::cuda::retained_prefill
             }
         }
         __syncthreads();
+#endif
+    }
+
+    /**
+     * @brief Zero-CTA-barrier warp-autonomous `Q2_0 (CB=26)` Routed Down DP4A (`1 <= M <= kMaxR`, `1 <= blocks <= 10`).
+     *
+     * Each warp independently evaluates one `kStripsCols`-wide column strip (`8 x 32` cols) of an active `bkt 3`
+     * expert, caching `A_codes`/`A_scales`/`ep_idx` once into warp-private SMEM (`1,536 B/warp * 8 = 12,288 B << 21,760 B`
+     * `s_lut`), overlapping 2-blk-ahead + cross-strip `Q2_0` loads with 100% coalesced 128B streaming writes (`0-ULP`).
+     */
+    template <int kMaxR = 4, int kStripsCols = 256>
+    static __device__ __forceinline__ void warp32RoutedDownQ20Dp4a(
+        PrefillMoeShared &sh,
+        const uint64_t *__restrict__ wp,
+        const uint16_t *__restrict__ ws,
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const int32_t *__restrict__ ep_idx,
+        float *__restrict__ route_partials,
+        const float *__restrict__ preweight_ptr,
+        int M,
+        int col0,
+        int top_k,
+        int H,
+        int blocks)
+    {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        static_assert(kMaxR == 4 && (kStripsCols & 31) == 0, "warp32RoutedDownQ20Dp4a requires kMaxR=4 and 32-aligned strip");
+        static_assert(8u * 1536u <= 16384u, "Per-warp Q2_0 Down SMEM must stay strictly below Phase8bCtx at 16,384 B");
+        if (M <= 0 || H <= 0 || blocks <= 0 || blocks > 10 || col0 >= H)
+            return;
+
+        const int tid = localTid();
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const uint32_t *s_lut = reinterpret_cast<const uint32_t *>(sh.raw + 21760u);
+        uint8_t *wraw = sh.raw + static_cast<std::size_t>(warp) * 1536u;
+        auto *s_a  = reinterpret_cast<int4 *>(wraw);              // 80 x 16B = 1,280 B
+        auto *s_sa = reinterpret_cast<float *>(wraw + 1280u);     // 40 x 4B  =   160 B
+        auto *s_pk = reinterpret_cast<int32_t *>(wraw + 1440u);   //  4 x 4B  =    16 B
+
+        const int tot_a = M * blocks * 2;
+        const int4 *a_src = reinterpret_cast<const int4 *>(A_codes);
+#pragma unroll 1
+        for (int i = lane; i < tot_a; i += 32)
+            s_a[i] = __ldg(a_src + i);
+        const int tot_s = M * blocks;
+#pragma unroll 1
+        for (int i = lane; i < tot_s; i += 32)
+            s_sa[i] = __ldg(A_scales + i);
+        if (lane < M)
+            s_pk[lane] = ep_idx[lane];
+        ptxWarpSync();
+
+        const int n_sub = min(kStripsCols >> 5, (H - col0 + 31) >> 5);
+        uint64_t rv0 = 0u;
+        uint16_t ws0 = 0u;
+        {
+            const int gc_init = min(col0 + lane, H - 1);
+            asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv0) : "l"(wp + gc_init));
+            asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(ws0) : "l"(ws + gc_init));
+        }
+
+#pragma unroll 1
+        for (int sub = 0; sub < n_sub; ++sub)
+        {
+            const int gc = col0 + sub * 32 + lane;
+            const bool vc = (gc < H);
+            const int gc_c = min(gc, H - 1);
+            const int gc_n = min(col0 + (sub + 1) * 32 + lane, H - 1);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll 1
+            for (int blk = 0; blk < blocks; ++blk)
+            {
+                uint64_t rv1 = 0u;
+                uint16_t ws1 = 0u;
+                const bool in_sub = (blk + 1 < blocks);
+                if (in_sub || (sub + 1 < n_sub))
+                {
+                    const std::size_t o1 = static_cast<std::size_t>(in_sub ? (blk + 1) : 0) * H
+                        + (in_sub ? gc_c : gc_n);
+                    asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv1) : "l"(wp + o1));
+                    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(ws1) : "l"(ws + o1));
+                }
+                const uint32_t lo = static_cast<uint32_t>(rv0);
+                const uint32_t hi = static_cast<uint32_t>(rv0 >> 32);
+                const uint32_t w0 = s_lut[lo & 0xffu],         w1 = s_lut[(lo >> 8) & 0xffu];
+                const uint32_t w2 = s_lut[(lo >> 16) & 0xffu], w3 = s_lut[lo >> 24];
+                const uint32_t w4 = s_lut[hi & 0xffu],         w5 = s_lut[(hi >> 8) & 0xffu];
+                const uint32_t w6 = s_lut[(hi >> 16) & 0xffu], w7 = s_lut[hi >> 24];
+                const float wsf = __half2float(__ushort_as_half(ws0));
+#pragma unroll 1
+                for (int r = 0; r < M; ++r)
+                {
+                    const int idx = r * blocks + blk;
+                    const int4 a0 = s_a[idx * 2 + 0];
+                    const int4 a1 = s_a[idx * 2 + 1];
+                    const float sa = s_sa[idx];
+                    int32_t d = 0;
+                    d = __dp4a(a0.x, static_cast<int>(w0), d);
+                    d = __dp4a(a0.y, static_cast<int>(w1), d);
+                    d = __dp4a(a0.z, static_cast<int>(w2), d);
+                    d = __dp4a(a0.w, static_cast<int>(w3), d);
+                    d = __dp4a(a1.x, static_cast<int>(w4), d);
+                    d = __dp4a(a1.y, static_cast<int>(w5), d);
+                    d = __dp4a(a1.z, static_cast<int>(w6), d);
+                    d = __dp4a(a1.w, static_cast<int>(w7), d);
+                    const float term = device_native_quantised_contract::singleScaleBlock(d, wsf, sa);
+                    if (r == 0)      acc0 = device_fp32_contract::add(acc0, term);
+                    else if (r == 1) acc1 = device_fp32_contract::add(acc1, term);
+                    else if (r == 2) acc2 = device_fp32_contract::add(acc2, term);
+                    else             acc3 = device_fp32_contract::add(acc3, term);
+                }
+                rv0 = rv1; ws0 = ws1;
+            }
+            if (vc)
+            {
+#pragma unroll 1
+                for (int r = 0; r < M; ++r)
+                {
+                    float val = (r == 0) ? acc0 : ((r == 1) ? acc1 : ((r == 2) ? acc2 : acc3));
+                    const int32_t pk = s_pk[r];
+                    const std::size_t flat_slot = static_cast<std::size_t>(pk >> 8) * top_k + (pk & 0xFF);
+                    if (preweight_ptr != nullptr)
+                        val = __fmul_rn(preweight_ptr[flat_slot], val);
+                    stcs_f32(route_partials + flat_slot * H + gc, val);
+                }
+            }
+        }
+        ptxWarpSync();
 #endif
     }
 

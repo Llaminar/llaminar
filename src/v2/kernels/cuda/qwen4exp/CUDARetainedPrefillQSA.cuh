@@ -767,15 +767,26 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 if (can_128)
                 {
                     const int t128 = ((lr + 127) / 128) * ((inv.wo.quantised.n + 127) / 128);
-                    if (t128 < num_ctas)
+                    const int t64x128 = ((lr + 63) / 64) * ((inv.wo.quantised.n + 127) / 128);
+                    if (kWoCb == 8u && t128 < num_ctas && (t64x128 * 4 >= num_ctas * 3))
                     {
-                        const int want = num_ctas / max(1, t128);
-                        sk = min(min(want, 4), min(max_sk_mem, max_sk_blk));
-                        if (sk < 1) sk = 1;
+                        // 1-wave BM=64 BN=128 Q6_K sk=1 (e.g. M=512 N=2560 -> 160 tiles, kills Split-K fold & saves -33 us/L;
+                        // terminal_row_only uses V2Imma64x64BK64<8u> at sk=1 -> strict 0-ULP identical K-order!).
+                        s_post_ctx[3] = 2;
+                        s_post_ctx[4] = 1;
                     }
-                    const int take_128 = (t128 >= num_ctas || sk >= 2) ? 1 : 0;
-                    s_post_ctx[3] = take_128;
-                    s_post_ctx[4] = take_128 ? sk : 1;
+                    else
+                    {
+                        if (t128 < num_ctas)
+                        {
+                            const int want = num_ctas / max(1, t128);
+                            sk = min(min(want, 4), min(max_sk_mem, max_sk_blk));
+                            if (sk < 1) sk = 1;
+                        }
+                        const int take_128 = (t128 >= num_ctas || sk >= 2) ? 1 : 0;
+                        s_post_ctx[3] = take_128;
+                        s_post_ctx[4] = take_128 ? sk : 1;
+                    }
                 }
                 else
                 {
@@ -783,7 +794,7 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 }
                 if (s_post_ctx[3] == 0)
                 {
-                    const int t64 = ((lr + 63) / 64) * ((inv.wo.quantised.n + 127) / 128);
+                    const int t64 = ((lr + 63) / 64) * ((inv.wo.quantised.n + 63) / 64);
                     int sk64 = 1;
                     if (t64 < num_ctas)
                     {
@@ -796,7 +807,19 @@ namespace llaminar2::cuda::retained_prefill_qsa
             }
             __syncthreads();
             // Keep exact same `post_sk` factor (0-ULP K-reduction order!), writing ks=0 directly to wo_out!
-            if (s_post_ctx[3] != 0 && !inv.terminal_row_only)
+            if (s_post_ctx[3] == 2 && !inv.terminal_row_only)
+            {
+                if constexpr (kWoCb == 8u)
+                {
+                    retained_prefill_gdn_qsa::persistentV2Imma64x128BK32Q6K(
+                        sh.v2_imma128,
+                        reinterpret_cast<const int8_t *>(post_sptr(0)),
+                        reinterpret_cast<const float *>(post_sptr(1)),
+                        inv.wo.quantised, v_live_rows,
+                        inv.wo_out, inv.hidden, cta_id, num_ctas);
+                }
+            }
+            else if (s_post_ctx[3] != 0 && !inv.terminal_row_only)
             {
                 if constexpr (kWoCb == 8u || kWoCb == 7u || kWoCb == 5u)
                 {

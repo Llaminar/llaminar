@@ -2784,7 +2784,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     s_gdn_ctx[7] = take_128;
                     if (!take_128)
                     {
-                        const int t64 = ((live_rows + 63) / 64) * ((inv.ssm_out.quantised.n + 127) / 128);
+                        const int t64 = ((live_rows + 63) / 64) * ((inv.ssm_out.quantised.n + 63) / 64);
                         int sk64 = 1;
                         if (t64 < num_ctas)
                         {

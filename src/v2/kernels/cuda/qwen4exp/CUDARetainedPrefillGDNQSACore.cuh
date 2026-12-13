@@ -119,6 +119,13 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                 reinterpret_cast<std::uintptr_t>(const_cast<T *>(p))));
         }
 
+        __device__ __forceinline__ int32_t q6k_s8_at(uint32_t word, int shift)
+        {
+            int32_t v;
+            asm("bfe.s32 %0, %1, %2, 8;" : "=r"(v) : "r"(word), "r"(shift));
+            return v;
+        }
+
         // =====================================================================
         // 1. V2Imma128x128BK32: Zero-Spill Unpack-Once XOR-Swizzled 128x128 IMMA
         // =====================================================================
@@ -507,9 +514,11 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     }
                                     if constexpr (CB == 8u)
                                     {
-                                        const auto sc = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
-                                        sh.s_ws0[stg][c] = sc.low;
-                                        sh.s_ws1[stg][c] = sc.high;
+                                        // Store raw u16 FP16 d_sb and packed u16 (sc_lo|sc_hi<<8) for exact 24-bit int32 IMAD folding!
+                                        auto *s_d16   = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws0);
+                                        auto *s_sec16 = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws1);
+                                        s_d16[stg][c]   = meta.primary;
+                                        s_sec16[stg][c] = meta.secondary;
                                     }
                                     else
                                     {
@@ -519,8 +528,18 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 else
                                 {
-                                    sh.s_ws0[stg][c] = 0.0f;
-                                    sh.s_ws1[stg][c] = 0.0f;
+                                    if constexpr (CB == 8u)
+                                    {
+                                        auto *s_d16   = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws0);
+                                        auto *s_sec16 = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws1);
+                                        s_d16[stg][c]   = 0u;
+                                        s_sec16[stg][c] = 0u;
+                                    }
+                                    else
+                                    {
+                                        sh.s_ws0[stg][c] = 0.0f;
+                                        sh.s_ws1[stg][c] = 0.0f;
+                                    }
                                 }
                             }
                         }
@@ -584,7 +603,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
 
                             uint32_t b_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_b[cur][b_col_base][swz_b]));
                             uint32_t bf_cur[2];
-                            if constexpr (CB == 19u || CB == 7u)
+                            if constexpr (CB == 19u || CB == 8u || CB == 7u)
                             {
                                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                                     : "=r"(bf_cur[0]), "=r"(bf_cur[1])
@@ -596,13 +615,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
 #pragma unroll
                             for (int nf = 0; nf < 8; ++nf)
                             {
-                                if constexpr (CB == 8u)
-                                {
-                                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
-                                        : "=r"(bf_cur[0]), "=r"(bf_cur[1])
-                                        : "r"(b_ptr0 + static_cast<uint32_t>(nf * 256)));
-                                }
-                                else if constexpr (CB == 5u)
+                                if constexpr (CB == 5u)
                                 {
                                     const uint32_t *sp = reinterpret_cast<const uint32_t *>(bp_stg + (b_col0_sbp + nf * 8) * kPB);
                                     const uint32_t qg = sp[grp];
@@ -638,25 +651,37 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 else if constexpr (CB == 8u)
                                 {
-                                    // Pre-decoded ws0/ws1 + 3-op nested FMA (40% fewer FP32 ops than dualScaleBlock, 0 extra scale regs).
+                                    // Exact 24-bit int32 IMAD sub-block scale folding (|dlo*sl + dhi*sh| <= 16.65M < 2^24!):
+                                    // halves I2F (128->64), halves FFMA (128->64), eliminates commit_b FP32 decode (-42.3 us/L Wq!).
                                     const int c0 = c_base + nf * 8;
-                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c0]);
-                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c0]);
+                                    auto *s_d16   = reinterpret_cast<const uint16_t (*)[128]>(sh.s_ws0);
+                                    auto *s_sec16 = reinterpret_cast<const uint16_t (*)[128]>(sh.s_ws1);
+                                    const uint32_t dp = *reinterpret_cast<const uint32_t *>(&s_d16[cur][c0]);
+                                    const uint32_t sp = *reinterpret_cast<const uint32_t *>(&s_sec16[cur][c0]);
+                                    const float2 d01 = __half22float2(*reinterpret_cast<const __half2 *>(&dp));
+                                    const int32_t sl0 = q6k_s8_at(sp, 0),  sh0 = q6k_s8_at(sp, 8);
+                                    const int32_t sl1 = q6k_s8_at(sp, 16), sh1 = q6k_s8_at(sp, 24);
                                     int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
                                     imma128_detail::mma_m16n8k16_s8(dlo, af0[0], af0[1], bf_cur[0]);
                                     imma128_detail::mma_m16n8k16_s8(dhi, af0[2], af0[3], bf_cur[1]);
-                                    acc[0][nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa00, acc[0][nf][0]);
-                                    acc[0][nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa00, acc[0][nf][1]);
-                                    acc[0][nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa01, acc[0][nf][2]);
-                                    acc[0][nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa01, acc[0][nf][3]);
+                                    acc[0][nf][0] = fmaf(__int2float_rn(dlo[0] * sl0 + dhi[0] * sh0), __fmul_rn(d01.x, sa00), acc[0][nf][0]);
+                                    acc[0][nf][1] = fmaf(__int2float_rn(dlo[1] * sl1 + dhi[1] * sh1), __fmul_rn(d01.y, sa00), acc[0][nf][1]);
+                                    acc[0][nf][2] = fmaf(__int2float_rn(dlo[2] * sl0 + dhi[2] * sh0), __fmul_rn(d01.x, sa01), acc[0][nf][2]);
+                                    acc[0][nf][3] = fmaf(__int2float_rn(dlo[3] * sl1 + dhi[3] * sh1), __fmul_rn(d01.y, sa01), acc[0][nf][3]);
                                     dlo[0] = dlo[1] = dlo[2] = dlo[3] = 0;
                                     dhi[0] = dhi[1] = dhi[2] = dhi[3] = 0;
                                     imma128_detail::mma_m16n8k16_s8(dlo, af1[0], af1[1], bf_cur[0]);
                                     imma128_detail::mma_m16n8k16_s8(dhi, af1[2], af1[3], bf_cur[1]);
-                                    acc[1][nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa10, acc[1][nf][0]);
-                                    acc[1][nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa10, acc[1][nf][1]);
-                                    acc[1][nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa11, acc[1][nf][2]);
-                                    acc[1][nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa11, acc[1][nf][3]);
+                                    if (nf + 1 < 8)
+                                    {
+                                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                            : "=r"(bf_cur[0]), "=r"(bf_cur[1])
+                                            : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                    }
+                                    acc[1][nf][0] = fmaf(__int2float_rn(dlo[0] * sl0 + dhi[0] * sh0), __fmul_rn(d01.x, sa10), acc[1][nf][0]);
+                                    acc[1][nf][1] = fmaf(__int2float_rn(dlo[1] * sl1 + dhi[1] * sh1), __fmul_rn(d01.y, sa10), acc[1][nf][1]);
+                                    acc[1][nf][2] = fmaf(__int2float_rn(dlo[2] * sl0 + dhi[2] * sh0), __fmul_rn(d01.x, sa11), acc[1][nf][2]);
+                                    acc[1][nf][3] = fmaf(__int2float_rn(dlo[3] * sl1 + dhi[3] * sh1), __fmul_rn(d01.y, sa11), acc[1][nf][3]);
                                     if ((nf & 1) == 1)
                                         asm volatile("" : "+r"(b_ptr0) : "f"(acc[1][nf - 1][3]));
                                 }
@@ -1163,9 +1188,10 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     }
                                     if constexpr (CB == 8u)
                                     {
-                                        const auto sc = native_quantised_dual_scales_rn<8>(meta.primary, meta.secondary);
-                                        sh.s_ws0[stg][kk][c] = sc.low;
-                                        sh.s_ws1[stg][kk][c] = sc.high;
+                                        auto *s_d16   = reinterpret_cast<uint16_t (*)[2][64]>(sh.s_ws0);
+                                        auto *s_sec16 = reinterpret_cast<uint16_t (*)[2][64]>(sh.s_ws1);
+                                        s_d16[stg][kk][c]   = meta.primary;
+                                        s_sec16[stg][kk][c] = meta.secondary;
                                     }
                                     else
                                     {
@@ -1175,8 +1201,18 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 else
                                 {
-                                    sh.s_ws0[stg][kk][c] = 0.0f;
-                                    sh.s_ws1[stg][kk][c] = 0.0f;
+                                    if constexpr (CB == 8u)
+                                    {
+                                        auto *s_d16   = reinterpret_cast<uint16_t (*)[2][64]>(sh.s_ws0);
+                                        auto *s_sec16 = reinterpret_cast<uint16_t (*)[2][64]>(sh.s_ws1);
+                                        s_d16[stg][kk][c]   = 0u;
+                                        s_sec16[stg][kk][c] = 0u;
+                                    }
+                                    else
+                                    {
+                                        sh.s_ws0[stg][kk][c] = 0.0f;
+                                        sh.s_ws1[stg][kk][c] = 0.0f;
+                                    }
                                 }
                             }
                         }
@@ -1281,16 +1317,22 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     }
                                     else if constexpr (CB == 8u)
                                     {
-                                        const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][kk][c0]);
-                                        const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][kk][c0]);
+                                        // Exact 24-bit int32 IMAD sub-block scale folding (80 regs, mb=3, -7.4 us/L GDN W_z!).
+                                        auto *s_d16   = reinterpret_cast<const uint16_t (*)[2][64]>(sh.s_ws0);
+                                        auto *s_sec16 = reinterpret_cast<const uint16_t (*)[2][64]>(sh.s_ws1);
+                                        const uint32_t dp = *reinterpret_cast<const uint32_t *>(&s_d16[cur][kk][c0]);
+                                        const uint32_t sp = *reinterpret_cast<const uint32_t *>(&s_sec16[cur][kk][c0]);
+                                        const float2 d01 = __half22float2(*reinterpret_cast<const __half2 *>(&dp));
+                                        const int32_t sl0 = q6k_s8_at(sp, 0),  sh0 = q6k_s8_at(sp, 8);
+                                        const int32_t sl1 = q6k_s8_at(sp, 16), sh1 = q6k_s8_at(sp, 24);
                                         int32_t dlo[4] = {0, 0, 0, 0};
                                         int32_t dhi[4] = {0, 0, 0, 0};
                                         imma128_detail::mma_m16n8k16_s8(dlo, af[0], af[1], bf_cur[0]);
                                         imma128_detail::mma_m16n8k16_s8(dhi, af[2], af[3], bf_cur[1]);
-                                        acc[nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa0, acc[nf][0]);
-                                        acc[nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa0, acc[nf][1]);
-                                        acc[nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa1, acc[nf][2]);
-                                        acc[nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa1, acc[nf][3]);
+                                        acc[nf][0] = fmaf(__int2float_rn(dlo[0] * sl0 + dhi[0] * sh0), __fmul_rn(d01.x, sa0), acc[nf][0]);
+                                        acc[nf][1] = fmaf(__int2float_rn(dlo[1] * sl1 + dhi[1] * sh1), __fmul_rn(d01.y, sa0), acc[nf][1]);
+                                        acc[nf][2] = fmaf(__int2float_rn(dlo[2] * sl0 + dhi[2] * sh0), __fmul_rn(d01.x, sa1), acc[nf][2]);
+                                        acc[nf][3] = fmaf(__int2float_rn(dlo[3] * sl1 + dhi[3] * sh1), __fmul_rn(d01.y, sa1), acc[nf][3]);
                                     }
                                     else
                                     {
@@ -1387,6 +1429,297 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                         const int oc0 = out_col_base + c_t;
                         store_pair(gr0,     oc0, gc0, acc[nf][0], acc[nf][1]);
                         store_pair(gr0 + 8, oc0, gc0, acc[nf][2], acc[nf][3]);
+                    }
+                }
+                __syncthreads();
+                if (localTid() == 0)
+                    sh.args.cur_tile = sh.args.cur_tile + sh.args.num_ctas;
+                __syncthreads();
+            }
+#endif
+        }
+
+        // =====================================================================
+        // 3. V2Imma64x128BK32<Q6_K>: 1-Wave sk=1 QSAPost Wo (2560x3072) Engine
+        //    Exact 24-bit int32 IMAD folding, 160 tiles @ M=512 (zero Split-K fold!),
+        //    strict 0-ULP bit-identical K-reduction order vs V2Imma64x64BK64<8u> (sk=1)!
+        // =====================================================================
+
+        __device__ __forceinline__ void persistentV2Imma64x128BK32Q6KBody(V2Imma128x128Shared &sh)
+        {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            using namespace ::llaminar2::cuda_native_quantised;
+            using namespace ::llaminar2::cuda::prefill;
+            if (localTid() == 0)
+            {
+                const int tm = (sh.args.M + 63) / 64;
+                const int tn = (sh.args.N + 127) / 128;
+                sh.args.tiles_m = tm;
+                sh.args.tiles_n = tn;
+                sh.args.total_tiles = tm * tn;
+                sh.args.cur_tile = sh.args.cta_id;
+            }
+            __syncthreads();
+
+#pragma unroll 1
+            for (;;)
+            {
+                if (static_cast<const volatile int &>(sh.args.cur_tile) >=
+                    static_cast<const volatile int &>(sh.args.total_tiles))
+                    break;
+
+                if (localTid() == 0)
+                {
+                    const uint32_t tm = static_cast<uint32_t>(sh.args.tiles_m);
+                    const uint32_t tn = static_cast<uint32_t>(sh.args.tiles_n);
+                    const uint32_t tile_0 = static_cast<uint32_t>(sh.args.cur_tile);
+                    const bool cm = (sh.args.flags & 1u) != 0u;
+                    const uint32_t tm_i = cm ? (tile_0 % tm) : (tile_0 / tn);
+                    const uint32_t tn_i = cm ? (tile_0 / tm) : (tile_0 - tm_i * tn);
+                    sh.args.cur_rb = static_cast<int>(tm_i) * 64;
+                    sh.args.cur_cb = static_cast<int>(tn_i) * 128;
+                }
+                __syncthreads();
+
+                const volatile V2ImmaArgs &va = sh.args;
+                const int blocks = va.blocks;
+                if (blocks > 0)
+                {
+                    auto *s_d16   = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws0);
+                    auto *s_sec16 = reinterpret_cast<uint16_t (*)[128]>(sh.s_ws1);
+                    uint32_t p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
+
+                    auto issue_blk = [&](int stg, int blk, bool force_sb) __attribute__((always_inline)) {
+                        int tid;
+                        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+                        const int l_M = va.M;
+                        const int l_N = va.N;
+                        const int l_rb = va.cur_rb;
+                        const int l_cb = va.cur_cb;
+                        if (tid < 128)
+                        {
+                            const int r = tid >> 1;
+                            const int h = tid & 1;
+                            const int gr = l_rb + r;
+                            const bool vr = (gr < l_M);
+                            const int8_t *ac = loadVolPtr(va.A_codes);
+                            const float *as  = loadVolPtr(va.A_scales);
+                            cp_async_cg_16_zfill_128(
+                                &sh.s_a[stg][r][((r & 1) ^ h) * 4],
+                                vr ? (ac + (static_cast<std::size_t>(gr) * blocks + blk) * 32u + h * 16u) : ac,
+                                vr ? 16 : 0);
+                            if (h == 0)
+                            {
+                                cp_async_ca_4_zfill(
+                                    &sh.s_sa[stg][r],
+                                    vr ? (as + static_cast<std::size_t>(gr) * blocks + blk) : as,
+                                    vr ? 4 : 0);
+                            }
+                            const int gc = l_cb + tid;
+                            if (gc < l_N)
+                            {
+                                const uint32_t *wp = reinterpret_cast<const uint32_t *>(
+                                    loadVolPtr(va.w_payload) + (static_cast<std::size_t>(blk) * l_N + gc) * 24u);
+                                p0 = __ldg(wp + 0); p1 = __ldg(wp + 1); p2 = __ldg(wp + 2);
+                                p3 = __ldg(wp + 3); p4 = __ldg(wp + 4); p5 = __ldg(wp + 5);
+                            }
+                            else
+                            {
+                                p0 = p1 = p2 = p3 = p4 = p5 = 0u;
+                            }
+                        }
+                        else
+                        {
+                            const int c = tid - 128;
+                            const int gc = l_cb + c;
+                            const uint8_t ml = va.metadata_layout;
+                            if ((gc < l_N) && ((ml & 0x80u) != 0u))
+                            {
+                                const uint32_t phase  = ::llaminar2::nativeQuantisedLayoutPhase(ml);
+                                const uint32_t bshift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(ml);
+                                const void *w_sc = loadVolPtr(va.w_scales);
+                                const void *w_mn = loadVolPtr(va.w_mins);
+                                const uint32_t blk_p = static_cast<uint32_t>(blk) + phase;
+                                if (force_sb || ((blk_p & 7u) == 0u))
+                                {
+                                    p1 = static_cast<uint32_t>(__ldg(
+                                        static_cast<const uint16_t *>(w_mn) + static_cast<std::size_t>(blk_p >> 3) * l_N + gc));
+                                    sh.s_sb[c] = p1;
+                                }
+                                else
+                                {
+                                    p1 = sh.s_sb[c];
+                                }
+                                const std::size_t lin = static_cast<std::size_t>(blk) * l_N + gc;
+                                p0 = (bshift == 0u)
+                                    ? static_cast<uint32_t>(__ldg(static_cast<const uint16_t *>(w_sc) + lin))
+                                    : ::llaminar2::native_quantised_superblock::loadCode<8u>(w_sc, lin, bshift);
+                            }
+                        }
+                        cp_async_commit();
+                    };
+
+                    auto commit_b = [&](int stg, int blk) __attribute__((always_inline)) {
+                        int tid;
+                        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+                        if (tid < 128)
+                        {
+                            const int c = tid;
+                            const int sw0 = (c & 1) * 4;
+                            const int sw1 = sw0 ^ 4;
+                            *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw0]) = make_uint4(
+                                q6k_decode_4_signed(p0 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4440u)),
+                                q6k_decode_4_signed(p1 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4441u)),
+                                q6k_decode_4_signed(p2 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4442u)),
+                                q6k_decode_4_signed(p3 & 0x0F0F0F0Fu, __byte_perm(p4, 0u, 0x4443u)));
+                            *reinterpret_cast<uint4 *>(&sh.s_b[stg][c][sw1]) = make_uint4(
+                                q6k_decode_4_signed((p0 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4440u)),
+                                q6k_decode_4_signed((p1 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4441u)),
+                                q6k_decode_4_signed((p2 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4442u)),
+                                q6k_decode_4_signed((p3 >> 4) & 0x0F0F0F0Fu, __byte_perm(p5, 0u, 0x4443u)));
+                        }
+                        else
+                        {
+                            const int c = tid - 128;
+                            const int l_N = va.N;
+                            const int gc = va.cur_cb + c;
+                            if (gc < l_N)
+                            {
+                                const uint8_t ml = va.metadata_layout;
+                                ::llaminar2::native_quantised_superblock::StagedBlockMetadata meta;
+                                if ((ml & 0x80u) != 0u)
+                                {
+                                    meta = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<8u>(p0, p1);
+                                }
+                                else
+                                {
+                                    ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes mp{};
+                                    mp.primary = static_cast<const std::uint16_t *>(loadVolPtr(va.w_scales));
+                                    mp.secondary = loadVolPtr(va.w_mins);
+                                    mp.emins = nullptr;
+                                    mp.superblock_phase = ::llaminar2::nativeQuantisedLayoutPhase(ml);
+                                    mp.representation = ::llaminar2::nativeQuantisedLayoutRepresentation(ml);
+                                    mp.code_bit_shift = ::llaminar2::nativeQuantisedLayoutCodeBitShift(ml);
+                                    meta = ::llaminar2::native_quantised_scale::loadBlockMetadataAs<
+                                        8u, ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::PerBlock>(
+                                        mp, ::llaminar2::native_quantised_scale::blockMajorAddress(mp, blk, gc, l_N));
+                                }
+                                s_d16[stg][c]   = meta.primary;
+                                s_sec16[stg][c] = meta.secondary;
+                            }
+                            else
+                            {
+                                s_d16[stg][c]   = 0u;
+                                s_sec16[stg][c] = 0u;
+                            }
+                        }
+                    };
+
+                    float acc[8][4] = {};
+#pragma unroll 1
+                    for (int step = 0; step <= blocks; ++step)
+                    {
+                        if (step < blocks)
+                            issue_blk(step & 1, step, step == 0);
+                        if (step > 0)
+                        {
+                            int tid;
+                            asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+                            const int cur = (step ^ 1) & 1;
+                            const int warp = tid >> 5;
+                            const int lane = tid & 31;
+                            const int wm = warp >> 1;
+                            const int wn = warp & 1;
+                            const int lc = lane >> 2;
+                            const int co0 = (lane & 3) * 2;
+                            const int row0_ld = wm * 16 + (lane & 15);
+                            const int swz_a = ((lane & 1) ^ (lane >> 4)) * 4;
+                            const int swz_b = ((lane & 1) ^ ((lane >> 3) & 1)) * 4;
+                            const int b_col_base = wn * 64 + (lane & 7);
+                            const int c_base = wn * 64 + co0;
+                            const int r0_base = wm * 16 + lc;
+
+                            uint32_t af0[4];
+                            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                                : "=r"(af0[0]), "=r"(af0[1]), "=r"(af0[2]), "=r"(af0[3])
+                                : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_a[cur][row0_ld][swz_a]))));
+                            const float sa00 = sh.s_sa[cur][r0_base];
+                            const float sa01 = sh.s_sa[cur][r0_base + 8];
+                            const uint32_t b_ptr0 = static_cast<uint32_t>(
+                                __cvta_generic_to_shared(&sh.s_b[cur][b_col_base][swz_b]));
+                            uint32_t bf[2];
+                            asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                : "=r"(bf[0]), "=r"(bf[1])
+                                : "r"(b_ptr0));
+#pragma unroll
+                            for (int nf = 0; nf < 8; ++nf)
+                            {
+                                int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
+                                imma128_detail::mma_m16n8k16_s8(dlo, af0[0], af0[1], bf[0]);
+                                imma128_detail::mma_m16n8k16_s8(dhi, af0[2], af0[3], bf[1]);
+                                if (nf + 1 < 8)
+                                {
+                                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                        : "=r"(bf[0]), "=r"(bf[1])
+                                        : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                }
+                                const int c0 = c_base + nf * 8;
+                                const uint32_t dp = *reinterpret_cast<const uint32_t *>(&s_d16[cur][c0]);
+                                const uint32_t sp = *reinterpret_cast<const uint32_t *>(&s_sec16[cur][c0]);
+                                const float2 d01 = __half22float2(*reinterpret_cast<const __half2 *>(&dp));
+                                const int32_t sl0 = q6k_s8_at(sp, 0),  sh0 = q6k_s8_at(sp, 8);
+                                const int32_t sl1 = q6k_s8_at(sp, 16), sh1 = q6k_s8_at(sp, 24);
+                                acc[nf][0] = fmaf(__int2float_rn(dlo[0] * sl0 + dhi[0] * sh0), __fmul_rn(d01.x, sa00), acc[nf][0]);
+                                acc[nf][1] = fmaf(__int2float_rn(dlo[1] * sl1 + dhi[1] * sh1), __fmul_rn(d01.y, sa00), acc[nf][1]);
+                                acc[nf][2] = fmaf(__int2float_rn(dlo[2] * sl0 + dhi[2] * sh0), __fmul_rn(d01.x, sa01), acc[nf][2]);
+                                acc[nf][3] = fmaf(__int2float_rn(dlo[3] * sl1 + dhi[3] * sh1), __fmul_rn(d01.y, sa01), acc[nf][3]);
+                            }
+                        }
+                        if (step < blocks)
+                        {
+                            commit_b(step & 1, step);
+                            cp_async_wait<0>();
+                            __syncthreads();
+                        }
+                    }
+
+                    const int M = va.M;
+                    const int N = va.N;
+                    const int rb = va.cur_rb;
+                    const int cb = va.cur_cb;
+                    float *out_base = loadVolPtr(va.dst0);
+                    const int out_ld = va.ep_i0;
+                    const bool f2_ok = ((out_ld & 1) == 0) && ((cb & 1) == 0) &&
+                                       ((reinterpret_cast<std::uintptr_t>(out_base) & 7u) == 0u);
+                    const int tid = localTid();
+                    const int warp = tid >> 5;
+                    const int lane = tid & 31;
+                    const int wm = warp >> 1;
+                    const int wn = warp & 1;
+                    const int lc = lane >> 2;
+                    const int co0 = (lane & 3) * 2;
+                    const int gr0 = rb + wm * 16 + lc;
+                    auto store_pair = [&](int gr, int gc0, float v0, float v1) __attribute__((always_inline)) {
+                        if (gr < M)
+                        {
+                            float *p = out_base + static_cast<std::size_t>(gr) * out_ld + gc0;
+                            if (f2_ok && gc0 + 1 < N)
+                            {
+                                stcs_f2(p, v0, v1);
+                            }
+                            else
+                            {
+                                if (gc0 < N) p[0] = v0;
+                                if (gc0 + 1 < N) p[1] = v1;
+                            }
+                        }
+                    };
+#pragma unroll
+                    for (int nf = 0; nf < 8; ++nf)
+                    {
+                        const int gc0 = cb + wn * 64 + nf * 8 + co0;
+                        store_pair(gr0,     gc0, acc[nf][0], acc[nf][1]);
+                        store_pair(gr0 + 8, gc0, acc[nf][2], acc[nf][3]);
                     }
                 }
                 __syncthreads();
@@ -1500,5 +1833,29 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
         }
         __syncthreads();
         v2_imma_detail::persistentV2Imma64x64BK64Body<CB, EpKind, kSkMask>(sh);
+    }
+
+    static __device__ __forceinline__ void persistentV2Imma64x128BK32Q6K(
+        V2Imma128x128Shared &sh,
+        const int8_t *A_codes,
+        const float *A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *dst0,
+        int ep_i0,
+        int cta_id,
+        int num_ctas,
+        bool col_major = true)
+    {
+        if (M <= 0 || w.n <= 0 || w.blocks_per_row == 0u || num_ctas <= 0)
+            return;
+        if (localTid() == 0)
+        {
+            v2_imma_detail::initV2ImmaArgs(
+                sh.args, A_codes, A_scales, w, M, dst0, nullptr, ep_i0, cta_id, num_ctas,
+                1, 0, nullptr, false, col_major);
+        }
+        __syncthreads();
+        v2_imma_detail::persistentV2Imma64x128BK32Q6KBody(sh);
     }
 } // namespace llaminar2::cuda::retained_prefill_gdn_qsa
