@@ -4644,30 +4644,77 @@ extern "C"
 
         // Phase 1: Compute partial attention per split (Q8_1 KV, fused dequant)
         {
-            dim3 grid(n_heads, num_splits, batch_size);
-            int block_size = 256;
-            size_t smem_size = head_dim * sizeof(float);
+            const uintptr_t kv_ptr_bits =
+                reinterpret_cast<uintptr_t>(K_cache_q8) | reinterpret_cast<uintptr_t>(V_cache_q8);
+            const bool q81_tc_aligned =
+                (head_dim == 64) ? ((kv_ptr_bits & 0x7u) == 0u) : ((kv_ptr_bits & 0xFu) == 0u);
+            const bool use_q81_tc =
+                q81_tc_aligned &&
+                (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
+                n_heads > 0 && n_kv_heads > 0 && batch_size > 0 &&
+                num_splits > 0 &&
+                num_splits <= llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits &&
+                (llaminar2::cuda::fa2_policy::bindCUDAFA2Hardware(
+                     llaminar2::cudaHardwareMetadata().at(device_idx))
+                     .sm_major >= 8);
 
-            const auto launch = [&]<int HeadDim>()
+            if (use_q81_tc)
             {
-                flash_decoding_q8kv_kernel<HeadDim>
-                    <<<grid, block_size, smem_size, cuda_stream>>>(
-                        Q, K_cache_q8, V_cache_q8,
-                        O_partial, m_partial, l_partial,
-                        kv_len, n_heads, n_kv_heads,
-                        num_splits, softmax_scale, device_params,
-                        head_start, gqa_n_rep);
-            };
-            switch (head_dim)
+                const int gqa_sub =
+                    llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
+                        n_heads, n_kv_heads, num_splits, head_start, gqa_n_rep);
+                if (head_dim == 256)
+                {
+                    launchQ81GQADecodeBySubgroup<256>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, cuda_stream);
+                }
+                else if (head_dim == 128)
+                {
+                    launchQ81GQADecodeBySubgroup<128>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, cuda_stream);
+                }
+                else
+                {
+                    launchQ81GQADecodeBySubgroup<64>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, cuda_stream);
+                }
+            }
+            else
             {
-            case 32: launch.template operator()<32>(); break;
-            case 64: launch.template operator()<64>(); break;
-            case 96: launch.template operator()<96>(); break;
-            case 128: launch.template operator()<128>(); break;
-            case 160: launch.template operator()<160>(); break;
-            case 192: launch.template operator()<192>(); break;
-            case 224: launch.template operator()<224>(); break;
-            case 256: launch.template operator()<256>(); break;
+                dim3 grid(n_heads, num_splits, batch_size);
+                int block_size = 256;
+                size_t smem_size = head_dim * sizeof(float);
+
+                const auto launch = [&]<int HeadDim>()
+                {
+                    flash_decoding_q8kv_kernel<HeadDim>
+                        <<<grid, block_size, smem_size, cuda_stream>>>(
+                            Q, K_cache_q8, V_cache_q8,
+                            O_partial, m_partial, l_partial,
+                            kv_len, n_heads, n_kv_heads,
+                            num_splits, softmax_scale, device_params,
+                            head_start, gqa_n_rep);
+                };
+                switch (head_dim)
+                {
+                case 32: launch.template operator()<32>(); break;
+                case 64: launch.template operator()<64>(); break;
+                case 96: launch.template operator()<96>(); break;
+                case 128: launch.template operator()<128>(); break;
+                case 160: launch.template operator()<160>(); break;
+                case 192: launch.template operator()<192>(); break;
+                case 224: launch.template operator()<224>(); break;
+                case 256: launch.template operator()<256>(); break;
+                }
             }
         }
 

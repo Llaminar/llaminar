@@ -1970,41 +1970,38 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         static_assert(sizeof(WarpDown32Smem) == 2304u);
         static_assert(sizeof(WarpDown32Smem) * 8u <= sizeof(grouped_verifier::VerifierProjectShared));
 
-        /** @brief CTA-constant SMEM context (<= 128 B in `gv_phase3_args`) for zero-barrier 32-col Routed Down (0B spills!). */
-        struct alignas(16) GvWarpDownCtx
+        /** @brief CTA-constant SMEM context (<= 128 B in `gv_phase3_args`) for Column-Owned 16-col Fused Down+Fold (0B spills!). */
+        struct alignas(16) GvColDownFoldCtx
         {
             const unsigned char *down_desc_base;
-            std::int32_t *ctrs;
+            const std::int32_t *ctrs;
             const std::int32_t *active_experts;
             const std::uint32_t *expert_counts;
             const std::uint32_t *expert_offsets;
             const int8_t *rt_q8_c;
             const float *rt_q8_s;
             const std::int16_t *rt_q8_asum;
-            float *dst_out;
+            const float *routing_weights;
+            const float *shared_output;
+            const float *sh_gate;
+            float *routed_out;
+            float *combined_out;
             std::uint32_t down_desc_stride;
-            int dst_stride_n;
+            int hidden;
+            int live_rows;
             int top_k;
         };
-        static_assert(sizeof(GvWarpDownCtx) <= 128u);
+        static_assert(sizeof(GvColDownFoldCtx) <= 128u);
 
         /**
-         * @brief Zero-Barrier Independent-Warp `32`-col Routed Down loop (`CB in {0, 4, 6, 7, 19}`).
+         * @brief Column-Owned 16-col Fused Routed Down compute body (`CB in {0, 4, 6, 7, 19}`).
          *
-         * Called ONCE per layer with `&sh.proj` (`GvWarpDownCtx` staged at `sh_ptr + 23040`, `STACK:0 LOCAL:0`).
-         * Runs with ZERO `__syncthreads()` across all `1,280` independent warps:
-         *  - `CB = 7` (`Q5_1 PerBlock` / `Q5_K`): 128B-aligned `2xLDG.128` + `gcd(5,32)==1` SMEM deinterleave
-         *    + L1-hot `rt_q8_c/s/asum` (`1`-blk-ahead DP4A `r<=4`, 1-PASS `ldmatrix` IMMA `r>=5`); complete
-         *    per-warp `Q5_K` superblock-coded fallback when not `PerBlock` or unaligned.
-         *  - `CB = 6` (`Q5_0`): identical `2xLDG.128` + SMEM deinterleave + `__vsub4(..., 0x10101010u)`, ZERO
-         *    `mins` / `rt_q8_asum` (`1`-blk-ahead DP4A `r<=4`, 1-PASS `ldmatrix` IMMA `r>=5`).
-         *  - `CB = 4` (`IQ4_NL`) & `CB = 0` (`Q4_0`): `1xLDG.128` (`uint4`) per lane, ZERO SMEM deinterleave,
-         *    ZERO `mins` / `rt_q8_asum` (`1`-blk-ahead DP4A `r<=4`, 1-PASS `ldmatrix` IMMA `r>=5`).
-         *  - `CB = 19` (`Q8_0`): `2xLDG.128` (`uint4`) 512B contiguous + XOR-swizzled SMEM, ZERO `mins` /
-         *    `rt_q8_asum` (`1`-blk-ahead DP4A `r<=4`, 1-PASS `ldmatrix` IMMA `r>=5`).
+         * Evaluates all active experts for the current 16-column slice `*col_base_sm` directly into
+         * SMEM `partials[r][slot][c16]`. Outer slice loop, `partials` zeroing, and fixed-order SMEM
+         * RouteFold + Combine live ONCE in the caller so dual-CB shards never duplicate loop/epilogue code.
          */
         template <uint8_t CB>
-        static __device__ __forceinline__ void gvWarpDown32Loop(
+        static __device__ __forceinline__ void gvColOwnedDownSlice16Body(
             grouped_verifier::VerifierProjectShared *sh_ptr)
         {
             static_assert(CB == 0u || CB == 4u || CB == 6u || CB == 7u || CB == 19u);
@@ -2013,488 +2010,283 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             using namespace ::llaminar2::device_native_quantised_contract;
             constexpr bool kHasAsum = (CB == 7u);
 
-            const auto *ctx = reinterpret_cast<const GvWarpDownCtx *>(
+            const auto *ctx = reinterpret_cast<const GvColDownFoldCtx *>(
                 reinterpret_cast<const unsigned char *>(sh_ptr) + 23040u);
-            const unsigned tf_w = readTidFresh();
-            const unsigned warp_w = tf_w >> 5;
-            const unsigned lane = tf_w & 31u;
-            auto &wsh = reinterpret_cast<WarpDown32Smem *>(sh_ptr)[warp_w];
-            const int d32_w = ctx->dst_stride_n >> 5;
-            const int tot_w = ctx->ctrs[0] * d32_w;
-#pragma unroll 1
-            while (true)
+            auto &partials = sh_ptr->q20_fold.partials;
+            auto &next_ae = sh_ptr->q20_fold.next_ae;
+            auto *raw_q5 = reinterpret_cast<uint32_t (*)[80]>(
+                reinterpret_cast<unsigned char *>(sh_ptr) + 16400u);
+            auto *col_base_sm = reinterpret_cast<const volatile unsigned *>(
+                reinterpret_cast<const unsigned char *>(sh_ptr) + 21520u);
+            static_assert(offsetof(grouped_verifier::VerifierProjectShared, q20_fold) == 0u &&
+                          sizeof(sh_ptr->q20_fold) <= 16400u &&
+                          16400u + 16u * 80u * sizeof(uint32_t) <= 21520u &&
+                          21520u + sizeof(unsigned) <= 23040u,
+                          "partials + next_ae + raw_q5 + col_base_sm + GvColDownFoldCtx must fit cleanly without overlap");
+
             {
-                int task = (lane == 0u) ? atomicAdd(&ctx->ctrs[2], 1) : 0;
-                task = __shfl_sync(0xffffffffu, task, 0);
-                if (task >= tot_w)
-                    break;
-                const int ae = task / d32_w;
-                const unsigned col_base32 = static_cast<unsigned>(task - ae * d32_w) << 5;
-                const std::int32_t eid = ctx->active_experts[ae];
-                const int r_cnt = static_cast<int>(ctx->expert_counts[eid]);
-                const unsigned row_base = static_cast<unsigned>(ctx->expert_offsets[eid]);
-                const DeviceNativeQuantisedMatrixDesc &w = *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(
-                    ctx->down_desc_base + static_cast<std::size_t>(eid) * ctx->down_desc_stride);
-                const unsigned n = static_cast<unsigned>(w.n);
-                const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
-                if (col_base32 >= n || blocks == 0u)
-                    continue;
-
-                const unsigned col = col_base32 + lane;
-                const bool valid_col = (col < n);
-
-                auto load_my_slot = [&]() __attribute__((always_inline)) -> uint32_t {
-                    if (static_cast<int>(lane) < r_cnt)
-                    {
-                        const int32_t pk = __ldg(ctx->ctrs + 8u + row_base + lane);
-                        return static_cast<uint32_t>(pk >> 8) * static_cast<uint32_t>(ctx->top_k) +
-                               static_cast<uint32_t>(pk & 0xFF);
-                    }
-                    return 0u;
-                };
-
-                bool fast_aligned = ((reinterpret_cast<std::uintptr_t>(w.payload) & 15u) == 0u) && (col_base32 + 32u <= n);
-                if constexpr (CB == 7u)
                 {
-                    fast_aligned = fast_aligned &&
-                        (metadataPlanes(w).representation == NativeQuantisedMetadataRepresentation::PerBlockPlanes) &&
-                        ((n & 3u) == 0u) && ((col_base32 & 3u) == 0u);
-                }
-                else if constexpr (CB == 6u)
-                {
-                    fast_aligned = fast_aligned && ((n & 3u) == 0u) && ((col_base32 & 3u) == 0u);
-                }
-
-                if (!fast_aligned)
-                {
-                    const auto mp = metadataPlanes(w);
+                    const unsigned col_base = *col_base_sm;
+                    const unsigned tid = readTidFresh();
+                    const unsigned hw_id = tid >> 4;
+                    const unsigned c16 = tid & 15u;
+                    const unsigned hmask = (tid & 16u) ? 0xffff0000u : 0x0000ffffu;
+                    const unsigned hroot = tid & 16u;
+                    const unsigned col = col_base + c16;
+                    unsigned ae = hw_id;
 #pragma unroll 1
-                    for (int r0 = 0; r0 < r_cnt; r0 += 4)
+                    while (static_cast<int>(ae) < ctx->ctrs[0])
                     {
-                        const int rc = min(4, r_cnt - r0);
-                        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                        if (valid_col)
+                        const std::int32_t eid = __ldg(ctx->active_experts + ae);
+                        const int r_cnt = static_cast<int>(__ldg(ctx->expert_counts + eid));
+                        const unsigned row_base = static_cast<unsigned>(__ldg(ctx->expert_offsets + eid));
+                        const DeviceNativeQuantisedMatrixDesc &w = *reinterpret_cast<const DeviceNativeQuantisedMatrixDesc *>(
+                            ctx->down_desc_base + static_cast<std::size_t>(eid) * ctx->down_desc_stride);
+                        const unsigned n = static_cast<unsigned>(w.n);
+                        const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+
+                        if (col_base < n && blocks > 0u)
                         {
-                            std::size_t sb_idx = ~std::size_t{0};
-                            uint32_t sb_raw = 0u;
-                            (void)sb_idx;
-                            (void)sb_raw;
-#pragma unroll 1
-                            for (unsigned b = 0u; b < blocks; ++b)
+                            const bool valid_col = (col < n);
+                            bool fast_aligned = ((reinterpret_cast<std::uintptr_t>(w.payload) & 15u) == 0u) && (col_base + 16u <= n);
+                            if constexpr (CB == 7u)
                             {
-                                int32_t ww[8];
-                                grouped_verifier::DecodedVerifierBlockScale ws;
-                                if constexpr (CB == 7u)
+                                fast_aligned = fast_aligned &&
+                                    (metadataPlanes(w).representation == NativeQuantisedMetadataRepresentation::PerBlockPlanes) &&
+                                    ((n & 3u) == 0u);
+                            }
+                            else if constexpr (CB == 6u)
+                            {
+                                fast_aligned = fast_aligned && ((n & 3u) == 0u);
+                            }
+
+                            if (!fast_aligned)
+                            {
+                                const auto mp = metadataPlanes(w);
+#pragma unroll 1
+                                for (int r0 = 0; r0 < r_cnt; r0 += 4)
                                 {
-                                    if (mp.representation == NativeQuantisedMetadataRepresentation::SuperblockCoded)
-                                        grouped_verifier::decodeSingleColBlockWordsAs<7, grouped_verifier::verifierPrimaryMetadataForm<7>()>(
-                                            w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
-                                    else
-                                        grouped_verifier::decodeSingleColBlockWordsAs<7, NativeQuantisedMetadataReadForm::PerBlock>(
-                                            w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
+                                    const int rsub = min(4, r_cnt - r0);
+                                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                                    if (valid_col)
+                                    {
+                                        std::size_t sb_idx = ~std::size_t{0};
+                                        uint32_t sb_raw = 0u;
+                                        (void)sb_idx;
+                                        (void)sb_raw;
+#pragma unroll 1
+                                        for (unsigned b = 0u; b < blocks; ++b)
+                                        {
+                                            int32_t ww[8];
+                                            grouped_verifier::DecodedVerifierBlockScale ws;
+                                            if constexpr (CB == 7u)
+                                            {
+                                                if (mp.representation == NativeQuantisedMetadataRepresentation::SuperblockCoded)
+                                                    grouped_verifier::decodeSingleColBlockWordsAs<7, grouped_verifier::verifierPrimaryMetadataForm<7>()>(
+                                                        w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
+                                                else
+                                                    grouped_verifier::decodeSingleColBlockWordsAs<7, NativeQuantisedMetadataReadForm::PerBlock>(
+                                                        w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
+                                            }
+                                            else
+                                            {
+                                                grouped_verifier::decodeSingleColBlockWordsAs<CB, NativeQuantisedMetadataReadForm::PerBlock>(
+                                                    w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
+                                            }
+                                            auto ev_fb = [&](int r) __attribute__((always_inline)) -> float {
+                                                const std::size_t gb = static_cast<std::size_t>(row_base + static_cast<unsigned>(r0 + r)) * blocks + b;
+                                                const int4 *a4 = reinterpret_cast<const int4 *>(ctx->rt_q8_c + gb * 32u);
+                                                const int4 al = __ldg(a4), ah = __ldg(a4 + 1);
+                                                int32_t d = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
+                                                d = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, d))));
+                                                const float asc = __ldg(ctx->rt_q8_s + gb);
+                                                if constexpr (kHasAsum)
+                                                {
+                                                    return accumulate(
+                                                        singleScaleBlock(d, ws.s_lo, asc),
+                                                        singleScaleCorrection(static_cast<int32_t>(__ldg(ctx->rt_q8_asum + gb)), ws.s_hi, asc));
+                                                }
+                                                else
+                                                {
+                                                    return singleScaleBlock(d, ws.s_lo, asc);
+                                                }
+                                            };
+                                            a0 = __fadd_rn(a0, ev_fb(0));
+                                            if (rsub > 1) a1 = __fadd_rn(a1, ev_fb(1));
+                                            if (rsub > 2) a2 = __fadd_rn(a2, ev_fb(2));
+                                            if (rsub > 3) a3 = __fadd_rn(a3, ev_fb(3));
+                                        }
+                                        const std::int32_t *pk_p = ctx->ctrs + 8;
+                                        auto st_fb = [&](int r, float val) __attribute__((always_inline)) {
+                                            const std::int32_t pk = __ldg(pk_p + row_base + static_cast<unsigned>(r0 + r));
+                                            partials[pk >> 8][pk & 0xff][c16] = val;
+                                        };
+                                        st_fb(0, a0);
+                                        if (rsub > 1) st_fb(1, a1);
+                                        if (rsub > 2) st_fb(2, a2);
+                                        if (rsub > 3) st_fb(3, a3);
+                                    }
                                 }
-                                else
+                            }
+                            else
+                            {
+                                const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+                                const auto *w_mins = static_cast<const uint16_t *>(w.mins);
+#pragma unroll 1
+                                for (int r0 = 0; r0 < r_cnt; r0 += 4)
                                 {
-                                    grouped_verifier::decodeSingleColBlockWordsAs<CB, NativeQuantisedMetadataReadForm::PerBlock>(
-                                        w, mp, b, col, ww, ws, nullptr, &sb_idx, &sb_raw);
+                                    const int rsub = min(4, r_cnt - r0);
+                                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                                    auto ev_dp = [&](unsigned b, int32_t l0, int32_t l1, int32_t l2, int32_t l3,
+                                                     int32_t h0, int32_t h1, int32_t h2, int32_t h3,
+                                                     float w_slo, float w_shi) __attribute__((always_inline)) {
+                                        auto ev = [&](int r) __attribute__((always_inline)) -> float {
+                                            const std::size_t gb = static_cast<std::size_t>(row_base + static_cast<unsigned>(r0 + r)) * blocks + b;
+                                            const int4 *a4 = reinterpret_cast<const int4 *>(ctx->rt_q8_c + gb * 32u);
+                                            const int4 al = __ldg(a4), ah = __ldg(a4 + 1);
+                                            int32_t d = __dp4a(l3, al.w, __dp4a(l2, al.z, __dp4a(l1, al.y, __dp4a(l0, al.x, 0))));
+                                            d = __dp4a(h3, ah.w, __dp4a(h2, ah.z, __dp4a(h1, ah.y, __dp4a(h0, ah.x, d))));
+                                            const float asc = __ldg(ctx->rt_q8_s + gb);
+                                            if constexpr (kHasAsum)
+                                            {
+                                                return accumulate(
+                                                    singleScaleBlock(d, w_slo, asc),
+                                                    singleScaleCorrection(static_cast<int32_t>(__ldg(ctx->rt_q8_asum + gb)), w_shi, asc));
+                                            }
+                                            else
+                                            {
+                                                return singleScaleBlock(d, w_slo, asc);
+                                            }
+                                        };
+                                        a0 = __fadd_rn(a0, ev(0));
+                                        if (rsub > 1) a1 = __fadd_rn(a1, ev(1));
+                                        if (rsub > 2) a2 = __fadd_rn(a2, ev(2));
+                                        if (rsub > 3) a3 = __fadd_rn(a3, ev(3));
+                                    };
+
+                                    if constexpr (CB == 0u || CB == 4u)
+                                    {
+                                        const uint4 *w_u4 = reinterpret_cast<const uint4 *>(w.payload);
+                                        uint4 v0_c = grouped_verifier::ldGlobalCsU4(w_u4 + col);
+                                        uint16_t sc_c = grouped_verifier::ldGlobalCsU16(w_scales + col);
+#pragma unroll 1
+                                        for (unsigned b = 0u; b < blocks; ++b)
+                                        {
+                                            uint4 v0_n = make_uint4(0u, 0u, 0u, 0u);
+                                            uint16_t sc_n = 0u;
+                                            if (b + 1u < blocks)
+                                            {
+                                                const std::size_t e_n = static_cast<std::size_t>(b + 1u) * n + col;
+                                                v0_n = grouped_verifier::ldGlobalCsU4(w_u4 + e_n);
+                                                sc_n = grouped_verifier::ldGlobalCsU16(w_scales + e_n);
+                                            }
+                                            uint32_t l0, h0, l1, h1, l2, h2, l3, h3;
+                                            if constexpr (CB == 4u)
+                                            {
+                                                nibble_lut_decode_word<4>(v0_c.x, l0, h0);
+                                                nibble_lut_decode_word<4>(v0_c.y, l1, h1);
+                                                nibble_lut_decode_word<4>(v0_c.z, l2, h2);
+                                                nibble_lut_decode_word<4>(v0_c.w, l3, h3);
+                                            }
+                                            else
+                                            {
+                                                l0 = __vsub4(v0_c.x & 0x0F0F0F0Fu, 0x08080808u); h0 = __vsub4((v0_c.x >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                                                l1 = __vsub4(v0_c.y & 0x0F0F0F0Fu, 0x08080808u); h1 = __vsub4((v0_c.y >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                                                l2 = __vsub4(v0_c.z & 0x0F0F0F0Fu, 0x08080808u); h2 = __vsub4((v0_c.z >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                                                l3 = __vsub4(v0_c.w & 0x0F0F0F0Fu, 0x08080808u); h3 = __vsub4((v0_c.w >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                                            }
+                                            ev_dp(b, static_cast<int32_t>(l0), static_cast<int32_t>(l1), static_cast<int32_t>(l2), static_cast<int32_t>(l3),
+                                                     static_cast<int32_t>(h0), static_cast<int32_t>(h1), static_cast<int32_t>(h2), static_cast<int32_t>(h3),
+                                                     __half2float(__ushort_as_half(sc_c)), 0.0f);
+                                            v0_c = v0_n; sc_c = sc_n;
+                                        }
+                                    }
+                                    else if constexpr (CB == 6u || CB == 7u)
+                                    {
+                                        const uint4 *p4_0 = reinterpret_cast<const uint4 *>(w.payload + static_cast<std::size_t>(col_base) * 20u);
+                                        uint4 v0_c = grouped_verifier::ldGlobalCsU4(p4_0 + c16);
+                                        uint4 v1_c = (c16 < 4u) ? grouped_verifier::ldGlobalCsU4(p4_0 + 16u + c16) : make_uint4(0u, 0u, 0u, 0u);
+                                        uint16_t sc_c = grouped_verifier::ldGlobalCsU16(w_scales + col);
+                                        uint16_t mn_c = (kHasAsum && w_mins != nullptr) ? grouped_verifier::ldGlobalCsU16(w_mins + col) : 0u;
+#pragma unroll 1
+                                        for (unsigned b = 0u; b < blocks; ++b)
+                                        {
+                                            reinterpret_cast<uint4 *>(raw_q5[hw_id])[c16] = v0_c;
+                                            if (c16 < 4u) reinterpret_cast<uint4 *>(raw_q5[hw_id])[16u + c16] = v1_c;
+                                            const uint16_t sc_cur = sc_c;
+                                            const uint16_t mn_cur = mn_c;
+                                            __syncwarp(hmask);
+                                            const uint32_t *m5 = raw_q5[hw_id] + c16 * 5u;
+                                            const uint32_t ql0 = m5[0], ql1 = m5[1], ql2 = m5[2], ql3 = m5[3], qh = m5[4];
+                                            __syncwarp(hmask);
+                                            if (b + 1u < blocks)
+                                            {
+                                                const std::size_t ebn = static_cast<std::size_t>(b + 1u) * n;
+                                                const uint4 *p4n = reinterpret_cast<const uint4 *>(w.payload + (ebn + col_base) * 20u);
+                                                v0_c = grouped_verifier::ldGlobalCsU4(p4n + c16);
+                                                if (c16 < 4u) v1_c = grouped_verifier::ldGlobalCsU4(p4n + 16u + c16);
+                                                sc_c = grouped_verifier::ldGlobalCsU16(w_scales + ebn + col);
+                                                if constexpr (kHasAsum)
+                                                    if (w_mins != nullptr) mn_c = grouped_verifier::ldGlobalCsU16(w_mins + ebn + col);
+                                            }
+                                            uint32_t l0 = (ql0 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 0u) & 0xFu);
+                                            uint32_t h0 = ((ql0 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 16u) & 0xFu);
+                                            uint32_t l1 = (ql1 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 4u) & 0xFu);
+                                            uint32_t h1 = ((ql1 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 20u) & 0xFu);
+                                            uint32_t l2 = (ql2 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 8u) & 0xFu);
+                                            uint32_t h2 = ((ql2 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 24u) & 0xFu);
+                                            uint32_t l3 = (ql3 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 12u) & 0xFu);
+                                            uint32_t h3 = ((ql3 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 28u) & 0xFu);
+                                            if constexpr (CB == 6u)
+                                            {
+                                                l0 = __vsub4(l0, 0x10101010u); h0 = __vsub4(h0, 0x10101010u);
+                                                l1 = __vsub4(l1, 0x10101010u); h1 = __vsub4(h1, 0x10101010u);
+                                                l2 = __vsub4(l2, 0x10101010u); h2 = __vsub4(h2, 0x10101010u);
+                                                l3 = __vsub4(l3, 0x10101010u); h3 = __vsub4(h3, 0x10101010u);
+                                            }
+                                            const auto ws = grouped_verifier::decodeBlockScaleOnce<CB>(sc_cur, mn_cur, 0u, 0u);
+                                            ev_dp(b, static_cast<int32_t>(l0), static_cast<int32_t>(l1), static_cast<int32_t>(l2), static_cast<int32_t>(l3),
+                                                     static_cast<int32_t>(h0), static_cast<int32_t>(h1), static_cast<int32_t>(h2), static_cast<int32_t>(h3),
+                                                     ws.s_lo, ws.s_hi);
+                                        }
+                                    }
+                                    else // CB == 19u
+                                    {
+#pragma unroll 1
+                                        for (unsigned b = 0u; b < blocks; ++b)
+                                        {
+                                            const std::size_t eb = static_cast<std::size_t>(b) * n + col;
+                                            const uint4 *p4 = reinterpret_cast<const uint4 *>(w.payload + eb * 32u);
+                                            if (b + 1u < blocks)
+                                            {
+                                                const uint8_t *pf = w.payload + (eb + n) * 32u;
+                                                asm volatile("prefetch.global.L1 [%0];" :: "l"(pf));
+                                            }
+                                            const uint4 v0_c = grouped_verifier::ldGlobalCsU4(p4);
+                                            const uint4 v1_c = grouped_verifier::ldGlobalCsU4(p4 + 1);
+                                            const uint16_t sc_c = grouped_verifier::ldGlobalCsU16(w_scales + eb);
+                                            ev_dp(b, static_cast<int32_t>(v0_c.x), static_cast<int32_t>(v0_c.y), static_cast<int32_t>(v0_c.z), static_cast<int32_t>(v0_c.w),
+                                                     static_cast<int32_t>(v1_c.x), static_cast<int32_t>(v1_c.y), static_cast<int32_t>(v1_c.z), static_cast<int32_t>(v1_c.w),
+                                                     __half2float(__ushort_as_half(sc_c)), 0.0f);
+                                        }
+                                    }
+                                    const std::int32_t *pk_p = ctx->ctrs + 8;
+                                    auto st_sm = [&](int r, float val) __attribute__((always_inline)) {
+                                        const std::int32_t pk = __ldg(pk_p + row_base + static_cast<unsigned>(r0 + r));
+                                        partials[pk >> 8][pk & 0xff][c16] = val;
+                                    };
+                                    st_sm(0, a0);
+                                    if (rsub > 1) st_sm(1, a1);
+                                    if (rsub > 2) st_sm(2, a2);
+                                    if (rsub > 3) st_sm(3, a3);
                                 }
-                                auto ev_fb = [&](unsigned r) __attribute__((always_inline)) -> float {
-                                    const std::size_t gb = static_cast<std::size_t>(row_base + static_cast<unsigned>(r0) + r) * blocks + b;
-                                    const int4 *a4 = reinterpret_cast<const int4 *>(ctx->rt_q8_c + gb * 32u);
-                                    const int4 al = __ldg(a4), ah = __ldg(a4 + 1);
-                                    int32_t d = __dp4a(ww[3], al.w, __dp4a(ww[2], al.z, __dp4a(ww[1], al.y, __dp4a(ww[0], al.x, 0))));
-                                    d = __dp4a(ww[7], ah.w, __dp4a(ww[6], ah.z, __dp4a(ww[5], ah.y, __dp4a(ww[4], ah.x, d))));
-                                    const float asc = __ldg(ctx->rt_q8_s + gb);
-                                    if constexpr (kHasAsum)
-                                    {
-                                        return accumulate(
-                                            singleScaleBlock(d, ws.s_lo, asc),
-                                            singleScaleCorrection(static_cast<int32_t>(__ldg(ctx->rt_q8_asum + gb)), ws.s_hi, asc));
-                                    }
-                                    else
-                                    {
-                                        return singleScaleBlock(d, ws.s_lo, asc);
-                                    }
-                                };
-                                a0 = __fadd_rn(a0, ev_fb(0u));
-                                if (rc > 1) a1 = __fadd_rn(a1, ev_fb(1u));
-                                if (rc > 2) a2 = __fadd_rn(a2, ev_fb(2u));
-                                if (rc > 3) a3 = __fadd_rn(a3, ev_fb(3u));
                             }
                         }
-                        const uint32_t my_slot = load_my_slot();
-                        const std::size_t sl0 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, r0 + 0));
-                        const std::size_t sl1 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, r0 + 1));
-                        const std::size_t sl2 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, r0 + 2));
-                        const std::size_t sl3 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, r0 + 3));
-                        if (valid_col)
-                        {
-                            float *dst_out = ctx->dst_out;
-                            const unsigned stride = static_cast<unsigned>(ctx->dst_stride_n);
-                            dst_out[sl0 * stride + col] = a0;
-                            if (rc > 1) dst_out[sl1 * stride + col] = a1;
-                            if (rc > 2) dst_out[sl2 * stride + col] = a2;
-                            if (rc > 3) dst_out[sl3 * stride + col] = a3;
-                        }
+
+                        const unsigned na = (c16 == 0u) ? atomicAdd(&next_ae, 1u) : 0u;
+                        ae = __shfl_sync(hmask, na, hroot);
                     }
-                    continue;
                 }
-
-                if (r_cnt <= 4)
-                {
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    auto ev_dp4a = [&](unsigned b, int32_t l0, int32_t l1, int32_t l2, int32_t l3,
-                                       int32_t h0, int32_t h1, int32_t h2, int32_t h3,
-                                       float w_slo, float w_shi) __attribute__((always_inline)) {
-                        auto ev_r = [&](unsigned r) __attribute__((always_inline)) -> float {
-                            const std::size_t gb = static_cast<std::size_t>(row_base + r) * blocks + b;
-                            const int4 *a4 = reinterpret_cast<const int4 *>(ctx->rt_q8_c + gb * 32u);
-                            const int4 al = __ldg(a4), ah = __ldg(a4 + 1);
-                            int32_t d = __dp4a(l3, al.w, __dp4a(l2, al.z, __dp4a(l1, al.y, __dp4a(l0, al.x, 0))));
-                            d = __dp4a(h3, ah.w, __dp4a(h2, ah.z, __dp4a(h1, ah.y, __dp4a(h0, ah.x, d))));
-                            const float asc = __ldg(ctx->rt_q8_s + gb);
-                            if constexpr (kHasAsum)
-                            {
-                                return accumulate(
-                                    singleScaleBlock(d, w_slo, asc),
-                                    singleScaleCorrection(static_cast<int32_t>(__ldg(ctx->rt_q8_asum + gb)), w_shi, asc));
-                            }
-                            else
-                            {
-                                return singleScaleBlock(d, w_slo, asc);
-                            }
-                        };
-                        a0 = __fadd_rn(a0, ev_r(0u));
-                        if (r_cnt > 1) a1 = __fadd_rn(a1, ev_r(1u));
-                        if (r_cnt > 2) a2 = __fadd_rn(a2, ev_r(2u));
-                        if (r_cnt > 3) a3 = __fadd_rn(a3, ev_r(3u));
-                    };
-
-                    if constexpr (CB == 6u || CB == 7u)
-                    {
-                        const uint4 *p4_0 = reinterpret_cast<const uint4 *>(w.payload + static_cast<std::size_t>(col_base32) * 20u);
-                        uint4 v0_cur = grouped_verifier::ldGlobalCsU4(p4_0 + lane);
-                        uint4 v1_cur = (lane < 8u) ? grouped_verifier::ldGlobalCsU4(p4_0 + 32u + lane) : make_uint4(0u, 0u, 0u, 0u);
-                        uint16_t sc_cur = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + col);
-                        uint16_t mn_cur = (kHasAsum && w.mins != nullptr) ? grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.mins) + col) : 0u;
-#pragma unroll 1
-                        for (unsigned b = 0u; b < blocks; ++b)
-                        {
-                            uint32_t *raw_p = reinterpret_cast<uint32_t *>(&wsh.s.w_u4[0][0]);
-                            uint4 v0_nxt = make_uint4(0u, 0u, 0u, 0u), v1_nxt = make_uint4(0u, 0u, 0u, 0u);
-                            uint16_t sc_nxt = 0u, mn_nxt = 0u;
-                            if (b + 1u < blocks)
-                            {
-                                const std::size_t eb_n = static_cast<std::size_t>(b + 1u) * n + col_base32;
-                                const uint4 *p4_n = reinterpret_cast<const uint4 *>(w.payload + eb_n * 20u);
-                                v0_nxt = grouped_verifier::ldGlobalCsU4(p4_n + lane);
-                                if (lane < 8u) v1_nxt = grouped_verifier::ldGlobalCsU4(p4_n + 32u + lane);
-                                sc_nxt = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + eb_n + lane);
-                                if constexpr (kHasAsum)
-                                    if (w.mins != nullptr) mn_nxt = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.mins) + eb_n + lane);
-                            }
-                            reinterpret_cast<uint4 *>(raw_p)[lane] = v0_cur;
-                            if (lane < 8u) reinterpret_cast<uint4 *>(raw_p)[32u + lane] = v1_cur;
-                            __syncwarp(0xffffffffu);
-                            const uint32_t *my5 = raw_p + lane * 5u;
-                            const uint32_t ql0 = my5[0], ql1 = my5[1], ql2 = my5[2], ql3 = my5[3], qh = my5[4];
-                            uint32_t l0 = (ql0 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 0u) & 0xFu);
-                            uint32_t h0 = ((ql0 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 16u) & 0xFu);
-                            uint32_t l1 = (ql1 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 4u) & 0xFu);
-                            uint32_t h1 = ((ql1 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 20u) & 0xFu);
-                            uint32_t l2 = (ql2 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 8u) & 0xFu);
-                            uint32_t h2 = ((ql2 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 24u) & 0xFu);
-                            uint32_t l3 = (ql3 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 12u) & 0xFu);
-                            uint32_t h3 = ((ql3 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 28u) & 0xFu);
-                            if constexpr (CB == 6u)
-                            {
-                                l0 = __vsub4(l0, 0x10101010u); h0 = __vsub4(h0, 0x10101010u);
-                                l1 = __vsub4(l1, 0x10101010u); h1 = __vsub4(h1, 0x10101010u);
-                                l2 = __vsub4(l2, 0x10101010u); h2 = __vsub4(h2, 0x10101010u);
-                                l3 = __vsub4(l3, 0x10101010u); h3 = __vsub4(h3, 0x10101010u);
-                            }
-                            const auto ws = grouped_verifier::decodeBlockScaleOnce<CB>(sc_cur, mn_cur, 0u, 0u);
-                            ev_dp4a(b, static_cast<int32_t>(l0), static_cast<int32_t>(l1), static_cast<int32_t>(l2), static_cast<int32_t>(l3),
-                                       static_cast<int32_t>(h0), static_cast<int32_t>(h1), static_cast<int32_t>(h2), static_cast<int32_t>(h3),
-                                       ws.s_lo, ws.s_hi);
-                            __syncwarp(0xffffffffu);
-                            v0_cur = v0_nxt; v1_cur = v1_nxt; sc_cur = sc_nxt; mn_cur = mn_nxt;
-                        }
-                    }
-                    else if constexpr (CB == 4u || CB == 0u)
-                    {
-                        const uint4 *w_u4 = reinterpret_cast<const uint4 *>(w.payload);
-                        const uint16_t *w_sc = static_cast<const uint16_t *>(w.scales);
-                        uint4 v_cur = grouped_verifier::ldGlobalCsU4(w_u4 + col);
-                        uint16_t sc_cur = grouped_verifier::ldGlobalCsU16(w_sc + col);
-#pragma unroll 1
-                        for (unsigned b = 0u; b < blocks; ++b)
-                        {
-                            uint4 v_nxt = make_uint4(0u, 0u, 0u, 0u);
-                            uint16_t sc_nxt = 0u;
-                            if (b + 1u < blocks)
-                            {
-                                const std::size_t e_n = static_cast<std::size_t>(b + 1u) * n + col;
-                                v_nxt = grouped_verifier::ldGlobalCsU4(w_u4 + e_n);
-                                sc_nxt = grouped_verifier::ldGlobalCsU16(w_sc + e_n);
-                            }
-                            uint32_t l0, h0, l1, h1, l2, h2, l3, h3;
-                            if constexpr (CB == 4u)
-                            {
-                                nibble_lut_decode_word<4>(v_cur.x, l0, h0);
-                                nibble_lut_decode_word<4>(v_cur.y, l1, h1);
-                                nibble_lut_decode_word<4>(v_cur.z, l2, h2);
-                                nibble_lut_decode_word<4>(v_cur.w, l3, h3);
-                            }
-                            else
-                            {
-                                l0 = __vsub4(v_cur.x & 0x0F0F0F0Fu, 0x08080808u); h0 = __vsub4((v_cur.x >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                                l1 = __vsub4(v_cur.y & 0x0F0F0F0Fu, 0x08080808u); h1 = __vsub4((v_cur.y >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                                l2 = __vsub4(v_cur.z & 0x0F0F0F0Fu, 0x08080808u); h2 = __vsub4((v_cur.z >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                                l3 = __vsub4(v_cur.w & 0x0F0F0F0Fu, 0x08080808u); h3 = __vsub4((v_cur.w >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                            }
-                            const float w_slo = __half2float(__ushort_as_half(sc_cur));
-                            ev_dp4a(b, static_cast<int32_t>(l0), static_cast<int32_t>(l1), static_cast<int32_t>(l2), static_cast<int32_t>(l3),
-                                       static_cast<int32_t>(h0), static_cast<int32_t>(h1), static_cast<int32_t>(h2), static_cast<int32_t>(h3),
-                                       w_slo, 0.0f);
-                            v_cur = v_nxt; sc_cur = sc_nxt;
-                        }
-                    }
-                    else // CB == 19u (Q8_0): 512B contiguous 2xLDG.128 + bank-conflict-free XOR SMEM + 1-blk-ahead prefetch!
-                    {
-                        const uint4 *w_u4 = reinterpret_cast<const uint4 *>(w.payload);
-                        const uint16_t *w_sc = static_cast<const uint16_t *>(w.scales);
-                        const unsigned c0 = lane >> 1;
-                        const unsigned h0 = lane & 1u;
-                        const std::size_t eb0 = static_cast<std::size_t>(col_base32);
-                        uint4 v0_cur = grouped_verifier::ldGlobalCsU4(w_u4 + eb0 * 2u + lane);
-                        uint4 v1_cur = grouped_verifier::ldGlobalCsU4(w_u4 + eb0 * 2u + 32u + lane);
-                        uint16_t sc_cur = grouped_verifier::ldGlobalCsU16(w_sc + col);
-#pragma unroll 1
-                        for (unsigned b = 0u; b < blocks; ++b)
-                        {
-                            uint4 v0_nxt{}, v1_nxt{};
-                            uint16_t sc_nxt = 0u;
-                            if (b + 1u < blocks)
-                            {
-                                const std::size_t eb_n = static_cast<std::size_t>(b + 1u) * n + col_base32;
-                                v0_nxt = grouped_verifier::ldGlobalCsU4(w_u4 + eb_n * 2u + lane);
-                                v1_nxt = grouped_verifier::ldGlobalCsU4(w_u4 + eb_n * 2u + 32u + lane);
-                                sc_nxt = grouped_verifier::ldGlobalCsU16(w_sc + eb_n + lane);
-                            }
-                            wsh.s.w_u4[c0][h0 ^ (c0 & 1u)] = v0_cur;
-                            wsh.s.w_u4[16u + c0][h0 ^ (c0 & 1u)] = v1_cur;
-                            __syncwarp(0xffffffffu);
-                            const uint4 lo = wsh.s.w_u4[lane][0u ^ (lane & 1u)];
-                            const uint4 hi = wsh.s.w_u4[lane][1u ^ (lane & 1u)];
-                            const float w_slo = __half2float(__ushort_as_half(sc_cur));
-                            ev_dp4a(b, static_cast<int32_t>(lo.x), static_cast<int32_t>(lo.y), static_cast<int32_t>(lo.z), static_cast<int32_t>(lo.w),
-                                       static_cast<int32_t>(hi.x), static_cast<int32_t>(hi.y), static_cast<int32_t>(hi.z), static_cast<int32_t>(hi.w),
-                                       w_slo, 0.0f);
-                            __syncwarp(0xffffffffu);
-                            v0_cur = v0_nxt; v1_cur = v1_nxt; sc_cur = sc_nxt;
-                        }
-                    }
-
-                    const uint32_t my_slot = load_my_slot();
-                    const std::size_t sl0 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, 0));
-                    const std::size_t sl1 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, 1));
-                    const std::size_t sl2 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, 2));
-                    const std::size_t sl3 = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, 3));
-                    float *dst_out = ctx->dst_out;
-                    const unsigned stride = static_cast<unsigned>(ctx->dst_stride_n);
-                    dst_out[sl0 * stride + col] = a0;
-                    if (r_cnt > 1) dst_out[sl1 * stride + col] = a1;
-                    if (r_cnt > 2) dst_out[sl2 * stride + col] = a2;
-                    if (r_cnt > 3) dst_out[sl3 * stride + col] = a3;
-                    continue;
-                }
-
-                // r_cnt >= 5: ZERO-BARRIER 1-PASS ldmatrix IMMA directly reading L1-hot rt_q8_c/s(/asum)!
-                // High-half accumulators (r_cnt > 8) live in bank-conflict-free wsh.s.hi_acc (0B spills!).
-                const bool has_hi = (r_cnt > 8);
-
-                float alA[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float alB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                if (has_hi)
-                {
-#pragma unroll
-                    for (unsigned h = 0u; h < 2u; ++h)
-#pragma unroll
-                        for (unsigned q = 0u; q < 4u; ++q)
-                            wsh.s.hi_acc[h][q][lane] = 0.0f;
-                }
-#pragma unroll 1
-                for (unsigned b = 0u; b < blocks; ++b)
-                {
-                    const std::size_t eb = static_cast<std::size_t>(b) * n + col_base32;
-                    if constexpr (CB == 6u || CB == 7u)
-                    {
-                        uint32_t *raw_p = reinterpret_cast<uint32_t *>(&wsh.s.w_u4[0][0]);
-                        const uint4 *p4 = reinterpret_cast<const uint4 *>(w.payload + eb * 20u);
-                        reinterpret_cast<uint4 *>(raw_p)[lane] = grouped_verifier::ldGlobalCsU4(p4 + lane);
-                        if (lane < 8u)
-                            reinterpret_cast<uint4 *>(raw_p)[32u + lane] = grouped_verifier::ldGlobalCsU4(p4 + 32u + lane);
-                        const uint16_t sc_v = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + eb + lane);
-                        const uint16_t mn_v = (kHasAsum && w.mins != nullptr)
-                            ? grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.mins) + eb + lane) : 0u;
-                        __syncwarp(0xffffffffu);
-                        const uint32_t *my5 = raw_p + lane * 5u;
-                        const uint32_t ql0 = my5[0], ql1 = my5[1], ql2 = my5[2], ql3 = my5[3], qh = my5[4];
-                        __syncwarp(0xffffffffu);
-                        {
-                            uint32_t l0 = (ql0 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 0u) & 0xFu);
-                            uint32_t l1 = (ql1 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 4u) & 0xFu);
-                            uint32_t l2 = (ql2 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 8u) & 0xFu);
-                            uint32_t l3 = (ql3 & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 12u) & 0xFu);
-                            if constexpr (CB == 6u)
-                            {
-                                l0 = __vsub4(l0, 0x10101010u); l1 = __vsub4(l1, 0x10101010u);
-                                l2 = __vsub4(l2, 0x10101010u); l3 = __vsub4(l3, 0x10101010u);
-                            }
-                            wsh.s.w_u4[lane][0u ^ (lane & 1u)] = make_uint4(l0, l1, l2, l3);
-                        }
-                        {
-                            uint32_t h0 = ((ql0 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 16u) & 0xFu);
-                            uint32_t h1 = ((ql1 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 20u) & 0xFu);
-                            uint32_t h2 = ((ql2 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 24u) & 0xFu);
-                            uint32_t h3 = ((ql3 >> 4) & 0x0F0F0F0Fu) | ::llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> 28u) & 0xFu);
-                            if constexpr (CB == 6u)
-                            {
-                                h0 = __vsub4(h0, 0x10101010u); h1 = __vsub4(h1, 0x10101010u);
-                                h2 = __vsub4(h2, 0x10101010u); h3 = __vsub4(h3, 0x10101010u);
-                            }
-                            wsh.s.w_u4[lane][1u ^ (lane & 1u)] = make_uint4(h0, h1, h2, h3);
-                        }
-                        const auto ws = grouped_verifier::decodeBlockScaleOnce<CB>(sc_v, mn_v, 0u, 0u);
-                        wsh.s.w_slo[lane] = ws.s_lo;
-                        if constexpr (kHasAsum)
-                            wsh.s.w_shi[lane] = ws.s_hi;
-                    }
-                    else if constexpr (CB == 4u || CB == 0u)
-                    {
-                        const uint4 v = grouped_verifier::ldGlobalCsU4(reinterpret_cast<const uint4 *>(w.payload) + eb + lane);
-                        const uint16_t sc_v = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + eb + lane);
-                        uint32_t l0, h0, l1, h1, l2, h2, l3, h3;
-                        if constexpr (CB == 4u)
-                        {
-                            nibble_lut_decode_word<4>(v.x, l0, h0);
-                            nibble_lut_decode_word<4>(v.y, l1, h1);
-                            nibble_lut_decode_word<4>(v.z, l2, h2);
-                            nibble_lut_decode_word<4>(v.w, l3, h3);
-                        }
-                        else
-                        {
-                            l0 = __vsub4(v.x & 0x0F0F0F0Fu, 0x08080808u); h0 = __vsub4((v.x >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                            l1 = __vsub4(v.y & 0x0F0F0F0Fu, 0x08080808u); h1 = __vsub4((v.y >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                            l2 = __vsub4(v.z & 0x0F0F0F0Fu, 0x08080808u); h2 = __vsub4((v.z >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                            l3 = __vsub4(v.w & 0x0F0F0F0Fu, 0x08080808u); h3 = __vsub4((v.w >> 4) & 0x0F0F0F0Fu, 0x08080808u);
-                        }
-                        wsh.s.w_u4[lane][0u ^ (lane & 1u)] = make_uint4(l0, l1, l2, l3);
-                        wsh.s.w_u4[lane][1u ^ (lane & 1u)] = make_uint4(h0, h1, h2, h3);
-                        wsh.s.w_slo[lane] = __half2float(__ushort_as_half(sc_v));
-                    }
-                    else // CB == 19u (Q8_0)
-                    {
-                        const unsigned c0 = lane >> 1;
-                        const unsigned h0 = lane & 1u;
-                        const uint4 *w_u4 = reinterpret_cast<const uint4 *>(w.payload);
-                        wsh.s.w_u4[c0][h0 ^ (c0 & 1u)] = grouped_verifier::ldGlobalCsU4(w_u4 + eb * 2u + lane);
-                        wsh.s.w_u4[16u + c0][h0 ^ (c0 & 1u)] = grouped_verifier::ldGlobalCsU4(w_u4 + eb * 2u + 32u + lane);
-                        const uint16_t sc_v = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + eb + lane);
-                        wsh.s.w_slo[lane] = __half2float(__ushort_as_half(sc_v));
-                    }
-                    __syncwarp(0xffffffffu);
-
-                    const unsigned lane_row = lane >> 2, kword = lane & 3u;
-                    const unsigned r_c0 = kword * 2u, r_c1 = r_c0 + 1u;
-                    const unsigned Fr_w = blocks * 8u;
-                    const auto *act_w = reinterpret_cast<const uint32_t *>(ctx->rt_q8_c);
-                    const float my_sc = (static_cast<int>(lane) < r_cnt)
-                        ? __ldg(ctx->rt_q8_s + static_cast<std::size_t>(row_base + lane) * blocks + b) : 0.0f;
-                    const int32_t my_sm = (kHasAsum && static_cast<int>(lane) < r_cnt)
-                        ? static_cast<int32_t>(__ldg(ctx->rt_q8_asum + static_cast<std::size_t>(row_base + lane) * blocks + b)) : 0;
-                    const uint32_t wA_addr = static_cast<uint32_t>(
-                        __cvta_generic_to_shared(&wsh.s.w_u4[lane & 15u][(lane >> 4) ^ (lane & 1u)]));
-                    const unsigned n_grp = has_hi ? 2u : 1u;
-#pragma unroll 1
-                    for (unsigned grp = 0u; grp < n_grp; ++grp)
-                    {
-                        const unsigned r_off = grp * 8u;
-                        const unsigned r_idx = static_cast<unsigned>(min(static_cast<int>(lane_row + r_off), r_cnt - 1));
-                        const std::size_t ao = static_cast<std::size_t>(row_base + r_idx) * Fr_w + b * 8u + kword;
-                        const uint32_t xb[2] = {__ldg(act_w + ao), __ldg(act_w + ao + 4u)};
-                        const float sc0 = __shfl_sync(0xffffffffu, my_sc, r_off + r_c0);
-                        const float sc1 = __shfl_sync(0xffffffffu, my_sc, r_off + r_c1);
-                        const int32_t s0 = kHasAsum ? __shfl_sync(0xffffffffu, my_sm, r_off + r_c0) : 0;
-                        const int32_t s1 = kHasAsum ? __shfl_sync(0xffffffffu, my_sm, r_off + r_c1) : 0;
-                        auto rh = [&](uint32_t wa_a, unsigned co, float (&al)[4], unsigned hi_idx)
-                            __attribute__((always_inline)) {
-                            uint32_t wa[4];
-                            grouped_verifier::verifierLdmatrixX4(wa, wa_a);
-                            grouped_verifier::DecodedVerifierBlockScale ws0{}, ws1{};
-                            ws0.s_lo = wsh.s.w_slo[co + lane_row];
-                            ws1.s_lo = wsh.s.w_slo[co + lane_row + 8u];
-                            if constexpr (kHasAsum)
-                            {
-                                ws0.s_hi = wsh.s.w_shi[co + lane_row];
-                                ws1.s_hi = wsh.s.w_shi[co + lane_row + 8u];
-                            }
-                            int32_t d[4] = {0, 0, 0, 0};
-                            grouped_verifier::mmaM16N8K32(d, wa, xb);
-                            const float t0 = grouped_verifier::evalReducedTermsPreDecoded<CB>(d[0], 0, sc0, ws0, s0, 0, 0, 0);
-                            const float t1 = grouped_verifier::evalReducedTermsPreDecoded<CB>(d[1], 0, sc1, ws0, s1, 0, 0, 0);
-                            const float t2 = grouped_verifier::evalReducedTermsPreDecoded<CB>(d[2], 0, sc0, ws1, s0, 0, 0, 0);
-                            const float t3 = grouped_verifier::evalReducedTermsPreDecoded<CB>(d[3], 0, sc1, ws1, s1, 0, 0, 0);
-                            if (grp == 0u)
-                            {
-                                al[0] = __fadd_rn(al[0], t0); al[1] = __fadd_rn(al[1], t1);
-                                al[2] = __fadd_rn(al[2], t2); al[3] = __fadd_rn(al[3], t3);
-                            }
-                            else
-                            {
-                                wsh.s.hi_acc[hi_idx][0][lane] = __fadd_rn(wsh.s.hi_acc[hi_idx][0][lane], t0);
-                                wsh.s.hi_acc[hi_idx][1][lane] = __fadd_rn(wsh.s.hi_acc[hi_idx][1][lane], t1);
-                                wsh.s.hi_acc[hi_idx][2][lane] = __fadd_rn(wsh.s.hi_acc[hi_idx][2][lane], t2);
-                                wsh.s.hi_acc[hi_idx][3][lane] = __fadd_rn(wsh.s.hi_acc[hi_idx][3][lane], t3);
-                            }
-                        };
-                        rh(wA_addr, 0u, alA, 0u);
-                        rh(wA_addr + 512u, 16u, alB, 1u);
-                    }
-                    __syncwarp(0xffffffffu);
-                }
-
-                // tr[0..7] sits at bytes [0..1024), strictly disjoint from s.hi_acc at [1280..2304)!
-                const unsigned lane_row = lane >> 2;
-                const unsigned r_c0 = (lane & 3u) * 2u, r_c1 = r_c0 + 1u;
-                wsh.tr[r_c0][lane_row]       = alA[0]; wsh.tr[r_c1][lane_row]       = alA[1];
-                wsh.tr[r_c0][lane_row + 8u]  = alA[2]; wsh.tr[r_c1][lane_row + 8u]  = alA[3];
-                wsh.tr[r_c0][16u + lane_row] = alB[0]; wsh.tr[r_c1][16u + lane_row] = alB[1];
-                wsh.tr[r_c0][24u + lane_row] = alB[2]; wsh.tr[r_c1][24u + lane_row] = alB[3];
-                if (has_hi)
-                {
-                    const float hA0 = wsh.s.hi_acc[0][0][lane], hA1 = wsh.s.hi_acc[0][1][lane];
-                    const float hA2 = wsh.s.hi_acc[0][2][lane], hA3 = wsh.s.hi_acc[0][3][lane];
-                    const float hB0 = wsh.s.hi_acc[1][0][lane], hB1 = wsh.s.hi_acc[1][1][lane];
-                    const float hB2 = wsh.s.hi_acc[1][2][lane], hB3 = wsh.s.hi_acc[1][3][lane];
-                    __syncwarp(0xffffffffu);
-                    wsh.tr[r_c0 + 8u][lane_row]       = hA0; wsh.tr[r_c1 + 8u][lane_row]       = hA1;
-                    wsh.tr[r_c0 + 8u][lane_row + 8u]  = hA2; wsh.tr[r_c1 + 8u][lane_row + 8u]  = hA3;
-                    wsh.tr[r_c0 + 8u][16u + lane_row] = hB0; wsh.tr[r_c1 + 8u][16u + lane_row] = hB1;
-                    wsh.tr[r_c0 + 8u][24u + lane_row] = hB2; wsh.tr[r_c1 + 8u][24u + lane_row] = hB3;
-                }
-                __syncwarp(0xffffffffu);
-                const uint32_t my_slot = load_my_slot();
-                float *dst_out = ctx->dst_out;
-                const unsigned stride = static_cast<unsigned>(ctx->dst_stride_n);
-#pragma unroll 1
-                for (int r = 0; r < r_cnt; ++r)
-                {
-                    const std::size_t sl = static_cast<std::size_t>(__shfl_sync(0xffffffffu, my_slot, r));
-                    dst_out[sl * stride + col] = wsh.tr[r][lane];
-                }
-                __syncwarp(0xffffffffu);
             }
         }
 

@@ -1268,3 +1268,604 @@
         default: launch.template operator()<1>(); break;
         }
     }
+
+    // =========================================================================
+    // Q8_1 KV Cache Ozaki Double-FP16 Tensor Core GQA Flash-Decode (SM80+)
+    // =========================================================================
+
+    /**
+     * @brief Unpack two signed int8 Q8_1 elements (packed in low 16 bits) into packed FP16x2
+     *        using the exact 2-instruction IEEE-754 FP16 magic-bias trick (0x6400 = 1024,
+     *        +128 via XOR 0x8080, subtract 1152 = 0xe480e480 -> exact for all int8 in [-128, 127]).
+     */
+    __device__ __forceinline__ uint32_t q81DecodeI8x2ToH2(uint32_t u_lo16)
+    {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        const uint32_t u_x80 = u_lo16 ^ 0x8080u;
+        uint32_t h2_bias;
+        asm volatile("prmt.b32 %0, %1, 0x64646464, 0x4140;" : "=r"(h2_bias) : "r"(u_x80));
+        constexpr uint32_t kNeg1152 = 0xe480e480u;
+        uint32_t res;
+        asm volatile("add.f16x2 %0, %1, %2;" : "=r"(res) : "r"(h2_bias), "r"(kNeg1152));
+        return res;
+#else
+        const int8_t b0 = static_cast<int8_t>(u_lo16 & 0xffu);
+        const int8_t b1 = static_cast<int8_t>((u_lo16 >> 8) & 0xffu);
+        const __half2 h = __halves2half2(__int2half_rn(static_cast<int>(b0)), __int2half_rn(static_cast<int>(b1)));
+        uint32_t res;
+        memcpy(&res, &h, sizeof(res));
+        return res;
+#endif
+    }
+
+    /**
+     * @brief Split two FP32 values into exact Ozaki Double-FP16 (hi + residual lo) pairs.
+     */
+    __device__ __forceinline__ void q81DecodeSplitOzakiPair(
+        float x0,
+        float x1,
+        uint32_t &hi_u,
+        uint32_t &lo_u)
+    {
+        const __half2 h_hi = __floats2half2_rn(x0, x1);
+        const float2 f_hi = __half22float2(h_hi);
+        const __half2 h_lo = __floats2half2_rn(x0 - f_hi.x, x1 - f_hi.y);
+        memcpy(&hi_u, &h_hi, sizeof(hi_u));
+        memcpy(&lo_u, &h_lo, sizeof(lo_u));
+    }
+
+    /**
+     * @brief SM80+ Ozaki Double-FP16 Tensor Core GQA Flash-Decode for Q8_1 KV cache.
+     *
+     * Architecture (2 CTAs/SM at HD=256/128, 4 CTAs/SM at HD=64, 0B spills):
+     * - 128 threads (4 warps/CTA) stream raw 36-byte Q8_1 blocks directly from global
+     *   DRAM into 2-stage double-buffered SMEM via zero-division precomputed `cp.async`
+     *   (`23.4 KB` total static SMEM at HD=256 -> 2 CTAs/SM with zero opt-in!).
+     * - Queries are pre-split once into Ozaki `(q_hi, q_lo)` register fragments (pre-scaled
+     *   by `softmax_scale`), eliminating all Q loads and splits from the KV loop.
+     * - Both `Q * K^T` and `P * V` use `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`
+     *   with per-32-element Q8_1 FP16 scales applied in FP32 and 2-insn `0x6400` FP16
+     *   magic-bias int8 unpack, achieving `L2 ~ 1e-6` vs FP64 reference and exact `G1 == Gn`
+     *   bitwise equivalence across all GQA subgroup sizes `1..12`.
+     */
+    template <int HEAD_DIM, int GQA_SUB>
+    __global__ __launch_bounds__(128, (HEAD_DIM == 64 && GQA_SUB <= 8) ? 3 : 2)
+    void flash_decoding_q81_gqa_kernel_tc(
+        const float *__restrict__ Q,
+        const void *__restrict__ K_cache,
+        const void *__restrict__ V_cache,
+        float *__restrict__ O_partial,
+        float *__restrict__ m_partial,
+        float *__restrict__ l_partial,
+        int kv_len,
+        int n_heads,
+        int n_kv_heads,
+        int num_splits,
+        float softmax_scale,
+        const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params,
+        int head_start,
+        int gqa_n_rep)
+    {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        static_assert(HEAD_DIM == 256 || HEAD_DIM == 128 || HEAD_DIM == 64);
+        static_assert(GQA_SUB >= 1 && GQA_SUB <= 12);
+
+        constexpr int BPH = HEAD_DIM / 32;
+        constexpr int ACTIVE_WARPS = (HEAD_DIM == 64) ? 2 : 4;
+        constexpr int BLKS_PER_WARP = BPH / ACTIVE_WARPS;
+        constexpr int DIMS_PER_WARP = BLKS_PER_WARP * 32;
+        constexpr int K_STEPS = BLKS_PER_WARP * 2;
+        constexpr int N_TILES = DIMS_PER_WARP / 8;
+        constexpr int ROW_BYTES = BPH * 36;
+        constexpr int ROW_STRIDE = (ROW_BYTES == 288) ? 304 : ((ROW_BYTES == 144) ? 160 : 80);
+        constexpr int TILE_KV = 16;
+        constexpr int STAGES = 2;
+        constexpr bool kHasHi = (GQA_SUB > 8);
+        constexpr int S_ROWS = kHasHi ? 16 : 8;
+
+        int kv_len_runtime = kv_len;
+        int kv_stride = kv_len;
+        int ring_row_origin = 0;
+        int ring_row_capacity = 0;
+        if (device_params)
+        {
+            kv_len_runtime = device_params->kv_len;
+            kv_stride = device_params->kv_stride;
+            ring_row_origin = device_params->ring_row_origin;
+            ring_row_capacity = device_params->ring_row_capacity;
+        }
+
+        const int sub_idx = static_cast<int>(blockIdx.x);
+        const int split_idx = static_cast<int>(blockIdx.y);
+        const int batch_idx = static_cast<int>(blockIdx.z);
+
+        const int row_num_splits = activeDecodeSplits(kv_len_runtime, num_splits, 16);
+        if (split_idx >= row_num_splits)
+        {
+            return;
+        }
+
+        const int head_base = sub_idx * GQA_SUB;
+        const int effective_gqa = (gqa_n_rep > 0)
+                                      ? gqa_n_rep
+                                      : ((n_heads == n_kv_heads) ? 1 : (n_heads / n_kv_heads));
+        const int kv_head_idx = (gqa_n_rep > 0)
+                                    ? (head_start + head_base) / effective_gqa
+                                    : head_base / effective_gqa;
+
+        const int split_size = (kv_len_runtime + row_num_splits - 1) / row_num_splits;
+        const int kv_start = split_idx * split_size;
+        const int kv_end = min(kv_start + split_size, kv_len_runtime);
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int gid = lane >> 2;
+        const int t4 = lane & 3;
+
+        // NaN-safe empty-split exit BEFORE touching Q, K, or V buffers.
+        if (kv_start >= kv_end)
+        {
+            if (tid < GQA_SUB)
+            {
+                const int pidx = (batch_idx * n_heads + head_base + tid) * num_splits + split_idx;
+                m_partial[pidx] = -FLT_MAX;
+                l_partial[pidx] = 0.0f;
+            }
+            for (int h = 0; h < GQA_SUB; ++h)
+            {
+                const int pidx = (batch_idx * n_heads + head_base + h) * num_splits + split_idx;
+                for (int d = tid; d < HEAD_DIM; d += 128)
+                {
+                    O_partial[static_cast<size_t>(pidx) * HEAD_DIM + d] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        __shared__ alignas(16) uint8_t sm_raw_k[STAGES][TILE_KV][ROW_STRIDE];
+        __shared__ alignas(16) uint8_t sm_raw_v[STAGES][TILE_KV][ROW_STRIDE];
+        __shared__ alignas(16) float sm_s[ACTIVE_WARPS][S_ROWS][16];
+
+        uint32_t q_hi[K_STEPS][4];
+        uint32_t q_lo[K_STEPS][4];
+        const float *Q_group = Q + (static_cast<size_t>(batch_idx) * n_heads + head_base) * HEAD_DIM;
+        if (warp < ACTIVE_WARPS)
+        {
+            const float *qr0 = (gid < GQA_SUB) ? (Q_group + gid * HEAD_DIM) : nullptr;
+            const float *qr1 = (kHasHi && (gid + 8 < GQA_SUB)) ? (Q_group + (gid + 8) * HEAD_DIM) : nullptr;
+            gqaStaticFor<K_STEPS>([&]<int KS>() {
+                const int k0 = warp * DIMS_PER_WARP + KS * 16 + t4 * 2;
+                if (qr0)
+                {
+                    q81DecodeSplitOzakiPair(qr0[k0] * softmax_scale, qr0[k0 + 1] * softmax_scale, q_hi[KS][0], q_lo[KS][0]);
+                    q81DecodeSplitOzakiPair(qr0[k0 + 8] * softmax_scale, qr0[k0 + 9] * softmax_scale, q_hi[KS][2], q_lo[KS][2]);
+                }
+                else
+                {
+                    q_hi[KS][0] = 0u; q_lo[KS][0] = 0u;
+                    q_hi[KS][2] = 0u; q_lo[KS][2] = 0u;
+                }
+                if constexpr (kHasHi)
+                {
+                    if (qr1)
+                    {
+                        q81DecodeSplitOzakiPair(qr1[k0] * softmax_scale, qr1[k0 + 1] * softmax_scale, q_hi[KS][1], q_lo[KS][1]);
+                        q81DecodeSplitOzakiPair(qr1[k0 + 8] * softmax_scale, qr1[k0 + 9] * softmax_scale, q_hi[KS][3], q_lo[KS][3]);
+                    }
+                    else
+                    {
+                        q_hi[KS][1] = 0u; q_lo[KS][1] = 0u;
+                        q_hi[KS][3] = 0u; q_lo[KS][3] = 0u;
+                    }
+                }
+                else
+                {
+                    q_hi[KS][1] = 0u; q_lo[KS][1] = 0u;
+                    q_hi[KS][3] = 0u; q_lo[KS][3] = 0u;
+                }
+            });
+        }
+
+        float O_acc[N_TILES][4];
+        gqaStaticFor<N_TILES>([&]<int NT>() {
+            O_acc[NT][0] = 0.0f;
+            O_acc[NT][1] = 0.0f;
+            O_acc[NT][2] = 0.0f;
+            O_acc[NT][3] = 0.0f;
+        });
+        float m0 = -FLT_MAX, l0 = 0.0f;
+        float m1 = -FLT_MAX, l1 = 0.0f;
+
+        const size_t row_byte_stride = static_cast<size_t>(n_kv_heads) * ROW_BYTES;
+        const size_t batch_head_byte_off =
+            static_cast<size_t>(batch_idx) * static_cast<size_t>(kv_stride) * row_byte_stride +
+            static_cast<size_t>(kv_head_idx) * ROW_BYTES;
+        const uint8_t *K_base = static_cast<const uint8_t *>(K_cache) + batch_head_byte_off;
+        const uint8_t *V_base = static_cast<const uint8_t *>(V_cache) + batch_head_byte_off;
+
+        constexpr int CHUNK_B = (ROW_BYTES % 16 == 0) ? 16 : 8;
+        constexpr int CHUNKS_PER_ROW = ROW_BYTES / CHUNK_B;
+        constexpr int TOTAL_CHUNKS = TILE_KV * CHUNKS_PER_ROW;
+        constexpr int ITERS_CP = (TOTAL_CHUNKS + 127) / 128;
+        int cp_r[ITERS_CP];
+        int cp_boff[ITERS_CP];
+        int phys_r[ITERS_CP];
+        gqaStaticFor<ITERS_CP>([&]<int IT>() {
+            const int idx = tid + IT * 128;
+            if (idx < TOTAL_CHUNKS)
+            {
+                cp_r[IT] = idx / CHUNKS_PER_ROW;
+                cp_boff[IT] = (idx - cp_r[IT] * CHUNKS_PER_ROW) * CHUNK_B;
+                phys_r[IT] = (kv_start + cp_r[IT] < kv_end)
+                                 ? kvDecodeInitialPhysPos(kv_start + cp_r[IT], ring_row_origin, ring_row_capacity)
+                                 : 0;
+            }
+            else
+            {
+                cp_r[IT] = -1;
+                cp_boff[IT] = 0;
+                phys_r[IT] = 0;
+            }
+        });
+
+        auto issue_tile = [&](int st, int base_pos) __attribute__((always_inline)) {
+            gqaStaticFor<ITERS_CP>([&]<int IT>() {
+                const int r = cp_r[IT];
+                if (r >= 0)
+                {
+                    const int boff = cp_boff[IT];
+                    const uint32_t sk = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_raw_k[st][r][boff]));
+                    const uint32_t sv = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_raw_v[st][r][boff]));
+                    const int pos = base_pos + r;
+                    if (pos < kv_end)
+                    {
+                        const size_t off = static_cast<size_t>(phys_r[IT]) * row_byte_stride + boff;
+                        const void *gk = K_base + off;
+                        const void *gv = V_base + off;
+                        if constexpr (CHUNK_B == 16)
+                        {
+                            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sk), "l"(gk) : "memory");
+                            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sv), "l"(gv) : "memory");
+                        }
+                        else
+                        {
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(sk), "l"(gk) : "memory");
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" :: "r"(sv), "l"(gv) : "memory");
+                        }
+                        if (pos + TILE_KV < kv_end)
+                        {
+                            phys_r[IT] = kvDecodeAdvancePhysPos(phys_r[IT], TILE_KV, ring_row_capacity);
+                        }
+                    }
+                    else
+                    {
+                        if constexpr (CHUNK_B == 16)
+                        {
+                            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(sk), "l"(K_base) : "memory");
+                            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(sv), "l"(V_base) : "memory");
+                        }
+                        else
+                        {
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 0;\n" :: "r"(sk), "l"(K_base) : "memory");
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 8, 0;\n" :: "r"(sv), "l"(V_base) : "memory");
+                        }
+                    }
+                }
+            });
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+
+        auto mma_f16 = [&](float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) __attribute__((always_inline)) {
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+        };
+
+        // Prime BOTH cp.async pipeline stages before entering the KV loop.
+        issue_tile(0, kv_start);
+        if (kv_start + TILE_KV < kv_end)
+        {
+            issue_tile(1, kv_start + TILE_KV);
+        }
+        else
+        {
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        }
+
+        int st = 0;
+        for (int base_pos = kv_start; base_pos < kv_end; base_pos += TILE_KV)
+        {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            __syncthreads();
+
+            // Step 1: Q * K^T (rows 0..7 -> s0, rows 8..15 -> s1) directly from sm_raw_k[st].
+            if (warp < ACTIVE_WARPS)
+            {
+                float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                gqaStaticFor<BLKS_PER_WARP>([&]<int LB>() {
+                    const int blk = warp * BLKS_PER_WARP + LB;
+                    const int blk_off = blk * 36;
+                    uint16_t d0_u16, d1_u16;
+                    memcpy(&d0_u16, &sm_raw_k[st][gid][blk_off], sizeof(d0_u16));
+                    memcpy(&d1_u16, &sm_raw_k[st][gid + 8][blk_off], sizeof(d1_u16));
+                    const float dk0_g = __half2float(__ushort_as_half(d0_u16));
+                    const float dk1_g = __half2float(__ushort_as_half(d1_u16));
+                    const float dk0_a = __shfl_sync(0xffffffffu, dk0_g, (t4 * 2) * 4);
+                    const float dk0_b = __shfl_sync(0xffffffffu, dk0_g, (t4 * 2 + 1) * 4);
+                    const float dk1_a = __shfl_sync(0xffffffffu, dk1_g, (t4 * 2) * 4);
+                    const float dk1_b = __shfl_sync(0xffffffffu, dk1_g, (t4 * 2 + 1) * 4);
+
+                    float bd0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float bd1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    const uint8_t *qs0 = &sm_raw_k[st][gid][blk_off + 4];
+                    const uint8_t *qs1 = &sm_raw_k[st][gid + 8][blk_off + 4];
+                    gqaStaticFor<2>([&]<int KH>() {
+                        constexpr int KS = LB * 2 + KH;
+                        uint16_t u0a, u0b, u1a, u1b;
+                        memcpy(&u0a, qs0 + KH * 16 + t4 * 2, sizeof(u0a));
+                        memcpy(&u0b, qs0 + KH * 16 + t4 * 2 + 8, sizeof(u0b));
+                        memcpy(&u1a, qs1 + KH * 16 + t4 * 2, sizeof(u1a));
+                        memcpy(&u1b, qs1 + KH * 16 + t4 * 2 + 8, sizeof(u1b));
+                        uint32_t b0[2] = {q81DecodeI8x2ToH2(uint32_t(u0a)), q81DecodeI8x2ToH2(uint32_t(u0b))};
+                        uint32_t b1[2] = {q81DecodeI8x2ToH2(uint32_t(u1a)), q81DecodeI8x2ToH2(uint32_t(u1b))};
+                        mma_f16(bd0, q_hi[KS], b0);
+                        mma_f16(bd0, q_lo[KS], b0);
+                        mma_f16(bd1, q_hi[KS], b1);
+                        mma_f16(bd1, q_lo[KS], b1);
+                    });
+                    s0[0] = fmaf(bd0[0], dk0_a, s0[0]);
+                    s0[1] = fmaf(bd0[1], dk0_b, s0[1]);
+                    s1[0] = fmaf(bd1[0], dk1_a, s1[0]);
+                    s1[1] = fmaf(bd1[1], dk1_b, s1[1]);
+                    if constexpr (kHasHi)
+                    {
+                        s0[2] = fmaf(bd0[2], dk0_a, s0[2]);
+                        s0[3] = fmaf(bd0[3], dk0_b, s0[3]);
+                        s1[2] = fmaf(bd1[2], dk1_a, s1[2]);
+                        s1[3] = fmaf(bd1[3], dk1_b, s1[3]);
+                    }
+                });
+                sm_s[warp][gid][t4 * 2 + 0] = s0[0];
+                sm_s[warp][gid][t4 * 2 + 1] = s0[1];
+                sm_s[warp][gid][8 + t4 * 2 + 0] = s1[0];
+                sm_s[warp][gid][8 + t4 * 2 + 1] = s1[1];
+                if constexpr (kHasHi)
+                {
+                    sm_s[warp][gid + 8][t4 * 2 + 0] = s0[2];
+                    sm_s[warp][gid + 8][t4 * 2 + 1] = s0[3];
+                    sm_s[warp][gid + 8][8 + t4 * 2 + 0] = s1[2];
+                    sm_s[warp][gid + 8][8 + t4 * 2 + 1] = s1[3];
+                }
+            }
+            __syncthreads();
+
+            // Step 2: Online Softmax + P * V directly from sm_raw_v[st].
+            if (warp < ACTIVE_WARPS)
+            {
+                const int valid_k = min(TILE_KV, kv_end - base_pos);
+                const int r0 = t4 * 2;
+                const int r1 = t4 * 2 + 1;
+                const int r2 = 8 + t4 * 2;
+                const int r3 = 8 + t4 * 2 + 1;
+                auto sum_sc = [&](int q, int r) __attribute__((always_inline)) -> float {
+                    if (r >= valid_k)
+                    {
+                        return -FLT_MAX;
+                    }
+                    if constexpr (ACTIVE_WARPS == 4)
+                    {
+                        return ((sm_s[0][q][r] + sm_s[1][q][r]) + sm_s[2][q][r]) + sm_s[3][q][r];
+                    }
+                    else
+                    {
+                        return sm_s[0][q][r] + sm_s[1][q][r];
+                    }
+                };
+
+                float sc0 = 1.0f, p00 = 0.0f, p01 = 0.0f, p02 = 0.0f, p03 = 0.0f;
+                {
+                    const float x0 = sum_sc(gid, r0);
+                    const float x1 = sum_sc(gid, r1);
+                    const float x2 = sum_sc(gid, r2);
+                    const float x3 = sum_sc(gid, r3);
+                    float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                    const float mn = fmaxf(m0, mx);
+                    sc0 = (m0 > -FLT_MAX * 0.5f) ? __expf(m0 - mn) : 0.0f;
+                    p00 = (r0 < valid_k) ? __expf(x0 - mn) : 0.0f;
+                    p01 = (r1 < valid_k) ? __expf(x1 - mn) : 0.0f;
+                    p02 = (r2 < valid_k) ? __expf(x2 - mn) : 0.0f;
+                    p03 = (r3 < valid_k) ? __expf(x3 - mn) : 0.0f;
+                    float lt = (p00 + p01) + (p02 + p03);
+                    lt += __shfl_xor_sync(0xffffffffu, lt, 1);
+                    lt += __shfl_xor_sync(0xffffffffu, lt, 2);
+                    l0 = l0 * sc0 + lt;
+                    m0 = mn;
+                }
+                float sc1 = 1.0f, p10 = 0.0f, p11 = 0.0f, p12 = 0.0f, p13 = 0.0f;
+                if constexpr (kHasHi)
+                {
+                    const float x0 = sum_sc(gid + 8, r0);
+                    const float x1 = sum_sc(gid + 8, r1);
+                    const float x2 = sum_sc(gid + 8, r2);
+                    const float x3 = sum_sc(gid + 8, r3);
+                    float mx = fmaxf(fmaxf(x0, x1), fmaxf(x2, x3));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                    const float mn = fmaxf(m1, mx);
+                    sc1 = (m1 > -FLT_MAX * 0.5f) ? __expf(m1 - mn) : 0.0f;
+                    p10 = (r0 < valid_k) ? __expf(x0 - mn) : 0.0f;
+                    p11 = (r1 < valid_k) ? __expf(x1 - mn) : 0.0f;
+                    p12 = (r2 < valid_k) ? __expf(x2 - mn) : 0.0f;
+                    p13 = (r3 < valid_k) ? __expf(x3 - mn) : 0.0f;
+                    float lt = (p10 + p11) + (p12 + p13);
+                    lt += __shfl_xor_sync(0xffffffffu, lt, 1);
+                    lt += __shfl_xor_sync(0xffffffffu, lt, 2);
+                    l1 = l1 * sc1 + lt;
+                    m1 = mn;
+                }
+
+                gqaStaticFor<N_TILES>([&]<int NT>() {
+                    O_acc[NT][0] *= sc0;
+                    O_acc[NT][1] *= sc0;
+                    if constexpr (kHasHi)
+                    {
+                        O_acc[NT][2] *= sc1;
+                        O_acc[NT][3] *= sc1;
+                    }
+                });
+
+                gqaStaticFor<BLKS_PER_WARP>([&]<int LB>() {
+                    const int blk = warp * BLKS_PER_WARP + LB;
+                    const int blk_off = blk * 36;
+                    auto read_dv = [&](int r) __attribute__((always_inline)) -> float {
+                        if (r >= valid_k)
+                        {
+                            return 0.0f;
+                        }
+                        uint16_t u;
+                        memcpy(&u, &sm_raw_v[st][r][blk_off], sizeof(u));
+                        return __half2float(__ushort_as_half(u));
+                    };
+                    const float dv0 = read_dv(r0);
+                    const float dv1 = read_dv(r1);
+                    const float dv2 = read_dv(r2);
+                    const float dv3 = read_dv(r3);
+                    uint32_t a_hi[4] = {0u, 0u, 0u, 0u};
+                    uint32_t a_lo[4] = {0u, 0u, 0u, 0u};
+                    q81DecodeSplitOzakiPair(p00 * dv0, p01 * dv1, a_hi[0], a_lo[0]);
+                    q81DecodeSplitOzakiPair(p02 * dv2, p03 * dv3, a_hi[2], a_lo[2]);
+                    if constexpr (kHasHi)
+                    {
+                        q81DecodeSplitOzakiPair(p10 * dv0, p11 * dv1, a_hi[1], a_lo[1]);
+                        q81DecodeSplitOzakiPair(p12 * dv2, p13 * dv3, a_hi[3], a_lo[3]);
+                    }
+                    const int v_qs_off = blk_off + 4;
+                    gqaStaticFor<4>([&]<int CT>() {
+                        const int col = v_qs_off + CT * 8 + gid;
+                        const uint32_t u01 =
+                            static_cast<uint32_t>(sm_raw_v[st][r0][col]) |
+                            (static_cast<uint32_t>(sm_raw_v[st][r1][col]) << 8);
+                        const uint32_t u23 =
+                            static_cast<uint32_t>(sm_raw_v[st][r2][col]) |
+                            (static_cast<uint32_t>(sm_raw_v[st][r3][col]) << 8);
+                        uint32_t b_reg[2] = {q81DecodeI8x2ToH2(u01), q81DecodeI8x2ToH2(u23)};
+                        constexpr int NT = LB * 4 + CT;
+                        mma_f16(O_acc[NT], a_hi, b_reg);
+                        mma_f16(O_acc[NT], a_lo, b_reg);
+                    });
+                });
+            }
+
+            // Wait for all warps to finish reading sm_raw_{k,v}[st] before refilling st.
+            __syncthreads();
+            const int next_prefetch = base_pos + STAGES * TILE_KV;
+            if (next_prefetch < kv_end)
+            {
+                issue_tile(st, next_prefetch);
+            }
+            else
+            {
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            st ^= 1;
+        }
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+
+        if (warp < ACTIVE_WARPS)
+        {
+            const int partial_base = (batch_idx * n_heads + head_base) * num_splits + split_idx;
+            if (warp == 0 && t4 == 0)
+            {
+                if (gid < GQA_SUB)
+                {
+                    const int pidx = partial_base + gid * num_splits;
+                    m_partial[pidx] = m0;
+                    l_partial[pidx] = l0;
+                }
+                if constexpr (kHasHi)
+                {
+                    if (gid + 8 < GQA_SUB)
+                    {
+                        const int pidx = partial_base + (gid + 8) * num_splits;
+                        m_partial[pidx] = m1;
+                        l_partial[pidx] = l1;
+                    }
+                }
+            }
+            const int col_base = warp * DIMS_PER_WARP;
+            if (gid < GQA_SUB)
+            {
+                const int pidx = partial_base + gid * num_splits;
+                float *dst = O_partial + static_cast<size_t>(pidx) * HEAD_DIM + col_base;
+                gqaStaticFor<N_TILES>([&]<int NT>() {
+                    dst[NT * 8 + t4 * 2] = O_acc[NT][0];
+                    dst[NT * 8 + t4 * 2 + 1] = O_acc[NT][1];
+                });
+            }
+            if constexpr (kHasHi)
+            {
+                if (gid + 8 < GQA_SUB)
+                {
+                    const int pidx = partial_base + (gid + 8) * num_splits;
+                    float *dst = O_partial + static_cast<size_t>(pidx) * HEAD_DIM + col_base;
+                    gqaStaticFor<N_TILES>([&]<int NT>() {
+                        dst[NT * 8 + t4 * 2] = O_acc[NT][2];
+                        dst[NT * 8 + t4 * 2 + 1] = O_acc[NT][3];
+                    });
+                }
+            }
+        }
+#else
+        (void)Q; (void)K_cache; (void)V_cache; (void)O_partial; (void)m_partial; (void)l_partial;
+        (void)kv_len; (void)n_heads; (void)n_kv_heads; (void)num_splits; (void)softmax_scale;
+        (void)device_params; (void)head_start; (void)gqa_n_rep;
+        __trap();
+#endif
+    }
+
+    template <int HEAD_DIM>
+    static inline void launchQ81GQADecodeBySubgroup(
+        int gqa_sub,
+        int n_heads,
+        int n_kv_heads,
+        int num_splits,
+        int batch_size,
+        int kv_len,
+        float scale,
+        const float *Q,
+        const void *K_cache_q8,
+        const void *V_cache_q8,
+        float *O_partial,
+        float *m_partial,
+        float *l_partial,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        int head_start,
+        int gqa_n_rep,
+        cudaStream_t cuda_stream)
+    {
+        const int n_subgroups = n_heads / gqa_sub;
+        const dim3 phase_grid(n_subgroups, num_splits, batch_size);
+        auto launch = [&]<int SUB>() {
+            flash_decoding_q81_gqa_kernel_tc<HEAD_DIM, SUB>
+                <<<phase_grid, 128, 0, cuda_stream>>>(
+                    Q, K_cache_q8, V_cache_q8, O_partial, m_partial, l_partial,
+                    kv_len, n_heads, n_kv_heads, num_splits, scale,
+                    device_params, head_start, gqa_n_rep);
+        };
+        switch (gqa_sub)
+        {
+        case 12: launch.template operator()<12>(); break;
+        case 8: launch.template operator()<8>(); break;
+        case 6: launch.template operator()<6>(); break;
+        case 4: launch.template operator()<4>(); break;
+        case 3: launch.template operator()<3>(); break;
+        case 2: launch.template operator()<2>(); break;
+        default: launch.template operator()<1>(); break;
+        }
+    }
