@@ -15,7 +15,7 @@
  *   - Phase 3: HC Up Two-Term (32x64 double-buffered Q8_0 or general) + ResidualRead + SingleQ8(mixed)
  *   - Phase 4: Barrier-free Wq (direct split-to-Q & fa_gate epilogue!) + Wk + Wv (all 18 codebooks)
  *              + qsa_key_proj + optional qsa_query_proj (all 18 codebooks + BF16/FP16/FP32)
- *   - Phase 5: Fused 1-wave64-per-(row, head) Q/K RMSNorm + 64-dim RoPE + FP16 KV ring append
+ *   - Phase 5: Fused 1-wave64-per-(row, head) Q/K RMSNorm + 64-dim RoPE + FP16 / Hadamard Q8_1 KV ring append
  *              + canonical device ring_head / cached_tokens advance
  *
  * Post-Attention (`ROCmRetainedPrefillQSAPost`) collapses attn_output_gate + SingleQ8
@@ -26,6 +26,7 @@
 
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 
@@ -204,14 +205,19 @@ namespace llaminar2::rocm::retained_prefill_qsa
         float rope_neg_log_theta = 0.0f;
         bool skip_k_rope = false;
         /**
-         * @brief Direct-to-FP16 KV staging contract (`K4a`: 36 GiB -> 6 GiB, -83.33% traffic).
+         * @brief Direct-to-FP16 / Hadamard-Q8_1 KV staging contract (`K4a`: 36 GiB -> 6 GiB, -83.33% traffic).
          *
          * When true (no external consumer of intermediate FP32 `K`/`V`), Phase 4 fuses
-         * `Wk -> per-head RMSNorm -> RoPE -> direct NT FP16 ring store` and `Wv -> direct
-         * NT FP16 ring store`, while Phase 5 normalizes/rotates only Q heads and advances
+         * `Wk -> per-head RMSNorm -> RoPE -> direct NT FP16/Q8_1 ring store` and `Wv -> direct
+         * NT FP16/Q8_1 ring store`, while Phase 5 normalizes/rotates only Q heads and advances
          * `d_ring_head` / `d_cached_tokens`. `K` and `V` pointers may be null when true.
          */
         bool direct_fp16_kv_only = false;
+        bool kv_is_q8_1 = false;                           ///< True when writing canonical Hadamard Q8_1Block rows.
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis =
+            llaminar2::kv_hadamard::KVHadamardBasis::None; ///< Canonical Hadamard basis for Q8_1 key bank.
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis =
+            llaminar2::kv_hadamard::KVHadamardBasis::None; ///< Canonical Hadamard basis for Q8_1 value bank.
 
         const std::int32_t *position_ids_device = nullptr; ///< [M] device positions (nullptr => first_position + row).
         int first_position = 0;                            ///< Contiguous start position when position_ids_device == nullptr.
@@ -219,8 +225,8 @@ namespace llaminar2::rocm::retained_prefill_qsa
         int *d_cached_tokens = nullptr;                    ///< Canonical device cached_tokens count.
         int kv_token_capacity = 0;                         ///< Ring capacity (max_seq_len).
 
-        void *kv_keys_data = nullptr;                      ///< FP16 KV key bank base pointer.
-        void *kv_values_data = nullptr;                    ///< FP16 KV value bank base pointer.
+        void *kv_keys_data = nullptr;                      ///< Native FP16 or Q8_1 KV key bank base pointer.
+        void *kv_values_data = nullptr;                    ///< Native FP16 or Q8_1 KV value bank base pointer.
         std::size_t kv_token_stride_bytes = 0;             ///< Byte stride between consecutive KV tokens.
         std::size_t kv_head_stride_bytes = 0;              ///< Byte stride between consecutive KV heads.
 

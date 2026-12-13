@@ -481,13 +481,25 @@ namespace
 
             const auto &kva = decl_.kv_append;
             const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+            const attention::AttentionKeyCachePolicy kv_key_policy{
+                .encoding = decl_.rope.skip_k
+                                ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                : attention::AttentionKeyCacheEncoding::PostRotary,
+                .rope_theta = decl_.rope.theta_base,
+                .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+            };
+            if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
             const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-            require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
+                kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+            const bool is_q8_1_kv =
+                (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+            require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) ||
+                     is_q8_1_kv) &&
                     kv_view.keys.data && kv_view.values.data &&
                     kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                     kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
-                "RetainedROCmPrefillQSAPre requires native FP16 ring KV banks");
+                "RetainedROCmPrefillQSAPre requires native FP16 or Q8_1 ring KV banks");
 
             int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
             int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
@@ -601,6 +613,13 @@ namespace
             inv.kv_values_data = const_cast<void *>(kv_view.values.data);
             inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
             inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+            inv.kv_is_q8_1 = is_q8_1_kv;
+            inv.kv_k_hadamard_basis = is_q8_1_kv
+                ? kv_view.keys.q81_hadamard_basis
+                : llaminar2::kv_hadamard::KVHadamardBasis::None;
+            inv.kv_v_hadamard_basis = is_q8_1_kv
+                ? kv_view.values.q81_hadamard_basis
+                : llaminar2::kv_hadamard::KVHadamardBasis::None;
             inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
             inv.row_params_out = static_cast<llaminar2::attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
             inv.scratch = scratch_->data();
@@ -659,6 +678,10 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_keys_data));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_values_data));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_is_q8_1));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_k_hadamard_basis));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_v_hadamard_basis));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -1318,8 +1341,10 @@ bool lowerRetainedROCmPrefillQSA(
         rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
         !prep || !prep->rowParameters || rprep.rowCapacity != M ||
         !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        kva.kv_cache->k_precision() != ActivationPrecision::FP16 ||
-        kva.kv_cache->v_precision() != ActivationPrecision::FP16 ||
+        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
         kva.append_semantics != KVCacheAppendSemantics::Standard ||
         qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
@@ -1622,6 +1647,17 @@ bool lowerRetainedROCmPrefillQSA(
         {
             use_terminal_row_only = true;
         }
+    }
+
+    if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+    {
+        kva.kv_cache->configureQ81KeyCachePolicy({
+            .encoding = rp.skip_k
+                            ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                            : attention::AttentionKeyCacheEncoding::PostRotary,
+            .rope_theta = rp.theta_base,
+            .partial_rotary_factor = rp.partial_rotary_factor,
+        });
     }
 
     // Lower Pre-Attention megakernel (15 stages -> 1 persistent cooperative megakernel!)

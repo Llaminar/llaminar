@@ -91,6 +91,21 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
         (!invocation.prev_write_residual || !invocation.prev_write_block || !invocation.prev_write_gates))
         return hipErrorInvalidValue;
 
+    if (invocation.kv_is_q8_1)
+    {
+        constexpr std::size_t kQ81HeadBytes =
+            (static_cast<std::size_t>(kHeadDim) / static_cast<std::size_t>(Q8_1Block::BLOCK_SIZE)) *
+            sizeof(Q8_1Block);
+        if ((reinterpret_cast<std::uintptr_t>(invocation.kv_keys_data) % alignof(Q8_1Block)) != 0u ||
+            (reinterpret_cast<std::uintptr_t>(invocation.kv_values_data) % alignof(Q8_1Block)) != 0u ||
+            (invocation.kv_token_stride_bytes % alignof(Q8_1Block)) != 0u ||
+            (invocation.kv_head_stride_bytes % alignof(Q8_1Block)) != 0u ||
+            invocation.kv_head_stride_bytes < kQ81HeadBytes ||
+            (invocation.kv_k_hadamard_basis == llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64 &&
+             (invocation.rotary_dim % 64) != 0))
+            return hipErrorInvalidValue;
+    }
+
     const int n_q_gate = invocation.local_q_heads * 2 * kHeadDim;
     const int n_kv = invocation.local_kv_heads * kHeadDim;
     const auto fitsU32 = [](std::size_t a, std::size_t b) noexcept {
