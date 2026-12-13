@@ -70,7 +70,7 @@ static double originalPackedIngressCoefficient(const llaminar2::TensorBase &sour
 }
 
 /** @brief Exercise the original counted Hopper native program with guarded replay and external projection oracles. */
-template<bool Packed>
+template<bool Packed, bool PairedQuery>
 void DeepSeekV4CUDAKernels::replayHopperPrefillIngress(llaminar2::cuda::FloatingDecodeProjection::Encoding qaEncoding,
     llaminar2::cuda::FloatingDecodeProjection::Encoding qbEncoding,
     const llaminar2::test::QuantizedVerifierFormatCase *packedQA,
@@ -102,8 +102,8 @@ void DeepSeekV4CUDAKernels::replayHopperPrefillIngress(llaminar2::cuda::Floating
     using Fp = llaminar2::cuda::FloatingDecodeProjection;
     // A wide live row-finish wave exceeds one CTA per SM. Keep tight
     // K/N operands to exercise the original ragged TMA/packing contracts.
-    constexpr int H = Packed ? 256 : 131, HC = 2, Mix = (2 + HC) * HC, F = Packed ? 256 : 65, Dh = 128, Hq = 3;
-    const int M = Packed ? (smoke ? 2 : 67) : 513;
+    constexpr int H = Packed ? 256 : 131, HC = 2, Mix = (2 + HC) * HC, F = PairedQuery ? 128 : Packed ? 256 : 65, Dh = 128, Hq = PairedQuery ? 12 : 3;
+    const int M = Packed ? (smoke ? 2 : 67) : PairedQuery ? 640 : 513;
     constexpr int K0 = HC * H, Nq = Hq * Dh;
     constexpr float guard = -317.25f, eps = 1.e-6f;
     const auto device = llaminar2::DeviceId::cuda(ordinal);
@@ -249,9 +249,9 @@ void DeepSeekV4CUDAKernels::replayHopperPrefillIngress(llaminar2::cuda::Floating
     // Keep the historical BF16 tensor witness unaltered; the mixed suite
     // has its own independent CPU oracle and dirty replay checks.
     std::optional<DenseReplayWords> replayWords;
-    if (!Packed && !originalQA && !originalQB && !originalKV) replayWords.emplace("ingress.f32");
+    if (!Packed && !PairedQuery && !originalQA && !originalQB && !originalKV) replayWords.emplace("ingress.f32");
     const std::vector<int> activeCases = Packed ? (smoke ? std::vector<int>{1} : std::vector<int>{M,0,1,31,65,M})
-        : std::vector<int>{M,0,1,65,257,M};
+        : PairedQuery ? std::vector<int>{M,0,1,513,639,M} : std::vector<int>{M,0,1,65,257,M};
     for (const int active : activeCases)
     {
         SCOPED_TRACE(active);
@@ -457,6 +457,7 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitIngressReplay)
 {
     using Enc = llaminar2::cuda::FloatingDecodeProjection::Encoding;
     ASSERT_NO_FATAL_FAILURE(replayHopperPrefillIngress(Enc::BF16, Enc::BF16));
+    ASSERT_NO_FATAL_FAILURE((replayHopperPrefillIngress<false, true>(Enc::BF16, Enc::BF16)));
 }
 
 TEST_F(DeepSeekV4CUDAKernels, CountedHopperTPFP32QueryIngressReplay)

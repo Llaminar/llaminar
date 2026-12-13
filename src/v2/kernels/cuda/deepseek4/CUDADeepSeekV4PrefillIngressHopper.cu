@@ -83,6 +83,14 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
     };
     waveMaps(maps.normalized,a.normalized);
     waveMaps(maps.query,a.query);
+    if (hot)
+        for (unsigned i=0;i<a.query.count;++i)
+        {
+            const auto &p=a.query.projections[i];
+            // Live rows may be partial; bind the map if any admitted prefix can pair.
+            if (maps.query[i].mapped && pairedQueryGeometry(640u,p.columns,a.query.reduction) && cap>=640u)
+                set(maps.pairedQuery[i],p.floating,a.query.reduction,p.columns,128u);
+        }
     return maps;
 }
 

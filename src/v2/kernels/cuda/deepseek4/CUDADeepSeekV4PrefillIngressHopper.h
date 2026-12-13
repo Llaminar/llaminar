@@ -25,6 +25,7 @@ namespace llaminar2::deepseek4::cuda::ingress
             CUtensorMap narrow{}, wide{};
             bool mapped = false;
         } normalized[7], query[2];
+        CUtensorMap pairedQuery[2]{}; ///< N128 weight panel shared by two adjacent row tiles.
     };
 
     /** @brief The cold member borrows IQ tables from the primary CUDA image. */
@@ -38,6 +39,13 @@ namespace llaminar2::deepseek4::cuda::ingress
     // The wide ring owns peak CTA storage; narrower rings and the HC,
     // head and compressor scratch overlay it at their existing joins.
     inline constexpr unsigned kIngressWideTileN = 256, kIngressWideRingSlots = 2;
+
+    /** @brief Pair only full row tiles in the wide BF16 query wave; work count is unchanged. */
+    __host__ __device__ constexpr bool pairedQueryGeometry(unsigned rows, unsigned columns, unsigned reduction)
+    {
+        return rows > 512u && rows % 128u == 0 && columns > 1024u && columns % 256u == 0 &&
+            reduction != 0 && reduction % 128u == 0;
+    }
     inline constexpr unsigned kHopperIngressDynamicShared =
         kIngressWideRingSlots * (kIngressTileRows + kIngressWideTileN) * kIngressTileK * sizeof(std::uint16_t);
     // The device linker can drop extern-shared alignment in the RDC member.

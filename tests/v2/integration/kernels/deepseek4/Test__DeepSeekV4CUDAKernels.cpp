@@ -111,7 +111,7 @@ protected:
 
     /** @brief Compare fixed-format ingress replays, optionally with the BF16 q_a seam/reset matrix. */
     template<bool ExactQueryA> void replayResidentPrefillIngress();
-    template<bool Packed = false>
+    template<bool Packed = false, bool PairedQuery = false>
     void replayHopperPrefillIngress(llaminar2::cuda::FloatingDecodeProjection::Encoding qa,
         llaminar2::cuda::FloatingDecodeProjection::Encoding qb,
         const llaminar2::test::QuantizedVerifierFormatCase *packedQA = nullptr,

@@ -211,11 +211,80 @@ __device__ __forceinline__ void projectFloatingQ(const wave::ResidentProjection 
 }
 
 /** @brief Reuse one activation plane for BF16; general roles read original floats or consume original K32 packets. */
+/** @brief Share one immutable N128 weight panel between two M64 row tiles. */
+struct PairedQueryRing
+{
+    static constexpr unsigned N=128, SlotWords=2*AWords+N*K;
+    static_assert(2*SlotWords*sizeof(Element)<=kHopperIngressDynamicShared);
+    using BLayout=decltype(tile_to_shape(Atom{},Shape<Int<N>,Int<K>>{}));
+
+    __device__ __forceinline__ static void issue(const CUtensorMap &a,const CUtensorMap &b,
+        Element *slot,std::uint64_t *ready,unsigned row,unsigned col,unsigned k)
+    {
+        if (threadIdx.x!=0) return;
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+            :: "r"(sharedAddress(ready)),"r"(unsigned(SlotWords*sizeof(Element))) : "memory");
+        SM90_TMA_LOAD_2D::copy(&a,ready,0,slot,int(k),int(row));
+        SM90_TMA_LOAD_2D::copy(&a,ready,0,slot+AWords,int(k),int(row+M));
+        SM90_TMA_LOAD_2D::copy(&b,ready,0,slot+2*AWords,int(k),int(col));
+    }
+
+    __device__ __forceinline__ static void project(const CUtensorMap &a,const CUtensorMap &b,
+        float *out,unsigned rows,unsigned cols,unsigned reduction,Element *storage,std::uint64_t *ready)
+    {
+        if (rows%(2*M) || cols%N || reduction%(2*K)) cuda_detail::invalidDeviceState();
+        const unsigned wg=threadIdx.x/128u,nc=cols/N,stages=reduction/K;
+        const auto mma=make_tiled_mma(typename WarpGroup<N>::Op{});
+        const auto thr=mma.get_slice(threadIdx.x%128u);
+        const auto loc=thr.partition_C(make_identity_tensor(Shape<Int<M>,Int<N>>{}));
+        if (threadIdx.x==0)
+        {
+#pragma unroll
+            for (unsigned i=0;i<2;++i)
+                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sharedAddress(ready+i)) : "memory");
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+        __syncthreads();
+        for (unsigned tile=blockIdx.x,round=0;tile<(rows/(2*M))*nc;tile+=gridDim.x,++round)
+        {
+            const unsigned row=(tile/nc)*2*M,col=(tile%nc)*N;
+            auto c=partition_fragment_C(mma,Shape<Int<M>,Int<N>>{});
+            clear(c);
+            issue(a,b,storage,ready,row,col,0);
+            issue(a,b,storage+SlotWords,ready+1,row,col,K);
+            for (unsigned i=0;i<stages;++i)
+            {
+                const unsigned slot=i&1u;
+                waitStage(ready+slot,((i/2)+round*(stages/2))&1u);
+                auto *base=storage+slot*SlotWords;
+                auto A=make_tensor(make_smem_ptr(base+wg*AWords),ALayout{});
+                auto B=make_tensor(make_smem_ptr(base+2*AWords),BLayout{});
+                auto fa=thr.make_fragment_A(thr.partition_A(A));
+                auto fb=thr.make_fragment_B(thr.partition_B(B));
+                warpgroup_fence_operand(c); warpgroup_arrive();
+                gemm(mma,fa,fb,c);
+                warpgroup_commit_batch(); warpgroup_wait<0>(); warpgroup_fence_operand(c);
+                __syncthreads();
+                if (i+2<stages) issue(a,b,base,ready+slot,row,col,(i+2)*K);
+            }
+#pragma unroll
+            for (unsigned e=0;e<decltype(size(loc))::value;++e)
+                out[std::size_t(row+wg*M+get<0>(loc(e)))*cols+col+get<1>(loc(e))]=c(e);
+        }
+        __syncthreads();
+        if (threadIdx.x==0)
+#pragma unroll
+            for (unsigned i=0;i<2;++i)
+                asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(sharedAddress(ready+i)) : "memory");
+    }
+};
+
 template<IngressMember Member, bool DirectB = false, unsigned Slots>
 __device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<Slots> &w,
     const CUtensorMap &a, const HopperIngressMaps::Weight *b, unsigned rows,
     Element *storage, std::uint64_t *ready, const wave::ResidentDenseK32Bank &bank,
-    cooperative_groups::grid_group grid, const wave::bk::BorrowedResidentBK64IQ &iq)
+    cooperative_groups::grid_group grid, const wave::bk::BorrowedResidentBK64IQ &iq,
+    const CUtensorMap *paired = nullptr)
 {
     if constexpr (Member == IngressMember::HopperGeneral)
         if (w.packs) wave::publishResidentDenseK32(w.input, w.reduction, rows, bank, grid);
@@ -250,6 +319,12 @@ __device__ __forceinline__ void projectWave(const wave::ResidentProjectionWave<S
                 continue;
             }
         }
+        if constexpr (Member == IngressMember::HopperBF16 && !DirectB)
+            if (paired && b[i].mapped && pairedQueryGeometry(rows,p.columns,w.reduction))
+            {
+                PairedQueryRing::project(a,paired[i],p.output,rows,p.columns,w.reduction,storage,ready);
+                continue;
+            }
         const auto *tight=(DirectB || !b[i].mapped) ? static_cast<const std::uint16_t *>(p.floating) : nullptr;
         const auto width=hopperIngressWidth(rows,p.columns);
         // A direct B stripe never reads a B tensor map. Borrow the existing
@@ -390,7 +465,7 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     };
     if constexpr (Member == IngressMember::HopperBF16) roundQueryWave();
     else if (usesBF16(a.query)) roundQueryWave();
-    projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables);
+    projectWave<Member>(a.query,maps.a[2],maps.query,rows,ring,ready,a.bank,grid,tables,maps.pairedQuery);
     grid.sync();
     if constexpr (Member == IngressMember::HopperBF16)
     {
