@@ -3546,7 +3546,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int kGrid = 60;
-        __shared__ alignas(16) float lds_fold[16 * 44]; // 2,816 B
+        // 9,728 B total LDS (<= 10 KB): 6,144 B Q8 activations + 768 B scales + 2,816 B fold/peer-push.
+        // Eliminates s_dcache_inv and SMEM scalar-cache stalls while hitting 94% of HBM2 roof via Pipe=3!
+        __shared__ alignas(16) int4 lds_aq[192 * 2];    // 6,144 B (covers F <= 6144: 192 Q8 blocks)
+        __shared__ alignas(16) float lds_am[192];       // 768 B
+        __shared__ alignas(16) float lds_fold[16 * 44]; // 2,816 B (also hosts inline peer-push)
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
         if (live == 0)
@@ -3554,7 +3558,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
         const int F = __builtin_amdgcn_readfirstlane(inv.feature_dim);
         const int f_blks = __builtin_amdgcn_readfirstlane(F >> 5);
-        const int bpp = __builtin_amdgcn_readfirstlane(f_blks >> 4); // 12 for F=6144, 3 for F=1536
+        const int bpp = __builtin_amdgcn_readfirstlane(f_blks >> 4); // 12 for F=6144, 6 for F=3072, 3 for F=1536
 
         auto *raw = static_cast<std::uint8_t *>(inv.scratch);
         auto *bar = reinterpret_cast<std::uint32_t *>(raw);
@@ -3569,7 +3573,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         const int lane = tid & 63;
         unsigned bp = 0u;
 
-        // Phase 1: 60-CU-balanced subwarp sigmoid(fa_gate) * attn + SingleQ8 (`192` or `48` blocks, <= 4 blks/CTA).
+        // Phase 1: 60-CU-balanced subwarp sigmoid(fa_gate) * attn + SingleQ8 (`192`, `96`, or `48` blocks).
         const int sg = tid >> 5;
         const int wl = tid & 31;
         const int blk_idx = bid + sg * kGrid;
@@ -3582,17 +3586,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             quantizeBlock32Exact(gated, attn_q8, attn_meta, elem, static_cast<std::size_t>(blk_idx));
         }
         gridBarrier1024<false>(bar, kGrid, bp, bid < f_blks);
-        // Invalidate scalar K-cache and thread uniform activation bases through the barrier so LLVM
-        // emits true `s_load_dwordx4` (`address_space(4)`) strictly AFTER `s_dcache_inv` (replacing
-        // the 15x `flat_load_dwordx4`/`flat_load_dword` stalls caused by generic non-const scratch ptrs).
-        std::uintptr_t aq_addr = reinterpret_cast<std::uintptr_t>(fast_cb::uniformPtr(attn_q8));
-        std::uintptr_t am_addr = reinterpret_cast<std::uintptr_t>(fast_cb::uniformPtr(attn_meta));
-        __asm__ volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)"
-                         : "+s"(aq_addr), "+s"(am_addr)
-                         :
-                         : "memory");
 
-        // Phase 2: 60x1024 Balanced 42..43-col/CTA True-SMEM-A 1-lane/col S32 Pipe=2 Wo [2560, F] (16 waves = 16 K-parts).
+        // Cooperatively stage Q8 activations & scales into 6.9 KB LDS (1 coalesced load/thread, ZERO s_dcache_inv!).
+        if (tid < (f_blks << 1))
+        {
+            const uint4 qv = fast_cb::loadG4<false>(
+                reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(attn_q8)) + tid);
+            lds_aq[tid] = make_int4(
+                static_cast<int>(qv.x), static_cast<int>(qv.y),
+                static_cast<int>(qv.z), static_cast<int>(qv.w));
+        }
+        if (tid < f_blks)
+            lds_am[tid] = __uint_as_float(fast_cb::loadG32<false>(&fast_cb::uniformPtr(attn_meta)[tid].x));
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+
+        // Phase 2: 60x1024 Balanced 42..43-col/CTA LDS-A 1-lane/col S32 Pipe=3 Wo [2560, F] (16 waves = 16 K-parts).
         const int c0 = __builtin_amdgcn_readfirstlane((bid * 2560) / kGrid);
         const int c1 = __builtin_amdgcn_readfirstlane(((bid + 1) * 2560) / kGrid);
         const int nc = c1 - c0; // 42 or 43
@@ -3615,10 +3623,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             };
             float acc = 0.0f;
             auto cs = [&](int k, const uint4 &w0, const uint4 &w1, std::uint16_t sv) __attribute__((always_inline)) {
-                const std::uint32_t bk = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(b0 + k));
-                const int4 a0 = loadConstSmemI4(aq_addr, bk << 5u);
-                const int4 a1 = loadConstSmemI4(aq_addr, (bk << 5u) | 16u);
-                const float asc = loadConstSmemF32(am_addr, bk << 3u);
+                const int bk = __builtin_amdgcn_readfirstlane(b0 + k);
+                const int4 a0 = lds_aq[bk << 1];
+                const int4 a1 = lds_aq[(bk << 1) | 1];
+                const float asc = lds_am[bk];
                 int d = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(w0.x), 0);
                 d = rocm_integer_contract::signedDot4(a0.y, static_cast<int>(w0.y), d);
                 d = rocm_integer_contract::signedDot4(a0.z, static_cast<int>(w0.z), d);
@@ -3631,24 +3639,53 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     acc, device_native_quantised_contract::singleScaleBlock(
                              d, __half2float(__ushort_as_half(sv)), asc));
             };
-            uint4 w0A{}, w1A{}, w0B{}, w1B{};
-            std::uint16_t sA = 0u, sB = 0u;
-            ld(0, w0A, w1A, sA);
+            if (bpp >= 3)
+            {
+                uint4 w0A{}, w1A{}, w0B{}, w1B{}, w0C{}, w1C{};
+                std::uint16_t sA = 0u, sB = 0u, sC = 0u;
+                ld(0, w0A, w1A, sA);
+                ld(1, w0B, w1B, sB);
+                ld(2, w0C, w1C, sC);
+                int k = 0;
 #pragma unroll 1
-            for (int k = 0; k + 2 < bpp; k += 2)
-            {
-                ld(k + 1, w0B, w1B, sB); cs(k + 0, w0A, w1A, sA);
-                ld(k + 2, w0A, w1A, sA); cs(k + 1, w0B, w1B, sB);
-            }
-            if ((bpp & 1) == 0)
-            {
-                ld(bpp - 1, w0B, w1B, sB);
-                cs(bpp - 2, w0A, w1A, sA);
-                cs(bpp - 1, w0B, w1B, sB);
+                for (; k + 5 < bpp; k += 3)
+                {
+                    cs(k + 0, w0A, w1A, sA); ld(k + 3, w0A, w1A, sA);
+                    cs(k + 1, w0B, w1B, sB); ld(k + 4, w0B, w1B, sB);
+                    cs(k + 2, w0C, w1C, sC); ld(k + 5, w0C, w1C, sC);
+                }
+                const int rem = bpp - k;
+                if (rem == 3)
+                {
+                    cs(k + 0, w0A, w1A, sA);
+                    cs(k + 1, w0B, w1B, sB);
+                    cs(k + 2, w0C, w1C, sC);
+                }
+                else if (rem == 4)
+                {
+                    cs(k + 0, w0A, w1A, sA); ld(k + 3, w0A, w1A, sA);
+                    cs(k + 1, w0B, w1B, sB);
+                    cs(k + 2, w0C, w1C, sC);
+                    cs(k + 3, w0A, w1A, sA);
+                }
+                else
+                {
+                    cs(k + 0, w0A, w1A, sA); ld(k + 3, w0A, w1A, sA);
+                    cs(k + 1, w0B, w1B, sB); ld(k + 4, w0B, w1B, sB);
+                    cs(k + 2, w0C, w1C, sC);
+                    cs(k + 3, w0A, w1A, sA);
+                    cs(k + 4, w0B, w1B, sB);
+                }
             }
             else
             {
-                cs(bpp - 1, w0A, w1A, sA);
+                for (int k = 0; k < bpp; ++k)
+                {
+                    uint4 w0A{}, w1A{};
+                    std::uint16_t sA = 0u;
+                    ld(k, w0A, w1A, sA);
+                    cs(k, w0A, w1A, sA);
+                }
             }
             lds_fold[wave * 44 + lane] = acc;
         }

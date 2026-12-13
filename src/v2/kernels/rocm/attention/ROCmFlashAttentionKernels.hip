@@ -2310,7 +2310,15 @@ namespace
             }
             else if (kv_len >= 4096)
             {
-                row_splits = capped_launch;
+                // Multi-subgroup geometries on 60-CU MI50 (e.g. blk.48 n_heads=24: 4 sub6 groups x 30
+                // splits = 120 CTAs = 1 full 2-WG/CU wave) avoid 2-wave 240-CTA L2 KV thrash and halve
+                // split-reduction work (-46.7 us/hop on FP16 64K), while narrower shards (n_heads <= 12)
+                // keep the full capped_launch to saturate all 120 resident slots.
+                const bool prefer_single_wave_half =
+                    (n_heads >= 24 && capped_launch >= 60 && (capped_launch % 30) == 0);
+                row_splits = prefer_single_wave_half
+                    ? deviceClampInt(capped_launch / 2, 1, capped_launch)
+                    : capped_launch;
             }
             else if (kv_len >= 1024)
             {

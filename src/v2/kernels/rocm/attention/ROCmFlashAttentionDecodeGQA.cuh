@@ -1356,17 +1356,17 @@ namespace rocm_gqa_decode_detail
                     {
                         const float vd0 = Vec::scale(v0);
                         const float vd1 = Vec::scale(v1);
-                        // Single wave-uniform rescale check across all GQA_SUB heads eliminates
-                        // 6 sequential CFG diamonds & ~150 v_mov register copies (-30 us/hop!).
+                        // Single wave-uniform scalar-OR ballot rescale check across all GQA_SUB heads
+                        // avoids both per-head CFG diamonds and VGPR bitmask packing (0-ULP exact!).
                         float m_tile[GQA_SUB];
-                        bool any_up = false;
+                        uint64_t up_mask = 0ull;
                         #pragma unroll
                         for (int g = 0; g < GQA_SUB; ++g)
                         {
                             m_tile[g] = fmaxf(dots[g], dots[GQA_SUB + g]);
-                            any_up = any_up || (m_tile[g] > m_local[g]);
+                            up_mask |= __ballot(m_tile[g] > m_local[g]);
                         }
-                        if (__any(any_up))
+                        if (__builtin_expect(up_mask != 0ull, 0))
                         {
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
@@ -1489,16 +1489,16 @@ namespace rocm_gqa_decode_detail
                     else // KV_TYPE == KVTypeTag::FP16
                     {
                         float m_tile[GQA_SUB];
-                        bool any_up = false;
+                        uint64_t up_mask = 0ull;
                         #pragma unroll
                         for (int g = 0; g < GQA_SUB; ++g)
                         {
                             dots[g] *= scale_log2;
                             dots[GQA_SUB + g] *= scale_log2;
                             m_tile[g] = fmaxf(dots[g], dots[GQA_SUB + g]);
-                            any_up = any_up || (m_tile[g] > m_local[g]);
+                            up_mask |= __ballot(m_tile[g] > m_local[g]);
                         }
-                        if (__any(any_up))
+                        if (__builtin_expect(up_mask != 0ull, 0))
                         {
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
@@ -1946,7 +1946,19 @@ namespace rocm_gqa_decode_detail
                 const float *O_split =
                     O_partial + static_cast<size_t>(base_idx) * head_dim + tid;
                 float acc = 0.0f;
-                for (int s = 0; s < clamped_splits; ++s)
+                int s = 0;
+                for (; s + 3 < clamped_splits; s += 4)
+                {
+                    const float v0 = O_split[static_cast<size_t>(s + 0) * head_dim];
+                    const float v1 = O_split[static_cast<size_t>(s + 1) * head_dim];
+                    const float v2 = O_split[static_cast<size_t>(s + 2) * head_dim];
+                    const float v3 = O_split[static_cast<size_t>(s + 3) * head_dim];
+                    acc = fmaf(split_scales[s + 0], v0, acc);
+                    acc = fmaf(split_scales[s + 1], v1, acc);
+                    acc = fmaf(split_scales[s + 2], v2, acc);
+                    acc = fmaf(split_scales[s + 3], v3, acc);
+                }
+                for (; s < clamped_splits; ++s)
                     acc = fmaf(split_scales[s], O_split[static_cast<size_t>(s) * head_dim], acc);
                 out_val = acc * inv_l;
             }
