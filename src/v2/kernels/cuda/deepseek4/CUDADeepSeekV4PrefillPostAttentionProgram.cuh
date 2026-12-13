@@ -109,7 +109,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             if (threadIdx.x == 0u && owner.counts[e])
                 expert::publishResidentOwnerDescriptors(owner, e);
-            expert::scatterStableExpertRows<cuda_detail::kThreads, false>(owner.runtime, owner.originalToGrouped,
+            expert::scatterStableExpertRows<cuda_detail::kThreads, false, PairedShared ? 4 : 1>(owner.runtime, owner.originalToGrouped,
                 slots, slots, static_cast<int>(e), scratch.grouping, [](int, int) { __trap(); });
             __syncthreads();
         }

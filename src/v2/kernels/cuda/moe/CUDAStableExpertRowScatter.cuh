@@ -18,6 +18,7 @@ namespace llaminar2::cuda::moe
      * @brief Scatter one expert into its canonical ascending prefix interval.
      * @tparam Threads Exact number of lanes of the cooperating block.
      * @tparam Diagnostic Whether a standalone failure callback may print context.
+     * @tparam SlotsPerLane Consecutive original slots ranked locally before one block scan.
      * @param routes Exact route planes with a native ownership predicate and stable destinations.
      * @param original_to_grouped Existing original-slot to grouped-slot inverse plane.
      * @param current_slots Exact live original route extent.
@@ -27,7 +28,7 @@ namespace llaminar2::cuda::moe
      * @param scan This CTA's exclusive deterministic integer tree.
      * @param fail Failure callback taking the invalid prefix and count.
      */
-    template<int Threads, bool Diagnostic, class Routes, class Fail>
+    template<int Threads, bool Diagnostic, int SlotsPerLane = 1, class Routes, class Fail>
     __device__ __forceinline__ void scatterStableExpertRoutePlanes(const Routes &routes,
         int *original_to_grouped, int current_slots, int max_slots, int expert, int prefix,
         device_integer_scan::Scratch<Threads> &scan, Fail fail)
@@ -47,26 +48,33 @@ namespace llaminar2::cuda::moe
 
         // Slots beyond current_slots cannot be retained. The preceding clear
         // owns padded outputs; grouping need not read that unused capacity.
-        for (int chunk_start = 0; chunk_start < current_slots; chunk_start += Threads)
+        static_assert(SlotsPerLane > 0 && SlotsPerLane <= 32);
+        for (int chunk_start = 0; chunk_start < current_slots; chunk_start += Threads * SlotsPerLane)
         {
             // In the resident path the joined, exact histogram seals the
             // destination extent. As soon as the last member is written, the
             // unvisited suffix cannot own another destination for this expert.
             if constexpr (!Diagnostic)
                 if (running_count == count) break;
-            const int slot = chunk_start + threadIdx.x;
-            const int keep = slot < current_slots && routes.belongs(slot, expert);
-
-            const auto local = llaminar2::device_integer_scan::exclusive(keep, scan);
-
-            if (keep)
+            // Contiguous lane ranges preserve original order: earlier lanes
+            // precede every local hit, then low bits precede high bits.
+            const int first = chunk_start + threadIdx.x * SlotsPerLane;
+            unsigned mask = 0;
+            #pragma unroll
+            for (int i = 0; i < SlotsPerLane; ++i)
+                if (first + i < current_slots && routes.belongs(first + i, expert)) mask |= 1u << i;
+            const auto local = llaminar2::device_integer_scan::exclusive(__popc(mask), scan);
+            int dest = prefix + running_count + local.exclusive;
+            while (mask)
             {
-                const int dest = prefix + running_count + local.exclusive;
+                const int slot = first + __ffs(mask) - 1;
+                mask &= mask - 1;
                 if (dest < expert_end)
                 {
                     routes.write(dest, slot);
                     original_to_grouped[slot] = dest;
                 }
+                ++dest;
             }
             // Every lane carries the same chunk total. Prefixes keep the exact
             // ascending route order without a lane-zero flag scan.
@@ -98,7 +106,7 @@ namespace llaminar2::cuda::moe
     };
 
     /** @brief Record the canonical stable scatter on the ordinary runtime-owned route planes. */
-    template<int Threads, bool Diagnostic, class Runtime, class Fail>
+    template<int Threads, bool Diagnostic, int SlotsPerLane = 1, class Runtime, class Fail>
     __device__ __forceinline__ void scatterStableExpertRows(Runtime *runtime,
         int *original_to_grouped, int current_slots, int max_slots, int expert,
         device_integer_scan::Scratch<Threads> &scan, Fail fail)
@@ -115,7 +123,7 @@ namespace llaminar2::cuda::moe
         }
         if (threadIdx.x == 0)
             runtime->expert_offsets[expert] = prefix;
-        scatterStableExpertRoutePlanes<Threads, Diagnostic>(RuntimeExpertRoutePlanes<Runtime>{runtime},
+        scatterStableExpertRoutePlanes<Threads, Diagnostic, SlotsPerLane>(RuntimeExpertRoutePlanes<Runtime>{runtime},
             original_to_grouped, current_slots, max_slots, expert, prefix, scan, fail);
     }
 } // namespace llaminar2::cuda::moe
