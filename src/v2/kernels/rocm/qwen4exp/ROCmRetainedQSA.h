@@ -9,6 +9,7 @@
 #pragma once
 
 #include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFN.h"
@@ -141,6 +142,9 @@ namespace llaminar2::rocm::retained_qsa
         void *kv_values_data = nullptr;
         std::size_t kv_token_stride_bytes = 0;
         std::size_t kv_head_stride_bytes = 0;
+        bool kv_is_q8_1 = false;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;

@@ -19,6 +19,7 @@
 #include "collective/PeerPushReduction.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 #include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseReplay.h"
 
@@ -112,6 +113,9 @@ namespace llaminar2::rocm::grouped_verifier_qsa
         void *kv_values_data = nullptr;
         std::size_t kv_token_stride_bytes = 0;
         std::size_t kv_head_stride_bytes = 0;
+        bool kv_is_q8_1 = false;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
 
         // RetainCandidates (copies live * 128 raw_key floats to retained_raw_key_out)
         bool has_retain_candidates = false;

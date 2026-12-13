@@ -2382,6 +2382,86 @@ namespace
         }
     }
 
+    /**
+     * @brief Zero-LDS wave64 canonical Always-On Hadamard forward transform + Q8_1Block store.
+     *
+     * Runs inside a single 64-lane wavefront (`lane = tid & 63`, two 32-lane subgroups holding
+     * blocks `0..3` and `4..7`). Bit-identical (`0-ULP`) to `quantizeHeadToQ81Host` across
+     * `FullHead`, `SplitNoPE64`, and `None`.
+     */
+    __device__ __forceinline__ void qsaROCmAppendQ81Head256Wave64(
+        const float *head_ptr,
+        void *kv_dst,
+        llaminar2::kv_hadamard::KVHadamardBasis basis,
+        int rotary_dim,
+        unsigned lane) noexcept
+    {
+        namespace kh = llaminar2::kv_hadamard;
+        namespace fp = llaminar2::device_fp32_contract;
+        const int sub_id = static_cast<int>(lane >> 5);
+        const int sub_lane = static_cast<int>(lane & 31u);
+        const int blk_base = sub_id << 2;
+        float v[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            v[s] = head_ptr[((blk_base + s) << 5) + sub_lane];
+
+        if (basis == kh::KVHadamardBasis::FullHead)
+        {
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const int dim = ((blk_base + s) << 5) + sub_lane;
+                v[s] = kh::fwhtWarp32Stages(kh::applyDiagonalSign(v[s], dim), sub_lane);
+            }
+            {
+                const float a0 = v[0], b0 = v[1];
+                v[0] = fp::add(a0, b0);
+                v[1] = fp::add(a0, -b0);
+                const float a1 = v[2], b1 = v[3];
+                v[2] = fp::add(a1, b1);
+                v[3] = fp::add(a1, -b1);
+            }
+            {
+                const float a0 = v[0], b0 = v[2];
+                v[0] = fp::add(a0, b0);
+                v[2] = fp::add(a0, -b0);
+                const float a1 = v[1], b1 = v[3];
+                v[1] = fp::add(a1, b1);
+                v[3] = fp::add(a1, -b1);
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const float other = __shfl_xor(v[s], 32, 64);
+                const float sum = sub_id ? fp::add(other, -v[s]) : fp::add(v[s], other);
+                v[s] = fp::multiply(sum, 0.0625f);
+            }
+        }
+        else if (basis == kh::KVHadamardBasis::SplitNoPE64)
+        {
+            const int rotary_blocks = rotary_dim >> 5;
+#pragma unroll
+            for (int s = 0; s < 4; s += 2)
+            {
+                const int b0 = blk_base + s;
+                if (b0 >= rotary_blocks)
+                {
+                    const float a = kh::fwhtWarp32Stages(
+                        kh::applyDiagonalSign(v[s], (b0 << 5) + sub_lane), sub_lane);
+                    const float b = kh::fwhtWarp32Stages(
+                        kh::applyDiagonalSign(v[s + 1], ((b0 + 1) << 5) + sub_lane), sub_lane);
+                    v[s] = fp::multiply(fp::add(a, b), 0.125f);
+                    v[s + 1] = fp::multiply(fp::add(a, -b), 0.125f);
+                }
+            }
+        }
+        auto *dst_blocks = reinterpret_cast<llaminar2::Q8_1Block *>(kv_dst);
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s)
+            kh::quantizeWarp32ToQ81Block(v[s], dst_blocks + (blk_base + s), sub_lane);
+    }
+
     /** @brief Resident ROCm cooperative QSA Pre-Attention megakernel. */
     template <QSACodebookMode Mode, bool CompactPath = false>
     __global__ __launch_bounds__(kThreads, 1)
@@ -2950,22 +3030,37 @@ namespace
             qk4[lane] = out;
             if (!is_q)
             {
-                const auto *v4 = reinterpret_cast<const float4 *>(inv.wv.output + static_cast<std::size_t>(head_idx) * 256u);
-                const float4 vv = v4[lane];
                 const std::size_t byte_off =
                     static_cast<std::size_t>(old_head) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(head_idx) * inv.kv_head_stride_bytes;
-                using RawF16x4 = _Float16 __attribute__((ext_vector_type(4)));
-                auto *dst_k4 = reinterpret_cast<RawF16x4 *>(
-                    static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
-                auto *dst_v4 = reinterpret_cast<RawF16x4 *>(
-                    static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
-                dst_k4[lane] = RawF16x4{
-                    static_cast<_Float16>(out.x), static_cast<_Float16>(out.y),
-                    static_cast<_Float16>(out.z), static_cast<_Float16>(out.w)};
-                dst_v4[lane] = RawF16x4{
-                    static_cast<_Float16>(vv.x), static_cast<_Float16>(vv.y),
-                    static_cast<_Float16>(vv.z), static_cast<_Float16>(vv.w)};
+                if (__builtin_expect(inv.kv_is_q8_1, 0))
+                {
+                    __threadfence_block();
+                    const float *k_head = inv.wk.output + static_cast<std::size_t>(head_idx) * 256u;
+                    const float *v_head = inv.wv.output + static_cast<std::size_t>(head_idx) * 256u;
+                    qsaROCmAppendQ81Head256Wave64(
+                        k_head, static_cast<unsigned char *>(inv.kv_keys_data) + byte_off,
+                        inv.kv_k_hadamard_basis, inv.rotary_dim, lane);
+                    qsaROCmAppendQ81Head256Wave64(
+                        v_head, static_cast<unsigned char *>(inv.kv_values_data) + byte_off,
+                        inv.kv_v_hadamard_basis, 0, lane);
+                }
+                else
+                {
+                    const auto *v4 = reinterpret_cast<const float4 *>(inv.wv.output + static_cast<std::size_t>(head_idx) * 256u);
+                    const float4 vv = v4[lane];
+                    using RawF16x4 = _Float16 __attribute__((ext_vector_type(4)));
+                    auto *dst_k4 = reinterpret_cast<RawF16x4 *>(
+                        static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
+                    auto *dst_v4 = reinterpret_cast<RawF16x4 *>(
+                        static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
+                    dst_k4[lane] = RawF16x4{
+                        static_cast<_Float16>(out.x), static_cast<_Float16>(out.y),
+                        static_cast<_Float16>(out.z), static_cast<_Float16>(out.w)};
+                    dst_v4[lane] = RawF16x4{
+                        static_cast<_Float16>(vv.x), static_cast<_Float16>(vv.y),
+                        static_cast<_Float16>(vv.z), static_cast<_Float16>(vv.w)};
+                }
             }
         }
 
@@ -3193,6 +3288,7 @@ namespace
             const auto r = qsaROCmLoadReplay(
                 inv.attention.replay, inv.attention.row_capacity, inv.attention.token_capacity);
             const int live_rows = r.live_rows;
+            const bool is_q81_kv = (inv.attention.kv.values.codec == TensorType::Q8_1);
 
             if (quarter_phase0)
             {
@@ -3202,38 +3298,44 @@ namespace
                     const unsigned quarter = bid & 3u;
                     if (live_rows <= 0)
                     {
-                        if (quarter == 0u && tid == 0u && inv.attention.observations)
+                        if (!is_q81_kv && quarter == 0u && tid == 0u && inv.attention.observations)
                             inv.attention.observations[head] = {};
                     }
                     else
                     {
-                        const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
                         const unsigned elem_base = quarter << 6;
                         const unsigned elem = head * 256u + elem_base + tid;
                         const float fa_gate_val = (tid < 64u) ? qsaGlobalRead<float>(&inv.fa_gate[elem]) : 0.0f;
-                        int fold_parts = 8;
-                        if constexpr (Parts == 33)
+                        float2 folded{0.0f, 1.0f};
+                        if (!is_q81_kv)
                         {
-                            const int selected = inv.attention.selected_count[0];
-                            qsaROCmRequire(selected > 0 && selected <= llaminar2::qwen4exp::QwenSparseSelected);
-                            if (selected <= 8 * 64)
-                                fold_parts = 8;
-                            else if (selected <= 12 * 64)
-                                fold_parts = 12;
-                            else if (selected <= 16 * 64)
-                                fold_parts = 16;
-                            else if (selected <= 32 * 64)
-                                fold_parts = 32;
-                            else
-                                fold_parts = 33;
+                            const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
+                            int fold_parts = 8;
+                            if constexpr (Parts == 33)
+                            {
+                                const int selected = inv.attention.selected_count[0];
+                                qsaROCmRequire(selected > 0 && selected <= llaminar2::qwen4exp::QwenSparseSelected);
+                                if (selected <= 8 * 64)
+                                    fold_parts = 8;
+                                else if (selected <= 12 * 64)
+                                    fold_parts = 12;
+                                else if (selected <= 16 * 64)
+                                    fold_parts = 16;
+                                else if (selected <= 32 * 64)
+                                    fold_parts = 32;
+                                else
+                                    fold_parts = 33;
+                            }
+                            folded = qsaFoldAttentionQuarterIn1024<Parts>(
+                                inv.attention, parts, fold_parts, shared,
+                                reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), quarter, tid);
                         }
-                        const float2 folded = qsaFoldAttentionQuarterIn1024<Parts>(
-                            inv.attention, parts, fold_parts, shared,
-                            reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), quarter, tid);
 
                         if (tid < 64u)
                         {
-                            float result = folded.x / folded.y;
+                            float result = is_q81_kv
+                                ? qsaGlobalRead<float>(&inv.attention.output[elem])
+                                : (folded.x / folded.y);
                             const float sig = 1.0f / (1.0f + expf(-fa_gate_val));
                             result = sig * result;
                             inv.attention.output[elem] = result;
@@ -3288,37 +3390,43 @@ namespace
             {
                 if (live_rows <= 0)
                 {
-                    if (tid == 0u && inv.attention.observations)
+                    if (!is_q81_kv && tid == 0u && inv.attention.observations)
                         inv.attention.observations[head] = {};
                     continue;
                 }
-                const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
                 // Prefetch fa_gate before the attention fold so it arrives concurrently with partial loads.
                 const unsigned elem = head * 256u + tid;
                 const float fa_gate_val = (tid < 256u) ? qsaGlobalRead<float>(&inv.fa_gate[elem]) : 0.0f;
-                int fold_parts = 8;
-                if constexpr (Parts == 33)
+                float2 folded{0.0f, 1.0f};
+                if (!is_q81_kv)
                 {
-                    const int selected = inv.attention.selected_count[0];
-                    qsaROCmRequire(selected > 0 && selected <= llaminar2::qwen4exp::QwenSparseSelected);
-                    if (selected <= 8 * 64)
-                        fold_parts = 8;
-                    else if (selected <= 12 * 64)
-                        fold_parts = 12;
-                    else if (selected <= 16 * 64)
-                        fold_parts = 16;
-                    else if (selected <= 32 * 64)
-                        fold_parts = 32;
-                    else
-                        fold_parts = 33;
+                    const auto *parts = inv.attention.gpu_partials + static_cast<std::size_t>(head) * Parts;
+                    int fold_parts = 8;
+                    if constexpr (Parts == 33)
+                    {
+                        const int selected = inv.attention.selected_count[0];
+                        qsaROCmRequire(selected > 0 && selected <= llaminar2::qwen4exp::QwenSparseSelected);
+                        if (selected <= 8 * 64)
+                            fold_parts = 8;
+                        else if (selected <= 12 * 64)
+                            fold_parts = 12;
+                        else if (selected <= 16 * 64)
+                            fold_parts = 16;
+                        else if (selected <= 32 * 64)
+                            fold_parts = 32;
+                        else
+                            fold_parts = 33;
+                    }
+                    folded = qsaFoldAttentionPrefixIn1024<Parts>(
+                        inv.attention, parts, fold_parts, shared,
+                        reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), tid);
                 }
-                const float2 folded = qsaFoldAttentionPrefixIn1024<Parts>(
-                    inv.attention, parts, fold_parts, shared,
-                    reinterpret_cast<float *>(dynamic_storage), 0, static_cast<int>(head), tid);
 
                 if (tid < 256u)
                 {
-                    float result = folded.x / folded.y;
+                    float result = is_q81_kv
+                        ? qsaGlobalRead<float>(&inv.attention.output[elem])
+                        : (folded.x / folded.y);
                     const float sig = 1.0f / (1.0f + expf(-fa_gate_val));
                     result = sig * result;
                     inv.attention.output[elem] = result;
@@ -4008,6 +4116,11 @@ hipError_t prepareROCmRetainedQSAPreAttention(
         resolved.kv_token_capacity <= 0 ||
         !resolved.kv_keys_data || !resolved.kv_values_data ||
         resolved.kv_token_stride_bytes == 0 || resolved.kv_head_stride_bytes == 0 ||
+        (resolved.kv_is_q8_1 &&
+         (!llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+              resolved.kv_k_hadamard_basis, 256, resolved.rotary_dim) ||
+          !llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+              resolved.kv_v_hadamard_basis, 256, 0))) ||
         !resolved.replay_out || !resolved.row_params_out ||
         !validROCmProj(resolved.wq, resolved.local_q_heads * 512, static_cast<int>(kHidden), false) ||
         !validROCmProj(resolved.wk, resolved.local_kv_heads * 256, static_cast<int>(kHidden), true) ||
@@ -4167,10 +4280,14 @@ hipError_t prepareROCmRetainedQSAPostAttention(
     ROCmRetainedQSAPostAdmission &admission)
 {
     const auto &a = invocation.attention;
+    const bool valid_arith =
+        (a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals ||
+         a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 ||
+         (a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+          a.kv.keys.codec == TensorType::Q8_1 && a.kv.values.codec == TensorType::Q8_1));
     if (a.row_capacity != 1 || a.query_heads < 1 ||
         static_cast<unsigned>(a.query_heads) > kMaxROCmRetainedQSAQHeads ||
-        (a.arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals &&
-         a.arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) ||
+        !valid_arith ||
         !a.replay || !a.selected_count || !a.gpu_partials || !a.output ||
         !invocation.fa_gate ||
         !validROCmProj(invocation.wo, static_cast<int>(kHidden), a.query_heads * 256, true) ||

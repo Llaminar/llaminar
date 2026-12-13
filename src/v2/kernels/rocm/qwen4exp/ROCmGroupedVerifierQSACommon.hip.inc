@@ -646,13 +646,34 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     float *k_head = inv.K_out +
                                     static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
                                     static_cast<std::size_t>(kh) * 256u;
+                    const bool write_fp16_kv = write_kv && !inv.kv_is_q8_1;
                     qsaNormAndRoPE256(
                         k_head, inv.k_norm_gamma, inv.qk_norm_eps,
                         !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
                         shared.norm.head_buf, shared.norm.sg_sq,
-                        write_kv, write_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr);
+                        write_fp16_kv, write_fp16_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr);
 
-                    if (write_kv && tid < 64)
+                    if (write_kv && inv.kv_is_q8_1)
+                    {
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        const float *v_head = inv.V_out +
+                                              static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
+                                              static_cast<std::size_t>(kh) * 256u;
+                        const float k_rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            k_head[tid], shared.norm.head_buf, tid, 256,
+                            inv.kv_k_hadamard_basis, inv.rotary_dim);
+                        auto *dst_k = reinterpret_cast<llaminar2::Q8_1Block *>(
+                            static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off);
+                        llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(k_rot, dst_k + (tid >> 5), tid & 31);
+                        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                        const float v_rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            v_head[tid], shared.norm.head_buf, tid, 256,
+                            inv.kv_v_hadamard_basis, 0);
+                        auto *dst_v = reinterpret_cast<llaminar2::Q8_1Block *>(
+                            static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off);
+                        llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(v_rot, dst_v + (tid >> 5), tid & 31);
+                    }
+                    else if (write_kv && tid < 64)
                     {
                         const float *v_head = inv.V_out +
                                               static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +

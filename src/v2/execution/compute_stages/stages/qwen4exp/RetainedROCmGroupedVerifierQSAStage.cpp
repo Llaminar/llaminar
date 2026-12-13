@@ -901,11 +901,24 @@ namespace
                 const auto &prep = std::get<QwenSparseAttentionStage::PrepareReplay>(decl_.replay_stage->operation);
                 const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(ptrAt(*prep.rowParameters));
                 const auto &kva = *decl_.kv_append;
+                const attention::AttentionKeyCachePolicy kv_key_policy{
+                    .encoding = decl_.rope.skip_k
+                                    ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                    : attention::AttentionKeyCacheEncoding::PostRotary,
+                    .rope_theta = decl_.rope.theta_base,
+                    .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+                };
+                if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                    kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
                 const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                    kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-                require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
-                        kv_view.keys.data && kv_view.values.data,
-                    "RetainedROCmGroupedVerifierQSAPre requires native FP16 KV cache banks");
+                    kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+                const bool kv_is_q8_1 =
+                    (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+                require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) || kv_is_q8_1) &&
+                        kv_view.keys.data && kv_view.values.data &&
+                        kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
+                        kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
+                    "RetainedROCmGroupedVerifierQSAPre requires native FP16 or Q8_1 KV cache banks");
                 const auto *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
                 const auto *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
                 require(ring_head && cached_tokens, "RetainedROCmGroupedVerifierQSAPre missing KV ring cursors");
@@ -958,6 +971,9 @@ namespace
                 inv.kv_values_data = const_cast<void *>(kv_view.values.data);
                 inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
                 inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+                inv.kv_is_q8_1 = kv_is_q8_1;
+                inv.kv_k_hadamard_basis = kv_is_q8_1 ? kv_view.keys.q81_hadamard_basis : kv_hadamard::KVHadamardBasis::None;
+                inv.kv_v_hadamard_basis = kv_is_q8_1 ? kv_view.values.q81_hadamard_basis : kv_hadamard::KVHadamardBasis::None;
 
                 if (decl_.retain_candidates_stage)
                 {
@@ -973,16 +989,31 @@ namespace
             else if (decl_.kv_append)
             {
                 const auto &kva = *decl_.kv_append;
+                const attention::AttentionKeyCachePolicy kv_key_policy{
+                    .encoding = decl_.rope.skip_k
+                                    ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                    : attention::AttentionKeyCacheEncoding::PostRotary,
+                    .rope_theta = decl_.rope.theta_base,
+                    .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+                };
+                if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                    kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
                 const auto ring_view = kva.kv_cache->describeDeviceReadStorage({
                     .layer = kva.layer_idx,
                     .first_sequence = kva.seq_idx,
                     .request_count = 1,
                     .kind = IKVCache::DeviceReadStorageKind::NativeRing,
                 });
-                require(ring_view.has_value() && ring_view->type == TensorType::FP16 &&
+                const bool kv_is_q8_1 = ring_view.has_value() && ring_view->type == TensorType::Q8_1;
+                const std::size_t expected_cols = kv_is_q8_1
+                    ? static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) *
+                          static_cast<std::size_t>(kHeadDim / Q8_1Block::BLOCK_SIZE)
+                    : static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim;
+                require(ring_view.has_value() &&
+                        (ring_view->type == TensorType::FP16 || kv_is_q8_1) &&
                         ring_view->key && ring_view->value &&
-                        ring_view->columns == static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim,
-                    "RetainedROCmGroupedVerifierQSAPre dense FA requires native FP16 ring KV storage");
+                        ring_view->columns == expected_cols,
+                    "RetainedROCmGroupedVerifierQSAPre dense FA requires native FP16 or Q8_1 ring KV storage");
                 int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
                 int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
                 require(ring_head && cached_tokens,
@@ -996,8 +1027,21 @@ namespace
                 inv.local_kv_heads = kva.kv_cache->local_n_kv_heads();
                 inv.kv_keys_data = ring_view->key;
                 inv.kv_values_data = ring_view->value;
-                inv.kv_token_stride_bytes = ring_view->columns * sizeof(std::uint16_t);
-                inv.kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t);
+                inv.kv_is_q8_1 = kv_is_q8_1;
+                if (kv_is_q8_1)
+                {
+                    constexpr std::size_t kQ81HeadBytes = (kHeadDim / Q8_1Block::BLOCK_SIZE) * sizeof(Q8_1Block);
+                    inv.kv_head_stride_bytes = kQ81HeadBytes;
+                    inv.kv_token_stride_bytes = static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kQ81HeadBytes;
+                    const auto hpol = kva.kv_cache->q81HadamardPolicy();
+                    inv.kv_k_hadamard_basis = hpol.k_basis;
+                    inv.kv_v_hadamard_basis = hpol.v_basis;
+                }
+                else
+                {
+                    inv.kv_token_stride_bytes = ring_view->columns * sizeof(std::uint16_t);
+                    inv.kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t);
+                }
             }
 
             inv.scratch = scratch_->data();
@@ -1071,6 +1115,9 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.d_ring_head_mut));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.d_cached_tokens_mut));
                 mix(static_cast<uint64_t>(admission_->invocation.kv_token_capacity));
+                mix(static_cast<uint64_t>(admission_->invocation.kv_is_q8_1));
+                mix(static_cast<uint64_t>(admission_->invocation.kv_k_hadamard_basis));
+                mix(static_cast<uint64_t>(admission_->invocation.kv_v_hadamard_basis));
                 if (admission_->invocation.has_mtp_input_mix)
                 {
                     mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.mtp_mix.fc.quantised.payload));
@@ -1506,8 +1553,10 @@ bool lowerRetainedROCmGroupedVerifierQSA(
         rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
         !prep || !prep->rowParameters || rprep.rowCapacity != M ||
         !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        kva.kv_cache->k_precision() != ActivationPrecision::FP16 ||
-        kva.kv_cache->v_precision() != ActivationPrecision::FP16 ||
+        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
         kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier ||
         qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
@@ -1921,8 +1970,10 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                 kva.K == qkv.output_k && kva.V == qkv.output_v &&
                 !kva.V_dequant_out && !kva.turboquant_ctx && !kva.kv_rotation &&
                 kva.kv_cache && kva.kv_cache->isGraphCaptureReady() &&
-                kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
-                kva.kv_cache->v_precision() == ActivationPrecision::FP16 &&
+                ((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+                  kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+                 (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+                  kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) &&
                 kva.num_tokens == M && kva.batch_size == 1 &&
                 (kva.append_semantics == KVCacheAppendSemantics::Standard ||
                  kva.append_semantics == KVCacheAppendSemantics::DecodeEquivalentVerifier) &&
@@ -1937,9 +1988,15 @@ bool lowerRetainedROCmGroupedVerifierDenseFA(
                     .request_count = 1,
                     .kind = IKVCache::DeviceReadStorageKind::NativeRing,
                 });
-                if (ring_view.has_value() && ring_view->type == TensorType::FP16 &&
+                const bool ring_is_q8_1 = ring_view.has_value() && ring_view->type == TensorType::Q8_1;
+                const std::size_t expected_cols = ring_is_q8_1
+                    ? static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) *
+                          static_cast<std::size_t>(kHeadDim / Q8_1Block::BLOCK_SIZE)
+                    : static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim;
+                if (ring_view.has_value() &&
+                    (ring_view->type == TensorType::FP16 || ring_is_q8_1) &&
                     ring_view->key && ring_view->value &&
-                    ring_view->columns == static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim)
+                    ring_view->columns == expected_cols)
                 {
                     kv_append_opt = kva;
                     if (!live_rows_fallback)

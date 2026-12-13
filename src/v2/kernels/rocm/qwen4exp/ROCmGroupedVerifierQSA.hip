@@ -155,6 +155,14 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     {
         return hipErrorInvalidValue;
     }
+    if (invocation.kv_is_q8_1 &&
+        (!llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+             invocation.kv_k_hadamard_basis, 256, invocation.rotary_dim) ||
+         !llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+             invocation.kv_v_hadamard_basis, 256, 0)))
+    {
+        return hipErrorInvalidValue;
+    }
     if (invocation.has_mtp_input_mix &&
         (invocation.has_qsa_indexer || invocation.hc.has_previous_write ||
          !invocation.mtp_mix.hidden_in || !invocation.mtp_mix.hidden_norm_gamma ||

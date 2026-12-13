@@ -454,7 +454,176 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             *dst_h2 = make_uint2(packHalf2BitsExact(v.x, v.y), packHalf2BitsExact(v.z, v.w));
         }
     }
+
+    /**
+     * @brief Zero-LDS wave64 canonical Always-On Hadamard forward transform + Q8_1Block store.
+     *
+     * Runs inside a single 64-lane wavefront (`lane = tid & 63`, two 32-lane subgroups holding
+     * blocks `0..3` and `4..7`). Bit-identical (`0-ULP`) to `quantizeHeadToQ81Host`.
+     */
+    __device__ __forceinline__ void qsaAppendQ81Head256Wave64(
+        const float *head_ptr,
+        void *kv_dst,
+        llaminar2::kv_hadamard::KVHadamardBasis basis,
+        int rotary_dim,
+        int lane) noexcept
+    {
+        namespace kh = llaminar2::kv_hadamard;
+        namespace fp = llaminar2::device_fp32_contract;
+        const int sub_id = lane >> 5;
+        const int sub_lane = lane & 31;
+        const int blk_base = sub_id << 2;
+        float v[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            v[s] = head_ptr[((blk_base + s) << 5) + sub_lane];
+
+        if (basis == kh::KVHadamardBasis::FullHead)
+        {
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const int dim = ((blk_base + s) << 5) + sub_lane;
+                v[s] = kh::fwhtWarp32Stages(kh::applyDiagonalSign(v[s], dim), sub_lane);
+            }
+            {
+                const float a0 = v[0], b0 = v[1];
+                v[0] = fp::add(a0, b0);
+                v[1] = fp::add(a0, -b0);
+                const float a1 = v[2], b1 = v[3];
+                v[2] = fp::add(a1, b1);
+                v[3] = fp::add(a1, -b1);
+            }
+            {
+                const float a0 = v[0], b0 = v[2];
+                v[0] = fp::add(a0, b0);
+                v[2] = fp::add(a0, -b0);
+                const float a1 = v[1], b1 = v[3];
+                v[1] = fp::add(a1, b1);
+                v[3] = fp::add(a1, -b1);
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+            {
+                const float other = __shfl_xor(v[s], 32, 64);
+                const float sum = sub_id ? fp::add(other, -v[s]) : fp::add(v[s], other);
+                v[s] = fp::multiply(sum, 0.0625f);
+            }
+        }
+        else if (basis == kh::KVHadamardBasis::SplitNoPE64)
+        {
+            const int rotary_blocks = rotary_dim >> 5;
+#pragma unroll
+            for (int s = 0; s < 4; s += 2)
+            {
+                const int b0 = blk_base + s;
+                if (b0 >= rotary_blocks)
+                {
+                    const float a = kh::fwhtWarp32Stages(
+                        kh::applyDiagonalSign(v[s], (b0 << 5) + sub_lane), sub_lane);
+                    const float b = kh::fwhtWarp32Stages(
+                        kh::applyDiagonalSign(v[s + 1], ((b0 + 1) << 5) + sub_lane), sub_lane);
+                    v[s] = fp::multiply(fp::add(a, b), 0.125f);
+                    v[s + 1] = fp::multiply(fp::add(a, -b), 0.125f);
+                }
+            }
+        }
+        auto *dst_blocks = reinterpret_cast<llaminar2::Q8_1Block *>(kv_dst);
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s)
+            kh::quantizeWarp32ToQ81Block(v[s], dst_blocks + (blk_base + s), sub_lane);
+    }
 #else
+    /** @brief Portable wave32 (gfx1100) 64-lane slot Hadamard Q8_1 append using `lds_head[256]`. */
+    __device__ __forceinline__ void qsaAppendQ81Head256Slot(
+        bool do_write,
+        const float *head_ptr,
+        void *kv_dst,
+        float *lds_head,
+        llaminar2::kv_hadamard::KVHadamardBasis basis,
+        int rotary_dim,
+        int lane) noexcept
+    {
+        namespace kh = llaminar2::kv_hadamard;
+        namespace fp = llaminar2::device_fp32_contract;
+        const int sub_id = lane >> 5;
+        const int sub_lane = lane & 31;
+        const int blk_base = sub_id << 2;
+        float v[4]{};
+        if (do_write)
+        {
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                v[s] = head_ptr[((blk_base + s) << 5) + sub_lane];
+            if (basis == kh::KVHadamardBasis::FullHead)
+            {
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                {
+                    const int dim = ((blk_base + s) << 5) + sub_lane;
+                    v[s] = kh::fwhtWarp32Stages(kh::applyDiagonalSign(v[s], dim), sub_lane);
+                }
+                {
+                    const float a0 = v[0], b0 = v[1];
+                    v[0] = fp::add(a0, b0);
+                    v[1] = fp::add(a0, -b0);
+                    const float a1 = v[2], b1 = v[3];
+                    v[2] = fp::add(a1, b1);
+                    v[3] = fp::add(a1, -b1);
+                }
+                {
+                    const float a0 = v[0], b0 = v[2];
+                    v[0] = fp::add(a0, b0);
+                    v[2] = fp::add(a0, -b0);
+                    const float a1 = v[1], b1 = v[3];
+                    v[1] = fp::add(a1, b1);
+                    v[3] = fp::add(a1, -b1);
+                }
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                    lds_head[((blk_base + s) << 5) + sub_lane] = v[s];
+            }
+            else if (basis == kh::KVHadamardBasis::SplitNoPE64)
+            {
+                const int rotary_blocks = rotary_dim >> 5;
+#pragma unroll
+                for (int s = 0; s < 4; s += 2)
+                {
+                    const int b0 = blk_base + s;
+                    if (b0 >= rotary_blocks)
+                    {
+                        const float a = kh::fwhtWarp32Stages(
+                            kh::applyDiagonalSign(v[s], (b0 << 5) + sub_lane), sub_lane);
+                        const float b = kh::fwhtWarp32Stages(
+                            kh::applyDiagonalSign(v[s + 1], ((b0 + 1) << 5) + sub_lane), sub_lane);
+                        v[s] = fp::multiply(fp::add(a, b), 0.125f);
+                        v[s + 1] = fp::multiply(fp::add(a, -b), 0.125f);
+                    }
+                }
+            }
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+        if (do_write)
+        {
+            if (basis == kh::KVHadamardBasis::FullHead)
+            {
+                const int partner_base = (sub_id ^ 1) << 2;
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                {
+                    const float other = lds_head[((partner_base + s) << 5) + sub_lane];
+                    const float sum = sub_id ? fp::add(other, -v[s]) : fp::add(v[s], other);
+                    v[s] = fp::multiply(sum, 0.0625f);
+                }
+            }
+            auto *dst_blocks = reinterpret_cast<llaminar2::Q8_1Block *>(kv_dst);
+#pragma unroll 1
+            for (int s = 0; s < 4; ++s)
+                kh::quantizeWarp32ToQ81Block(v[s], dst_blocks + (blk_base + s), sub_lane);
+        }
+        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+    }
+
     /** @brief Portable wave32 (gfx1100) 8-head/CTA exact 0-ULP 256-dim RMSNorm + optional RoPE. */
     __device__ __forceinline__ void qsaNormAndRoPE256Slot(
         bool active,
@@ -863,21 +1032,35 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         float *k_head = inv.K_out +
                                         static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
                                         static_cast<std::size_t>(kh) * 256u;
+                        const bool write_fp16_kv = write_kv && !inv.kv_is_q8_1;
                         qsaNormAndRoPE256Wave64(
                             k_head, inv.k_norm_gamma, inv.qk_norm_eps,
                             !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
-                            write_kv, write_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
+                            write_fp16_kv, write_fp16_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
                             lane);
                         if (write_kv)
                         {
                             const float *v_head = inv.V_out +
                                                   static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_stride) +
                                                   static_cast<std::size_t>(kh) * 256u;
-                            const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
-                            auto *dst_v2 = reinterpret_cast<uint2 *>(
-                                               static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
-                                           lane;
-                            *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                            if (__builtin_expect(inv.kv_is_q8_1, 0))
+                            {
+                                __threadfence_block();
+                                qsaAppendQ81Head256Wave64(
+                                    k_head, static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off,
+                                    inv.kv_k_hadamard_basis, inv.rotary_dim, lane);
+                                qsaAppendQ81Head256Wave64(
+                                    v_head, static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off,
+                                    inv.kv_v_hadamard_basis, 0, lane);
+                            }
+                            else
+                            {
+                                const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                                auto *dst_v2 = reinterpret_cast<uint2 *>(
+                                                   static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) +
+                                               lane;
+                                *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                            }
                         }
                     }
                 }
@@ -933,13 +1116,36 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     }
                 }
                 const int safe_slot = (hslot < 8) ? hslot : 0;
+                const bool write_fp16_kv = write_kv && !inv.kv_is_q8_1;
                 qsaNormAndRoPE256Slot(
                     active, head_ptr, gamma, inv.qk_norm_eps,
                     do_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
                     shared.norm.head_buf[safe_slot], shared.norm.sg_sq[safe_slot],
-                    write_kv, write_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
+                    write_fp16_kv, write_fp16_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
                     lane);
-                if (active && !is_q && write_kv)
+                if (inv.kv_is_q8_1)
+                {
+                    const bool do_q81_kv = active && !is_q && write_kv;
+                    workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                    if (do_q81_kv)
+                        __threadfence_block();
+                    qsaAppendQ81Head256Slot(
+                        do_q81_kv, head_ptr,
+                        do_q81_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
+                        shared.norm.head_buf[safe_slot],
+                        inv.kv_k_hadamard_basis, inv.rotary_dim, lane);
+                    const float *v_head = do_q81_kv
+                        ? (inv.V_out +
+                           static_cast<std::size_t>(kv_row) * static_cast<std::size_t>(kv_stride) +
+                           static_cast<std::size_t>(kv_kh) * 256u)
+                        : nullptr;
+                    qsaAppendQ81Head256Slot(
+                        do_q81_kv, v_head,
+                        do_q81_kv ? (static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off) : nullptr,
+                        shared.norm.head_buf[safe_slot],
+                        inv.kv_v_hadamard_basis, 0, lane);
+                }
+                else if (active && !is_q && write_kv)
                 {
                     const float *v_head = inv.V_out +
                                           static_cast<std::size_t>(kv_row) * static_cast<std::size_t>(kv_stride) +
@@ -1547,22 +1753,38 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                             float *k_head = phaseKernargField<Inv, float *, offsetof(Inv, K_out)>() +
                                             static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_st) +
                                             static_cast<std::size_t>(kh) * 256u;
+                            const bool kv_is_q8_1 = phaseKernargField<Inv, bool, offsetof(Inv, kv_is_q8_1)>();
+                            auto *k_dst = static_cast<std::uint8_t *>(
+                                              phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) +
+                                          kv_off;
+                            auto *v_dst = static_cast<std::uint8_t *>(
+                                              phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
+                                          kv_off;
                             qsaNormAndRoPE256Wave64(
                                 k_head, phaseKernargField<Inv, const float *, offsetof(Inv, k_norm_gamma)>(),
                                 qk_eps, !phaseKernargField<Inv, bool, offsetof(Inv, skip_k_rope)>(),
-                                pos, rdim, neg_log_theta, true,
-                                static_cast<std::uint8_t *>(phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) + kv_off,
-                                lane);
+                                pos, rdim, neg_log_theta, !kv_is_q8_1, k_dst, lane);
                             const float *v_head = phaseKernargField<Inv, float *, offsetof(Inv, V_out)>() +
                                                   static_cast<std::size_t>(row) * static_cast<std::size_t>(kv_st) +
                                                   static_cast<std::size_t>(kh) * 256u;
-                            const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
-                            auto *dst_v2 = reinterpret_cast<uint2 *>(
-                                               static_cast<std::uint8_t *>(
-                                                   phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
-                                               kv_off) +
-                                           lane;
-                            *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                            if (__builtin_expect(kv_is_q8_1, 0))
+                            {
+                                __threadfence_block();
+                                qsaAppendQ81Head256Wave64(
+                                    k_head, k_dst,
+                                    phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_k_hadamard_basis)>(),
+                                    rdim, lane);
+                                qsaAppendQ81Head256Wave64(
+                                    v_head, v_dst,
+                                    phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_v_hadamard_basis)>(),
+                                    0, lane);
+                            }
+                            else
+                            {
+                                const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                                auto *dst_v2 = reinterpret_cast<uint2 *>(v_dst) + lane;
+                                *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                            }
                         }
                     }
                 }
@@ -1781,22 +2003,38 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         float *k_head = phaseKernargField<Inv, float *, offsetof(Inv, K_out)>() +
                                         static_cast<std::size_t>(row) * 512u +
                                         static_cast<std::size_t>(kh) * 256u;
+                        const bool kv_is_q8_1 = phaseKernargField<Inv, bool, offsetof(Inv, kv_is_q8_1)>();
+                        auto *k_dst = static_cast<std::uint8_t *>(
+                                          phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) +
+                                      kv_off;
+                        auto *v_dst = static_cast<std::uint8_t *>(
+                                          phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
+                                      kv_off;
                         qsaNormAndRoPE256Wave64(
                             k_head, phaseKernargField<Inv, const float *, offsetof(Inv, k_norm_gamma)>(),
                             qk_eps, !phaseKernargField<Inv, bool, offsetof(Inv, skip_k_rope)>(),
-                            pos, rdim, neg_log_theta, true,
-                            static_cast<std::uint8_t *>(phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) + kv_off,
-                            lane);
+                            pos, rdim, neg_log_theta, !kv_is_q8_1, k_dst, lane);
                         const float *v_head = phaseKernargField<Inv, float *, offsetof(Inv, V_out)>() +
                                               static_cast<std::size_t>(row) * 512u +
                                               static_cast<std::size_t>(kh) * 256u;
-                        const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
-                        auto *dst_v2 = reinterpret_cast<uint2 *>(
-                                           static_cast<std::uint8_t *>(
-                                               phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
-                                           kv_off) +
-                                       lane;
-                        *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                        if (__builtin_expect(kv_is_q8_1, 0))
+                        {
+                            __threadfence_block();
+                            qsaAppendQ81Head256Wave64(
+                                k_head, k_dst,
+                                phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_k_hadamard_basis)>(),
+                                rdim, lane);
+                            qsaAppendQ81Head256Wave64(
+                                v_head, v_dst,
+                                phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_v_hadamard_basis)>(),
+                                0, lane);
+                        }
+                        else
+                        {
+                            const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                            auto *dst_v2 = reinterpret_cast<uint2 *>(v_dst) + lane;
+                            *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                        }
                     }
                 }
             }
@@ -2209,21 +2447,37 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                             phaseKernargField<Inv, std::size_t, offsetof(Inv, kv_head_stride_bytes)>();
                     float *k_head = phaseKernargField<Inv, float *, offsetof(Inv, K_out)>() +
                                     static_cast<std::size_t>(kh) * 256u;
+                    const bool kv_is_q8_1 = phaseKernargField<Inv, bool, offsetof(Inv, kv_is_q8_1)>();
+                    auto *k_dst = static_cast<std::uint8_t *>(
+                                      phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) +
+                                  kv_off;
+                    auto *v_dst = static_cast<std::uint8_t *>(
+                                      phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
+                                  kv_off;
                     qsaNormAndRoPE256Wave64(
                         k_head, phaseKernargField<Inv, const float *, offsetof(Inv, k_norm_gamma)>(),
                         qk_eps, !phaseKernargField<Inv, bool, offsetof(Inv, skip_k_rope)>(),
-                        pos, rdim, neg_log_theta, true,
-                        static_cast<std::uint8_t *>(phaseKernargField<Inv, void *, offsetof(Inv, kv_keys_data)>()) + kv_off,
-                        lane);
+                        pos, rdim, neg_log_theta, !kv_is_q8_1, k_dst, lane);
                     const float *v_head = phaseKernargField<Inv, float *, offsetof(Inv, V_out)>() +
                                           static_cast<std::size_t>(kh) * 256u;
-                    const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
-                    auto *dst_v2 = reinterpret_cast<uint2 *>(
-                                       static_cast<std::uint8_t *>(
-                                           phaseKernargField<Inv, void *, offsetof(Inv, kv_values_data)>()) +
-                                       kv_off) +
-                                   lane;
-                    *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                    if (__builtin_expect(kv_is_q8_1, 0))
+                    {
+                        __threadfence_block();
+                        qsaAppendQ81Head256Wave64(
+                            k_head, k_dst,
+                            phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_k_hadamard_basis)>(),
+                            rdim, lane);
+                        qsaAppendQ81Head256Wave64(
+                            v_head, v_dst,
+                            phaseKernargField<Inv, llaminar2::kv_hadamard::KVHadamardBasis, offsetof(Inv, kv_v_hadamard_basis)>(),
+                            0, lane);
+                    }
+                    else
+                    {
+                        const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
+                        auto *dst_v2 = reinterpret_cast<uint2 *>(v_dst) + lane;
+                        *dst_v2 = make_uint2(packHalf2BitsExact(vv.x, vv.y), packHalf2BitsExact(vv.z, vv.w));
+                    }
                 }
             }
 
@@ -2776,7 +3030,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         const int wq_n = __builtin_amdgcn_readfirstlane(inv.wq.n);
         const int kv_stride = __builtin_amdgcn_readfirstlane(inv.local_kv_heads * 256);
         const bool deferred_v256 = (wq_n == 3072 && kv_stride == 512 &&
-                                    inv.local_q_heads + inv.local_kv_heads <= 16);
+                                    inv.local_q_heads + inv.local_kv_heads <= 16 &&
+                                    !inv.kv_is_q8_1);
         {
             {
                 // Vectorized float4 in-CTA MixedQ8 quantization (640 threads x 4 floats = 2560, 3 XORs/block).
@@ -3049,13 +3304,26 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                     kv_off = static_cast<std::size_t>(orig_ring_head) * inv.kv_token_stride_bytes +
                              static_cast<std::size_t>(kh) * inv.kv_head_stride_bytes;
                 }
+                const bool write_fp16_kv = inv.has_dense_kv_append && !inv.kv_is_q8_1;
+                float *k_head = inv.K_out + static_cast<std::size_t>(kh) * 256u;
                 qsaNormAndRoPE256Wave64(
-                    inv.K_out + static_cast<std::size_t>(kh) * 256u, inv.k_norm_gamma, inv.qk_norm_eps,
+                    k_head, inv.k_norm_gamma, inv.qk_norm_eps,
                     !inv.skip_k_rope, pos, inv.rotary_dim, inv.rope_neg_log_theta,
-                    inv.has_dense_kv_append,
-                    inv.has_dense_kv_append ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
+                    write_fp16_kv,
+                    write_fp16_kv ? (static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off) : nullptr,
                     lane);
-                if (inv.has_dense_kv_append && !(deferred_v256 && kh == 1))
+                if (inv.has_dense_kv_append && inv.kv_is_q8_1)
+                {
+                    __threadfence_block();
+                    const float *v_head = inv.V_out + static_cast<std::size_t>(kh) * 256u;
+                    qsaAppendQ81Head256Wave64(
+                        k_head, static_cast<std::uint8_t *>(inv.kv_keys_data) + kv_off,
+                        inv.kv_k_hadamard_basis, inv.rotary_dim, lane);
+                    qsaAppendQ81Head256Wave64(
+                        v_head, static_cast<std::uint8_t *>(inv.kv_values_data) + kv_off,
+                        inv.kv_v_hadamard_basis, 0, lane);
+                }
+                else if (inv.has_dense_kv_append && !(deferred_v256 && kh == 1))
                 {
                     const float *v_head = inv.V_out + static_cast<std::size_t>(kh) * 256u;
                     const float4 vv = *reinterpret_cast<const float4 *>(v_head + lane * 4);
