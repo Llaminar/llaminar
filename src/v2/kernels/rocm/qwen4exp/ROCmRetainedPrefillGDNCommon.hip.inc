@@ -4170,6 +4170,27 @@ namespace
     }
 
     /**
+     * @brief Direct GFX9 `v_fmac_f32_dpp` fused quad-broadcast + FMA (0-ULP bit-identical to `fmaf(wyQuadBcast<Lane>(a), b, acc)`).
+     * Eliminates all `v_mov_b32_dpp` broadcast instructions in Phase A / O / B of WY state propagation.
+     */
+    template <int Lane>
+    __device__ __forceinline__ void wyFmacQuadBcast(float &acc, float src0_lane, float src1_val) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if constexpr (Lane == 0)
+            __asm__("v_fmac_f32_dpp %0, %1, %2 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf" : "+v"(acc) : "v"(src0_lane), "v"(src1_val));
+        else if constexpr (Lane == 1)
+            __asm__("v_fmac_f32_dpp %0, %1, %2 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf" : "+v"(acc) : "v"(src0_lane), "v"(src1_val));
+        else if constexpr (Lane == 2)
+            __asm__("v_fmac_f32_dpp %0, %1, %2 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf" : "+v"(acc) : "v"(src0_lane), "v"(src1_val));
+        else
+            __asm__("v_fmac_f32_dpp %0, %1, %2 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf" : "+v"(acc) : "v"(src0_lane), "v"(src1_val));
+#else
+        acc = fmaf(wyQuadBcast<Lane>(src0_lane), src1_val, acc);
+#endif
+    }
+
+    /**
      * @brief Zero-S_hist 0-ULP bit-exact Quad-DPP BV=16 fused chunkwise WY carry-readout.
      *
      * Eliminates all per-chunk `S_hist` global writes/reads (9x state traffic cut;
@@ -4257,33 +4278,34 @@ namespace
                     const float *q_row = Q_compact + static_cast<std::size_t>(t0 + r_safe) * qk_stride +
                                          static_cast<std::size_t>(kh) * DK + vc4 * 4;
 
-                    auto fmaWQ = [&](float wv, float qv, const float4 &s4) __attribute__((always_inline)) {
-                        a0 = fmaf(wv, s4.x, a0); a1 = fmaf(wv, s4.y, a1);
-                        a2 = fmaf(wv, s4.z, a2); a3 = fmaf(wv, s4.w, a3);
-                        o0 = fmaf(qv, s4.x, o0); o1 = fmaf(qv, s4.y, o1);
-                        o2 = fmaf(qv, s4.z, o2); o3 = fmaf(qv, s4.w, o3);
+                    auto fmacPair = [&](auto lane_tag, float wv, float qv, const float4 &s4) __attribute__((always_inline)) {
+                        constexpr int L = decltype(lane_tag)::value;
+                        wyFmacQuadBcast<L>(a0, wv, s4.x); wyFmacQuadBcast<L>(a1, wv, s4.y);
+                        wyFmacQuadBcast<L>(a2, wv, s4.z); wyFmacQuadBcast<L>(a3, wv, s4.w);
+                        wyFmacQuadBcast<L>(o0, qv, s4.x); wyFmacQuadBcast<L>(o1, qv, s4.y);
+                        wyFmacQuadBcast<L>(o2, qv, s4.z); wyFmacQuadBcast<L>(o3, qv, s4.w);
                     };
 
                     auto do16 = [&](int kb, const float4 &cw, const float4 &cq) __attribute__((always_inline)) {
-                        auto doQuad4 = [&](auto lane_tag, int k0) __attribute__((always_inline)) {
-                            constexpr int L = decltype(lane_tag)::value;
-                            const float4 s0 = smem.wy_state.sS[k0 + 0][vc4];
-                            const float4 s1 = smem.wy_state.sS[k0 + 1][vc4];
-                            const float w0 = wyQuadBcast<L>(cw.x), q0 = wyQuadBcast<L>(cq.x);
-                            const float w1 = wyQuadBcast<L>(cw.y), q1 = wyQuadBcast<L>(cq.y);
+                        float4 s0 = smem.wy_state.sS[kb + 0][vc4];
+                        float4 s1 = smem.wy_state.sS[kb + 1][vc4];
+                        auto doQuad4 = [&](auto lane_tag, int k0, bool load_next) __attribute__((always_inline)) {
                             const float4 s2 = smem.wy_state.sS[k0 + 2][vc4];
+                            fmacPair(lane_tag, cw.x, cq.x, s0);
                             const float4 s3 = smem.wy_state.sS[k0 + 3][vc4];
-                            fmaWQ(w0, q0, s0);
-                            const float w2 = wyQuadBcast<L>(cw.z), q2 = wyQuadBcast<L>(cq.z);
-                            const float w3 = wyQuadBcast<L>(cw.w), q3 = wyQuadBcast<L>(cq.w);
-                            fmaWQ(w1, q1, s1);
-                            fmaWQ(w2, q2, s2);
-                            fmaWQ(w3, q3, s3);
+                            fmacPair(lane_tag, cw.y, cq.y, s1);
+                            if (load_next)
+                            {
+                                s0 = smem.wy_state.sS[k0 + 4][vc4];
+                                s1 = smem.wy_state.sS[k0 + 5][vc4];
+                            }
+                            fmacPair(lane_tag, cw.z, cq.z, s2);
+                            fmacPair(lane_tag, cw.w, cq.w, s3);
                         };
-                        doQuad4(std::integral_constant<int, 0>{}, kb + 0);
-                        doQuad4(std::integral_constant<int, 1>{}, kb + 4);
-                        doQuad4(std::integral_constant<int, 2>{}, kb + 8);
-                        doQuad4(std::integral_constant<int, 3>{}, kb + 12);
+                        doQuad4(std::integral_constant<int, 0>{}, kb + 0, true);
+                        doQuad4(std::integral_constant<int, 1>{}, kb + 4, true);
+                        doQuad4(std::integral_constant<int, 2>{}, kb + 8, true);
+                        doQuad4(std::integral_constant<int, 3>{}, kb + 12, false);
                     };
 
                     // 2-stage ping-pong (kb += 32) + AMDGPU sched_barrier(0): defeats LLVM GVN un-pipelining
@@ -4360,47 +4382,68 @@ namespace
                             __builtin_amdgcn_sched_barrier(0);
 #endif
                             const int rem = r_row - jb;
+                            auto fmacU = [&](auto lane_tag, float mv, const float4 &uv) __attribute__((always_inline)) {
+                                constexpr int L = decltype(lane_tag)::value;
+                                wyFmacQuadBcast<L>(o0, mv, uv.x); wyFmacQuadBcast<L>(o1, mv, uv.y);
+                                wyFmacQuadBcast<L>(o2, mv, uv.z); wyFmacQuadBcast<L>(o3, mv, uv.w);
+                            };
                             if (rem >= 15)
                             {
-                                auto doM4 = [&](auto lane_tag, int j0) __attribute__((always_inline)) {
-                                    constexpr int L = decltype(lane_tag)::value;
-                                    const float4 u0 = smem.wy_state.sU[j0 + 0][vc4];
-                                    const float4 u1 = smem.wy_state.sU[j0 + 1][vc4];
-                                    const float c0 = wyQuadBcast<L>(cm.x), c1 = wyQuadBcast<L>(cm.y);
+                                float4 u0 = smem.wy_state.sU[jb + 0][vc4];
+                                float4 u1 = smem.wy_state.sU[jb + 1][vc4];
+                                auto doM4 = [&](auto lane_tag, int j0, bool load_next) __attribute__((always_inline)) {
                                     const float4 u2 = smem.wy_state.sU[j0 + 2][vc4];
+                                    fmacU(lane_tag, cm.x, u0);
                                     const float4 u3 = smem.wy_state.sU[j0 + 3][vc4];
-                                    o0 = fmaf(c0, u0.x, o0); o1 = fmaf(c0, u0.y, o1); o2 = fmaf(c0, u0.z, o2); o3 = fmaf(c0, u0.w, o3);
-                                    const float c2 = wyQuadBcast<L>(cm.z), c3 = wyQuadBcast<L>(cm.w);
-                                    o0 = fmaf(c1, u1.x, o0); o1 = fmaf(c1, u1.y, o1); o2 = fmaf(c1, u1.z, o2); o3 = fmaf(c1, u1.w, o3);
-                                    o0 = fmaf(c2, u2.x, o0); o1 = fmaf(c2, u2.y, o1); o2 = fmaf(c2, u2.z, o2); o3 = fmaf(c2, u2.w, o3);
-                                    o0 = fmaf(c3, u3.x, o0); o1 = fmaf(c3, u3.y, o1); o2 = fmaf(c3, u3.z, o2); o3 = fmaf(c3, u3.w, o3);
+                                    fmacU(lane_tag, cm.y, u1);
+                                    if (load_next)
+                                    {
+                                        u0 = smem.wy_state.sU[j0 + 4][vc4];
+                                        u1 = smem.wy_state.sU[j0 + 5][vc4];
+                                    }
+                                    fmacU(lane_tag, cm.z, u2);
+                                    fmacU(lane_tag, cm.w, u3);
                                 };
-                                doM4(std::integral_constant<int, 0>{}, jb + 0);
-                                doM4(std::integral_constant<int, 1>{}, jb + 4);
-                                doM4(std::integral_constant<int, 2>{}, jb + 8);
-                                doM4(std::integral_constant<int, 3>{}, jb + 12);
+                                doM4(std::integral_constant<int, 0>{}, jb + 0, true);
+                                doM4(std::integral_constant<int, 1>{}, jb + 4, true);
+                                doM4(std::integral_constant<int, 2>{}, jb + 8, true);
+                                doM4(std::integral_constant<int, 3>{}, jb + 12, false);
                             }
                             else
                             {
-                                // Pipelined 4-deep ds_read_b128 + branchless v_cndmask_b32 (zero serial lgkmcnt(0) stalls, bit-exact -0.0f!).
+                                // Pipelined 4-deep ds_read_b128 + direct v_fmac_f32_dpp on full sub-quads & bit-exact masked tail.
                                 auto doM4Tail = [&](auto lane_tag, int j0) __attribute__((always_inline)) {
                                     constexpr int L = decltype(lane_tag)::value;
-                                    const float4 u0 = smem.wy_state.sU[j0 + 0][vc4];
-                                    const float4 u1 = smem.wy_state.sU[j0 + 1][vc4];
-                                    const float c0 = wyQuadBcast<L>(cm.x), c1 = wyQuadBcast<L>(cm.y);
-                                    const float4 u2 = smem.wy_state.sU[j0 + 2][vc4];
-                                    const float4 u3 = smem.wy_state.sU[j0 + 3][vc4];
-                                    const float c2 = wyQuadBcast<L>(cm.z), c3 = wyQuadBcast<L>(cm.w);
-                                    const bool m0 = (j0 + 0 <= r_row), m1 = (j0 + 1 <= r_row);
-                                    const bool m2 = (j0 + 2 <= r_row), m3 = (j0 + 3 <= r_row);
-                                    o0 = m0 ? fmaf(c0, u0.x, o0) : o0; o1 = m0 ? fmaf(c0, u0.y, o1) : o1;
-                                    o2 = m0 ? fmaf(c0, u0.z, o2) : o2; o3 = m0 ? fmaf(c0, u0.w, o3) : o3;
-                                    o0 = m1 ? fmaf(c1, u1.x, o0) : o0; o1 = m1 ? fmaf(c1, u1.y, o1) : o1;
-                                    o2 = m1 ? fmaf(c1, u1.z, o2) : o2; o3 = m1 ? fmaf(c1, u1.w, o3) : o3;
-                                    o0 = m2 ? fmaf(c2, u2.x, o0) : o0; o1 = m2 ? fmaf(c2, u2.y, o1) : o1;
-                                    o2 = m2 ? fmaf(c2, u2.z, o2) : o2; o3 = m2 ? fmaf(c2, u2.w, o3) : o3;
-                                    o0 = m3 ? fmaf(c3, u3.x, o0) : o0; o1 = m3 ? fmaf(c3, u3.y, o1) : o1;
-                                    o2 = m3 ? fmaf(c3, u3.z, o2) : o2; o3 = m3 ? fmaf(c3, u3.w, o3) : o3;
+                                    if (j0 + 3 <= r_row)
+                                    {
+                                        const float4 u0 = smem.wy_state.sU[j0 + 0][vc4];
+                                        const float4 u1 = smem.wy_state.sU[j0 + 1][vc4];
+                                        const float4 u2 = smem.wy_state.sU[j0 + 2][vc4];
+                                        const float4 u3 = smem.wy_state.sU[j0 + 3][vc4];
+                                        fmacU(lane_tag, cm.x, u0);
+                                        fmacU(lane_tag, cm.y, u1);
+                                        fmacU(lane_tag, cm.z, u2);
+                                        fmacU(lane_tag, cm.w, u3);
+                                    }
+                                    else
+                                    {
+                                        const float4 u0 = smem.wy_state.sU[j0 + 0][vc4];
+                                        const float4 u1 = smem.wy_state.sU[j0 + 1][vc4];
+                                        const float c0 = wyQuadBcast<L>(cm.x), c1 = wyQuadBcast<L>(cm.y);
+                                        const float4 u2 = smem.wy_state.sU[j0 + 2][vc4];
+                                        const float4 u3 = smem.wy_state.sU[j0 + 3][vc4];
+                                        const float c2 = wyQuadBcast<L>(cm.z), c3 = wyQuadBcast<L>(cm.w);
+                                        const bool m0 = (j0 + 0 <= r_row), m1 = (j0 + 1 <= r_row);
+                                        const bool m2 = (j0 + 2 <= r_row), m3 = (j0 + 3 <= r_row);
+                                        o0 = m0 ? fmaf(c0, u0.x, o0) : o0; o1 = m0 ? fmaf(c0, u0.y, o1) : o1;
+                                        o2 = m0 ? fmaf(c0, u0.z, o2) : o2; o3 = m0 ? fmaf(c0, u0.w, o3) : o3;
+                                        o0 = m1 ? fmaf(c1, u1.x, o0) : o0; o1 = m1 ? fmaf(c1, u1.y, o1) : o1;
+                                        o2 = m1 ? fmaf(c1, u1.z, o2) : o2; o3 = m1 ? fmaf(c1, u1.w, o3) : o3;
+                                        o0 = m2 ? fmaf(c2, u2.x, o0) : o0; o1 = m2 ? fmaf(c2, u2.y, o1) : o1;
+                                        o2 = m2 ? fmaf(c2, u2.z, o2) : o2; o3 = m2 ? fmaf(c2, u2.w, o3) : o3;
+                                        o0 = m3 ? fmaf(c3, u3.x, o0) : o0; o1 = m3 ? fmaf(c3, u3.y, o1) : o1;
+                                        o2 = m3 ? fmaf(c3, u3.z, o2) : o2; o3 = m3 ? fmaf(c3, u3.w, o3) : o3;
+                                    }
                                 };
                                 doM4Tail(std::integral_constant<int, 0>{}, jb + 0);
                                 if (rem >= 4) doM4Tail(std::integral_constant<int, 1>{}, jb + 4);
@@ -4437,28 +4480,29 @@ namespace
                         return *reinterpret_cast<const float2 *>(
                             k_col + static_cast<std::size_t>(j0 + bvc) * qk_stride);
                     };
-                    auto fmaStep = [&](float kx, float ky, const float4 &u) __attribute__((always_inline)) {
-                        sr00 = fmaf(kx, u.x, sr00); sr01 = fmaf(kx, u.y, sr01);
-                        sr02 = fmaf(kx, u.z, sr02); sr03 = fmaf(kx, u.w, sr03);
-                        sr10 = fmaf(ky, u.x, sr10); sr11 = fmaf(ky, u.y, sr11);
-                        sr12 = fmaf(ky, u.z, sr12); sr13 = fmaf(ky, u.w, sr13);
-                    };
                     auto do4 = [&](int j0, float2 kv_raw) __attribute__((always_inline)) {
                         const float d = smem.wy_state.sDec[j0 + bvc];
-                        const float kx = kv_raw.x * d;
-                        const float ky = kv_raw.y * d;
+                        float kx = kv_raw.x * d;
+                        float ky = kv_raw.y * d;
                         const float4 u0 = smem.wy_state.sU[j0 + 0][bvc];
                         const float4 u1 = smem.wy_state.sU[j0 + 1][bvc];
-                        const float kx0 = wyQuadBcast<0>(kx), ky0 = wyQuadBcast<0>(ky);
-                        const float kx1 = wyQuadBcast<1>(kx), ky1 = wyQuadBcast<1>(ky);
-                        fmaStep(kx0, ky0, u0);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                        // Explicit 2-cycle GFX9 VALU->DPP hazard separation after v_mul_f32 writes DPP src0.
+                        __asm__ volatile("s_nop 1" : "+v"(kx), "+v"(ky));
+#endif
+                        auto stepL = [&](auto lane_tag, const float4 &u) __attribute__((always_inline)) {
+                            constexpr int L = decltype(lane_tag)::value;
+                            wyFmacQuadBcast<L>(sr00, kx, u.x); wyFmacQuadBcast<L>(sr01, kx, u.y);
+                            wyFmacQuadBcast<L>(sr02, kx, u.z); wyFmacQuadBcast<L>(sr03, kx, u.w);
+                            wyFmacQuadBcast<L>(sr10, ky, u.x); wyFmacQuadBcast<L>(sr11, ky, u.y);
+                            wyFmacQuadBcast<L>(sr12, ky, u.z); wyFmacQuadBcast<L>(sr13, ky, u.w);
+                        };
                         const float4 u2 = smem.wy_state.sU[j0 + 2][bvc];
-                        const float kx2 = wyQuadBcast<2>(kx), ky2 = wyQuadBcast<2>(ky);
-                        fmaStep(kx1, ky1, u1);
+                        stepL(std::integral_constant<int, 0>{}, u0);
                         const float4 u3 = smem.wy_state.sU[j0 + 3][bvc];
-                        const float kx3 = wyQuadBcast<3>(kx), ky3 = wyQuadBcast<3>(ky);
-                        fmaStep(kx2, ky2, u2);
-                        fmaStep(kx3, ky3, u3);
+                        stepL(std::integral_constant<int, 1>{}, u1);
+                        stepL(std::integral_constant<int, 2>{}, u2);
+                        stepL(std::integral_constant<int, 3>{}, u3);
                     };
 
                     const int full8 = clen & ~7;
@@ -4497,7 +4541,12 @@ namespace
                         const float2 kv = *reinterpret_cast<const float2 *>(
                             k_col + static_cast<std::size_t>(j) * qk_stride);
                         const float4 u = smem.wy_state.sU[j][bvc];
-                        fmaStep(kv.x * d, kv.y * d, u);
+                        const float kx = kv.x * d;
+                        const float ky = kv.y * d;
+                        sr00 = fmaf(kx, u.x, sr00); sr01 = fmaf(kx, u.y, sr01);
+                        sr02 = fmaf(kx, u.z, sr02); sr03 = fmaf(kx, u.w, sr03);
+                        sr10 = fmaf(ky, u.x, sr10); sr11 = fmaf(ky, u.y, sr11);
+                        sr12 = fmaf(ky, u.z, sr12); sr13 = fmaf(ky, u.w, sr13);
                     }
                     // Each thread overwrites only its own sS[kp*2 + 0/1][bvc]; 1 barrier publishes sS for next chunk!
                     smem.wy_state.sS[kp * 2 + 0][bvc] = make_float4(sr00, sr01, sr02, sr03);
