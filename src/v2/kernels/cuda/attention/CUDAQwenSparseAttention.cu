@@ -586,56 +586,18 @@ __global__ __launch_bounds__(128, 4) void preparePoolsAndNoRankingSelect(
 }
 
 /**
- * @brief Sparse-guarded 8-part FP16 reducer paired with `selectedAttentionFP16PrefillFA2Sparse1RowTC`.
- * @details Exits immediately when `r.prefix_tokens >= QwenSparseSelected` (where the direct-output
- * Tensor Core kernel owns every live row and observation); otherwise executes bit-identical
- * `foldAttentionPrefix<8, 8>` matching `reduceAttentionPartitions<TensorType::FP16, 8>`.
+ * @brief Adaptive tail-wave `splitK`-part reducer paired with `selectedAttention{FP16,Q81}PrefillFA2Sparse1RowTC<true>`.
+ * @details Exits immediately when `r.prefix_tokens < 1024` (where the producer already wrote direct outputs
+ * without splitting); otherwise folds the `splitK` (`2..4`) split partitions for tail rows
+ * `fullRows..row_capacity-1` in exact ascending FP32 FMA order with optional `Q8_1` inverse Hadamard,
+ * optional sigmoid gating, and exact observations.
  */
-__global__ __launch_bounds__(256, 2) void reduceAttentionPartitionsSparseGuarded8(
-    const __grid_constant__ QwenSparseAttention p)
-{
-    const auto r = cuda_sparse_detail::replay(p.replay, p.row_capacity, p.token_capacity);
-    if (!p.terminal_row_only &&
-        p.token_capacity > QwenSparseSelected &&
-        r.prefix_tokens >= QwenSparseSelected)
-        return;
-    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
-    const int head = int(blockIdx.y), d = int(threadIdx.x);
-    if (row < 0 || row >= r.live_rows)
-    {
-        if (d == 0 && p.observations && !p.terminal_row_only)
-            p.observations[row * p.query_heads + head] = {};
-        return;
-    }
-    const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * 8;
-    float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256;
-    __shared__ float scales[8];
-    __shared__ float denominator;
-    __shared__ float cached_maximum[33], cached_denominator[33];
-    __shared__ std::uint32_t cached_keys[33], cached_values[33];
-    const cuda_sparse_detail::QwenSparsePartialMetadataView metadata{
-        cached_maximum, cached_denominator, cached_keys, cached_values};
-    const auto folded = cuda_sparse_detail::foldAttentionPrefix<8, 8>(
-        p, parts, scales, denominator, row, head, d, metadata);
-    float result = folded.numerator / folded.denominator;
-    if (p.gate)
-        result *= 1.0f / (1.0f + expf(-p.gate[(std::size_t(row) * p.query_heads + head) * 256 + d]));
-    output[d] = result;
-}
-
-/**
- * @brief Adaptive tail-wave `splitK`-part FP16 reducer paired with `selectedAttentionFP16PrefillFA2Sparse1RowTC<true>`.
- * @details Exits immediately when `r.prefix_tokens < QwenSparseSelected` (where `reduceAttentionPartitionsSparseGuarded8`
- * already produced all rows); otherwise folds the `splitK` (`2..4`) split partitions for tail rows
- * `fullRows..row_capacity-1` in exact ascending FP32 FMA order with optional sigmoid gating and exact observations.
- */
+template <bool IsQ81 = false>
 __global__ __launch_bounds__(256, 4) void reduceAttentionPartitionsSparseTail(
     const __grid_constant__ QwenSparseAttention p, int fullRows, int splitK)
 {
     const auto r = cuda_sparse_detail::replay(p.replay, p.row_capacity, p.token_capacity);
-    if (p.terminal_row_only ||
-        p.token_capacity <= QwenSparseSelected ||
-        r.prefix_tokens < QwenSparseSelected)
+    if (p.terminal_row_only || r.prefix_tokens < 1024)
         return;
     const int row = fullRows + int(blockIdx.x);
     const int head = int(blockIdx.y), d = int(threadIdx.x);
@@ -651,6 +613,7 @@ __global__ __launch_bounds__(256, 4) void reduceAttentionPartitionsSparseTail(
     float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256;
     __shared__ float scales[8];
     __shared__ float denominator;
+    __shared__ float rotated_values[IsQ81 ? 256 : 1];
     if (d == 0)
     {
         float maximum = -INFINITY;
@@ -686,6 +649,12 @@ __global__ __launch_bounds__(256, 4) void reduceAttentionPartitionsSparseTail(
         numerator = fmaf(w, scales[part], numerator);
     }
     float result = numerator / denominator;
+    if constexpr (IsQ81)
+    {
+        if (p.kv.values.q81_hadamard_basis != kv_hadamard::KVHadamardBasis::None)
+            result = kv_hadamard::applyInverseHadamardBlockCoop(
+                result, rotated_values, d, 256, p.kv.values.q81_hadamard_basis, p.kv.values.q81_hadamard_rotary_dim);
+    }
     if (p.gate)
         result *= 1.0f / (1.0f + expf(-p.gate[(std::size_t(row) * p.query_heads + head) * 256 + d]));
     output[d] = result;
@@ -1062,6 +1031,42 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
                 (p.kv.key_rotary_dim == 64 &&
                  (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta ||
                   p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes));
+            if (alignedQ81 && !transforms && !detail::isRotated(p.kv.values) &&
+                p.row_capacity > 16 && !p.terminal_row_only && p.query_heads > 0 &&
+                currentDeviceSupportsSm80())
+            {
+                const int firstKvGroup = p.query_head_start / 12;
+                const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+                const int numKvGroups = lastKvGroup - firstKvGroup + 1;
+                const int smCount = currentDeviceSmCount();
+                const int fullWave = 2 * smCount;
+                const int totalCtas = numKvGroups * p.row_capacity;
+                const int tailCtas = (fullWave > 0) ? (totalCtas % fullWave) : 0;
+                int splitK = 1;
+                if (fullWave > 0 && tailCtas > 0 && (tailCtas % numKvGroups) == 0)
+                {
+                    if (tailCtas * 4 <= fullWave)
+                        splitK = 4;
+                    else if (tailCtas * 2 <= fullWave)
+                        splitK = 2;
+                    else if (tailCtas * 3 <= 2 * fullWave)
+                        splitK = 3;
+                }
+                const int tailRows = (splitK > 1) ? (tailCtas / numKvGroups) : 0;
+                const int fullRows = p.row_capacity - tailRows;
+                const int gridY = (splitK > 1) ? (fullRows + tailRows * splitK) : p.row_capacity;
+                ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81PrefillFA2Sparse1RowTC<true>>();
+                cuda_sparse_detail::selectedAttentionQ81PrefillFA2Sparse1RowTC<true>
+                    <<<dim3(numKvGroups, gridY, 1), 256, 0, stream>>>(p, fullRows, splitK);
+                checkLaunch();
+                if (splitK > 1)
+                {
+                    reduceAttentionPartitionsSparseTail<true>
+                        <<<dim3(tailRows, p.query_heads, 1), 256, 0, stream>>>(p, fullRows, splitK);
+                    checkLaunch();
+                }
+                return;
+            }
             if (alignedQ81 && supportedTransform && !detail::isRotated(p.kv.values) && p.query_heads > 0)
             {
                 const auto launchQ81 = [&]<bool TransformKeys, bool CanonicalTheta>() {
@@ -1256,27 +1261,16 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stre
 {
     requireStream(stream);
     validateFP16TiledInputs(p, "CUDA FP16 tiled attention");
-    const bool useProvenSparseTC =
+    const bool useAllPrefixTC =
         (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals) &&
         (p.row_capacity > 16) &&
         !p.terminal_row_only &&
-        (p.token_capacity > QwenSparseSelected) &&
         !p.kv.key_policy.transformsOnRead() &&
         !detail::isRotated(p.kv.values) &&
         (p.query_heads > 0) &&
         currentDeviceSupportsSm80();
-    launchFP16TilesOnly(p, nullptr, useProvenSparseTC, stream);
-    const int reduce_rows = p.terminal_row_only ? 1 : p.row_capacity;
-    if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+    if (useAllPrefixTC)
     {
-        cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
-            <<<dim3(reduce_rows, p.query_heads), 256, 0, stream>>>(p);
-        checkLaunch();
-    }
-    else if (useProvenSparseTC)
-    {
-        reduceAttentionPartitionsSparseGuarded8<<<dim3(reduce_rows, p.query_heads), 256, 0, stream>>>(p);
-        checkLaunch();
         const int firstKvGroup = p.query_head_start / 12;
         const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
         const int numKvGroups = lastKvGroup - firstKvGroup + 1;
@@ -1296,25 +1290,28 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stre
             else if (tailCtas * 3 <= 2 * fullWave)
                 splitK = 3;
         }
+        const int tailRows = (splitK > 1) ? (tailCtas / numKvGroups) : 0;
+        const int fullRows = p.row_capacity - tailRows;
+        const int gridY = (splitK > 1) ? (fullRows + tailRows * splitK) : p.row_capacity;
+        ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>>();
+        cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>
+            <<<dim3(numKvGroups, gridY, 1), 256, 0, stream>>>(p, fullRows, splitK);
+        checkLaunch();
         if (splitK > 1)
         {
-            const int tailRows = tailCtas / numKvGroups;
-            const int fullRows = p.row_capacity - tailRows;
-            ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>>();
-            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>
-                <<<dim3(numKvGroups, fullRows + tailRows * splitK, 1), 256, 0, stream>>>(p, fullRows, splitK);
-            checkLaunch();
-            reduceAttentionPartitionsSparseTail
+            reduceAttentionPartitionsSparseTail<false>
                 <<<dim3(tailRows, p.query_heads, 1), 256, 0, stream>>>(p, fullRows, splitK);
             checkLaunch();
         }
-        else
-        {
-            ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<false>>();
-            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<false>
-                <<<dim3(numKvGroups, p.row_capacity, 1), 256, 0, stream>>>(p, p.row_capacity, 1);
-            checkLaunch();
-        }
+        return;
+    }
+    launchFP16TilesOnly(p, nullptr, false, stream);
+    const int reduce_rows = p.terminal_row_only ? 1 : p.row_capacity;
+    if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
+    {
+        cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
+            <<<dim3(reduce_rows, p.query_heads), 256, 0, stream>>>(p);
+        checkLaunch();
     }
     else
     {

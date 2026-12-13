@@ -1470,15 +1470,16 @@ void selectedAttentionFP16TilesTC33_8W_WIDE(
 }
 
 /**
- * @brief Dedicated SM80+ Tensor Core 8-warp 1-row/CTA proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 kernel.
+ * @brief Dedicated SM80+ Tensor Core 8-warp 1-row/CTA all-prefix (`prefix_tokens >= 0`) FP16 FA2 prefill kernel.
  *
  * Uses native Ampere `mma.sync.aligned.m16n8k16` for BOTH `QK^T` and `PV` with full 256B-K / 32-tok-V
  * wide double-buffered XOR-swizzled SMEM + dedicated `sS[12][68]` (`47,120 B <= 48 KB`, `2 CTAs/SM` with
  * `cudaSharedmemCarveoutMaxShared`, `256` threads = `8` warps, `0 B` spills) and cross-tile software pipelining:
- * - Grid: `dim3(numKvGroups, p.row_capacity, 1)` when `SplitTail == false`, or
- *   `dim3(numKvGroups, fullRows + (p.row_capacity - fullRows) * splitK, 1)` when `SplitTail == true` so
- *   tail waves split `splitK`-way (`2`, `3`, or `4`) across the GPU into admitted `p.gpu_partials` and
- *   fold via `reduceAttentionPartitionsSparseTail`.
+ * - Grid: `dim3(numKvGroups, fullRows + (p.row_capacity - fullRows) * splitK, 1)` when `SplitTail == true`
+ *   (or `dim3(numKvGroups, p.row_capacity, 1)` when `splitK == 1`). Tail splitting activates dynamically
+ *   only for long prefixes (`r.prefix_tokens >= 1024`), folding `splitK`-way (`2..4`) via
+ *   `reduceAttentionPartitionsSparseTail<false>`; shorter prefixes schedule longest causal rows first
+ *   and write directly to `p.output` with zero skipped-tile launches.
  * - Shares every 64-token selected KV tile across all up to 12 sibling Q heads of one KV group (`1x` KV reads).
  * - Dedicated `sS[12][68]` eliminates the pre-store barrier every tile (32 fewer barriers/CTA at 2051 tokens)
  *   and single-pass 16-lane all-12-head softmax writes `sP[16][8]` in one shot.
@@ -1487,9 +1488,9 @@ void selectedAttentionFP16TilesTC33_8W_WIDE(
  *   overlaps `V(32..63)` into `sV[0]` with `PV(0..31)` on `sV[1]`.
  * - Overflow-safe no-cutoff local-max online softmax (`m_old - 64.0f` anchor clamp + `any_nz` ballot).
  * - Direct single-pass (`Parts = 1`) output for full-wave rows (and exact 8-part partials for split tail rows)
- *   with optional sigmoid gate and exact traffic observations.
+ *   with optional sigmoid gate and exact `firstConsumer` traffic observations.
  */
-template<bool SplitTail = false>
+template<bool SplitTail = true>
 __global__ __launch_bounds__(256, 2)
 void selectedAttentionFP16PrefillFA2Sparse1RowTC(
     const __grid_constant__ QwenSparseAttention p, int fullRows = 0, int splitK = 1)
@@ -1497,9 +1498,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BN = 64;
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
-    if (p.terminal_row_only ||
-        p.token_capacity <= QwenSparseSelected ||
-        r.prefix_tokens < QwenSparseSelected)
+    if (p.terminal_row_only)
         return;
 
     const int firstKvGroup = p.query_head_start / 12;
@@ -1509,12 +1508,13 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
     const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
     const int gSize = grpHi - grpLo;
 
-    int row = int(blockIdx.y);
+    const bool enableSplit = SplitTail && (splitK > 1) && (r.prefix_tokens >= 1024);
+    const int bid = int(blockIdx.y);
+    int row = bid;
     int partIdx = 0;
     bool isSplit = false;
-    if constexpr (SplitTail)
+    if (enableSplit)
     {
-        const int bid = int(blockIdx.y);
         if (bid >= fullRows)
         {
             const int t = bid - fullRows;
@@ -1522,6 +1522,18 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
             partIdx = t % splitK;
             isSplit = true;
         }
+        else if (bid < r.live_rows)
+        {
+            const int span = min(fullRows, r.live_rows);
+            row = span - 1 - bid;
+        }
+    }
+    else
+    {
+        if (bid >= p.row_capacity)
+            return;
+        if (bid < r.live_rows)
+            row = r.live_rows - 1 - bid;
     }
     if (gSize <= 0 || row >= p.row_capacity)
         return;
@@ -1568,7 +1580,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
         }
     }
 
-    __shared__ int sMap[8]; // {origin, capacity, visible, splitPart, splitTokens, ...} -> frees live regs across tile loop
+    __shared__ int sMap[8]; // {origin, capacity, visible, splitPart, splitTokens, allVisible, ...} -> frees live regs across tile loop
     if (tid == 0)
     {
         int origin = 0, capacity = 0;
@@ -1578,6 +1590,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
         sMap[2] = r.prefix_tokens + row + 1;
         sMap[3] = isSplit ? partIdx : -1;
         sMap[4] = tileEnd - tileBeg;
+        sMap[5] = (total == r.prefix_tokens + row + 1) ? 1 : 0;
     }
 
     struct alignas(16) SharedPVWide
@@ -1644,8 +1657,11 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
         {
             const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
             const int pos = tileBeg + tid;
-            const int logical = indices[pos];
-            require(logical >= 0 && logical < sMap[2] && (pos == 0 || logical > indices[pos - 1]));
+            const int logical = sMap[5] ? pos : indices[pos];
+            if (!sMap[5])
+                require(logical >= 0 && logical < sMap[2] && (pos == 0 || logical > indices[pos - 1]));
+            else
+                require(indices[pos] == pos);
             sPhys[0][tid] = detail::physicalRow(logical, sMap[0], sMap[1]);
         }
         else
@@ -1764,8 +1780,11 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(
             {
                 const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
                 const int pos = begin + BN + tid;
-                const int logical = indices[pos];
-                require(logical >= 0 && logical < sMap[2] && logical > indices[pos - 1]);
+                const int logical = sMap[5] ? pos : indices[pos];
+                if (!sMap[5])
+                    require(logical >= 0 && logical < sMap[2] && logical > indices[pos - 1]);
+                else
+                    require(indices[pos] == pos);
                 sPhys[pb ^ 1][tid] = detail::physicalRow(logical, sMap[0], sMap[1]);
             }
             else

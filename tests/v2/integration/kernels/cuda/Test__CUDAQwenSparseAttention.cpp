@@ -804,8 +804,8 @@ TEST(CUDAQwenSparseAttention, FP16PrefillFA2Sparse1RowTCNoCutoffAndReplay)
             for (int h = 0; h < tp.qHeads; ++h)
                 ASSERT_EQ(obs0[std::size_t(r) * tp.qHeads + h].selected_tokens, 0u) << tp.name;
 
-        // Dynamic prefix transitions on the SAME captured graph: sparse(2500) -> dense(512) -> straddle(2036) -> sparse(2500)!
-        for (const int dynPrefix : {512, 2036})
+        // Dynamic prefix transitions on the SAME captured graph: sparse(2500) -> short(0,512) -> split-boundary(1024) -> straddle(2036) -> sparse(2500)!
+        for (const int dynPrefix : {0, 512, 1024, 2036})
         {
             fillSelection(dynPrefix, 32);
             capG.launch();
@@ -2225,5 +2225,232 @@ TEST(CUDAQwenSparseAttention, HadamardQ81KVParityAndOutlierAccuracy)
         << rmse_raw << " split=" << rmse_split;
 
     check(cudaStreamDestroy(stream));
+}
+
+/**
+ * @test SM80+ Tensor Core 1-row/CTA all-prefix `Q8_1` FA2 (`selectedAttentionQ81PrefillFA2Sparse1RowTC`):
+ *       Certifies all 6 GQA topologies, `None` / `FullHead` / `SplitNoPE64` Hadamard K/V bases, ring wrap,
+ *       optional sigmoid gate, exact all-head `FixedFP32` observations, `0B` local/stack spills, split-tail
+ *       reduction (`row = 159`), large-to-small partial/empty replay (`160 -> 19 -> 0 -> 160`), and dynamic
+ *       prefix transitions (`2500 -> 0 -> 512 -> 1024 -> 2036 -> 2500`) inside ONE captured CUDA graph!
+ */
+TEST(CUDAQwenSparseAttention, Q81PrefillFA2Sparse1RowTCNoCutoffAndReplay)
+{
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+
+    struct Topo
+    {
+        const char *name;
+        int qStart, qHeads, kvStart, kvHeads;
+        bool useGate;
+        int ringOrigin;
+        kv_hadamard::KVHadamardBasis kBasis;
+        kv_hadamard::KVHadamardBasis vBasis;
+        int kRotaryDim;
+    };
+    const std::vector<Topo> topos = {
+        {"TP1_24Q_2KV_None_Gate",       0, 24, 0, 2, true,  0,    kv_hadamard::KVHadamardBasis::None,        kv_hadamard::KVHadamardBasis::None,     0},
+        {"TP2_12Q_1KV_FullHad_Ring",   12, 12, 1, 1, false, 777,  kv_hadamard::KVHadamardBasis::FullHead,    kv_hadamard::KVHadamardBasis::FullHead, 0},
+        {"TP4_6Q_1KV_SplitNoPE_Gate",   6,  6, 0, 1, true,  1337, kv_hadamard::KVHadamardBasis::SplitNoPE64, kv_hadamard::KVHadamardBasis::FullHead, 64},
+        {"TP8_3Q_1KV_None",            18,  3, 1, 1, false, 0,    kv_hadamard::KVHadamardBasis::None,        kv_hadamard::KVHadamardBasis::None,     0},
+        {"Straddle_3Q_2KV_FullHad",    10,  3, 0, 2, true,  513,  kv_hadamard::KVHadamardBasis::FullHead,    kv_hadamard::KVHadamardBasis::FullHead, 0},
+        {"Single_1Q_1KV_SplitNoPE",     5,  1, 0, 1, false, 0,    kv_hadamard::KVHadamardBasis::SplitNoPE64, kv_hadamard::KVHadamardBasis::FullHead, 64},
+    };
+
+    constexpr int rowCap = 160, cap = 4096, sparsePrefix = 2500, bph = 8;
+    for (const auto &tp : topos)
+    {
+        SCOPED_TRACE(tp.name);
+        Fixture f(rowCap, sparsePrefix, cap, QwenSparseScalar::FP16);
+
+        std::uint32_t rng = 0x81c0de19u ^ static_cast<std::uint32_t>(tp.qStart * 23 + tp.qHeads * 41 + int(tp.kBasis) * 97);
+        auto nextF = [&]() -> float {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return float(int(rng & 511u) - 256) / 180.0f;
+        };
+
+        std::vector<float> hQ(std::size_t(rowCap) * tp.qHeads * 256u);
+        std::vector<float> hK_fp32(std::size_t(cap) * tp.kvHeads * 256u);
+        std::vector<float> hV_fp32(std::size_t(cap) * tp.kvHeads * 256u);
+        for (float &v : hQ) v = nextF();
+        for (float &v : hK_fp32) v = nextF() * 0.6f;
+        for (float &v : hV_fp32) v = nextF() * 0.4f;
+
+        Buffer<float> dQ(hQ.size()), dK_fp32(hK_fp32.size()), dV_fp32(hV_fp32.size());
+        dQ.upload(hQ.data(), f.stream);
+        dK_fp32.upload(hK_fp32.data(), f.stream);
+        dV_fp32.upload(hV_fp32.data(), f.stream);
+
+        const std::size_t totalBlocks = std::size_t(cap) * tp.kvHeads * bph;
+        Buffer<Q8_1Block> dK_q8(totalBlocks), dV_q8(totalBlocks);
+        ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+            dK_fp32.data, TensorType::FP32, dK_q8.data, cap, tp.kvHeads * 256, 256,
+            static_cast<std::uint8_t>(tp.kBasis), tp.kRotaryDim, f.stream));
+        ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+            dV_fp32.data, TensorType::FP32, dV_q8.data, cap, tp.kvHeads * 256, 256,
+            static_cast<std::uint8_t>(tp.vBasis), 0, f.stream));
+
+        std::vector<float> hGate;
+        Buffer<float> dGate(std::size_t(rowCap) * tp.qHeads * 256u);
+        if (tp.useGate)
+        {
+            hGate.resize(std::size_t(rowCap) * tp.qHeads * 256u);
+            for (float &g : hGate) g = nextF();
+            dGate.upload(hGate.data(), f.stream);
+        }
+
+        QwenSparseAttention a = f.attention;
+        a.arithmetic = QwenSparseAttentionArithmetic::FixedFP32;
+        a.query = dQ.data;
+        a.gate = tp.useGate ? dGate.data : nullptr;
+        a.query_heads = tp.qHeads;
+        a.query_head_start = tp.qStart;
+        a.kv_heads = tp.kvHeads;
+        a.kv_head_start = tp.kvStart;
+        a.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        a.kv.logical_view = {.logical_row_origin = tp.ringOrigin, .physical_row_capacity = cap};
+        a.kv.row_parameters = nullptr;
+        a.kv.keys.codec = TensorType::Q8_1;
+        a.kv.keys.layout = QwenSparseNativeLayout::TokenMajor;
+        a.kv.keys.data = dK_q8.data;
+        a.kv.keys.head_stride_bytes = std::size_t(bph) * sizeof(Q8_1Block);
+        a.kv.keys.token_stride_bytes = std::size_t(tp.kvHeads) * bph * sizeof(Q8_1Block);
+        a.kv.keys.q81_hadamard_basis = tp.kBasis;
+        a.kv.keys.q81_hadamard_rotary_dim = tp.kRotaryDim;
+        a.kv.values = a.kv.keys;
+        a.kv.values.data = dV_q8.data;
+        a.kv.values.q81_hadamard_basis = tp.vBasis;
+        a.kv.values.q81_hadamard_rotary_dim = 0;
+
+        Buffer<float> dOut(std::size_t(rowCap) * tp.qHeads * 256u);
+        Buffer<QwenSparseAttentionObservation> dObs(std::size_t(rowCap) * tp.qHeads);
+        Buffer<QwenSparseAttentionPartial> dParts(std::size_t(rowCap) * tp.qHeads * 8u);
+        a.output = dOut.data;
+        a.observations = dObs.data;
+        a.gpu_partials = dParts.data;
+
+        LocalCudaCapGraph capG(f.stream);
+        check(cudaStreamBeginCapture(f.stream, cudaStreamCaptureModeThreadLocal));
+        cudaQwenSparseAttention(a, f.stream);
+        check(cudaStreamEndCapture(f.stream, &capG.graph));
+        assertZeroLocalMemory(capG.graph, tp.name);
+        check(cudaGraphInstantiate(&capG.exec, capG.graph, nullptr, nullptr, 0));
+
+        // Build scalar 1-row oracle (exercises selectedAttentionQ81RegQ1 + reduceAttentionPartitions<Q8_1>).
+        Buffer<float> dRefOut(std::size_t(tp.qHeads) * 256u);
+        Buffer<QwenSparseAttentionPartial> dRefParts(std::size_t(tp.qHeads) * 8u);
+        Buffer<QwenSparseReplay> dRefReplay(1);
+        auto runScalarOracleRow = [&](int prefix, int row) -> std::vector<float> {
+            const QwenSparseReplay r1{prefix + row, 1, 0};
+            dRefReplay.upload(&r1, f.stream);
+            auto refA = a;
+            refA.row_capacity = 1;
+            refA.replay = dRefReplay.data;
+            refA.query = dQ.data + std::size_t(row) * tp.qHeads * 256u;
+            refA.gate = tp.useGate ? (dGate.data + std::size_t(row) * tp.qHeads * 256u) : nullptr;
+            refA.selected = f.selected.data + std::size_t(row) * QwenSparseSelected;
+            refA.selected_count = f.count.data + row;
+            refA.output = dRefOut.data;
+            refA.gpu_partials = dRefParts.data;
+            refA.observations = nullptr;
+            cudaQwenSparseAttention(refA, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+            return dRefOut.download(f.stream);
+        };
+
+        std::vector<std::int32_t> sel(std::size_t(rowCap) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> cnt(rowCap, 0);
+        auto fillSelection = [&](int prefix, int live) {
+            std::fill(cnt.begin(), cnt.end(), 0);
+            for (int r = 0; r < live; ++r)
+            {
+                const int vis = prefix + r + 1;
+                auto *dst = sel.data() + std::size_t(r) * QwenSparseSelected;
+                if (vis <= QwenSparseSelected)
+                {
+                    cnt[r] = vis;
+                    for (int t = 0; t < vis; ++t) dst[t] = t;
+                }
+                else
+                {
+                    const int tot = 2048 + (vis & 3);
+                    cnt[r] = tot;
+                    const int baseShift = (r * 7) % (vis - tot + 1);
+                    for (int t = 0; t < tot; ++t) dst[t] = baseShift + t;
+                }
+            }
+            f.selected.upload(sel.data(), f.stream);
+            f.count.upload(cnt.data(), f.stream);
+            f.replay = {prefix, live, 0};
+            f.state.upload(&f.replay, f.stream);
+            check(cudaStreamSynchronize(f.stream));
+        };
+
+        fillSelection(sparsePrefix, rowCap);
+        capG.launch();
+        const auto outFull = dOut.download(f.stream);
+        const auto obsFull = dObs.download(f.stream);
+
+        for (const int r : {0, 18, 159})
+        {
+            const auto refRow = runScalarOracleRow(sparsePrefix, r);
+            for (std::size_t i = 0; i < refRow.size(); ++i)
+            {
+                const float got = outFull[std::size_t(r) * tp.qHeads * 256u + i];
+                ASSERT_TRUE(std::isfinite(got));
+                ASSERT_NEAR(got, refRow[i], 1.5e-3f) << tp.name << " sparse r=" << r << " idx=" << i;
+            }
+            for (int h = 0; h < tp.qHeads; ++h)
+            {
+                const auto &o = obsFull[std::size_t(r) * tp.qHeads + h];
+                ASSERT_EQ(o.selected_tokens, static_cast<std::uint32_t>(cnt[r])) << tp.name;
+                ASSERT_EQ(o.key_elements, static_cast<std::uint64_t>(cnt[r]) * 256u) << tp.name;
+                ASSERT_EQ(o.value_elements, static_cast<std::uint64_t>(cnt[r]) * 256u) << tp.name;
+            }
+        }
+
+        // Large-to-small replay (160 -> 19 -> 0) on the SAME captured graph!
+        fillSelection(sparsePrefix, 19);
+        capG.launch();
+        const auto out19 = dOut.download(f.stream);
+        const auto obs19 = dObs.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), out19.data(), std::size_t(19) * tp.qHeads * 256u * sizeof(float)), 0)
+            << tp.name;
+        for (int r = 19; r < rowCap; ++r)
+            for (int h = 0; h < tp.qHeads; ++h)
+                ASSERT_EQ(obs19[std::size_t(r) * tp.qHeads + h].selected_tokens, 0u) << tp.name;
+
+        fillSelection(sparsePrefix, 0);
+        capG.launch();
+        const auto obs0 = dObs.download(f.stream);
+        for (int r = 0; r < rowCap; ++r)
+            for (int h = 0; h < tp.qHeads; ++h)
+                ASSERT_EQ(obs0[std::size_t(r) * tp.qHeads + h].selected_tokens, 0u) << tp.name;
+
+        // Dynamic prefix transitions on the SAME captured graph: sparse(2500) -> short(0,512) -> split(1024) -> straddle(2036) -> sparse(2500)!
+        for (const int dynPrefix : {0, 512, 1024, 2036})
+        {
+            fillSelection(dynPrefix, 32);
+            capG.launch();
+            const auto outDyn = dOut.download(f.stream);
+            for (const int r : {0, 15, 31})
+            {
+                const auto refRow = runScalarOracleRow(dynPrefix, r);
+                for (std::size_t i = 0; i < refRow.size(); ++i)
+                {
+                    const float got = outDyn[std::size_t(r) * tp.qHeads * 256u + i];
+                    ASSERT_TRUE(std::isfinite(got));
+                    ASSERT_NEAR(got, refRow[i], 1.5e-3f) << tp.name << " dynPrefix=" << dynPrefix << " r=" << r;
+                }
+            }
+        }
+
+        fillSelection(sparsePrefix, rowCap);
+        capG.launch();
+        const auto outAgain = dOut.download(f.stream);
+        ASSERT_EQ(std::memcmp(outFull.data(), outAgain.data(), outFull.size() * sizeof(float)), 0) << tp.name;
+    }
 }
 } // namespace llaminar2::qwen4exp::CUDAQwenSparseAttention
