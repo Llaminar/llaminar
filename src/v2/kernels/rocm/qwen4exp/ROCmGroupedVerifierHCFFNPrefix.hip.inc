@@ -478,11 +478,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll 1
                         for (int j = 0; j < 20; j += 4)
                         {
-                            const int jn = (j < 16) ? (j + 4) : 16;
-                            cs(j + 0, w0); ld(jn + 0, w0);
-                            cs(j + 1, w1); ld(jn + 1, w1);
-                            cs(j + 2, w2); ld(jn + 2, w2);
-                            cs(j + 3, w3); ld(jn + 3, w3);
+                            cs(j + 0, w0); if (j < 16) ld(j + 4, w0);
+                            cs(j + 1, w1); if (j < 16) ld(j + 5, w1);
+                            cs(j + 2, w2); if (j < 16) ld(j + 6, w2);
+                            cs(j + 3, w3); if (j < 16) ld(j + 7, w3);
                         }
                         if (r0 + hp < live) sc.hcDownPartials()[static_cast<std::size_t>(rm_a) * 5120u + pc] = acc_a;
                         if (r2 + hp < live) sc.hcDownPartials()[static_cast<std::size_t>(rm_b) * 5120u + pc] = acc_b;
@@ -850,11 +849,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #pragma unroll 1
                         for (std::uint32_t b = 0u; b < 10u; b += 2u)
                         {
-                            const std::uint32_t bn = (b < 8u) ? (b + 2u) : 8u;
                             cs(b, wA0, wA1);
-                            ld(bn, wA0, wA1);
+                            if (b < 8u) ld(b + 2u, wA0, wA1);
                             cs(b + 1u, wB0, wB1);
-                            ld(bn + 1u, wB0, wB1);
+                            if (b < 8u) ld(b + 3u, wB0, wB1);
                         }
                     }
                     else

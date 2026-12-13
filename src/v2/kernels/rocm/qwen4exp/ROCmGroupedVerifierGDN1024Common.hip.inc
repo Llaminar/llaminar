@@ -3115,7 +3115,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
         // Phases 1-3: Silicon-tuned P1_Fast + Prod P2 (FP32/Q8 injection hidden in waves 12..15) +
         //             2-block/wave P3a_Fast + L1D P3b + Transposed Phase-3c mixed_q8_T emitter + s_dcache_inv!
-        executeGDNQSAPrefix1024Fast<16, false, 0>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
+        executeGDNQSAPrefix1024Fast<16, false, 2>(inv.hc, hc_sc, live, shared.prefix, barrier_phase);
         emitMixedQ8TransposedExact<16, QkvCB == 7>(inv.hc.mixed_out, hc_sc, live, barrier_phase);
 
         // Phase 4: Zero-LDS-Act Single-Pass Scalar-K$ Pass 1 (QKV + Z1)
@@ -3270,14 +3270,18 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             //     with waves 1..2 folding Z2 -> eliminates the ~3.5 us c28..39 CTA skew!
             if (bid < 28)
             {
-                if (wave == 0 || wave == 15)
+                if (wave == 0 || wave >= 8)
                 {
-                    runConv1dRows((wave == 0) ? 0 : 1, 2, wave == 0);
+                    const int cslot = (wave == 0) ? 0 : (wave - 7); // 0..8 (9 waves -> <= 2 rows/wave!)
+                    runConv1dRows(cslot, 9, cslot == 0);
                 }
                 else
                 {
-                    const int total_ab = live * (Nv << 1); // <= 16 * 24 = 384 <= 14 * 28 = 392
-                    const int ti = (wave - 1) * 28 + bid;
+                    const int total_ab = live * (Nv << 1); // <= 16 * 24 = 384 <= 2 * 7 * 28 = 392
+#pragma unroll 1
+                    for (int ab_pass = 0; ab_pass < 2; ++ab_pass)
+                    {
+                    const int ti = ((wave - 1) + ab_pass * 7) * 28 + bid;
                     if (ti < total_ab)
                     {
                         auto *a_p = phaseKernargField<
@@ -3406,6 +3410,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                                     static_cast<std::size_t>(col)] = val;
                             }
                         }
+                    }
                     }
                 }
             }
@@ -3638,22 +3643,26 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_7;
                         if (write_cp)
                         {
-                            const std::size_t cp_slot = full_snapshots
-                                ? static_cast<std::size_t>(completed)
-                                : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
                             float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
 #pragma unroll
                             for (int i = 0; i < 4; ++i)
                                 srow[(gl << 2) + i] = make_float4(
                                     state[i * 4 + 0], state[i * 4 + 1], state[i * 4 + 2], state[i * 4 + 3]);
-                            __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-                            float *cp_base = compact_head + cp_offset_f +
-                                             cp_slot * static_cast<std::size_t>(cp_stride_f);
+                            const bool defer_cp1 = (!full_snapshots && live > 8 && row == 7);
+                            if (!defer_cp1)
+                            {
+                                const std::size_t cp_slot = full_snapshots
+                                    ? static_cast<std::size_t>(completed)
+                                    : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
+                                __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                                float *cp_base = compact_head + cp_offset_f +
+                                                 cp_slot * static_cast<std::size_t>(cp_stride_f);
 #pragma unroll
-                            for (int i = 0; i < 4; ++i)
-                                fast_cb::storeG4NT(
-                                    reinterpret_cast<float4 *>(cp_base + vi_coal0 + static_cast<std::size_t>(i) * 32u),
-                                    srow[i * 8 + gl]);
+                                for (int i = 0; i < 4; ++i)
+                                    fast_cb::storeG4NT(
+                                        reinterpret_cast<float4 *>(cp_base + vi_coal0 + static_cast<std::size_t>(i) * 32u),
+                                        srow[i * 8 + gl]);
+                            }
                         }
                     }
                 }
@@ -3676,15 +3685,16 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     if (r_hi < live)
                         stageQKRow(r_hi);
                 }
-                else if (seg_idx == 0 && wave >= 12)
+                else if (wave >= 12 && (seg_idx == 0 || (!full_snapshots && live > 8)))
                 {
                     const int t256 = ((wave - 12) << 6) | lane;
                     const int n_f4 = vi_cnt * 32;
-                    float4 *dst_cp0 = reinterpret_cast<float4 *>(
-                        compact_head + cp_offset_f + static_cast<std::size_t>(vi_begin) * 128u);
-                    const float4 *src_lds = reinterpret_cast<const float4 *>(shared.rec.cp_slab[0]);
+                    const std::size_t slot_off = (seg_idx == 0) ? 0u : static_cast<std::size_t>(cp_stride_f);
+                    float4 *dst_cp = reinterpret_cast<float4 *>(
+                        compact_head + cp_offset_f + slot_off + static_cast<std::size_t>(vi_begin) * 128u);
+                    const float4 *src_lds = reinterpret_cast<const float4 *>(shared.rec.cp_slab[(seg_idx == 0) ? 0 : 26]);
                     for (int i = t256; i < n_f4; i += 256)
-                        fast_cb::storeG4NT(dst_cp0 + i, src_lds[i]);
+                        fast_cb::storeG4NT(dst_cp + i, src_lds[i]);
                 }
                 if (seg_idx == 0)
                 {
@@ -3702,7 +3712,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     inv.compact_transaction.layout, inv.compact_transaction.arithmetic,
                     h, static_cast<unsigned>(live), static_cast<unsigned>(live), suppressed_cp_mask);
             }
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (wave < 4) || (wave >= 12));
         }
 
         // Phase 6b: All-60-CTA 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)

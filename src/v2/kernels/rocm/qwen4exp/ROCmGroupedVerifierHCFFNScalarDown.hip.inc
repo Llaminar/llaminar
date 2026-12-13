@@ -148,8 +148,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     for (int b = 0; b < 5; ++b)
                     {
                         cs5pb(b, p0, q0, s0, m0);
-                        const int bn = (b + 3 < 5) ? (b + 3) : 4;
-                        ld5pb(bn, p0, q0, s0, m0);
+                        if (b < 2) ld5pb(b + 3, p0, q0, s0, m0);
                         const uint4 tp = p0; const std::uint32_t tq = q0;
                         const std::uint16_t ts = s0, tm = m0;
                         p0 = p1; q0 = q1; s0 = s1; m0 = m1;
@@ -266,8 +265,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     for (int b = 0; b < 5; ++b)
                     {
                         cs5sb(b, p0, q0, s0);
-                        const int bn = (b + 3 < 5) ? (b + 3) : 4;
-                        ld5sb(bn, p0, q0, s0);
+                        if (b < 2) ld5sb(b + 3, p0, q0, s0);
                         const uint4 tp = p0; const std::uint32_t tq = q0, ts = s0;
                         p0 = p1; q0 = q1; s0 = s1;
                         p1 = p2; q1 = q2; s1 = s2;
@@ -559,8 +557,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 for (int b = 0; b < 5; ++b)
                 {
                     cs4n(b, p0, s0);
-                    const int bn = (b + 3 < 5) ? (b + 3) : 4;
-                    ld4n(bn, p0, s0);
+                    if (b < 2) ld4n(b + 3, p0, s0);
                     const uint4 tp = p0; const std::uint16_t ts = s0;
                     p0 = p1; s0 = s1; p1 = p2; s1 = s2; p2 = tp; s2 = ts;
                 }

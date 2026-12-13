@@ -610,22 +610,41 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 // Stage 0: c = 0, 1, 2 (jj in 0..23)
                 {
                     const int total0 = live * 192;
-#pragma unroll 1
-                    for (int u = tid; u < total0; u += kThreads1024)
+                    if (__builtin_expect(use_prepacked_h2, 1))
                     {
-                        // Exact u / 192 for u < 3072 (`u >> 6 < 48`) and rem / 24 for rem < 192 (`rem >> 3 < 24`).
-                        const unsigned r = ((static_cast<unsigned>(u) >> 6u) * 21846u) >> 16u;
-                        const unsigned rem = static_cast<unsigned>(u) - r * 192u;
-                        const unsigned pp = ((rem >> 3u) * 21846u) >> 16u;
-                        const unsigned jj = rem - pp * 24u;
-                        const unsigned kj = pp * 40u + jj;
-                        if (__builtin_expect(use_prepacked_h2, 1))
+                        auto mapS0 = [&](unsigned u, unsigned &dst_idx, std::size_t &src_idx) __attribute__((always_inline)) {
+                            const unsigned r = ((u >> 6u) * 21846u) >> 16u;
+                            const unsigned rem = u - r * 192u;
+                            const unsigned pp = ((rem >> 3u) * 21846u) >> 16u;
+                            const unsigned kj = pp * 40u + (rem - pp * 24u);
+                            dst_idx = rem * 16u + ((r ^ rem) & 15u);
+                            src_idx = static_cast<std::size_t>(r) * 320u + kj;
+                        };
+                        const unsigned u0 = static_cast<unsigned>(tid);
+                        const unsigned u1 = u0 + 1024u;
+                        const unsigned u2 = u0 + 2048u;
+                        unsigned d0 = 0u, d1 = 0u, d2 = 0u;
+                        std::size_t s0 = 0u, s1 = 0u, s2 = 0u;
+                        uint4 v0{}, v1{}, v2{};
+                        const bool h0 = (static_cast<int>(u0) < total0);
+                        const bool h1 = (static_cast<int>(u1) < total0);
+                        const bool h2 = (static_cast<int>(u2) < total0);
+                        if (h0) { mapS0(u0, d0, s0); v0 = fast_cb::loadG4<false>(mixed_h2_u4 + s0); }
+                        if (h1) { mapS0(u1, d1, s1); v1 = fast_cb::loadG4<false>(mixed_h2_u4 + s1); }
+                        if (h2) { mapS0(u2, d2, s2); v2 = fast_cb::loadG4<false>(mixed_h2_u4 + s2); }
+                        if (h0) lds_h2[d0] = v0;
+                        if (h1) lds_h2[d1] = v1;
+                        if (h2) lds_h2[d2] = v2;
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int u = tid; u < total0; u += kThreads1024)
                         {
-                            lds_h2[rem * 16u + ((r ^ rem) & 15u)] =
-                                fast_cb::loadG4<false>(mixed_h2_u4 + static_cast<std::size_t>(r) * 320u + kj);
-                        }
-                        else
-                        {
+                            const unsigned r = ((static_cast<unsigned>(u) >> 6u) * 21846u) >> 16u;
+                            const unsigned rem = static_cast<unsigned>(u) - r * 192u;
+                            const unsigned pp = ((rem >> 3u) * 21846u) >> 16u;
+                            const unsigned kj = pp * 40u + (rem - pp * 24u);
                             const std::size_t foff =
                                 static_cast<std::size_t>(r) * 2560u + static_cast<std::size_t>(kj) * 8u;
                             const uint4 a = fast_cb::loadG4<false>(mixed_base + foff);
@@ -716,21 +735,37 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 // Stage 1: c = 3, 4 (jj in 24..39 -> 128 uint4/row = 32,768 B lds_h2)
                 {
                     const int total1 = live * 128;
-#pragma unroll 1
-                    for (int u = tid; u < total1; u += kThreads1024)
+                    if (__builtin_expect(use_prepacked_h2, 1))
                     {
-                        const unsigned r = static_cast<unsigned>(u) >> 7u;
-                        const unsigned rem = static_cast<unsigned>(u) & 127u;
-                        const unsigned pp = rem >> 4u;
-                        const unsigned jj = 24u + (rem & 15u);
-                        const unsigned kj = pp * 40u + jj;
-                        if (__builtin_expect(use_prepacked_h2, 1))
-                        {
-                            lds_h2[rem * 16u + ((r ^ rem) & 15u)] =
-                                fast_cb::loadG4<false>(mixed_h2_u4 + static_cast<std::size_t>(r) * 320u + kj);
+                        const unsigned u0 = static_cast<unsigned>(tid);
+                        const unsigned u1 = u0 + 1024u;
+                        const bool h0 = (static_cast<int>(u0) < total1);
+                        const bool h1 = (static_cast<int>(u1) < total1);
+                        unsigned d0 = 0u, d1 = 0u;
+                        uint4 v0{}, v1{};
+                        if (h0) {
+                            const unsigned r = u0 >> 7u, rem = u0 & 127u;
+                            const unsigned kj = (rem >> 4u) * 40u + 24u + (rem & 15u);
+                            d0 = rem * 16u + ((r ^ rem) & 15u);
+                            v0 = fast_cb::loadG4<false>(mixed_h2_u4 + static_cast<std::size_t>(r) * 320u + kj);
                         }
-                        else
+                        if (h1) {
+                            const unsigned r = u1 >> 7u, rem = u1 & 127u;
+                            const unsigned kj = (rem >> 4u) * 40u + 24u + (rem & 15u);
+                            d1 = rem * 16u + ((r ^ rem) & 15u);
+                            v1 = fast_cb::loadG4<false>(mixed_h2_u4 + static_cast<std::size_t>(r) * 320u + kj);
+                        }
+                        if (h0) lds_h2[d0] = v0;
+                        if (h1) lds_h2[d1] = v1;
+                    }
+                    else
+                    {
+#pragma unroll 1
+                        for (int u = tid; u < total1; u += kThreads1024)
                         {
+                            const unsigned r = static_cast<unsigned>(u) >> 7u;
+                            const unsigned rem = static_cast<unsigned>(u) & 127u;
+                            const unsigned kj = (rem >> 4u) * 40u + 24u + (rem & 15u);
                             const std::size_t foff =
                                 static_cast<std::size_t>(r) * 2560u + static_cast<std::size_t>(kj) * 8u;
                             const uint4 a = fast_cb::loadG4<false>(mixed_base + foff);
@@ -4306,7 +4341,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         const int cl = wlane & 31;
         const int fr_blocks = __builtin_amdgcn_readfirstlane(Fr >> 5);
 
-        constexpr int kMultiRMax = (CB == 8 || CB == 19) ? 4 : 3;
+        constexpr int kMultiRMax = (CB == 7 || CB == 4 || CB == 8 || CB == 13 || CB == 14 || CB == 24) ? 3 : 4;
         constexpr int kPipeC1 = (CB == 8 || CB == 19) ? 2 : 3;
         constexpr std::uint32_t kIQReserve = (CB == 13) ? 8192u : ((CB == 14) ? 4096u : ((CB == 15) ? 2048u : ((CB == 12) ? 1024u : 0u)));
 
