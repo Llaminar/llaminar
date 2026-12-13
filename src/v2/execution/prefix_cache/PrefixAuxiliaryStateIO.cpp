@@ -11,6 +11,7 @@
  */
 #include "PrefixAuxiliaryStateIO.h"
 #include "PrefixPayloadLayout.h"
+#include "models/deepseek4/DeepSeekV4AuxiliaryState.h"
 #include <stdexcept>
 namespace llaminar2
 {
@@ -63,6 +64,41 @@ void exportPrefixAuxiliaryState(const IKVCache &cache,int sequence,PrefixAuxilia
         }
     }
 }
+void exportHarvestMainAuxiliaryState(const IKVCache &cache, PrefixBlockHandle &ram, PrefixBlockHandle *hot,
+                                     void *stream)
+{
+    const auto *owner = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache.auxiliaryState());
+    if (!owner || !owner->supportsBatchedPoolExport())
+    {
+        exportPrefixAuxiliaryState(cache, 0, PrefixAuxiliaryLane::Main, ram, stream);
+        if (hot) exportPrefixAuxiliaryState(cache, 0, PrefixAuxiliaryLane::Main, *hot, stream);
+        return;
+    }
+    const Geometry g(ram, PrefixAuxiliaryLane::Main);
+    validate(owner, g);
+    if (g.device) throw std::invalid_argument("Prefix harvest requires a RAM archive lease");
+    std::optional<CacheAuxiliaryMemory> device;
+    if (hot)
+    {
+        const Geometry h(*hot, PrefixAuxiliaryLane::Main);
+        validate(owner, h);
+        if (!h.device || !(hot->key == ram.key) || h.layout != g.layout)
+            throw std::invalid_argument("Prefix harvest archive leases differ in identity or geometry");
+        device.emplace(CacheAuxiliaryMemory{hot->deviceMainAuxiliaryBlockData(), h.layout.block_bytes,
+                                           CacheAuxiliaryMemoryDomain::Device});
+    }
+    owner->exportPoolBatch(0, g.first, g.count,
+        {ram.mainAuxiliaryBlockData(), g.layout.block_bytes, CacheAuxiliaryMemoryDomain::Host}, device, stream);
+    if (!g.layout.includes_endpoint) return;
+    const auto bytes = owner->endpointArchiveBytes(0, g.end);
+    if (bytes != g.layout.endpoint_bytes)
+        throw std::invalid_argument("Prefix harvest endpoint differs from immutable prefix geometry");
+    if (!bytes) return;
+    owner->exportEndpoint(0, g.end, {ram.mainAuxiliaryEndpointData(), bytes, CacheAuxiliaryMemoryDomain::Host}, stream);
+    if (hot)
+        owner->exportEndpoint(0, g.end, {hot->deviceMainAuxiliaryEndpointData(), bytes, CacheAuxiliaryMemoryDomain::Device}, stream);
+}
+
 void importPrefixAuxiliaryState(IKVCache &cache,int sequence,PrefixAuxiliaryLane lane,
     const PrefixBlockHandle &handle,void *stream)
 {

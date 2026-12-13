@@ -1340,6 +1340,16 @@ namespace llaminar2
             const TensorBase& tensor, DeviceId device, size_t bytes) const;
         TransferEngine() = default;
 
+        /** @return Whether the admitted participant has a native batch submission API. */
+        [[nodiscard]] static bool supportsPrefixArchiveCopyBatch(DeviceId device) noexcept;
+        /** @brief Submit independent live slices from immutable pools into archive leases.
+         * @details Destinations must be disjoint across the batch. The caller retains the
+         * source and both destination tiers through its existing publication event.
+         * The descriptor arrays are consumed during submission. Never called in capture.
+         */
+        static void submitPrefixArchiveCopyBatch(DeviceId device, std::span<void *const> destinations,
+            std::span<const void *const> sources, std::span<const size_t> bytes, void *stream);
+
         /**
          * @brief Initialize exact immutable metadata in an already admitted workspace region.
          * @param destination Lease on the original PMA-owned physical region.

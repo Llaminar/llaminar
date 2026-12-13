@@ -2416,9 +2416,8 @@ namespace llaminar2
             }
 
             if(ok) {
-                exportPrefixAuxiliaryState(*state_.kv_cache,0,PrefixAuxiliaryLane::Main,handle,stream);
-                if(device_hot_handle.valid())
-                    exportPrefixAuxiliaryState(*state_.kv_cache,0,PrefixAuxiliaryLane::Main,device_hot_handle,stream);
+                exportHarvestMainAuxiliaryState(*state_.kv_cache, handle,
+                    device_hot_handle.valid() ? &device_hot_handle : nullptr, stream);
                 if (draft_archive && terminal_block)
                     draft_archive->exportRecord(handle, key.token_start + key.token_count);
                 if(block_layout.includes_mtp_state && !state_.mtp_kv_caches.empty()) {

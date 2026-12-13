@@ -25,6 +25,7 @@
 #include "../../kernels/deepseek4/DeepSeekV4ArchiveGeometry.h"
 #include "../../memory/BufferId.h"
 
+#include <array>
 #include <cstddef>
 #include <optional>
 #include <vector>
@@ -127,6 +128,12 @@ public:
     void exportBlock(CacheAuxiliaryBlockRange range, CacheAuxiliaryMemory destination, void *exactStream) const override;
     void importBlock(CacheAuxiliaryBlockRange range, CacheAuxiliaryMemory source, void *exactStream) override;
 
+    /** @return Whether this participant has the native disjoint-copy batch API. */
+    [[nodiscard]] bool supportsBatchedPoolExport() const noexcept;
+    /** @brief Export packed pool slices to RAM and optional device-hot leases on one stream. */
+    void exportPoolBatch(int sequence, int first, int count, CacheAuxiliaryMemory ram,
+                         std::optional<CacheAuxiliaryMemory> hot, void *exactStream) const;
+
 private:
     /** @brief Model-layer ordinal of a global layer, or -1 when this cache does not own it. */
     int ordinal(int globalLayer) const noexcept;
@@ -145,6 +152,9 @@ private:
     /** @brief Move one layer's endpoint rows; returns archive bytes consumed. */
     std::size_t copyEndpoint(int ordinal, int frontier, std::byte *archive, CacheAuxiliaryMemoryDomain domain,
                              bool exporting, void *stream) const;
+    struct PoolSlice { std::byte *bank; std::size_t bytes; };
+    /** @brief Resolve the exact packed slice order shared by import and export. */
+    [[nodiscard]] std::array<PoolSlice, 2> poolSlices(int ordinal, int first, int count) const;
     /** @brief Move one layer's completed pool rows of a block; returns archive bytes consumed. */
     std::size_t copyBlock(int ordinal, int first, int count, std::byte *archive, CacheAuxiliaryMemoryDomain domain,
                           bool exporting, void *stream) const;

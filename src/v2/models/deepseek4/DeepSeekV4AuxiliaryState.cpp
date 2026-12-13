@@ -225,22 +225,77 @@ std::size_t DeepSeekV4AuxiliaryState::copyEndpoint(int ordinal, int frontier, st
     return moved;
 }
 
-std::size_t DeepSeekV4AuxiliaryState::copyBlock(int ordinal, int first, int count, std::byte *archive,
-                                                CacheAuxiliaryMemoryDomain domain, bool exporting, void *stream) const
+auto DeepSeekV4AuxiliaryState::poolSlices(int ordinal, int first, int count) const -> std::array<PoolSlice, 2>
 {
     const auto &g = params_.geometry;
     const auto &l = g.layers[static_cast<std::size_t>(ordinal)];
     const auto &bank = params_.layers[static_cast<std::size_t>(ordinal)];
     const auto rows = DeepSeekV4ArchiveGeometry::poolRows(l.ratio, first, count);
-    if (rows.count() == 0) return 0;
-    const auto main = static_cast<std::size_t>(rows.count()) * g.kvEntryBytes;
-    copy(archive, address(bank.compPool) + static_cast<std::size_t>(rows.begin) * g.kvEntryBytes, main, domain,
-         exporting, stream);
-    if (l.ratio != 4) return main;
-    const auto keys = static_cast<std::size_t>(rows.count()) * g.indexerEntryBytes;
-    copy(archive + main, address(bank.idxPool) + static_cast<std::size_t>(rows.begin) * g.indexerEntryBytes, keys,
-         domain, exporting, stream);
-    return main + keys;
+    if (rows.count() == 0) return {};
+    const auto begin = static_cast<std::size_t>(rows.begin);
+    const auto length = static_cast<std::size_t>(rows.count());
+    return {PoolSlice{address(bank.compPool) + begin * g.kvEntryBytes, length * g.kvEntryBytes},
+            l.ratio == 4 ? PoolSlice{address(bank.idxPool) + begin * g.indexerEntryBytes, length * g.indexerEntryBytes}
+                         : PoolSlice{}};
+}
+
+std::size_t DeepSeekV4AuxiliaryState::copyBlock(int ordinal, int first, int count, std::byte *archive,
+                                                CacheAuxiliaryMemoryDomain domain, bool exporting, void *stream) const
+{
+    std::size_t moved = 0;
+    for (const auto slice : poolSlices(ordinal, first, count))
+    {
+        if (!slice.bytes) continue;
+        copy(archive + moved, slice.bank, slice.bytes, domain, exporting, stream);
+        moved += slice.bytes;
+    }
+    return moved;
+}
+
+bool DeepSeekV4AuxiliaryState::supportsBatchedPoolExport() const noexcept
+{
+    return TransferEngine::supportsPrefixArchiveCopyBatch(params_.device);
+}
+
+void DeepSeekV4AuxiliaryState::exportPoolBatch(int sequence, int first, int count, CacheAuxiliaryMemory ram,
+                                               std::optional<CacheAuxiliaryMemory> hot, void *stream) const
+{
+    require(supportsBatchedPoolExport(), "Prefix pool batch requires the CUDA participant");
+    IKVCache::requireGPUExecutionStream(stream, "DeepSeek-V4 batched prefix pool export");
+    requireArchive(sequence, ram, ram.capacity);
+    require(ram.domain == CacheAuxiliaryMemoryDomain::Host, "Prefix pool batch requires RAM destination");
+    if (hot)
+    {
+        requireArchive(sequence, *hot, ram.capacity);
+        require(hot->domain == CacheAuxiliaryMemoryDomain::Device && hot->capacity == ram.capacity,
+                "Prefix pool batch requires matching device-hot extent");
+    }
+    std::vector<void *> ramDestinations, hotDestinations;
+    std::vector<const void *> sources;
+    std::vector<std::size_t> sizes;
+    const auto maximum = params_.layers.size() * 2u;
+    ramDestinations.reserve(maximum);
+    if (hot) hotDestinations.reserve(maximum);
+    sources.reserve(maximum);
+    sizes.reserve(maximum);
+    std::size_t offset = 0;
+    for (std::size_t layer = 0; layer < params_.layers.size(); ++layer)
+        for (const auto slice : poolSlices(static_cast<int>(layer), first, count))
+        {
+            if (!slice.bytes) continue;
+            require(slice.bytes <= ram.capacity - offset, "Prefix pool batch exceeds packed archive extent");
+            ramDestinations.push_back(static_cast<std::byte *>(ram.data) + offset);
+            if (hot) hotDestinations.push_back(static_cast<std::byte *>(hot->data) + offset);
+            sources.push_back(slice.bank);
+            sizes.push_back(slice.bytes);
+            offset += slice.bytes;
+        }
+    require(offset == ram.capacity, "Prefix pool batch differs from packed archive extent");
+    // Keep host and device destinations in separate submissions. Mixing the
+    // two directions loses on the driver's copy scheduling path.
+    TransferEngine::submitPrefixArchiveCopyBatch(params_.device, ramDestinations, sources, sizes, stream);
+    if (hot)
+        TransferEngine::submitPrefixArchiveCopyBatch(params_.device, hotDestinations, sources, sizes, stream);
 }
 
 std::size_t DeepSeekV4AuxiliaryState::blockArchiveBytes(CacheAuxiliaryBlockRange range) const
