@@ -102,13 +102,13 @@ namespace llaminar2
      * @brief Derive an economical balanced-PP real-token chunk ceiling for medium multi-chunk prompts.
      *
      * When a prompt spans multiple concurrent balanced pipeline stages (at least 2 stages with
-     * `min_layers / max_layers >= 0.40`, e.g. `C24/R24` or `C16/R32`, excluding strongly skewed
-     * `C42/R6`), greedy `max_bucket` chunking puts a full `512`-token chunk in chunk 0 followed
-     * by a short remainder (e.g. `512 + 83`), creating a large first-chunk fill bubble. Keeping
-     * the exact same chunk count `K = ceil(real_token_count / max_bucket)` (zero extra weight-BW
-     * passes) and balancing chunks at a 64-token WY-aligned ceiling (`320 + 275`) cuts pipeline
-     * bubble across both balanced and moderately asymmetric PP topologies with zero new captures
-     * and zero regression on `PP=1`, unbalanced PP, or long (`64K`) prompts.
+     * `min_layers / max_layers >= 0.75`, e.g. `C24/R24`, excluding asymmetric `C16/R32` and
+     * strongly skewed `C42/R6`), greedy `max_bucket` chunking puts a full `512`-token chunk in
+     * chunk 0 followed by a short remainder (e.g. `512 + 83`), creating a large first-chunk fill
+     * bubble. Keeping the exact same chunk count `K = ceil(real_token_count / max_bucket)` (zero
+     * extra weight-BW passes) and balancing chunks at an exact retained bucket ceiling (e.g.
+     * `384 + 223`) cuts pipeline bubble on balanced PP topologies with zero new captures and zero
+     * regression on `PP=1`, asymmetric/unbalanced PP, or long (`64K`) prompts.
      *
      * @return Positive real-token ceiling strictly below `max_bucket`, or `0` to keep greedy chunking.
      */

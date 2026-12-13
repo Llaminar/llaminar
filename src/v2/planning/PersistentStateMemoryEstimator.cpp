@@ -190,7 +190,9 @@ namespace llaminar2
             kv_precision,
             device);
         result.mtp_kv_cache_bytes = KVCacheMemoryEstimator::estimate(
-            KVCacheFamily::AttentionOnly,
+            result.mtp_full_attention_layers > 0
+                ? result.main_kv_family
+                : KVCacheFamily::AttentionOnly,
             result.mtp_full_attention_layers,
             batch_size,
             max_seq_len,

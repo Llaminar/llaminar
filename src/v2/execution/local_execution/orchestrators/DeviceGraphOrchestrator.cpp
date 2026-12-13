@@ -4586,6 +4586,8 @@ namespace llaminar2
             kv_config.layout_mode = kv_layout_mode;
             kv_config.mpi_ctx = local_mpi_ctx.get();
             kv_config.turboquant_ctx = config.turboquant_ctx;
+            kv_config.prefer_native_q8_1_ring =
+                config.hasGDN() && !config.layer_types.empty();
             kv_config.physical_memory_authority =
                 physical_memory_authority_;
 

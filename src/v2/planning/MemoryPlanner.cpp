@@ -2060,7 +2060,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     "prefix logical K/V layer");
                 const auto shifted_logical_block =
                     KVCacheMemoryEstimator::estimateGPULogicalBlock(
-                        KVCacheFamily::AttentionOnly,
+                        persistent_state.main_kv_family,
                         prefix_block_tokens,
                         mtp_local_kv_heads,
                         profile.head_dim,
