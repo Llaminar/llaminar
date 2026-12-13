@@ -1789,6 +1789,30 @@ __device__ __forceinline__ std::uint32_t q8FindHistBF16_992(
     return static_cast<std::uint32_t>(shared_out);
 }
 
+/** @brief Zero-bpermute wave64 uint64 min/max reduction (`ds_swizzle` on gfx9 eliminates 5 hoisted lane-index spills). */
+__device__ __forceinline__ std::uint64_t q8ReduceKeyWave(std::uint64_t value, bool minimum) noexcept
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    auto step = [&](std::uint64_t other) __attribute__((always_inline)) {
+        value = minimum ? (other < value ? other : value) : (other > value ? other : value);
+    };
+    step(__shfl_xor(value, 32, 64));
+    auto swiz64 = []<int Pat>(std::uint64_t v) __attribute__((always_inline)) -> std::uint64_t {
+        const std::uint32_t lo = static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v & 0xffffffffULL), Pat));
+        const std::uint32_t hi = static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(v >> 32), Pat));
+        return std::uint64_t(lo) | (std::uint64_t(hi) << 32);
+    };
+    step(swiz64.template operator()<0x401f>(value));
+    step(swiz64.template operator()<0x201f>(value));
+    step(swiz64.template operator()<0x101f>(value));
+    step(swiz64.template operator()<0x081f>(value));
+    step(swiz64.template operator()<0x041f>(value));
+    return value;
+#else
+    return reduceKeyWave(value, minimum);
+#endif
+}
+
 /** @brief Stable ascending-ID top-512 radix compaction of `s.bank[bank_act][0..bank_sz-1]`. */
 __device__ __forceinline__ void q8CompactBank512(
     Q8RefineBankStorage &s, int &bank_sz, int &bank_act, std::uint64_t &min_key)
@@ -1810,8 +1834,8 @@ __device__ __forceinline__ void q8CompactBank512(
         mn = v < mn ? v : mn;
         mx = v > mx ? v : mx;
     }
-    mn = reduceKeyWave(mn, true);
-    mx = reduceKeyWave(mx, false);
+    mn = q8ReduceKeyWave(mn, true);
+    mx = q8ReduceKeyWave(mx, false);
     if (wave_lane == 0)
     {
         s.wave_min[wave_id] = mn;
@@ -1965,7 +1989,7 @@ __device__ __forceinline__ void q8CompactBank512(
         written += ck;
         eq_seen += eq_p;
     }
-    mn = reduceKeyWave(mn, true);
+    mn = q8ReduceKeyWave(mn, true);
     if (wave_lane == 0)
         s.wave_min[wave_id] = mn;
     __syncthreads();
@@ -2657,7 +2681,10 @@ __global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     require(P >= 1 && P <= 16);
     const int tid = int(threadIdx.x);
-    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+    row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row < 0 || row >= p.row_capacity)
         return;
     if (row >= r.live_rows)
@@ -2670,11 +2697,14 @@ __global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
         }
         return;
     }
-    const int visible = r.prefix_tokens + row + 1;
+    int visible = r.prefix_tokens + row + 1;
+#if defined(__HIP_DEVICE_COMPILE__)
+    visible = __builtin_amdgcn_readfirstlane(visible);
+#endif
     const int blocks = visible / 4;
-    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
     if (blocks <= QwenSparseBlocks)
     {
+        std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
         for (int token = tid; token < visible; token += 256)
             output[token] = token;
         if (tid == 0)
@@ -2688,6 +2718,7 @@ __global__ __launch_bounds__(256, 3) void mergeSlicesMultiCTAKernel(
 
     __shared__ Q8RefineBankStorage s;
     __shared__ int sOff[17];
+    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
     if (tid < 16)
     {
         const int cnt = (tid < P) ? output[1984 + tid] : 0;
@@ -2860,7 +2891,10 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     const int tid = int(threadIdx.x);
-    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+#if defined(__HIP_DEVICE_COMPILE__)
+    row = __builtin_amdgcn_readfirstlane(row);
+#endif
     if (row < 0 || row >= p.row_capacity)
         return;
     if (row >= r.live_rows)
@@ -2873,11 +2907,14 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
         }
         return;
     }
-    const int visible = r.prefix_tokens + row + 1;
+    int visible = r.prefix_tokens + row + 1;
+#if defined(__HIP_DEVICE_COMPILE__)
+    visible = __builtin_amdgcn_readfirstlane(visible);
+#endif
     const int blocks = visible / 4;
-    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
     if (blocks <= QwenSparseBlocks)
     {
+        std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
         for (int token = tid; token < visible; token += 256)
             output[token] = token;
         if (tid == 0)
@@ -2946,12 +2983,26 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
         if (blo == 0u) ++zlo; else atomicAdd(&wLo[blo], 1u);
         if (bhi == 0u) ++zhi; else atomicAdd(&wHi[bhi], 1u);
     }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+    zlo += __shfl_xor(zlo, 32, 64); zhi += __shfl_xor(zhi, 32, 64);
+    zlo += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zlo), 0x401f));
+    zhi += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zhi), 0x401f));
+    zlo += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zlo), 0x201f));
+    zhi += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zhi), 0x201f));
+    zlo += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zlo), 0x101f));
+    zhi += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zhi), 0x101f));
+    zlo += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zlo), 0x081f));
+    zhi += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zhi), 0x081f));
+    zlo += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zlo), 0x041f));
+    zhi += static_cast<std::uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(zhi), 0x041f));
+#else
     #pragma unroll
     for (int off = kQsaWaveSize >> 1; off > 0; off >>= 1)
     {
         zlo += __shfl_xor(zlo, off, kQsaWaveSize);
         zhi += __shfl_xor(zhi, off, kQsaWaveSize);
     }
+#endif
     if (wave_lane == 0)
     {
         if (zlo != 0u) atomicAdd(&wLo[0], zlo);
@@ -2993,21 +3044,42 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
             if (n_buf > 0)
             {
                 std::uint64_t *dbuf = (min_key == 0ULL) ? (s.bank[bank_act] + bank_sz) : s.bank[bank_act ^ 1];
-                const int lane = tid & 15;
-                const int sg = tid >> 4;
+                // Parallel DefIn direct emit + zero-divergence Ambiguous index compaction into s.hist[0..n_amb-1].
+                // Scoped temporaries + LDS-cached count keep peak VGPRs <= 84 (0 B spills on gfx906 & gfx1100).
+                {
+                    const bool ok_t = tid < n_buf;
+                    const std::uint32_t tag_t = ok_t ? static_cast<std::uint32_t>(s.ambig_blk[tid]) : 0u;
+                    const bool is_amb = ok_t && ((tag_t & 0x80000000u) == 0u);
+                    if (ok_t && !is_amb)
+                        dbuf[tid] = bounded_selection::key(0x7f800000u, tag_t & 0x7fffffffu);
+                    const QsaWaveMask am = qsaWaveBallot(is_amb);
+                    if (wave_lane == 0)
+                        s.wave_cnt[wave_id] = static_cast<std::uint32_t>(qsaWavePopc(am));
+                    __syncthreads();
+                    int ab = qsaWavePopc(am & prior_wave), na = 0;
+                    #pragma unroll
+                    for (int w = 0; w < kQsaWaves256; ++w)
+                    {
+                        const int wc = static_cast<int>(s.wave_cnt[w]);
+                        if (w < wave_id) ab += wc;
+                        na += wc;
+                    }
+                    if (is_amb)
+                        s.hist[ab] = static_cast<std::uint32_t>(tid);
+                    if (tid == 0)
+                        s.wave_cnt[0] = static_cast<std::uint32_t>(na);
+                    __syncthreads();
+                }
+
+                const int n_amb = static_cast<int>(s.wave_cnt[0]);
+                const int lane = int(threadIdx.x) & 15;
+                const int sg = int(threadIdx.x) >> 4;
                 const float *qA = sQ + lane;
                 #pragma unroll 1
-                for (int i = sg; i < n_buf; i += 16)
+                for (int ai = sg; ai < n_amb; ai += 16)
                 {
-                    const std::uint32_t tag = static_cast<std::uint32_t>(s.ambig_blk[i]);
-                    const int b = static_cast<int>(tag & 0x7fffffffu);
-                    if ((tag & 0x80000000u) != 0u)
-                    {
-                        if (lane == 0)
-                            dbuf[i] = bounded_selection::key(0x7f800000u, static_cast<std::uint32_t>(b));
-                        continue;
-                    }
-                    // Issue all 8 global_load_dword together in flight (1x L2/HBM2 latency instead of 2x serial).
+                    const int i = static_cast<int>(s.hist[ai]);
+                    const int b = static_cast<int>(static_cast<std::uint32_t>(s.ambig_blk[i]) & 0x7fffffffu);
                     const float *kp = p.pooled_keys + std::size_t(b) * 128 + lane;
                     const float k0 = kp[0],  k1 = kp[32], k2 = kp[64], k3 = kp[96];
                     const float k4 = kp[16], k5 = kp[48], k6 = kp[80], k7 = kp[112];
@@ -3217,6 +3289,7 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
     }
 
     require(bank_sz == QwenSparseBlocks);
+    std::int32_t *output = p.selected + std::size_t(row) * QwenSparseSelected;
     const auto *fb = s.bank[bank_act];
     int out_tid = tid;
 #if defined(__HIP_DEVICE_COMPILE__)

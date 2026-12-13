@@ -4599,4 +4599,544 @@ void reduceAttentionPartitionsFP16_33(QwenSparseAttention p)
         res *= 1.0f / (1.0f + expf(-p.gate[(std::size_t(row) * p.query_heads + head) * 256u + tid]));
     output[tid] = res;
 }
+
+/**
+ * @brief Wave-resident `vQ[6]` 3-head/wave post-rotary FP16 virtual-33 grouped producer.
+ *
+ * Eliminates `sQ` LDS storage (`9,984 B` for `Wide12=false` / `11,520 B` for `Wide12=true` ->
+ * `5..6 CTAs/CU` on MI50) by keeping all 3 owned heads' query pairs in wave-resident VGPRs (`vQ[6]`)
+ * broadcast via `fa2SparseDotU4vQ3H` (`v_readlane_b32` + `v_dot2_f32_f16`), sharing one K+V gather
+ * across 12 heads (`Wide12=true`, 256T) or 6 heads (`Wide12=false`, 128T) with `UseOff32` `saddr+vaddr`
+ * global loads. Preserves strict `0-ULP` (`memcmp == 0`) `gpu_partials`, canonical G6 `firstConsumer`
+ * observation counters, ring wrap, `allVisible`, arbitrary head slices, and inactive/empty neutrality.
+ */
+template<bool Wide12, bool UseOff32 = false>
+__global__ __launch_bounds__(Wide12 ? 256 : 128, Wide12 ? 4 : 3)
+void selectedAttentionFP16Tiles33_vQ3H(QwenSparseAttention p)
+{
+    constexpr int Parts = 33;
+    constexpr int GroupHeads = Wide12 ? 12 : 6;
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    if constexpr (UseOff32)
+    {
+        require(p.kv.keys.token_stride_bytes == p.kv.values.token_stride_bytes &&
+                p.kv.keys.token_stride_bytes >= 512u &&
+                p.kv.keys.token_stride_bytes < kFA2SparseMaxOff32Bytes &&
+                static_cast<std::uint64_t>(p.token_capacity) *
+                    static_cast<std::uint64_t>(p.kv.keys.token_stride_bytes) < kFA2SparseMaxOff32Bytes);
+    }
+    const int row = __builtin_amdgcn_readfirstlane(int(blockIdx.x));
+    const int live_rows = __builtin_amdgcn_readfirstlane(r.live_rows);
+    if (row < 0 || row >= live_rows)
+        return;
+
+    const int tid = fa2FreshTid();
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int lane = tid & 63;
+    const int group = __builtin_amdgcn_readfirstlane((p.query_head_start / GroupHeads + int(blockIdx.y)) * GroupHeads);
+    const int kvHead = __builtin_amdgcn_readfirstlane(group / 12 - p.kv_head_start);
+    const int total = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
+    const int visible = __builtin_amdgcn_readfirstlane(r.prefix_tokens + row + 1);
+    const int first = __builtin_amdgcn_readfirstlane(int(blockIdx.z) * 64);
+    const int hBase = __builtin_amdgcn_readfirstlane(wave * 3);
+    require(total > 0 && total <= QwenSparseSelected);
+    const bool allVisible = (total == visible);
+
+    if (first >= total)
+    {
+        if (lane == 0)
+        {
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+            {
+                const int head = group + hBase + i - p.query_head_start;
+                if (head >= 0 && head < p.query_heads)
+                {
+                    auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+                    partial.maximum = -INFINITY;
+                    partial.denominator = 0.0f;
+                    partial.key_elements = partial.value_elements = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    int origin = 0, capacity = 0;
+    require(detail::resolveMapping(p.kv, r, row, p.token_capacity, origin, capacity));
+    origin = __builtin_amdgcn_readfirstlane(origin);
+    capacity = __builtin_amdgcn_readfirstlane(capacity);
+    const int count = __builtin_amdgcn_readfirstlane(min(64, total - first));
+    const bool fullTile = (count == 64);
+    const auto *indices = p.selected + std::size_t(row) * QwenSparseSelected;
+
+    auto ldsJoin = [] __device__ () __attribute__((always_inline)) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+        __syncthreads();
+#endif
+    };
+
+    __shared__ __align__(16) std::uint32_t sPhys[64];
+    __shared__ __align__(16) half2 sProb[GroupHeads][64];
+    __shared__ __align__(16) union
+    {
+        struct { alignas(16) uint4 sK[64][8]; } qk;
+        struct { alignas(16) uint4 sV[16][32]; } pv;
+    } u;
+
+    const auto *keyHeadBase = static_cast<const std::byte *>(p.kv.keys.data) +
+        std::size_t(kvHead) * p.kv.keys.head_stride_bytes;
+    const auto *valHeadBase = static_cast<const std::byte *>(p.kv.values.data) +
+        std::size_t(kvHead) * p.kv.values.head_stride_bytes;
+    const std::uint64_t kSbase = fa2SparseUniformBase(keyHeadBase);
+    const std::uint64_t vSbase = fa2SparseUniformBase(valHeadBase);
+    const std::uint32_t stride32 = __builtin_amdgcn_readfirstlane(
+        static_cast<std::uint32_t>(p.kv.keys.token_stride_bytes));
+
+    if (tid < 64)
+    {
+        if (fullTile || tid < count)
+        {
+            int logical = first + tid;
+            if (allVisible)
+            {
+                if (blockIdx.y == 0u)
+                    require(indices[first + tid] == logical);
+            }
+            else
+            {
+                logical = indices[first + tid];
+                require(logical >= 0 && logical < visible &&
+                        (first + tid == 0 || logical > indices[first + tid - 1]));
+            }
+            const std::uint32_t phys = static_cast<std::uint32_t>(detail::physicalRow(logical, origin, capacity));
+            if constexpr (UseOff32)
+                sPhys[tid] = phys * stride32;
+            else
+                sPhys[tid] = phys;
+        }
+        else
+        {
+            sPhys[tid] = 0u;
+        }
+    }
+
+    std::uint32_t vQ[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+    {
+        const int head = group + hBase + i - p.query_head_start;
+        if (head >= 0 && head < p.query_heads)
+        {
+            const float *qptr = p.query + (std::size_t(row) * p.query_heads + head) * 256u;
+            const float2 lo = *reinterpret_cast<const float2 *>(qptr + lane * 2);
+            const float2 hi = *reinterpret_cast<const float2 *>(qptr + 128 + lane * 2);
+            vQ[i]     = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(lo.x * 0.0625f, lo.y * 0.0625f));
+            vQ[3 + i] = __builtin_bit_cast(std::uint32_t, __floats2half2_rn(hi.x * 0.0625f, hi.y * 0.0625f));
+        }
+    }
+    ldsJoin();
+
+    uint4 kp0{}, kp1{}, kp2{}, kp3{};
+    auto issueK = [&](int qIdx) __attribute__((always_inline)) {
+        const int t = fa2FreshTid(), tok0 = t >> 3, u4 = t & 7;
+        if constexpr (UseOff32)
+        {
+            const std::uint32_t colOff = static_cast<std::uint32_t>(qIdx * 128 + u4 * 16);
+            if constexpr (Wide12)
+            {
+                if (fullTile)
+                {
+                    kp0 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 +  0] + colOff);
+                    kp1 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 32] + colOff);
+                }
+                else
+                {
+                    kp0 = (tok0 +  0 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 +  0] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp1 = (tok0 + 32 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 32] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            else
+            {
+                if (fullTile)
+                {
+                    kp0 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 +  0] + colOff);
+                    kp1 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 16] + colOff);
+                    kp2 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 32] + colOff);
+                    kp3 = fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 48] + colOff);
+                }
+                else
+                {
+                    kp0 = (tok0 +  0 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 +  0] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp1 = (tok0 + 16 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 16] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp2 = (tok0 + 32 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 32] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp3 = (tok0 + 48 < count) ? fa2SparseGldU4Off32<0>(kSbase, sPhys[tok0 + 48] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        else
+        {
+            const std::size_t kStride = p.kv.keys.token_stride_bytes;
+            const std::size_t colOff = std::size_t(qIdx * 128 + u4 * 16);
+            if constexpr (Wide12)
+            {
+                kp0 = (fullTile || tok0 +  0 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 +  0]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp1 = (fullTile || tok0 + 32 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 + 32]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            else
+            {
+                kp0 = (fullTile || tok0 +  0 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 +  0]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp1 = (fullTile || tok0 + 16 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 + 16]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp2 = (fullTile || tok0 + 32 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 + 32]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp3 = (fullTile || tok0 + 48 < count) ? *reinterpret_cast<const uint4 *>(keyHeadBase + std::size_t(sPhys[tok0 + 48]) * kStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto stageK = [&]() __attribute__((always_inline)) {
+        if constexpr (UseOff32)
+        {
+            fa2SparseWaitVmcnt0(kp0, kp1);
+            if constexpr (!Wide12)
+                fa2SparseWaitVmcnt0(kp2, kp3);
+        }
+        const int t = fa2FreshTid(), tok0 = t >> 3, sw = (t & 7) ^ (tok0 & 7);
+        if constexpr (Wide12)
+        {
+            u.qk.sK[tok0 +  0][sw] = kp0;
+            u.qk.sK[tok0 + 32][sw] = kp1;
+        }
+        else
+        {
+            u.qk.sK[tok0 +  0][sw] = kp0;
+            u.qk.sK[tok0 + 16][sw] = kp1;
+            u.qk.sK[tok0 + 32][sw] = kp2;
+            u.qk.sK[tok0 + 48][sw] = kp3;
+        }
+    };
+    float sc[3]{};
+    auto dotQtr = [&](auto baseTag, std::uint32_t q0, std::uint32_t q1, std::uint32_t q2) __attribute__((always_inline)) {
+        constexpr int BL = decltype(baseTag)::value;
+        const int sw0 = lane & 7;
+        const uint4 *kp = &u.qk.sK[lane][0];
+        uint4 kA = kp[0 ^ sw0], kB = kp[1 ^ sw0];
+        fa2SparseDotU4vQ3H<BL +  0>(q0, q1, q2, kA, sc[0], sc[1], sc[2]); kA = kp[2 ^ sw0];
+        fa2SparseDotU4vQ3H<BL +  4>(q0, q1, q2, kB, sc[0], sc[1], sc[2]); kB = kp[3 ^ sw0];
+        fa2SparseDotU4vQ3H<BL +  8>(q0, q1, q2, kA, sc[0], sc[1], sc[2]); kA = kp[4 ^ sw0];
+        fa2SparseDotU4vQ3H<BL + 12>(q0, q1, q2, kB, sc[0], sc[1], sc[2]); kB = kp[5 ^ sw0];
+        fa2SparseDotU4vQ3H<BL + 16>(q0, q1, q2, kA, sc[0], sc[1], sc[2]); kA = kp[6 ^ sw0];
+        fa2SparseDotU4vQ3H<BL + 20>(q0, q1, q2, kB, sc[0], sc[1], sc[2]); kB = kp[7 ^ sw0];
+        fa2SparseDotU4vQ3H<BL + 24>(q0, q1, q2, kA, sc[0], sc[1], sc[2]);
+        fa2SparseDotU4vQ3H<BL + 28>(q0, q1, q2, kB, sc[0], sc[1], sc[2]);
+    };
+
+    issueK(0); stageK(); ldsJoin();
+    issueK(1); dotQtr(std::integral_constant<int,  0>{}, vQ[0], vQ[1], vQ[2]); ldsJoin(); stageK(); ldsJoin();
+    issueK(2); dotQtr(std::integral_constant<int, 32>{}, vQ[0], vQ[1], vQ[2]); ldsJoin(); stageK(); ldsJoin();
+    issueK(3); dotQtr(std::integral_constant<int,  0>{}, vQ[3], vQ[4], vQ[5]); ldsJoin(); stageK(); ldsJoin();
+               dotQtr(std::integral_constant<int, 32>{}, vQ[3], vQ[4], vQ[5]);
+    ldsJoin();
+
+    auto issueV16 = [&](int tc) __attribute__((always_inline)) {
+        const int t = fa2FreshTid(), tok = t >> 5, cv = t & 31;
+        if constexpr (UseOff32)
+        {
+            const std::uint32_t colOff = static_cast<std::uint32_t>(cv) * 16u;
+            if constexpr (Wide12)
+            {
+                if (fullTile)
+                {
+                    kp0 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 0] + colOff);
+                    kp1 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 8] + colOff);
+                }
+                else
+                {
+                    kp0 = (tc + tok + 0 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 0] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp1 = (tc + tok + 8 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 8] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            else
+            {
+                if (fullTile)
+                {
+                    kp0 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  0] + colOff);
+                    kp1 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  4] + colOff);
+                    kp2 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  8] + colOff);
+                    kp3 = fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 12] + colOff);
+                }
+                else
+                {
+                    kp0 = (tc + tok +  0 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  0] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp1 = (tc + tok +  4 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  4] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp2 = (tc + tok +  8 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok +  8] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                    kp3 = (tc + tok + 12 < count) ? fa2SparseGldU4Off32<0>(vSbase, sPhys[tc + tok + 12] + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        else
+        {
+            const std::size_t vStride = p.kv.values.token_stride_bytes;
+            const std::size_t colOff = std::size_t(cv) * 16u;
+            if constexpr (Wide12)
+            {
+                kp0 = (fullTile || tc + tok + 0 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok + 0]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp1 = (fullTile || tc + tok + 8 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok + 8]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+            }
+            else
+            {
+                kp0 = (fullTile || tc + tok +  0 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok +  0]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp1 = (fullTile || tc + tok +  4 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok +  4]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp2 = (fullTile || tc + tok +  8 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok +  8]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+                kp3 = (fullTile || tc + tok + 12 < count) ? *reinterpret_cast<const uint4 *>(valHeadBase + std::size_t(sPhys[tc + tok + 12]) * vStride + colOff) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto stageV16 = [&]() __attribute__((always_inline)) {
+        if constexpr (UseOff32)
+        {
+            fa2SparseWaitVmcnt0(kp0, kp1);
+            if constexpr (!Wide12)
+                fa2SparseWaitVmcnt0(kp2, kp3);
+        }
+        const int t = fa2FreshTid(), tok = t >> 5, cv = t & 31;
+        if constexpr (Wide12)
+        {
+            u.pv.sV[tok + 0][cv] = kp0;
+            u.pv.sV[tok + 8][cv] = kp1;
+        }
+        else
+        {
+            u.pv.sV[tok +  0][cv] = kp0;
+            u.pv.sV[tok +  4][cv] = kp1;
+            u.pv.sV[tok +  8][cv] = kp2;
+            u.pv.sV[tok + 12][cv] = kp3;
+        }
+    };
+    issueV16(0);
+
+    float tileMax[3], tileDen[3];
+    const bool validL = fullTile || (lane < count);
+    fa2SparseDppMax64_3H(validL ? sc[0] : -INFINITY, validL ? sc[1] : -INFINITY, validL ? sc[2] : -INFINITY,
+                         tileMax[0], tileMax[1], tileMax[2]);
+    float ex[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+    {
+        ex[i] = validL ? expf(sc[i] - tileMax[i]) : 0.0f;
+        sProb[hBase + i][lane] = __half2half2(__float2half_rn(ex[i] * 0x1p-7f));
+    }
+    fa2SparseExactXorSum64_3H(ex[0], ex[1], ex[2], tileDen[0], tileDen[1], tileDen[2]);
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+        tileDen[i] *= 0x1p-7f;
+
+    stageV16();
+    ldsJoin();
+
+    half2 weighted[3][4];
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            weighted[i][c] = __float2half2_rn(0.0f);
+
+    const unsigned lane32 = static_cast<unsigned>(lane & 31);
+    const unsigned parity = static_cast<unsigned>(lane >> 5);
+#pragma unroll 1
+    for (int tc = 0; tc < count; tc += 16)
+    {
+        if (tc + 16 < count)
+            issueV16(tc + 16);
+        const int tlim = min(16, count - tc);
+#pragma unroll 2
+        for (int t = 0; t < 8; ++t)
+        {
+            const int sel = (t << 1) | int(parity);
+            if (!fullTile && sel >= tlim)
+                continue;
+            const uint4 vv = u.pv.sV[sel][lane32];
+            const half2 v0 = __builtin_bit_cast(half2, vv.x), v1 = __builtin_bit_cast(half2, vv.y);
+            const half2 v2 = __builtin_bit_cast(half2, vv.z), v3 = __builtin_bit_cast(half2, vv.w);
+#pragma unroll
+            for (int i = 0; i < 3; ++i)
+            {
+                const half2 pr = sProb[hBase + i][tc + sel];
+                weighted[i][0] = __hfma2(pr, v0, weighted[i][0]);
+                weighted[i][1] = __hfma2(pr, v1, weighted[i][1]);
+                weighted[i][2] = __hfma2(pr, v2, weighted[i][2]);
+                weighted[i][3] = __hfma2(pr, v3, weighted[i][3]);
+            }
+        }
+        if (tc + 16 < count)
+        {
+            ldsJoin();
+            stageV16();
+            ldsJoin();
+        }
+    }
+
+    struct alignas(8) PartialF4 { float x, y, z, w; };
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+    {
+        const int globalHead = group + hBase + i;
+        const int head = globalHead - p.query_head_start;
+        if (head >= 0 && head < p.query_heads)
+        {
+            float maximum = -INFINITY, denominator = 0.0f;
+            const float nextMax = fmaxf(maximum, tileMax[i]);
+            const auto scales = sparseHalfOnlineScales(maximum, tileMax[i], denominator, nextMax);
+            float2 totals[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+            {
+                const float2 val = __half22float2(weighted[i][c]);
+                totals[c].x = fmaf(0.0f, scales.previous, val.x * scales.tile);
+                totals[c].y = fmaf(0.0f, scales.previous, val.y * scales.tile);
+            }
+            denominator = fmaf(0.0f, scales.previous, tileDen[i] * scales.tile);
+            maximum = nextMax;
+            auto &partial = p.gpu_partials[(std::size_t(row) * p.query_heads + head) * Parts + blockIdx.z];
+            const float o0x = totals[0].x + __shfl_xor(totals[0].x, 32, 64);
+            const float o0y = totals[0].y + __shfl_xor(totals[0].y, 32, 64);
+            const float o1x = totals[1].x + __shfl_xor(totals[1].x, 32, 64);
+            const float o1y = totals[1].y + __shfl_xor(totals[1].y, 32, 64);
+            const float o2x = totals[2].x + __shfl_xor(totals[2].x, 32, 64);
+            const float o2y = totals[2].y + __shfl_xor(totals[2].y, 32, 64);
+            const float o3x = totals[3].x + __shfl_xor(totals[3].x, 32, 64);
+            const float o3y = totals[3].y + __shfl_xor(totals[3].y, 32, 64);
+            if (lane < 32)
+            {
+                auto *dst = reinterpret_cast<PartialF4 *>(&partial.weighted[lane * 8]);
+                dst[0] = PartialF4{o0x, o0y, o1x, o1y};
+                dst[1] = PartialF4{o2x, o2y, o3x, o3y};
+            }
+            if (lane == 0)
+            {
+                partial.maximum = maximum;
+                partial.denominator = denominator;
+                const int g6Start = (globalHead / 6) * 6;
+                const bool firstConsumer = (globalHead == max(g6Start, p.query_head_start));
+                partial.key_elements = firstConsumer ? count * 256 : 0;
+                partial.value_elements = firstConsumer ? count * 256 : 0;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Single-wave (`64`-thread) `float4`-vectorized virtual-33 FP16 partition reducer.
+ *
+ * Uses 1 wave64 per `(row, head)` with `global_load_dwordx4` (`4x` fewer global loads and zero
+ * cross-wave barrier stalls vs the 256-thread reducer), preserving exact `0-ULP` (`memcmp == 0`)
+ * ascending FMA order, signed-zero empty-tail flush, optional sigmoid gate, and wide `uint64_t`
+ * observation counter summation.
+ */
+__global__ __launch_bounds__(64, 4)
+void reduceAttentionPartitionsFP16_33_64T(QwenSparseAttention p)
+{
+    const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : int(blockIdx.x);
+    const int head = int(blockIdx.y);
+    const int lane = fa2FreshTid();
+    if (row < 0 || row >= r.live_rows)
+    {
+        if (lane == 0 && p.observations && !p.terminal_row_only)
+            p.observations[row * p.query_heads + head] = {};
+        return;
+    }
+
+    const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * 33u;
+    float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256u;
+    const int selected = __builtin_amdgcn_readfirstlane(p.selected_count[row]);
+    require(selected > 0 && selected <= QwenSparseSelected);
+    const int activeParts = (selected + 63) >> 6;
+
+    __shared__ float s_den[33];
+    __shared__ float s_scale[33];
+    __shared__ std::uint32_t s_keys[33];
+    __shared__ std::uint32_t s_vals[33];
+
+    float my_max = -INFINITY, my_den = 0.0f;
+    if (lane < activeParts)
+    {
+        my_max = parts[lane].maximum;
+        my_den = parts[lane].denominator;
+        s_den[lane] = my_den;
+        if (p.observations)
+        {
+            s_keys[lane] = parts[lane].key_elements;
+            s_vals[lane] = parts[lane].value_elements;
+        }
+    }
+    float maximum = my_max;
+#pragma unroll
+    for (int d = 32; d; d >>= 1)
+        maximum = fmaxf(maximum, __shfl_xor(maximum, d, 64));
+    if (lane < activeParts)
+        s_scale[lane] = (my_den == 0.0f) ? 0.0f : expf(my_max - maximum);
+    __syncthreads();
+
+    struct alignas(8) PartialF4 { float x, y, z, w; };
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    float localDen = 0.0f;
+    int part = 0;
+    for (; part + 3 < activeParts; part += 4)
+    {
+        const PartialF4 w0 = *reinterpret_cast<const PartialF4 *>(&parts[part + 0].weighted[lane * 4]);
+        const PartialF4 w1 = *reinterpret_cast<const PartialF4 *>(&parts[part + 1].weighted[lane * 4]);
+        const PartialF4 w2 = *reinterpret_cast<const PartialF4 *>(&parts[part + 2].weighted[lane * 4]);
+        const PartialF4 w3 = *reinterpret_cast<const PartialF4 *>(&parts[part + 3].weighted[lane * 4]);
+        const float s0 = s_scale[part + 0], d0 = s_den[part + 0];
+        const float s1 = s_scale[part + 1], d1 = s_den[part + 1];
+        const float s2 = s_scale[part + 2], d2 = s_den[part + 2];
+        const float s3 = s_scale[part + 3], d3 = s_den[part + 3];
+        r0 = fmaf(w0.x, s0, r0); r1 = fmaf(w0.y, s0, r1); r2 = fmaf(w0.z, s0, r2); r3 = fmaf(w0.w, s0, r3); localDen = fmaf(d0, s0, localDen);
+        r0 = fmaf(w1.x, s1, r0); r1 = fmaf(w1.y, s1, r1); r2 = fmaf(w1.z, s1, r2); r3 = fmaf(w1.w, s1, r3); localDen = fmaf(d1, s1, localDen);
+        r0 = fmaf(w2.x, s2, r0); r1 = fmaf(w2.y, s2, r1); r2 = fmaf(w2.z, s2, r2); r3 = fmaf(w2.w, s2, r3); localDen = fmaf(d2, s2, localDen);
+        r0 = fmaf(w3.x, s3, r0); r1 = fmaf(w3.y, s3, r1); r2 = fmaf(w3.z, s3, r2); r3 = fmaf(w3.w, s3, r3); localDen = fmaf(d3, s3, localDen);
+    }
+    for (; part < activeParts; ++part)
+    {
+        const PartialF4 w = *reinterpret_cast<const PartialF4 *>(&parts[part].weighted[lane * 4]);
+        const float sc = s_scale[part];
+        r0 = fmaf(w.x, sc, r0); r1 = fmaf(w.y, sc, r1); r2 = fmaf(w.z, sc, r2); r3 = fmaf(w.w, sc, r3);
+        localDen = fmaf(s_den[part], sc, localDen);
+    }
+    const int emptyTail = 33 - activeParts;
+    if (emptyTail >= 1)
+    {
+        r0 = fmaf(0.0f, 0.0f, r0); r1 = fmaf(0.0f, 0.0f, r1);
+        r2 = fmaf(0.0f, 0.0f, r2); r3 = fmaf(0.0f, 0.0f, r3);
+    }
+    if (emptyTail >= 2)
+    {
+        r0 = fmaf(0.0f, 0.0f, r0); r1 = fmaf(0.0f, 0.0f, r1);
+        r2 = fmaf(0.0f, 0.0f, r2); r3 = fmaf(0.0f, 0.0f, r3);
+    }
+    require(isfinite(localDen) && localDen > 0.0f);
+    if (lane == 0 && p.observations)
+    {
+        QwenSparseAttentionObservation obs{};
+        obs.selected_tokens = static_cast<std::uint32_t>(selected);
+        for (int i = 0; i < activeParts; ++i)
+        {
+            obs.key_elements += s_keys[i];
+            obs.value_elements += s_vals[i];
+        }
+        p.observations[row * p.query_heads + head] = obs;
+    }
+    r0 /= localDen; r1 /= localDen; r2 /= localDen; r3 /= localDen;
+    if (p.gate)
+    {
+        const float4 g = *reinterpret_cast<const float4 *>(
+            p.gate + (std::size_t(row) * p.query_heads + head) * 256u + lane * 4u);
+        r0 *= 1.0f / (1.0f + expf(-g.x));
+        r1 *= 1.0f / (1.0f + expf(-g.y));
+        r2 *= 1.0f / (1.0f + expf(-g.z));
+        r3 *= 1.0f / (1.0f + expf(-g.w));
+    }
+    *reinterpret_cast<float4 *>(output + lane * 4u) = make_float4(r0, r1, r2, r3);
+}
 } // namespace llaminar2::qwen4exp::rocm_sparse_detail

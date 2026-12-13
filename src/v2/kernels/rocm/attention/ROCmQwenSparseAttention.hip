@@ -1245,11 +1245,56 @@ public:
     /** @copydoc IQwenSparseAttentionKernels::attention */
     void attention(const QwenSparseAttention &p, void *stream) const override
     {
-        // Post-rotary virtual-33 grouped verification (`row_capacity >= 2`) now executes
-        // `selectedAttentionFP16Tiles33_512T` (2 CTAs/CU, 12 active compute waves/CU) +
-        // `reduceAttentionPartitionsFP16_33` (24 VGPRs) directly via `rocmQwenSparseAttention`,
-        // beating the 1-CTA/CU G12 schedule on TP4, TP2, and TP1 across both dense and sparse.
-        rocmQwenSparseAttention(p, static_cast<hipStream_t>(stream));
+        auto hipStream = static_cast<hipStream_t>(stream);
+        if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 &&
+            !p.terminal_row_only &&
+            p.gpu_partials != nullptr &&
+            p.kv.keys.codec == TensorType::FP16 &&
+            p.kv.values.codec == TensorType::FP16 &&
+            !p.kv.key_policy.transformsOnRead() &&
+            !detail::isRotated(p.kv.values) &&
+            p.query_heads > 0 &&
+            (reinterpret_cast<std::uintptr_t>(p.kv.keys.data) % 16 == 0) &&
+            (p.kv.keys.token_stride_bytes % 16 == 0) &&
+            (p.kv.keys.head_stride_bytes % 16 == 0) &&
+            (reinterpret_cast<std::uintptr_t>(p.kv.values.data) % 16 == 0) &&
+            (p.kv.values.token_stride_bytes % 16 == 0) &&
+            (p.kv.values.head_stride_bytes % 16 == 0))
+        {
+            requireStream(hipStream);
+            validateQwenSparseAttention(p);
+            const int firstKvGroup = p.query_head_start / 12;
+            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+            int maxGroupSize = 0;
+            for (int g = firstKvGroup; g <= lastKvGroup; ++g)
+            {
+                const int lo = std::max(0, g * 12 - p.query_head_start);
+                const int hi = std::min(p.query_heads, (g + 1) * 12 - p.query_head_start);
+                maxGroupSize = std::max(maxGroupSize, hi - lo);
+            }
+            if (maxGroupSize > 6 && p.row_capacity >= 2)
+            {
+                const std::size_t kStride = p.kv.keys.token_stride_bytes;
+                const bool useOff32 =
+                    (kStride == p.kv.values.token_stride_bytes) &&
+                    (kStride >= 512u) &&
+                    (kStride < rocm_sparse_detail::kFA2SparseMaxOff32Bytes) &&
+                    (static_cast<std::uint64_t>(p.token_capacity) <
+                     rocm_sparse_detail::kFA2SparseMaxOff32Bytes / static_cast<std::uint64_t>(kStride));
+                const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                const dim3 grid(p.row_capacity, kvGroups, 33);
+                if (useOff32)
+                    rocm_sparse_detail::selectedAttentionFP16Tiles33_vQ3H<true, true><<<grid, 256, 0, hipStream>>>(p);
+                else
+                    rocm_sparse_detail::selectedAttentionFP16Tiles33_vQ3H<true, false><<<grid, 256, 0, hipStream>>>(p);
+                checkLaunch();
+                rocm_sparse_detail::reduceAttentionPartitionsFP16_33_64T
+                    <<<dim3(p.row_capacity, p.query_heads), 64, 0, hipStream>>>(p);
+                checkLaunch();
+                return;
+            }
+        }
+        rocmQwenSparseAttention(p, hipStream);
     }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */
     void prepareReplay(const QwenSparsePrepareReplay &p,void *stream) const override { rocmQwenSparsePrepareReplay(p,stream); }
