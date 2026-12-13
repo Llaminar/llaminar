@@ -13,6 +13,7 @@
 #include "kernels/cuda/moe/CUDAResidentDecodeRoutes.cuh"
 #include "kernels/cuda/moe/CUDAOriginalFloatingExpertDot.cuh"
 #include "kernels/cuda/moe/CUDAResidentPackedExpertDecode.cuh"
+#include "kernels/cuda/moe/CUDAMoENativeQuantisedDecodeHelpers.cuh"
 #include "kernels/cuda/moe/CUDAExpertQ8Activation.cuh"
 #include "CUDADeepSeekV4PostAttentionCommit.cuh"
 #include <cooperative_groups.h>
@@ -160,9 +161,72 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 const auto *const gate = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Gate);
                 const auto *const up = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Up);
                 if (gate->n != a.routed.intermediate || gate->k != a.width) __trap();
-                expert::publishResidentPackedExpertDecodeGateUpTile(*gate, *up, a.hiddenCodes, a.hiddenScales,
-                    static_cast<int>(tile % routedTiles * 32u), a.routed.operandLimit,
-                    a.routed.codes + offset, a.routed.scales + offset / 32u, scratch);
+                constexpr auto mx = kNativeQuantisedMXFP4Codebook;
+                if (gate->codebook_id == mx && up->codebook_id == mx && a.width == 4096)
+                {
+                    if (!native_quantised_pair_shape_ok<mx>(*gate, *up, gate->n, gate->k)) __trap();
+                    const unsigned lane = threadIdx.x % 32u, warp = threadIdx.x / 32u;
+                    const unsigned start = (tile % routedTiles) * 32u;
+                    float g = 0.f, u = 0.f;
+#pragma unroll 1
+                    for (unsigned base = 0; base < 16; base += 8) {
+                        const unsigned k = (warp + base) * 8u;
+                        float pg = 0.f, pu = 0.f;
+                        const unsigned col = start + lane;
+                        const auto gm = native_quantised_scale::metadataPlanes(*gate);
+                        const auto um = native_quantised_scale::metadataPlanes(*up);
+                        const auto load = [](const int4 *p) {
+                            int4 v;
+                            asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+                            return v;
+                        };
+                        auto gp = reinterpret_cast<const int4 *>(gate->payload) + k * gate->n + col;
+                        auto uptr = reinterpret_cast<const int4 *>(up->payload) + k * up->n + col;
+                        int4 gw = load(gp), uw = load(uptr);
+                        const auto consume = [&](unsigned packet, int4 gword, int4 uword) {
+                            const auto *codes = reinterpret_cast<const int *>(a.hiddenCodes + packet * 32u);
+                            const float scale = a.hiddenScales[packet];
+                            int groups[8];
+                            decode_moe_native_quantised_packet<mx, NativeMoEDotOrder::PartitionPartial>(reinterpret_cast<const uint8_t *>(&gword), groups);
+                            pg = __fadd_rn(pg, moe_native_quantised_block_contribution_rn<mx>(codes, groups, nullptr,
+                                gm, native_quantised_scale::blockMajorAddress(gm, packet, col, gate->n), scale));
+                            decode_moe_native_quantised_packet<mx, NativeMoEDotOrder::PartitionPartial>(reinterpret_cast<const uint8_t *>(&uword), groups);
+                            pu = __fadd_rn(pu, moe_native_quantised_block_contribution_rn<mx>(codes, groups, nullptr,
+                                um, native_quantised_scale::blockMajorAddress(um, packet, col, up->n), scale));
+                        };
+#pragma unroll 1
+                        for (unsigned packet = k; packet < k + 7u; ++packet) {
+                            gp += gate->n;
+                            uptr += up->n;
+                            int4 gn = load(gp), un = load(uptr);
+                            consume(packet, gw, uw);
+                            gw = gn;
+                            uw = un;
+                        }
+                        consume(k + 7u, gw, uw);
+                        scratch.first[warp][lane] = pg;
+                        scratch.second[warp][lane] = pu;
+                        __syncthreads();
+                        if (!warp) {
+#pragma unroll
+                            for (unsigned part = 0; part < 8; ++part) {
+                                g = moe_accumulate_rn(g, scratch.first[part][lane]);
+                                u = moe_accumulate_rn(u, scratch.second[part][lane]);
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    if (!warp) expert::publishExpertDecodeSwiGLUK32(g, u,
+                        a.routed.codes + offset + start, a.routed.scales + (offset + start) / 32u,
+                        lane, a.routed.operandLimit);
+                    __syncthreads();
+                }
+                else
+                {
+                    expert::publishResidentPackedExpertDecodeGateUpTile(*gate, *up, a.hiddenCodes, a.hiddenScales,
+                        static_cast<int>(tile % routedTiles * 32u), a.routed.operandLimit,
+                        a.routed.codes + offset, a.routed.scales + offset / 32u, scratch);
+                }
             }
             else
             {
@@ -202,6 +266,63 @@ namespace llaminar2::deepseek4::cuda::post_attention
         grid.sync();
         if constexpr (!Hosted && PackedRoutes)
         {
+            if (a.routed.intermediate == 1024)
+            {
+            for (auto stripe = blockIdx.x; stripe < static_cast<unsigned>(a.width / 16); stripe += gridDim.x) {
+                const unsigned tid = threadIdx.x;
+                const unsigned part = tid / 16u, lane = tid % 16u;
+                const unsigned col = stripe * 16u + lane;
+                float total = 0.f;
+                for (int slot = 0; slot < a.routes.topK; ++slot) {
+                    const auto offset = static_cast<std::size_t>(slot) * a.routed.intermediate;
+                    const auto *down = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Down);
+                    if (down->n != a.width || down->k != a.routed.intermediate) __trap();
+                    // K1024 retains sixteen ordered two-packet partials. Each half-warp
+                    // owns one partition across 16 adjacent columns; reuse the native plane.
+                    if (!native_quantised_desc_shape_ok_dynamic(*down, down->n, down->k)) __trap();
+                    if (down->codebook_id == kNativeQuantisedMXFP4Codebook) {
+                        constexpr auto mx = kNativeQuantisedMXFP4Codebook;
+                        const unsigned k0 = 2u * part;
+                        const auto *payload = reinterpret_cast<const int4 *>(down->payload) + k0 * down->n + col;
+                        const auto load = [](const int4 *p) {
+                            int4 v;
+                            asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+                            return v;
+                        };
+                        const int4 first = load(payload), second = load(payload + down->n);
+                        const auto metadata = native_quantised_scale::metadataPlanes(*down);
+                        const auto contribution = [&](const int4 &v, unsigned k) {
+                            int groups[8];
+                            decode_moe_native_quantised_packet<mx, NativeMoEDotOrder::PartitionPartial>(
+                                reinterpret_cast<const uint8_t *>(&v), groups);
+                            return moe_native_quantised_block_contribution_rn<mx>(
+                                reinterpret_cast<const int *>(a.routed.codes + offset + k * 32u), groups,
+                                nullptr, metadata, native_quantised_scale::blockMajorAddress(metadata, k, col, down->n),
+                                a.routed.scales[offset / 32u + k]);
+                        };
+                        const float f = __fadd_rn(0.f, contribution(first, k0));
+                        scratch.first[tid / 32u][tid % 32u] = __fadd_rn(f, contribution(second, k0 + 1u));
+                    } else {
+                        scratch.first[tid / 32u][tid % 32u] =
+                            native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::PartitionPartial>(
+                                *down, col, a.routed.codes + offset, a.routed.scales + offset / 32u,
+                                down->n, down->k, 2u * part, 2u * part + 2u);
+                    }
+                    __syncthreads();
+                    if (tid < 16u) {
+                        float row = 0.f;
+    #pragma unroll
+                        for (unsigned k = 0; k < 16; ++k)
+                            row = moe_accumulate_rn(row, scratch.first[k / 2u][(k % 2u) * 16u + lane]);
+                        total = device_fp32_contract::add(total, moe_weight_route_rn(a.routes.weights[slot], row));
+                    }
+                    __syncthreads();
+                }
+                if (tid < 16u) commitFoldedFFNColumn(commit, 0u, col, col, total);
+            }
+                grid.sync();
+                return;
+            }
             for (auto tile = blockIdx.x; tile < downTiles; tile += gridDim.x)
             {
                 const int column = static_cast<int>(tile * 32u);
