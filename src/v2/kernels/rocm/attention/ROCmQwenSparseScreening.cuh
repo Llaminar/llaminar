@@ -3043,6 +3043,8 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
         {
             if (n_buf > 0)
             {
+                // Ensure all prior s.ambig_blk writes (fast 1024-pool path) and s.wave_cnt reads complete before flush.
+                __syncthreads();
                 std::uint64_t *dbuf = (min_key == 0ULL) ? (s.bank[bank_act] + bank_sz) : s.bank[bank_act ^ 1];
                 // Parallel DefIn direct emit + zero-divergence Ambiguous index compaction into s.hist[0..n_amb-1].
                 // Scoped temporaries + LDS-cached count keep peak VGPRs <= 84 (0 B spills on gfx906 & gfx1100).
@@ -3067,11 +3069,11 @@ __global__ __launch_bounds__(256, 3) void refineAndSelectSingleCTAKernel(QwenSpa
                     if (is_amb)
                         s.hist[ab] = static_cast<std::uint32_t>(tid);
                     if (tid == 0)
-                        s.wave_cnt[0] = static_cast<std::uint32_t>(na);
+                        s.wave_cnt[kQsaWaves256] = static_cast<std::uint32_t>(na);
                     __syncthreads();
                 }
 
-                const int n_amb = static_cast<int>(s.wave_cnt[0]);
+                const int n_amb = static_cast<int>(s.wave_cnt[kQsaWaves256]);
                 const int lane = int(threadIdx.x) & 15;
                 const int sg = int(threadIdx.x) >> 4;
                 const float *qA = sQ + lane;

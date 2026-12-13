@@ -35658,6 +35658,14 @@ if(TARGET v2_test_rocm_qwen_sparse_attention)
         MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK rocm_gpu_0)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCm_QwenSparseFP16TileArithmetic)
+    add_v2_test(V2_Integration_ROCm_QwenSparseRefineMultiWaveFlushReplay
+        COMMAND $<TARGET_FILE:v2_test_rocm_qwen_sparse_attention>
+            --gtest_filter=ROCmQwenSparseAttention.RefineSingleCTAMultiWaveFlushAndSparse1RowReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;Qwen4Exp;Capture;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK rocm_gpu_0)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+        V2_Integration_ROCm_QwenSparseRefineMultiWaveFlushReplay)
 endif()
 
 if(NOT V2_PERF_TESTS_ONLY AND TARGET v2_test_rocm_qwen_sparse_attention)
