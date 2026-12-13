@@ -2318,7 +2318,12 @@ namespace
             }
             else if (kv_len >= 256)
             {
-                row_splits = deviceClampInt(32, 1, capped_launch);
+                // Keep short-KV split counts divisible by MI50's 30-split half-CU wave
+                // boundary when capped_launch is a multiple of 30 (e.g. 60/120), avoiding
+                // a 2-split tail wave (32 vs 30 -> -21 us/hop on p595 -c65536!).
+                const int short_target =
+                    (capped_launch >= 60 && (capped_launch % 30) == 0) ? 30 : 32;
+                row_splits = deviceClampInt(short_target, 1, capped_launch);
             }
             else
             {

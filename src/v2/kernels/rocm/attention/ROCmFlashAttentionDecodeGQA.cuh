@@ -220,6 +220,59 @@ namespace rocm_gqa_decode_detail
         return static_cast<uint16_t>(
             __builtin_amdgcn_raw_buffer_load_b16(r, static_cast<int>(voff), 0, Aux));
     }
+
+    __device__ __forceinline__ uint32_t gfx9Pack2HalfRN(float a, float b)
+    {
+        const __half2 h2 = __floats2half2_rn(a, b);
+        uint32_t u = 0u;
+        __builtin_memcpy(&u, &h2, sizeof(u));
+        return u;
+    }
+
+    __device__ __forceinline__ float gfx9Dot2F16(uint32_t a, uint32_t b, float acc)
+    {
+        using f16x2 = _Float16 __attribute__((ext_vector_type(2)));
+        f16x2 ha, hb;
+        __builtin_memcpy(&ha, &a, sizeof(ha));
+        __builtin_memcpy(&hb, &b, sizeof(hb));
+        return __builtin_amdgcn_fdot2(ha, hb, acc, false);
+    }
+
+    /** @brief Exact signed int8x4 -> two packed f16x2 `{b0,b1}`, `{b2,b3}` via GFX9 SDWA `sext`. */
+    __device__ __forceinline__ void gfx9I8x4ToF16x2Pair(uint32_t w, uint32_t &lo_01, uint32_t &hi_23)
+    {
+        uint32_t r0, r1;
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1"
+            : "=&v"(r0) : "v"(w));
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_3"
+            : "=&v"(r1) : "v"(w));
+        lo_01 = r0;
+        hi_23 = r1;
+    }
+
+    /** @brief Exact signed int8x4 pair -> 4 transposed packed f16x2 `{w0.b_k, w1.b_k}` via GFX9 SDWA `sext`. */
+    __device__ __forceinline__ void gfx9I8x4PairToTransposedF16x2(uint32_t w0, uint32_t w1, uint32_t out[4])
+    {
+        uint32_t r0, r1, r2, r3;
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_0"
+            : "=&v"(r0) : "v"(w0), "v"(w1));
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1"
+            : "=&v"(r1) : "v"(w0), "v"(w1));
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_2"
+            : "=&v"(r2) : "v"(w0), "v"(w1));
+        asm("v_cvt_f16_i16_sdwa %0, sext(%1) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_3\n\t"
+            "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_3"
+            : "=&v"(r3) : "v"(w0), "v"(w1));
+        out[0] = r0;
+        out[1] = r1;
+        out[2] = r2;
+        out[3] = r3;
+    }
 #else
 #define LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD 0
     struct GFX9BufRsrc
@@ -725,6 +778,43 @@ namespace rocm_gqa_decode_detail
         return out;
     }
 
+#if LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD
+    template <int HEAD_DIM>
+    static __device__ __forceinline__ void gfx9Transpose2xHalf(
+        const typename SubWave32Vec<KVTypeTag::FP16, HEAD_DIM>::Raw &v0,
+        const typename SubWave32Vec<KVTypeTag::FP16, HEAD_DIM>::Raw &v1,
+        uint32_t out[HEAD_DIM / kSubWaveSize])
+    {
+        if constexpr (HEAD_DIM == 256)
+        {
+            out[0] = __builtin_amdgcn_perm(v1.x, v0.x, 0x05040100u);
+            out[1] = __builtin_amdgcn_perm(v1.x, v0.x, 0x07060302u);
+            out[2] = __builtin_amdgcn_perm(v1.y, v0.y, 0x05040100u);
+            out[3] = __builtin_amdgcn_perm(v1.y, v0.y, 0x07060302u);
+            out[4] = __builtin_amdgcn_perm(v1.z, v0.z, 0x05040100u);
+            out[5] = __builtin_amdgcn_perm(v1.z, v0.z, 0x07060302u);
+            out[6] = __builtin_amdgcn_perm(v1.w, v0.w, 0x05040100u);
+            out[7] = __builtin_amdgcn_perm(v1.w, v0.w, 0x07060302u);
+        }
+        else if constexpr (HEAD_DIM == 128)
+        {
+            const uint32_t a0 = static_cast<uint32_t>(v0 & 0xFFFFFFFFull);
+            const uint32_t a1 = static_cast<uint32_t>(v0 >> 32);
+            const uint32_t b0 = static_cast<uint32_t>(v1 & 0xFFFFFFFFull);
+            const uint32_t b1 = static_cast<uint32_t>(v1 >> 32);
+            out[0] = __builtin_amdgcn_perm(b0, a0, 0x05040100u);
+            out[1] = __builtin_amdgcn_perm(b0, a0, 0x07060302u);
+            out[2] = __builtin_amdgcn_perm(b1, a1, 0x05040100u);
+            out[3] = __builtin_amdgcn_perm(b1, a1, 0x07060302u);
+        }
+        else
+        {
+            out[0] = __builtin_amdgcn_perm(v1, v0, 0x05040100u);
+            out[1] = __builtin_amdgcn_perm(v1, v0, 0x07060302u);
+        }
+    }
+#endif
+
     /** @brief Store lane's `HEAD_DIM / 32` contiguous O elements into epilogue LDS row. */
     template <int HEAD_DIM>
     static __device__ __forceinline__ void storeSubWaveOToLDS(
@@ -929,7 +1019,10 @@ namespace rocm_gqa_decode_detail
             return;
         }
 
-        // Overlaid shared memory (<= 8 KB total -> never LDS-limited!).
+        // Overlaid shared memory (<= 11.7 KB total -> 2 WGs/CU, never LDS-limited!).
+        constexpr bool kUseGFX9Q81Fdot2 =
+            (LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD != 0 &&
+             KV_TYPE == KVTypeTag::Q8_1 && HEAD_DIM == 256 && GQA_SUB <= 6);
         constexpr int kQF32Heads = (KV_TYPE == KVTypeTag::FP16) ? 1 : GQA_SUB;
         constexpr int kQFP16Heads = (KV_TYPE == KVTypeTag::FP16) ? GQA_SUB : 1;
         __shared__ union
@@ -938,6 +1031,7 @@ namespace rocm_gqa_decode_detail
             float q_f32[kQF32Heads][HEAD_DIM];
             float epilogue_O[8][HEAD_DIM];
         } smem;
+        __shared__ typename FP16Vec::Raw q_fp16_q81[kUseGFX9Q81Fdot2 ? GQA_SUB : 1][kSubWaveSize];
         __shared__ float sub_m[GQA_SUB][8];
         __shared__ float sub_l[GQA_SUB][8];
         __shared__ float sub_scales[GQA_SUB][8];
@@ -1009,12 +1103,45 @@ namespace rocm_gqa_decode_detail
                     qv = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
                         qv, smem.q_f32[g], tid, HEAD_DIM, k_basis, rotary_dim);
                     if (tid < HEAD_DIM)
-                        smem.q_f32[g][tid] = qv * scale_log2;
+                        smem.q_f32[g][tid] = qv;
+                }
+                __syncthreads();
+                if constexpr (kUseGFX9Q81Fdot2)
+                {
+                    // Pack raw (unscaled) Hadamard-rotated Q into FP16 for full FP16 dynamic range;
+                    // scale_log2 is folded into per-token kd0/kd1 with zero extra inner-loop ops!
+                    for (int idx = tid; idx < GQA_SUB * kSubWaveSize; idx += 256)
+                    {
+                        const int g = idx >> 5;
+                        const int l = idx & 31;
+                        q_fp16_q81[g][l] = packQFP16Lane<HEAD_DIM>(smem.q_f32[g], l);
+                    }
+                    __syncthreads();
+                }
+                for (int idx = tid; idx < GQA_SUB * (HEAD_DIM / 2); idx += 256)
+                {
+                    const int g = idx / (HEAD_DIM / 2);
+                    const int d2 = idx % (HEAD_DIM / 2);
+                    float2 qv = reinterpret_cast<const float2 *>(smem.q_f32[g])[d2];
+                    qv.x *= scale_log2;
+                    qv.y *= scale_log2;
+                    reinterpret_cast<float2 *>(smem.q_f32[g])[d2] = qv;
                 }
             }
             else
             {
-                // Exact FP32 Q pre-scaled by scale_log2 (saves 2*GQA_SUB FMULs/iter, zero Q8 error!).
+                if constexpr (kUseGFX9Q81Fdot2)
+                {
+                    for (int idx = tid; idx < GQA_SUB * kSubWaveSize; idx += 256)
+                    {
+                        const int g = idx >> 5;
+                        const int l = idx & 31;
+                        const float *Q_head =
+                            Q + static_cast<size_t>(batch_idx * n_heads + first_head + g) * HEAD_DIM;
+                        q_fp16_q81[g][l] = packQFP16Lane<HEAD_DIM>(Q_head, l);
+                    }
+                }
+                // Exact FP32 Q pre-scaled by scale_log2 for the tail loop (and non-GFX9).
                 for (int idx = tid; idx < GQA_SUB * (HEAD_DIM / 2); idx += 256)
                 {
                     const int g = idx / (HEAD_DIM / 2);
@@ -1123,31 +1250,22 @@ namespace rocm_gqa_decode_detail
                     }
                     else // KV_TYPE == KVTypeTag::Q8_1
                     {
-                        const float kd0 = Vec::scale(k0);
-                        const float kd1 = Vec::scale(k1);
-                        if constexpr (HEAD_DIM == 256)
+                        if constexpr (kUseGFX9Q81Fdot2)
                         {
-                            // Process lo4 (qs.x) then hi4 (qs.y) to cut live kf+q VGPRs from 24 -> 12
-                            // with identical LDS read count and exact arithmetic order!
-                            float kf0[4];
-                            float kf1[4];
-                            Vec::unpackRawI8Lo4(k0, kf0);
-                            Vec::unpackRawI8Lo4(k1, kf1);
+#if LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD
+                            const float kd0 = Vec::scale(k0) * scale_log2;
+                            const float kd1 = Vec::scale(k1) * scale_log2;
+                            uint4 kh0, kh1;
+                            gfx9I8x4ToF16x2Pair(k0.qs.x, kh0.x, kh0.y);
+                            gfx9I8x4ToF16x2Pair(k0.qs.y, kh0.z, kh0.w);
+                            gfx9I8x4ToF16x2Pair(k1.qs.x, kh1.x, kh1.y);
+                            gfx9I8x4ToF16x2Pair(k1.qs.y, kh1.z, kh1.w);
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
                             {
-                                const float4 qa = reinterpret_cast<const float4 *>(smem.q_f32[g])[slane * 2 + 0];
-                                dots[g] = fmaf(qa.w, kf0[3], fmaf(qa.z, kf0[2], fmaf(qa.y, kf0[1], qa.x * kf0[0])));
-                                dots[GQA_SUB + g] = fmaf(qa.w, kf1[3], fmaf(qa.z, kf1[2], fmaf(qa.y, kf1[1], qa.x * kf1[0])));
-                            }
-                            Vec::unpackRawI8Hi4(k0, kf0);
-                            Vec::unpackRawI8Hi4(k1, kf1);
-                            #pragma unroll
-                            for (int g = 0; g < GQA_SUB; ++g)
-                            {
-                                const float4 qb = reinterpret_cast<const float4 *>(smem.q_f32[g])[slane * 2 + 1];
-                                dots[g] = fmaf(qb.w, kf0[3], fmaf(qb.z, kf0[2], fmaf(qb.y, kf0[1], fmaf(qb.x, kf0[0], dots[g]))));
-                                dots[GQA_SUB + g] = fmaf(qb.w, kf1[3], fmaf(qb.z, kf1[2], fmaf(qb.y, kf1[1], fmaf(qb.x, kf1[0], dots[GQA_SUB + g]))));
+                                const uint4 qh = q_fp16_q81[g][slane];
+                                dots[g] = FP16Vec::dot(qh, kh0);
+                                dots[GQA_SUB + g] = FP16Vec::dot(qh, kh1);
                             }
                             quadReduceSumBatch(dots);
                             #pragma unroll
@@ -1157,29 +1275,68 @@ namespace rocm_gqa_decode_detail
                                 dots[GQA_SUB + g] *= kd1;
                             }
                             block8ReduceSumBatch(dots);
+#endif
                         }
                         else
                         {
-                            float kf0[DIMS_PER_LANE];
-                            float kf1[DIMS_PER_LANE];
-                            Vec::unpackRawI8(k0, kf0);
-                            Vec::unpackRawI8(k1, kf1);
-                            #pragma unroll
-                            for (int g = 0; g < GQA_SUB; ++g)
+                            const float kd0 = Vec::scale(k0);
+                            const float kd1 = Vec::scale(k1);
+                            if constexpr (HEAD_DIM == 256)
                             {
-                                const float *q_ptr = smem.q_f32[g] + slane * DIMS_PER_LANE;
-                                float d0 = 0.0f;
-                                float d1 = 0.0f;
+                                // Process lo4 (qs.x) then hi4 (qs.y) to cut live kf+q VGPRs from 24 -> 12
+                                // with identical LDS read count and exact arithmetic order!
+                                float kf0[4];
+                                float kf1[4];
+                                Vec::unpackRawI8Lo4(k0, kf0);
+                                Vec::unpackRawI8Lo4(k1, kf1);
                                 #pragma unroll
-                                for (int i = 0; i < DIMS_PER_LANE; ++i)
+                                for (int g = 0; g < GQA_SUB; ++g)
                                 {
-                                    d0 = fmaf(q_ptr[i], kf0[i], d0);
-                                    d1 = fmaf(q_ptr[i], kf1[i], d1);
+                                    const float4 qa = reinterpret_cast<const float4 *>(smem.q_f32[g])[slane * 2 + 0];
+                                    dots[g] = fmaf(qa.w, kf0[3], fmaf(qa.z, kf0[2], fmaf(qa.y, kf0[1], qa.x * kf0[0])));
+                                    dots[GQA_SUB + g] = fmaf(qa.w, kf1[3], fmaf(qa.z, kf1[2], fmaf(qa.y, kf1[1], qa.x * kf1[0])));
                                 }
-                                dots[g] = d0 * kd0;
-                                dots[GQA_SUB + g] = d1 * kd1;
+                                Vec::unpackRawI8Hi4(k0, kf0);
+                                Vec::unpackRawI8Hi4(k1, kf1);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float4 qb = reinterpret_cast<const float4 *>(smem.q_f32[g])[slane * 2 + 1];
+                                    dots[g] = fmaf(qb.w, kf0[3], fmaf(qb.z, kf0[2], fmaf(qb.y, kf0[1], fmaf(qb.x, kf0[0], dots[g]))));
+                                    dots[GQA_SUB + g] = fmaf(qb.w, kf1[3], fmaf(qb.z, kf1[2], fmaf(qb.y, kf1[1], fmaf(qb.x, kf1[0], dots[GQA_SUB + g]))));
+                                }
+                                quadReduceSumBatch(dots);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    dots[g] *= kd0;
+                                    dots[GQA_SUB + g] *= kd1;
+                                }
+                                block8ReduceSumBatch(dots);
                             }
-                            subwave32ReduceSumBatch(dots);
+                            else
+                            {
+                                float kf0[DIMS_PER_LANE];
+                                float kf1[DIMS_PER_LANE];
+                                Vec::unpackRawI8(k0, kf0);
+                                Vec::unpackRawI8(k1, kf1);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float *q_ptr = smem.q_f32[g] + slane * DIMS_PER_LANE;
+                                    float d0 = 0.0f;
+                                    float d1 = 0.0f;
+                                    #pragma unroll
+                                    for (int i = 0; i < DIMS_PER_LANE; ++i)
+                                    {
+                                        d0 = fmaf(q_ptr[i], kf0[i], d0);
+                                        d1 = fmaf(q_ptr[i], kf1[i], d1);
+                                    }
+                                    dots[g] = d0 * kd0;
+                                    dots[GQA_SUB + g] = d1 * kd1;
+                                }
+                                subwave32ReduceSumBatch(dots);
+                            }
                         }
                     }
 
@@ -1199,114 +1356,189 @@ namespace rocm_gqa_decode_detail
                     {
                         const float vd0 = Vec::scale(v0);
                         const float vd1 = Vec::scale(v1);
+                        // Single wave-uniform rescale check across all GQA_SUB heads eliminates
+                        // 6 sequential CFG diamonds & ~150 v_mov register copies (-30 us/hop!).
+                        float m_tile[GQA_SUB];
+                        bool any_up = false;
                         #pragma unroll
                         for (int g = 0; g < GQA_SUB; ++g)
                         {
-                            const float s0 = dots[g]; // already log2-scaled via Q_f32!
-                            const float s1 = dots[GQA_SUB + g];
-                            const float m_tile = fmaxf(s0, s1);
-                            if (__any(m_tile > m_local[g]))
-                            {
-                                const float m_new = fmaxf(m_local[g], m_tile);
-                                const float sc = fastExp2HW(m_local[g] - m_new);
-                                l_local[g] *= sc;
-                                m_local[g] = m_new;
-                                #pragma unroll
-                                for (int k = 0; k < DIMS_PER_LANE; ++k)
-                                    O_lane[g][k] *= sc;
-                            }
-                            const float m_cur = m_local[g];
-                            const float p0 = fastExp2HW(s0 - m_cur);
-                            const float p1 = fastExp2HW(s1 - m_cur);
-                            l_local[g] += (p0 + p1);
-                            // Overwrite dots[] in-place to save 2*GQA_SUB VGPRs!
-                            dots[g] = p0 * vd0;
-                            dots[GQA_SUB + g] = p1 * vd1;
+                            m_tile[g] = fmaxf(dots[g], dots[GQA_SUB + g]);
+                            any_up = any_up || (m_tile[g] > m_local[g]);
                         }
-                        if constexpr (HEAD_DIM == 256)
+                        if (__any(any_up))
                         {
-                            float vf[4];
-                            Vec::unpackRawI8Lo4(v0, vf);
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
                             {
-                                const float p0 = dots[g];
-                                #pragma unroll
-                                for (int k = 0; k < 4; ++k)
-                                    O_lane[g][k] = fmaf(p0, vf[k], O_lane[g][k]);
+                                if (m_tile[g] > m_local[g])
+                                {
+                                    const float sc = fastExp2HW(m_local[g] - m_tile[g]);
+                                    l_local[g] *= sc;
+                                    m_local[g] = m_tile[g];
+                                    #pragma unroll
+                                    for (int k = 0; k < DIMS_PER_LANE; ++k)
+                                        O_lane[g][k] *= sc;
+                                }
                             }
-                            Vec::unpackRawI8Hi4(v0, vf);
+                        }
+                        if constexpr (kUseGFX9Q81Fdot2)
+                        {
+#if LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD
+                            // Scale p*vd by 16.0f (exact power-of-2; undone once via *0.0625f after the
+                            // pair loop) for 16x extra FP16 underflow margin on small Q8_1 V scales!
+                            const float vd0_s = vd0 * 16.0f;
+                            const float vd1_s = vd1 * 16.0f;
+                            uint32_t p01[GQA_SUB];
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
                             {
-                                const float p0 = dots[g];
-                                #pragma unroll
-                                for (int k = 0; k < 4; ++k)
-                                    O_lane[g][4 + k] = fmaf(p0, vf[k], O_lane[g][4 + k]);
+                                const float m_cur = m_local[g];
+                                const float p0 = fastExp2HW(dots[g] - m_cur);
+                                const float p1 = fastExp2HW(dots[GQA_SUB + g] - m_cur);
+                                l_local[g] += (p0 + p1);
+                                p01[g] = gfx9Pack2HalfRN(p0 * vd0_s, p1 * vd1_s);
                             }
-                            Vec::unpackRawI8Lo4(v1, vf);
+                            uint32_t v01[8];
+                            gfx9I8x4PairToTransposedF16x2(v0.qs.x, v1.qs.x, v01);
+                            gfx9I8x4PairToTransposedF16x2(v0.qs.y, v1.qs.y, v01 + 4);
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
-                            {
-                                const float p1 = dots[GQA_SUB + g];
                                 #pragma unroll
-                                for (int k = 0; k < 4; ++k)
-                                    O_lane[g][k] = fmaf(p1, vf[k], O_lane[g][k]);
-                            }
-                            Vec::unpackRawI8Hi4(v1, vf);
-                            #pragma unroll
-                            for (int g = 0; g < GQA_SUB; ++g)
-                            {
-                                const float p1 = dots[GQA_SUB + g];
-                                #pragma unroll
-                                for (int k = 0; k < 4; ++k)
-                                    O_lane[g][4 + k] = fmaf(p1, vf[k], O_lane[g][4 + k]);
-                            }
+                                for (int k = 0; k < 8; ++k)
+                                    O_lane[g][k] = gfx9Dot2F16(p01[g], v01[k], O_lane[g][k]);
+#endif
                         }
                         else
                         {
-                            float vf[DIMS_PER_LANE];
-                            Vec::unpackRawI8(v0, vf);
                             #pragma unroll
                             for (int g = 0; g < GQA_SUB; ++g)
                             {
-                                const float p0 = dots[g];
-                                #pragma unroll
-                                for (int k = 0; k < DIMS_PER_LANE; ++k)
-                                    O_lane[g][k] = fmaf(p0, vf[k], O_lane[g][k]);
+                                const float m_cur = m_local[g];
+                                const float p0 = fastExp2HW(dots[g] - m_cur);
+                                const float p1 = fastExp2HW(dots[GQA_SUB + g] - m_cur);
+                                l_local[g] += (p0 + p1);
+                                // Overwrite dots[] in-place to save 2*GQA_SUB VGPRs!
+                                dots[g] = p0 * vd0;
+                                dots[GQA_SUB + g] = p1 * vd1;
                             }
-                            Vec::unpackRawI8(v1, vf);
-                            #pragma unroll
-                            for (int g = 0; g < GQA_SUB; ++g)
+                            if constexpr (HEAD_DIM == 256)
                             {
-                                const float p1 = dots[GQA_SUB + g];
+                                float vf[4];
+                                Vec::unpackRawI8Lo4(v0, vf);
                                 #pragma unroll
-                                for (int k = 0; k < DIMS_PER_LANE; ++k)
-                                    O_lane[g][k] = fmaf(p1, vf[k], O_lane[g][k]);
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p0 = dots[g];
+                                    #pragma unroll
+                                    for (int k = 0; k < 4; ++k)
+                                        O_lane[g][k] = fmaf(p0, vf[k], O_lane[g][k]);
+                                }
+                                Vec::unpackRawI8Hi4(v0, vf);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p0 = dots[g];
+                                    #pragma unroll
+                                    for (int k = 0; k < 4; ++k)
+                                        O_lane[g][4 + k] = fmaf(p0, vf[k], O_lane[g][4 + k]);
+                                }
+                                Vec::unpackRawI8Lo4(v1, vf);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p1 = dots[GQA_SUB + g];
+                                    #pragma unroll
+                                    for (int k = 0; k < 4; ++k)
+                                        O_lane[g][k] = fmaf(p1, vf[k], O_lane[g][k]);
+                                }
+                                Vec::unpackRawI8Hi4(v1, vf);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p1 = dots[GQA_SUB + g];
+                                    #pragma unroll
+                                    for (int k = 0; k < 4; ++k)
+                                        O_lane[g][4 + k] = fmaf(p1, vf[k], O_lane[g][4 + k]);
+                                }
+                            }
+                            else
+                            {
+                                float vf[DIMS_PER_LANE];
+                                Vec::unpackRawI8(v0, vf);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p0 = dots[g];
+                                    #pragma unroll
+                                    for (int k = 0; k < DIMS_PER_LANE; ++k)
+                                        O_lane[g][k] = fmaf(p0, vf[k], O_lane[g][k]);
+                                }
+                                Vec::unpackRawI8(v1, vf);
+                                #pragma unroll
+                                for (int g = 0; g < GQA_SUB; ++g)
+                                {
+                                    const float p1 = dots[GQA_SUB + g];
+                                    #pragma unroll
+                                    for (int k = 0; k < DIMS_PER_LANE; ++k)
+                                        O_lane[g][k] = fmaf(p1, vf[k], O_lane[g][k]);
+                                }
                             }
                         }
                     }
                     else // KV_TYPE == KVTypeTag::FP16
                     {
+                        float m_tile[GQA_SUB];
+                        bool any_up = false;
                         #pragma unroll
                         for (int g = 0; g < GQA_SUB; ++g)
                         {
-                            const float s0 = dots[g] * scale_log2;
-                            const float s1 = dots[GQA_SUB + g] * scale_log2;
-                            const float m_tile = fmaxf(s0, s1);
-                            if (__any(m_tile > m_local[g]))
+                            dots[g] *= scale_log2;
+                            dots[GQA_SUB + g] *= scale_log2;
+                            m_tile[g] = fmaxf(dots[g], dots[GQA_SUB + g]);
+                            any_up = any_up || (m_tile[g] > m_local[g]);
+                        }
+                        if (__any(any_up))
+                        {
+                            #pragma unroll
+                            for (int g = 0; g < GQA_SUB; ++g)
                             {
-                                const float m_new = fmaxf(m_local[g], m_tile);
-                                const float sc = fastExp2HW(m_local[g] - m_new);
-                                l_local[g] *= sc;
-                                m_local[g] = m_new;
-                                #pragma unroll
-                                for (int k = 0; k < DIMS_PER_LANE; ++k)
-                                    O_lane[g][k] *= sc;
+                                if (m_tile[g] > m_local[g])
+                                {
+                                    const float sc = fastExp2HW(m_local[g] - m_tile[g]);
+                                    l_local[g] *= sc;
+                                    m_local[g] = m_tile[g];
+                                    #pragma unroll
+                                    for (int k = 0; k < DIMS_PER_LANE; ++k)
+                                        O_lane[g][k] *= sc;
+                                }
                             }
+                        }
+#if LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD
+                        uint32_t p01[GQA_SUB];
+                        #pragma unroll
+                        for (int g = 0; g < GQA_SUB; ++g)
+                        {
                             const float m_cur = m_local[g];
-                            const float p0 = fastExp2HW(s0 - m_cur);
-                            const float p1 = fastExp2HW(s1 - m_cur);
+                            const float p0 = fastExp2HW(dots[g] - m_cur);
+                            const float p1 = fastExp2HW(dots[GQA_SUB + g] - m_cur);
+                            l_local[g] += (p0 + p1);
+                            p01[g] = gfx9Pack2HalfRN(p0, p1);
+                        }
+                        uint32_t v01[DIMS_PER_LANE];
+                        gfx9Transpose2xHalf<HEAD_DIM>(v0, v1, v01);
+                        #pragma unroll
+                        for (int g = 0; g < GQA_SUB; ++g)
+                            #pragma unroll
+                            for (int k = 0; k < DIMS_PER_LANE; ++k)
+                                O_lane[g][k] = gfx9Dot2F16(p01[g], v01[k], O_lane[g][k]);
+#else
+                        #pragma unroll
+                        for (int g = 0; g < GQA_SUB; ++g)
+                        {
+                            const float m_cur = m_local[g];
+                            const float p0 = fastExp2HW(dots[g] - m_cur);
+                            const float p1 = fastExp2HW(dots[GQA_SUB + g] - m_cur);
                             l_local[g] += (p0 + p1);
                             dots[g] = p0;
                             dots[GQA_SUB + g] = p1;
@@ -1330,7 +1562,17 @@ namespace rocm_gqa_decode_detail
                             for (int k = 0; k < DIMS_PER_LANE; ++k)
                                 O_lane[g][k] = fmaf(p1, vf[k], O_lane[g][k]);
                         }
+#endif
                     }
+                }
+                if constexpr (kUseGFX9Q81Fdot2)
+                {
+                    // Exact power-of-2 unscale of the 16.0f P*V headroom scale before any tail tokens!
+                    #pragma unroll
+                    for (int g = 0; g < GQA_SUB; ++g)
+                        #pragma unroll
+                        for (int k = 0; k < DIMS_PER_LANE; ++k)
+                            O_lane[g][k] *= 0.0625f;
                 }
                 kv_pos += n_pairs * pair_step;
                 physical_kv_pos = phys0;
@@ -1900,10 +2142,6 @@ namespace rocm_gqa_decode_detail
             return false;
 
         const bool shared_kv = (row_mode == FlashDecodeRowMode::SharedKVVerifier);
-        // Bypass L2 (`slc=1`, L1D-coalesced) ONLY on M=1 streaming decode/draft so
-        // 67 MB FP16 / 38 MB Q8_1 KV never pollutes L2, while M=2..16 SharedKVVerifier
-        // keeps `slc=0` so all M rows share each split hot in MI50's 4 MB L2!
-        const bool stream_bypass_l2 = (!shared_kv && row_count == 1);
 
         // Identical max_sub across M=1 and M=2..16 (<=6 on FP16/Q8_1 so every ratio uses
         // B_c=2 K-Pipe and VGPR<=128 -> 2 WGs/CU; <=8 on BF16/FP32), guaranteeing strict
@@ -1917,6 +2155,12 @@ namespace rocm_gqa_decode_detail
             return false;
 
         const int num_subgroups = n_heads / gqa_sub;
+        // Bypass L2 (`slc=1`, L1D-coalesced) ONLY on M=1 when each KV head is read by a single
+        // subgroup CTA (`num_subgroups <= n_kv_heads`). When multiple subgroups share a KV head
+        // (e.g. 24Q/2KV ReplicatedPerParticipant: 2 CTAs/KV head) or on M>1 SharedKVVerifier,
+        // keep `slc=0` so peer CTAs share K/V hot in MI50's 4 MB L2 (-42 us/hop on FP16 64K!).
+        const bool stream_bypass_l2 =
+            (!shared_kv && row_count == 1 && num_subgroups <= n_kv_heads);
         const dim3 grid = shared_kv
                               ? dim3(row_count, num_subgroups, num_splits)
                               : dim3(num_subgroups, num_splits, row_count);
