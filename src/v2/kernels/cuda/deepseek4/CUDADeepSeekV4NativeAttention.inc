@@ -200,7 +200,7 @@ namespace
             }
             if (tiles) grid.sync();
             if (!blockIdx.x)
-                backend::publishIndexerShortlistRow(i, 0, 0, static_cast<int>(visible), true,
+                backend::publishIndexerShortlistRow<IndexerTopKArgs, false, true>(i, 0, 0, static_cast<int>(visible), true,
                     *reinterpret_cast<backend::IndexerShortlistScratch *>(scratch));
             grid.sync();
         }

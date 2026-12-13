@@ -453,7 +453,7 @@ struct IndexerShortlistScratch
 };
 
 /** @brief Publish the original ascending shortlist for one row, with no score reads when all keys fit. */
-template <class IndexerArgs, bool CompactPrefill = false>
+template <class IndexerArgs, bool CompactPrefill = false, bool WarpPrefix = false>
 __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerArgs &a, int r, int passRow,
     int visible, bool skipAllFitScores, IndexerShortlistScratch &bank, int poolStride = 0)
 {
@@ -486,7 +486,39 @@ __device__ __forceinline__ void publishIndexerShortlistRow(const IndexerArgs &a,
             if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
-        if (threadIdx.x == 0)
+        if constexpr (WarpPrefix)
+        {
+            if (threadIdx.x < 32u)
+            {
+                constexpr unsigned lanes = 0xffffffffu;
+                const unsigned lane = threadIdx.x;
+                const unsigned high = 255u - lane * 8u;
+                const unsigned rank = remaining;
+                unsigned total = 0;
+                #pragma unroll
+                for (unsigned i = 0; i < 8; ++i) total += histogram[high - i];
+                unsigned cumulative = total;
+                #pragma unroll
+                for (unsigned step = 1; step < 32; step *= 2)
+                {
+                    const unsigned prior = __shfl_up_sync(lanes, cumulative, step);
+                    if (lane >= step) cumulative += prior;
+                }
+                const unsigned earlier = cumulative - total;
+                // All lanes must read the old rank before the winner updates it.
+                __syncwarp(lanes);
+                if (earlier < rank && rank <= cumulative)
+                {
+                    unsigned need = rank - earlier;
+                    unsigned digit = high;
+                    while (histogram[digit] < need) need -= histogram[digit--];
+                    prefix |= digit << shift;
+                    prefixMask |= 0xFFu << shift;
+                    remaining = need;
+                }
+            }
+        }
+        else if (threadIdx.x == 0)
         {
             unsigned need = remaining;
             int digit = 255;
