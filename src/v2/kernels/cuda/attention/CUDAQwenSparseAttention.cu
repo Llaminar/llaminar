@@ -11,6 +11,7 @@
 #include "kernels/qwen4exp/QwenSparseGPU.cuh"
 #include "CUDAQwenSparseScreening.cuh"
 #include "CUDAQwenSparseFP16Attention.cuh"
+#include "CUDAQwenSparseQ81Attention.cuh"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1047,6 +1048,60 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
         checkLaunch();
     }
     cuda_sparse_detail::dispatchAttention(p.kv, [&]<TensorType Key, TensorType Value>() {
+        if constexpr (Key == TensorType::Q8_1 && Value == TensorType::Q8_1)
+        {
+            const bool alignedQ81 =
+                (reinterpret_cast<std::uintptr_t>(p.kv.keys.data) % alignof(Q8_1Block) == 0) &&
+                (p.kv.keys.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (p.kv.keys.head_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (reinterpret_cast<std::uintptr_t>(p.kv.values.data) % alignof(Q8_1Block) == 0) &&
+                (p.kv.values.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (p.kv.values.head_stride_bytes % alignof(Q8_1Block) == 0);
+            const bool transforms = p.kv.key_policy.transformsOnRead();
+            const bool supportedTransform = !transforms ||
+                (p.kv.key_rotary_dim == 64 &&
+                 (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta ||
+                  p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes));
+            if (alignedQ81 && supportedTransform && !detail::isRotated(p.kv.values) && p.query_heads > 0)
+            {
+                const auto launchQ81 = [&]<bool TransformKeys, bool CanonicalTheta>() {
+                    if (p.row_capacity == 1 || p.query_heads < 6)
+                    {
+                        cuda_sparse_detail::selectedAttentionQ81RegQ1<TransformKeys, CanonicalTheta>
+                            <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+                    }
+                    else if (p.row_capacity <= 8 || p.query_heads < 12)
+                    {
+                        const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                        cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 6>
+                            <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
+                    }
+                    else if (p.row_capacity <= 16)
+                    {
+                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>>();
+                        cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>
+                            <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
+                    }
+                    else
+                    {
+                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>>();
+                        cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>
+                            <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 128, 0, stream>>>(p);
+                    }
+                };
+                if (!transforms)
+                    launchQ81.template operator()<false, false>();
+                else if (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta)
+                    launchQ81.template operator()<true, true>();
+                else
+                    launchQ81.template operator()<true, false>();
+                checkLaunch();
+                cuda_sparse_detail::reduceAttentionPartitions<Value><<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+                return;
+            }
+        }
         if constexpr(Key==TensorType::TQ4 || Key==TensorType::TQ8)
             cuda_sparse_detail::selectedAttentionPartitions<Key,Value,false><<<dim3(p.row_capacity,p.query_heads,QwenSparsePartitions),256,0,stream>>>(p);
         else if(p.kv.key_policy.transformsOnRead())

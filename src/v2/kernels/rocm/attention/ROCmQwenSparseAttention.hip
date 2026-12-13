@@ -11,6 +11,7 @@
 #include "kernels/qwen4exp/QwenSparseGPU.cuh"
 #include "ROCmQwenSparseScreening.cuh"
 #include "ROCmQwenSparseFP16Attention.cuh"
+#include "ROCmQwenSparseQ81Attention.cuh"
 #include <stdexcept>
 #include <string>
 namespace llaminar2::qwen4exp
@@ -847,6 +848,95 @@ void rocmQwenSparseAttention(const QwenSparseAttention &p, hipStream_t stream)
         checkLaunch();
     }
     rocm_sparse_detail::dispatchAttention(p.kv, [&]<TensorType Key, TensorType Value>() {
+        if constexpr (Key == TensorType::Q8_1 && Value == TensorType::Q8_1)
+        {
+            const bool alignedQ81 =
+                (reinterpret_cast<std::uintptr_t>(p.kv.keys.data) % alignof(Q8_1Block) == 0) &&
+                (p.kv.keys.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (p.kv.keys.head_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (reinterpret_cast<std::uintptr_t>(p.kv.values.data) % alignof(Q8_1Block) == 0) &&
+                (p.kv.values.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+                (p.kv.values.head_stride_bytes % alignof(Q8_1Block) == 0);
+            const bool transforms = p.kv.key_policy.transformsOnRead();
+            const bool supportedTransform = !transforms ||
+                (p.kv.key_rotary_dim == 64 &&
+                 (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta ||
+                  p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes));
+            if (alignedQ81 && supportedTransform && !detail::isRotated(p.kv.values) && p.query_heads > 0)
+            {
+                const auto launchQ81 = [&]<bool TransformKeys, bool CanonicalTheta>() {
+                    if (p.row_capacity == 1)
+                    {
+                        if (p.query_heads >= 2 && p.query_heads < 12)
+                        {
+                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
+                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else
+                        {
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
+                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                    }
+                    else if (p.row_capacity <= 8)
+                    {
+                        if (p.query_heads >= 12)
+                        {
+                            const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 6>
+                                <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else if (p.query_heads >= 2)
+                        {
+                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
+                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else
+                        {
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
+                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                    }
+                    else
+                    {
+                        if (p.query_heads >= 12)
+                        {
+                            const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 12>
+                                <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else if (p.query_heads >= 6)
+                        {
+                            const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 6>
+                                <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else if (p.query_heads >= 2)
+                        {
+                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
+                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                        else
+                        {
+                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
+                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+                        }
+                    }
+                };
+                if (!transforms)
+                    launchQ81.template operator()<false, false>();
+                else if (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta)
+                    launchQ81.template operator()<true, true>();
+                else
+                    launchQ81.template operator()<true, false>();
+                checkLaunch();
+                rocm_sparse_detail::reduceAttentionPartitions<Value><<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+                return;
+            }
+        }
         if constexpr(Key==TensorType::TQ4 || Key==TensorType::TQ8)
             rocm_sparse_detail::selectedAttentionPartitions<Key,Value,false><<<dim3(p.row_capacity,p.query_heads,QwenSparsePartitions),256,0,stream>>>(p);
         else if(p.kv.key_policy.transformsOnRead())
