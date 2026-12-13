@@ -146,10 +146,25 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
 #pragma unroll
         for(int p=0;p<PartsPerChunk;++p)
         {
+            // Keep the next K32 payload in registers while decoding this one.
+            // Never read beyond the current partition or across a ring join.
+            const auto payload=[&](int k,int j) {
+                const int index=warp*ColsPerWarp+j*8+lane/4;
+                return stage.weights[k][index*4+lane%4];
+            };
+            uint32_t pending[Mmas];
+#pragma unroll
+            for(int j=0;j<Mmas;++j) pending[j]=payload(p*KSteps,j);
 #pragma unroll 1
             for(int kk=0;kk<KSteps;++kk)
             {
                 const int k=p*KSteps+kk;
+                uint32_t current[Mmas];
+#pragma unroll
+                for(int j=0;j<Mmas;++j) {
+                    current[j]=pending[j];
+                    if(kk+1<KSteps) pending[j]=payload(k+1,j);
+                }
                 uint32_t av[RowGroups][4];
                 float as[RowGroups][2];
 #pragma unroll
@@ -163,9 +178,9 @@ __device__ __forceinline__ void projectWideMXFP4(const IO &a, ResidentRoutedImma
 #pragma unroll
                 for(int j=0;j<Mmas;++j)
                 {
-                    const int c=c0+j*8, index=warp*ColsPerWarp+j*8+lane/4;
+                    const int c=c0+j*8;
                     uint32_t w0,w1;
-                    decode::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(stage.weights[k][index*4+lane%4],w0,w1);
+                    decode::nibble_lut_decode_word<kNativeQuantisedMXFP4Codebook>(current[j],w0,w1);
                     const auto *exp=stage.exponents[k];
                     const float s0=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c]));
                     const float s1=scale::stagedNativeScale(mxfp4::powerOfTwoBF16Word(exp[c+1]));
