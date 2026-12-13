@@ -3997,6 +3997,11 @@ static int nativeKVDecodeLaunch(
         const int gqa_sub =
             llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
                 n_heads, n_kv_heads, num_splits, head_start, gqa_n_rep);
+        const bool use_tc_sm80 =
+            (KV_TYPE != NativeKVType::FP32) &&
+            (llaminar2::cuda::fa2_policy::bindCUDAFA2Hardware(
+                 llaminar2::cudaHardwareMetadata().at(device_idx))
+                 .sm_major >= 8);
         constexpr int row_mode =
             (ROW_MODE == FlashDecodeRowMode::OrdinaryBatch)
                 ? 0
@@ -4009,7 +4014,7 @@ static int nativeKVDecodeLaunch(
                 gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
                 query_rows, kv_len, scale, Q, k_typed, v_typed,
                 O_partial, m_partial, l_partial, device_params,
-                head_start, gqa_n_rep, cuda_stream);
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
         }
         else if (head_dim == 128)
         {
@@ -4017,7 +4022,7 @@ static int nativeKVDecodeLaunch(
                 gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
                 query_rows, kv_len, scale, Q, k_typed, v_typed,
                 O_partial, m_partial, l_partial, device_params,
-                head_start, gqa_n_rep, cuda_stream);
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
         }
         else
         {
@@ -4025,7 +4030,7 @@ static int nativeKVDecodeLaunch(
                 gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
                 query_rows, kv_len, scale, Q, k_typed, v_typed,
                 O_partial, m_partial, l_partial, device_params,
-                head_start, gqa_n_rep, cuda_stream);
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
         }
     }
     else

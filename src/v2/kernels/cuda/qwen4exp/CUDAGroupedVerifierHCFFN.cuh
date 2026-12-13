@@ -566,7 +566,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /** @brief Roofline adaptive 16-col FastDp4a dispatcher for Shared & Routed Gate/Up (with SMEM IQ2/sign LUTs!). */
-        template <PrefillHCFFNCodebookShard Shard, bool Gathered, bool EnableLargeQuantMma = false, bool EnableHomA1 = false>
+        template <PrefillHCFFNCodebookShard Shard, bool Gathered, bool EnableLargeQuantMma = false, bool EnableHomA1 = false, bool EnableIQdRaw = true>
         __device__ __forceinline__ void dispatchVerifierTile16Row8(
             const DeviceNativeQuantisedMatrixDesc &w,
             unsigned kb,
@@ -595,7 +595,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     return;
                 }
                 if constexpr (Shard != PrefillHCFFNCodebookShard::ShardQ45a &&
-                              Shard != PrefillHCFFNCodebookShard::ShardQ45b)
+                              Shard != PrefillHCFFNCodebookShard::ShardQ45b &&
+                              Shard != PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     if (w.codebook_id == 8u && grouped_verifier::verifierUsesPrimaryMetadataForm<8>(w))
                     {
@@ -721,18 +722,21 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
                         return;
                     }
-                    if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
+                    if constexpr (EnableIQdRaw)
                     {
-                        grouped_verifier::verifierTile16BestRaw<12, false, true, true, true, false, false>(
-                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows,
-                            nullptr, nullptr, 0, sh.dp16.iq2_lut);
-                        return;
-                    }
-                    if (w.codebook_id == 4u)
-                    {
-                        grouped_verifier::verifierTile16BestRaw<4, false, true, true, true, false, false>(
-                            w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
-                        return;
+                        if (w.codebook_id == 12u && grouped_verifier::verifierUsesPrimaryMetadataForm<12>(w))
+                        {
+                            grouped_verifier::verifierTile16BestRaw<12, false, true, true, true, false, false>(
+                                w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows,
+                                nullptr, nullptr, 0, sh.dp16.iq2_lut);
+                            return;
+                        }
+                        if (w.codebook_id == 4u)
+                        {
+                            grouped_verifier::verifierTile16BestRaw<4, false, true, true, true, false, false>(
+                                w, kb, bps, col_base16, r_cnt, act_codes, act_scales, sh, dst, dst_row_base, packed_rows);
+                            return;
+                        }
                     }
                 }
                 else if constexpr (EnableHomA1 && Shard == PrefillHCFFNCodebookShard::ShardHomA1)
@@ -1365,7 +1369,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const std::size_t off0_bytes = static_cast<std::size_t>(inv.row_capacity) *
                 static_cast<std::size_t>(inv.hidden) * 4u;
             return (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
-                    Shard == PrefillHCFFNCodebookShard::ShardIQc) &&
+                    Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                    Shard == PrefillHCFFNCodebookShard::ShardIQd) &&
                    (inv.routed_down_codebook_mask == (1ULL << 26)) &&
                    !need_non_q8_sh_v && ((inv.hidden & 15) == 0) &&
                    (inv.top_k <= 16) && (lr_v <= 16) && (asum_bytes <= off0_bytes);
@@ -2954,8 +2959,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 }
                                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                                 {
-                                    if (wg->codebook_id == 4u)
-                                        kind = (r_cnt_gu <= 4) ? 4 : 104;
+                                    if (wg->codebook_id == 4u && r_cnt_gu <= 4 &&
+                                        !fusedQ20Ok(detail::readLmFresh(sh.loop_meta, 7)))
+                                        kind = 4;
+                                    else if (wg->codebook_id == 12u && r_cnt_gu <= 4 &&
+                                             grouped_verifier::verifierUsesPrimaryMetadataForm<12>(*wg) &&
+                                             grouped_verifier::verifierUsesPrimaryMetadataForm<12>(*wu))
+                                        kind = 12;
                                 }
                                 else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
                                 {
@@ -2986,7 +2996,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                         ? reinterpret_cast<const std::int16_t *>(sbp + inv.scratch_off[1]) : nullptr;
                                     a.rt_q8_c = reinterpret_cast<int8_t *>(sbp + inv.scratch_off[15]);
                                     a.rt_q8_s = reinterpret_cast<float *>(sbp + inv.scratch_off[16]);
-                                    a.rt_q8_asum = rtAsumOk(detail::readLmFresh(sh.loop_meta, 7))
+                                    const int lr_a = detail::readLmFresh(sh.loop_meta, 7);
+                                    a.rt_q8_asum = (rtAsumOk(lr_a) || fusedQ20Ok(lr_a))
                                         ? reinterpret_cast<std::int16_t *>(sbp + inv.scratch_off[0]) : nullptr;
                                     a.smem_iq3_lut = (kind == 12) ? sh.proj.dp16.iq2_lut : nullptr;
                                     a.kb = kb_rt;
@@ -3041,7 +3052,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                         {
                             if (kind == 4) roofline_detail::gvLargeQuantDualGateUpDp4a32<4, true>(&sh.proj);
-                            else roofline_detail::gvDual32LdmTmmaSwiGLU<4>(&sh.proj);
+                            else roofline_detail::gvLargeQuantDualGateUpDp4a32<12, true, false, true, true>(&sh.proj);
                         }
                         else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
                         {
@@ -3083,7 +3094,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                    static_cast<std::size_t>(inv.routed_intermediate))
                                 : 0u;
                             float *dst_s = reinterpret_cast<float *>(sbp + inv.scratch_off[17]) + rt_half_floats;
-                            detail::dispatchVerifierTile16Row8<Shard, true, false, true>(
+                            detail::dispatchVerifierTile16Row8<Shard, true, false, true, false>(
                                 w_s, kb_rt, bps_rt, (blk << 5) + ((sub & 1) ? 16u : 0u), r_cnt_gu,
                                 reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]),
                                 reinterpret_cast<const float *>(sbp + inv.scratch_off[7]),
@@ -3109,7 +3120,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             const float *rt_u = rt_g + rt_half_floats;
                             auto *rt_q8_c = reinterpret_cast<int8_t *>(sbp + inv.scratch_off[15]);
                             auto *rt_q8_s = reinterpret_cast<float *>(sbp + inv.scratch_off[16]);
-                            auto *rt_q8_asum = rtAsumOk(detail::readLmFresh(sh.loop_meta, 7))
+                            const int lr_fb = detail::readLmFresh(sh.loop_meta, 7);
+                            auto *rt_q8_asum = (rtAsumOk(lr_fb) || fusedQ20Ok(lr_fb))
                                 ? reinterpret_cast<std::int16_t *>(sbp + inv.scratch_off[0]) : nullptr;
                             const unsigned tf_q = grouped_verifier::verifierReadTidFresh();
                             const unsigned w_q = tf_q >> 5;
@@ -3122,7 +3134,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 const float gv = rt_g[fo];
                                 const float uv = rt_u[fo];
                                 const float yv = (gv / (1.0f + expf(-gv))) * uv;
-                                roofline_detail::quantBlock32OptAsum(
+                                roofline_detail::quantBlock32OptAsum<Shard == PrefillHCFFNCodebookShard::ShardIQd>(
                                     yv, rt_q8_c + bi * 32u, rt_q8_s + bi,
                                     rt_q8_asum ? (rt_q8_asum + bi) : nullptr, l_q);
                             }
@@ -3355,7 +3367,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
             if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
-                          Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                          Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                          Shard == PrefillHCFFNCodebookShard::ShardIQd)
             {
                 if (fusedQ20Ok(sh.loop_meta[7]))
                 {
@@ -3372,11 +3385,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             auto *sbp = static_cast<unsigned char *>(inv.scratch);
                             const auto *ctrs = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]);
                             const int n_act_f = ctrs[0];
-                            const auto *rt_exp = inv.runtime_layer
-                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                            const std::uint8_t *lm_f = inv.runtime_layer
-                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask
-                                : inv.direct_local_mask;
+                            const bool has_lm_f =
+                                (inv.runtime_layer
+                                     ? (inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask != nullptr)
+                                     : (inv.direct_local_mask != nullptr)) ||
+                                (n_act_f == 0);
                             grouped_verifier::verifierColOwnedQ20DownSlice16(
                                 static_cast<unsigned>(sh.loop_meta[0]),
                                 n_act_f, sh.loop_meta[7], inv.top_k, inv.routed_intermediate,
@@ -3385,9 +3398,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[12]),
                                 ctrs + 8,
                                 [&](std::int32_t eid) __attribute__((always_inline)) -> const DeviceNativeQuantisedMatrixDesc & {
-                                    return rt_exp ? rt_exp[eid].down : inv.direct_down_descs[eid];
+                                    const auto *rl = inv.runtime_layer;
+                                    return rl ? rl->banks[rl->active_bank & 1u].experts[eid].down
+                                              : inv.direct_down_descs[eid];
                                 },
-                                (lm_f != nullptr) || (n_act_f == 0),
+                                has_lm_f,
                                 (inv.num_experts <= 512 && inv.top_k <= 16),
                                 reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[15]),
                                 reinterpret_cast<const float *>(sbp + inv.scratch_off[16]),
@@ -3448,6 +3463,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                  Shard == PrefillHCFFNCodebookShard::ShardQ6 ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQb ||
+                 Shard == PrefillHCFFNCodebookShard::ShardIQc ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQd ||
                  Shard == PrefillHCFFNCodebookShard::ShardHomA1);
             auto selectWarpDownCb = [&](int lr_v) __attribute__((always_inline)) -> int {
@@ -3472,7 +3488,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     if (dm == (1ULL << 6))  return 6;
                     if (dm == (1ULL << 4))  return 4;
                 }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                                   Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     if (dm == (1ULL << 4))  return 4;
                 }
@@ -3527,7 +3544,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     if (warp_dn_cb == 6) roofline_detail::gvWarpDown32Loop<6>(&sh.proj);
                     else roofline_detail::gvWarpDown32Loop<4>(&sh.proj);
                 }
-                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                                   Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     roofline_detail::gvWarpDown32Loop<4>(&sh.proj);
                 }

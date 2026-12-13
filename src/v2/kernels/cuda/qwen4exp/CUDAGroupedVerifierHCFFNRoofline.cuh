@@ -65,8 +65,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
         /**
          * @brief Exact 0-ULP Q8_0 32-element block quantization matching `verifierQuantizeBlock32`
-         *        with optional `int16_t` block byte-sum publication (`rt_q8_asum`) for zero-dp4a Down.
+         *        with optional `int16_t` block byte-sum publication (`rt_q8_asum`) and optional
+         *        Q2_0 4x4 inner transpose (when `AllowTransQ20 && dst_asum != nullptr`).
          */
+        template <bool AllowTransQ20 = false>
         static __device__ __forceinline__ void quantBlock32OptAsum(
             float val,
             int8_t *__restrict__ dst_codes,
@@ -83,7 +85,17 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             if (lane == 0u)
                 *dst_scale = scale;
             const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, val * inv))));
-            dst_codes[lane] = static_cast<int8_t>(q);
+            if constexpr (AllowTransQ20)
+            {
+                const unsigned dst_lane = (dst_asum != nullptr)
+                    ? ((lane & 16u) | ((lane & 3u) << 2) | ((lane >> 2) & 3u))
+                    : lane;
+                dst_codes[dst_lane] = static_cast<int8_t>(q);
+            }
+            else
+            {
+                dst_codes[lane] = static_cast<int8_t>(q);
+            }
             if (dst_asum != nullptr)
             {
                 int32_t qs = q;
@@ -156,7 +168,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
          * weight prefetching and coalesced 6b/12b code-plane loads, reduces across `p = 0..kb-1` in
          * exact ascending order, and quantizes SwiGLU directly into `rt_q8_c`/`rt_q8_s`.
          */
-        template <uint8_t CB, bool PrimaryOnly = true, bool UsePrecomputedSums = false, bool PublishRtAsum = false>
+        template <uint8_t CB, bool PrimaryOnly = true, bool UsePrecomputedSums = false, bool PublishRtAsum = false, bool AllowTransQ20 = false>
         static __device__ __forceinline__ void gvLargeQuantDualGateUpDp4a32(
             grouped_verifier::VerifierProjectShared *sh_ptr)
         {
@@ -200,6 +212,178 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
             auto run_form = [&](auto form_tag) __attribute__((always_inline)) {
                 constexpr auto kForm = form_tag.value;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if constexpr ((CB == 0u || CB == 5u || CB == 24u) && PrimaryOnly)
+                {
+                    // Fused single-pass Gate+Up (1x activation loads, 2x DRAM MLP) + 1-blk-ahead uint4 pipeline (0B spills!).
+                    const auto *g_u4 = reinterpret_cast<const uint4 *>(wg.payload);
+                    const auto *u_u4 = reinterpret_cast<const uint4 *>(wu.payload);
+#pragma unroll 1
+                    for (unsigned p = warp; p < kb; p += 8u)
+                    {
+                        const unsigned b0 = p * bps;
+                        const unsigned b1 = min(blocks, b0 + bps);
+                        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+                        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+                        if (valid_col && b0 < b1)
+                        {
+                            uint32_t sb_blk_g = ~0u, sb_blk_u = ~0u;
+                            uint32_t sb_raw_g = 0u, sb_raw_u = 0u;
+                            (void)sb_blk_g; (void)sb_blk_u; (void)sb_raw_g; (void)sb_raw_u;
+                            std::size_t elem = static_cast<std::size_t>(b0) * n + col;
+                            uint4 vg_c = grouped_verifier::ldGlobalCsU4(g_u4 + elem);
+                            uint4 vu_c = grouped_verifier::ldGlobalCsU4(u_u4 + elem);
+                            uint16_t gs_c = 0u, us_c = 0u;
+                            (void)gs_c; (void)us_c;
+                            if constexpr (CB == 0u)
+                            {
+                                gs_c = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wg.scales) + elem);
+                                us_c = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wu.scales) + elem);
+                            }
+                            auto dp_u4 = [](const uint4 &v, const int4 &al, const int4 &ah) __attribute__((always_inline)) -> int32_t {
+                                int32_t d = 0;
+                                const uint32_t raw[4] = {v.x, v.y, v.z, v.w};
+                                const int32_t alo[4] = {al.x, al.y, al.z, al.w};
+                                const int32_t ahi[4] = {ah.x, ah.y, ah.z, ah.w};
+#pragma unroll
+                                for (int g = 0; g < 4; ++g)
+                                {
+                                    uint32_t lo = 0u, hi = 0u;
+                                    if constexpr (CB == 0u)
+                                    {
+                                        lo = __vsub4(raw[g] & 0x0F0F0F0Fu, 0x08080808u);
+                                        hi = __vsub4((raw[g] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                                    }
+                                    else if constexpr (CB == 5u)
+                                    {
+                                        lo = raw[g] & 0x0F0F0F0Fu;
+                                        hi = (raw[g] >> 4) & 0x0F0F0F0Fu;
+                                    }
+                                    else
+                                    {
+                                        nibble_lut_decode_word<CB>(raw[g], lo, hi);
+                                    }
+                                    d = __dp4a(static_cast<int32_t>(lo), alo[g], d);
+                                    d = __dp4a(static_cast<int32_t>(hi), ahi[g], d);
+                                }
+                                return d;
+                            };
+#pragma unroll 1
+                            for (unsigned b = b0; b < b1; ++b)
+                            {
+                                uint4 vg_n{}, vu_n{};
+                                uint16_t gs_n = 0u, us_n = 0u;
+                                (void)gs_n; (void)us_n;
+                                if (b + 1u < b1)
+                                {
+                                    const std::size_t en = elem + n;
+                                    vg_n = grouped_verifier::ldGlobalCsU4(g_u4 + en);
+                                    vu_n = grouped_verifier::ldGlobalCsU4(u_u4 + en);
+                                    if constexpr (CB == 0u)
+                                    {
+                                        gs_n = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wg.scales) + en);
+                                        us_n = grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wu.scales) + en);
+                                    }
+                                }
+                                grouped_verifier::DecodedVerifierBlockScale wsg{}, wsu{};
+                                if constexpr (CB == 5u || CB == 24u)
+                                {
+                                    {
+                                        const auto mp_g = metadataPlanes(wg);
+                                        const uint32_t cg = ::llaminar2::native_quantised_superblock::loadCode<CB>(
+                                            mp_g.primary, elem, mp_g.code_bit_shift);
+                                        const uint32_t sbg = (b + mp_g.superblock_phase) >> 3;
+                                        if (sbg != sb_blk_g)
+                                        {
+                                            sb_blk_g = sbg;
+                                            sb_raw_g = ::llaminar2::native_quantised_superblock::loadSuperblock<CB>(
+                                                mp_g.secondary, static_cast<std::size_t>(sbg) * n + col);
+                                        }
+                                        const auto mg = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<CB>(cg, sb_raw_g);
+                                        wsg = grouped_verifier::decodeBlockScaleOnce<CB>(mg.primary, mg.secondary, 0u, 0u);
+                                    }
+                                    {
+                                        const auto mp_u = metadataPlanes(wu);
+                                        const uint32_t cu = ::llaminar2::native_quantised_superblock::loadCode<CB>(
+                                            mp_u.primary, elem, mp_u.code_bit_shift);
+                                        const uint32_t sbu = (b + mp_u.superblock_phase) >> 3;
+                                        if (sbu != sb_blk_u)
+                                        {
+                                            sb_blk_u = sbu;
+                                            sb_raw_u = ::llaminar2::native_quantised_superblock::loadSuperblock<CB>(
+                                                mp_u.secondary, static_cast<std::size_t>(sbu) * n + col);
+                                        }
+                                        const auto mu = ::llaminar2::native_quantised_superblock::decodeSuperblockMetadata<CB>(cu, sb_raw_u);
+                                        wsu = grouped_verifier::decodeBlockScaleOnce<CB>(mu.primary, mu.secondary, 0u, 0u);
+                                    }
+                                }
+                                else
+                                {
+                                    wsg = grouped_verifier::decodeBlockScaleOnce<CB>(gs_c, 0u, 0u, 0u);
+                                    wsu = grouped_verifier::decodeBlockScaleOnce<CB>(us_c, 0u, 0u, 0u);
+                                }
+                                auto step_r = [&](unsigned sr, float &ga, float &ua) __attribute__((always_inline)) {
+                                    const int4 *a4 = reinterpret_cast<const int4 *>(
+                                        act_codes + static_cast<std::size_t>(sr) * K + b * 32u);
+                                    const int4 al = __ldg(a4);
+                                    const int4 ah = __ldg(a4 + 1);
+                                    const float asc = __ldg(act_scales + static_cast<std::size_t>(sr) * blocks + b);
+                                    const int32_t dg = dp_u4(vg_c, al, ah);
+                                    const int32_t du = dp_u4(vu_c, al, ah);
+                                    if constexpr (CB == 5u)
+                                    {
+                                        int32_t sm = 0;
+                                        if constexpr (UsePrecomputedSums)
+                                        {
+                                            sm = static_cast<int32_t>(__ldg(act_sums + static_cast<std::size_t>(sr) * blocks + b));
+                                        }
+                                        else
+                                        {
+                                            sm = __dp4a(al.w, 0x01010101, __dp4a(al.z, 0x01010101,
+                                                 __dp4a(al.y, 0x01010101, __dp4a(al.x, 0x01010101, 0))));
+                                            sm = __dp4a(ah.w, 0x01010101, __dp4a(ah.z, 0x01010101,
+                                                 __dp4a(ah.y, 0x01010101, __dp4a(ah.x, 0x01010101, sm))));
+                                        }
+                                        ga = __fadd_rn(ga, device_native_quantised_contract::accumulate(
+                                            device_native_quantised_contract::singleScaleBlock(dg, wsg.s_lo, asc),
+                                            device_native_quantised_contract::singleScaleCorrection(sm, wsg.s_hi, asc)));
+                                        ua = __fadd_rn(ua, device_native_quantised_contract::accumulate(
+                                            device_native_quantised_contract::singleScaleBlock(du, wsu.s_lo, asc),
+                                            device_native_quantised_contract::singleScaleCorrection(sm, wsu.s_hi, asc)));
+                                    }
+                                    else
+                                    {
+                                        ga = __fadd_rn(ga, device_native_quantised_contract::singleScaleBlock(dg, wsg.s_lo, asc));
+                                        ua = __fadd_rn(ua, device_native_quantised_contract::singleScaleBlock(du, wsu.s_lo, asc));
+                                    }
+                                };
+                                step_r(sr_pack & 0xFFu, g0, u0);
+                                if (r_cnt > 1)
+                                {
+                                    step_r((sr_pack >> 8) & 0xFFu, g1, u1);
+                                    if (r_cnt > 2)
+                                    {
+                                        step_r((sr_pack >> 16) & 0xFFu, g2, u2);
+                                        if (r_cnt > 3)
+                                            step_r((sr_pack >> 24) & 0xFFu, g3, u3);
+                                    }
+                                }
+                                elem += n;
+                                vg_c = vg_n; vu_c = vu_n;
+                                gs_c = gs_n; us_c = us_n;
+                            }
+                        }
+                        sh.proj8.partials32[0][p][0][lane] = g0;
+                        sh.proj8.partials32[1][p][0][lane] = u0;
+                        if (r_cnt > 1) { sh.proj8.partials32[0][p][1][lane] = g1; sh.proj8.partials32[1][p][1][lane] = u1; }
+                        if (r_cnt > 2) { sh.proj8.partials32[0][p][2][lane] = g2; sh.proj8.partials32[1][p][2][lane] = u2; }
+                        if (r_cnt > 3) { sh.proj8.partials32[0][p][3][lane] = g3; sh.proj8.partials32[1][p][3][lane] = u3; }
+                    }
+                    return;
+                }
+                else
+#endif
+                {
 #pragma unroll 1
                 for (unsigned gu = 0u; gu < 2u; ++gu)
                 {
@@ -471,6 +655,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         if (r_cnt > 3) sh.proj8.partials32[gu][p][3][lane] = acc3;
                     }
                 }
+                }
             };
 
             if constexpr (PrimaryOnly)
@@ -502,7 +687,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 const std::size_t bi = static_cast<std::size_t>(a_ptr->start_row + warp) * a_ptr->rt_tiles32 + a_ptr->blk_idx;
                 if constexpr (PublishRtAsum)
                 {
-                    quantBlock32OptAsum(
+                    quantBlock32OptAsum<AllowTransQ20>(
                         y,
                         a_ptr->rt_q8_c + bi * 32u,
                         a_ptr->rt_q8_s + bi,
@@ -989,7 +1174,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
          * code-plane & `24x uint4` `IQ3_XXS` loads, optional precomputed `act_sums`, and inline
          * `rt_q8_asum` publication.
          */
-        template <uint8_t CB>
+        template <uint8_t CB, bool AllowTransQ20 = false>
         static __device__ __forceinline__ void gvDual32LdmTmmaSwiGLU(
             grouped_verifier::VerifierProjectShared *sh_ptr)
         {
@@ -1380,7 +1565,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             y0 = (g0 / (1.0f + expf(-g0))) * o0;
                         }
                         const std::size_t bi0 = static_cast<std::size_t>(a_ptr->start_row + warp) * a_ptr->rt_tiles32 + a_ptr->blk_idx;
-                        quantBlock32OptAsum(
+                        quantBlock32OptAsum<AllowTransQ20>(
                             y0, a_ptr->rt_q8_c + bi0 * 32u, a_ptr->rt_q8_s + bi0,
                             a_ptr->rt_q8_asum ? (a_ptr->rt_q8_asum + bi0) : nullptr, lane);
                     }
@@ -1393,7 +1578,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             y1 = (g1 / (1.0f + expf(-g1))) * o1;
                         }
                         const std::size_t bi1 = static_cast<std::size_t>(a_ptr->start_row + warp + 8u) * a_ptr->rt_tiles32 + a_ptr->blk_idx;
-                        quantBlock32OptAsum(
+                        quantBlock32OptAsum<AllowTransQ20>(
                             y1, a_ptr->rt_q8_c + bi1 * 32u, a_ptr->rt_q8_s + bi1,
                             a_ptr->rt_q8_asum ? (a_ptr->rt_q8_asum + bi1) : nullptr, lane);
                     }

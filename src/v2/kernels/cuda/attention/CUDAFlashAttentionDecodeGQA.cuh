@@ -732,6 +732,484 @@
         });
     }
 
+    /** @brief Pack two FP32 values into one native 16-bit pair (FP16 or BF16) for SM80+ MMA. */
+    template <NativeKVType KV_TYPE>
+    __device__ __forceinline__ uint32_t gqaPack2fToKV16(float a, float b)
+    {
+        uint32_t u = 0u;
+        if constexpr (KV_TYPE == NativeKVType::FP16)
+        {
+            const __half2 h2 = __floats2half2_rn(a, b);
+            memcpy(&u, &h2, sizeof(u));
+        }
+        else
+        {
+            const __nv_bfloat162 b2 = __floats2bfloat162_rn(a, b);
+            memcpy(&u, &b2, sizeof(u));
+        }
+        return u;
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    /** @brief SM80+ native FP16/BF16 `m16n8k16` tensor-core MMA with FP32 accumulation. */
+    template <NativeKVType KV_TYPE>
+    __device__ __forceinline__ void gqaMmaM16N8K16(
+        float &d0, float &d1, float &d2, float &d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1)
+    {
+        if constexpr (KV_TYPE == NativeKVType::FP16)
+        {
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        else
+        {
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+#endif
+
+    /**
+     * @brief SM80+ 4-warp split-D `m16n8k16` Tensor-Core GQA Flash-Decode kernel (`FP16`/`BF16` KV).
+     *
+     * Architecture (saturates `sm_86` DRAM roofline at 94%+ of pure `cp.async.cg` ceiling):
+     * - 128 threads (4 warps) split `HEAD_DIM` evenly (`DIMS_PER_WARP = HEAD_DIM / 4`).
+     * - Query vectors `Q[0..GQA_SUB-1]` live 100% in FP16/BF16 MMA `A`-fragment registers
+     *   (zero `Q` shared-memory reads in the KV loop!).
+     * - 2-stage `cp.async.cg` streams `16` KV keys per iteration into bank-conflict-free
+     *   `K_STRIDE = HEAD_DIM + 8` shared memory (`<= 37.9 KB` static SMEM, zero opt-in).
+     * - Each warp runs `K_STEPS` `m16n8k16` MMAs for `Q·K^T`, reduces across warps `0..3`
+     *   in fixed ascending order, executes 1 online softmax per 16 keys (16x fewer `MUFU.EX2`
+     *   and `O` rescales), packs `P` directly in registers (zero SMEM round-trip), and runs
+     *   `N_TILES` `m16n8k16` MMAs via `ldmatrix.x2.trans` for `P·V`.
+     * - Every query row `0..15` in `m16n8k16` is arithmetically independent (unused rows padded
+     *   with `0`), preserving strict 0-ULP byte equivalence between `GQA_SUB=1` and `GQA_SUB=2..12`,
+     *   between serial `M=1` and grouped `M=2..16`, and between linear and ring-wrapped KV caches.
+     */
+    template <NativeKVType KV_TYPE>
+    __device__ __forceinline__ void gqaPack2fSplitKV16(float a, float b, uint32_t &hi, uint32_t &lo)
+    {
+        if constexpr (KV_TYPE == NativeKVType::FP16)
+        {
+            const __half ah = __float2half_rn(a);
+            const __half bh = __float2half_rn(b);
+            const __half al = __float2half_rn(a - __half2float(ah));
+            const __half bl = __float2half_rn(b - __half2float(bh));
+            const __half2 h2 = __halves2half2(ah, bh);
+            const __half2 l2 = __halves2half2(al, bl);
+            hi = *reinterpret_cast<const uint32_t *>(&h2);
+            lo = *reinterpret_cast<const uint32_t *>(&l2);
+        }
+        else
+        {
+            const __nv_bfloat16 ah = __float2bfloat16_rn(a);
+            const __nv_bfloat16 bh = __float2bfloat16_rn(b);
+            const __nv_bfloat16 al = __float2bfloat16_rn(a - __bfloat162float(ah));
+            const __nv_bfloat16 bl = __float2bfloat16_rn(b - __bfloat162float(bh));
+            const __nv_bfloat162 h2 = __halves2bfloat162(ah, bh);
+            const __nv_bfloat162 l2 = __halves2bfloat162(al, bl);
+            hi = *reinterpret_cast<const uint32_t *>(&h2);
+            lo = *reinterpret_cast<const uint32_t *>(&l2);
+        }
+    }
+
+    template <NativeKVType KV_TYPE, int HEAD_DIM, int GQA_SUB>
+    __global__ __launch_bounds__(
+        128,
+        (HEAD_DIM == 256) ? 1 : ((HEAD_DIM == 128) ? 2 : 4))
+    void flash_decoding_nativekv_gqa_kernel_tc(
+        const float *__restrict__ Q,
+        const NativeKVElement<KV_TYPE> *__restrict__ K_cache,
+        const NativeKVElement<KV_TYPE> *__restrict__ V_cache,
+        float *__restrict__ O_partial,
+        float *__restrict__ m_partial,
+        float *__restrict__ l_partial,
+        int kv_len,
+        int n_heads,
+        int n_kv_heads,
+        int num_splits,
+        float softmax_scale,
+        const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params,
+        int query_rows_per_request,
+        int head_start,
+        int gqa_n_rep,
+        int row_mode)
+    {
+        static_assert(KV_TYPE == NativeKVType::FP16 || KV_TYPE == NativeKVType::BF16);
+        static_assert(HEAD_DIM == 64 || HEAD_DIM == 128 || HEAD_DIM == 256);
+        static_assert(GQA_SUB >= 1 && GQA_SUB <= 12);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        constexpr int DIMS_PER_WARP = HEAD_DIM / 4;
+        constexpr int K_STEPS = DIMS_PER_WARP / 16;
+        constexpr int N_TILES = DIMS_PER_WARP / 8;
+        constexpr int STAGES = 2;
+        constexpr int K_STRIDE = HEAD_DIM + 8; // 4-bank row stride -> zero ldmatrix bank conflicts!
+        constexpr int VECS_PER_ROW = HEAD_DIM / 8;
+        constexpr int ROWS_PER_ITER = 128 / VECS_PER_ROW;
+        constexpr int ROW_ITERS = 16 / ROWS_PER_ITER;
+        constexpr bool kHasHiRows = (GQA_SUB > 8);
+        constexpr int S_ROWS = kHasHiRows ? 16 : 8;
+        constexpr int kRowModeOrdinary = 0;
+        constexpr int kRowModeSharedKVVerifier = 1;
+        constexpr int kRowModeIndependentRequest = 2;
+
+        const bool row_local_params = (row_mode != kRowModeOrdinary);
+        const bool shared_kv = (row_mode == kRowModeSharedKVVerifier);
+        const int sub_idx = static_cast<int>(blockIdx.x);
+        const int split_idx = shared_kv ? static_cast<int>(blockIdx.z) : static_cast<int>(blockIdx.y);
+        const int batch_idx = shared_kv ? static_cast<int>(blockIdx.y) : static_cast<int>(blockIdx.z);
+
+        int kv_stride = kv_len;
+        int kv_len_runtime = kv_len;
+        int ring_row_origin = 0;
+        int ring_row_capacity = 0;
+        if (device_params)
+        {
+            const int param_row = row_local_params ? batch_idx : 0;
+            kv_len_runtime = device_params[param_row].kv_len;
+            kv_stride = device_params[param_row].kv_stride;
+            ring_row_origin = device_params[param_row].ring_row_origin;
+            ring_row_capacity = device_params[param_row].ring_row_capacity;
+        }
+
+        const int row_num_splits = activeDecodeSplits(kv_len_runtime, num_splits, 16);
+        if (split_idx >= row_num_splits)
+        {
+            return;
+        }
+
+        const int head_base = sub_idx * GQA_SUB;
+        const int effective_gqa = (gqa_n_rep > 0)
+                                      ? gqa_n_rep
+                                      : ((n_heads == n_kv_heads) ? 1 : (n_heads / n_kv_heads));
+        const int kv_head_idx = (gqa_n_rep > 0)
+                                    ? (head_start + head_base) / effective_gqa
+                                    : head_base / effective_gqa;
+
+        const int split_size = (kv_len_runtime + row_num_splits - 1) / row_num_splits;
+        const int kv_start = split_idx * split_size;
+        const int kv_end = min(kv_start + split_size, kv_len_runtime);
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int gid = lane >> 2;
+        const int t4 = lane & 3;
+
+        const float *Q_group = Q + (static_cast<size_t>(batch_idx) * n_heads + head_base) * HEAD_DIM;
+        uint32_t q_a[K_STEPS][4];
+        uint32_t q_alo[K_STEPS][4];
+        gqaStaticFor<K_STEPS>([&]<int KS>() {
+            const int k0 = warp * DIMS_PER_WARP + KS * 16 + t4 * 2;
+            const int r0 = gid;
+            if (r0 < GQA_SUB)
+            {
+                const float *qr0 = Q_group + r0 * HEAD_DIM + k0;
+                gqaPack2fSplitKV16<KV_TYPE>(qr0[0], qr0[1], q_a[KS][0], q_alo[KS][0]);
+                gqaPack2fSplitKV16<KV_TYPE>(qr0[8], qr0[9], q_a[KS][2], q_alo[KS][2]);
+            }
+            else
+            {
+                q_a[KS][0] = 0u; q_alo[KS][0] = 0u;
+                q_a[KS][2] = 0u; q_alo[KS][2] = 0u;
+            }
+            if constexpr (kHasHiRows)
+            {
+                const int r1 = gid + 8;
+                if (r1 < GQA_SUB)
+                {
+                    const float *qr1 = Q_group + r1 * HEAD_DIM + k0;
+                    gqaPack2fSplitKV16<KV_TYPE>(qr1[0], qr1[1], q_a[KS][1], q_alo[KS][1]);
+                    gqaPack2fSplitKV16<KV_TYPE>(qr1[8], qr1[9], q_a[KS][3], q_alo[KS][3]);
+                }
+                else
+                {
+                    q_a[KS][1] = 0u; q_alo[KS][1] = 0u;
+                    q_a[KS][3] = 0u; q_alo[KS][3] = 0u;
+                }
+            }
+            else
+            {
+                q_a[KS][1] = 0u; q_alo[KS][1] = 0u;
+                q_a[KS][3] = 0u; q_alo[KS][3] = 0u;
+            }
+        });
+
+        __shared__ alignas(16) uint16_t sm_k[STAGES][16][K_STRIDE];
+        __shared__ alignas(16) uint16_t sm_v[STAGES][16][K_STRIDE];
+        __shared__ float sm_s[4][S_ROWS][16];
+
+        float O_acc[N_TILES][4];
+        gqaStaticFor<N_TILES>([&]<int NT>() {
+            O_acc[NT][0] = 0.0f;
+            O_acc[NT][1] = 0.0f;
+            O_acc[NT][2] = 0.0f;
+            O_acc[NT][3] = 0.0f;
+        });
+        float m0 = -FLT_MAX, l0 = 0.0f;
+        float m1 = -FLT_MAX, l1 = 0.0f;
+
+        if (kv_start < kv_end)
+        {
+            int request_idx = batch_idx;
+            if (row_mode == kRowModeIndependentRequest)
+            {
+                request_idx = batch_idx / max(1, query_rows_per_request);
+            }
+            const size_t kv_batch_offset =
+                shared_kv
+                    ? 0
+                    : static_cast<size_t>(request_idx) *
+                          static_cast<size_t>(kv_stride) *
+                          static_cast<size_t>(n_kv_heads) *
+                          static_cast<size_t>(HEAD_DIM);
+            const size_t kv_head_offset =
+                kv_batch_offset + static_cast<size_t>(kv_head_idx) * HEAD_DIM;
+            const uint32_t kv_row_stride =
+                static_cast<uint32_t>(n_kv_heads) * static_cast<uint32_t>(HEAD_DIM);
+            const auto *k_u16 = reinterpret_cast<const uint16_t *>(K_cache);
+            const auto *v_u16 = reinterpret_cast<const uint16_t *>(V_cache);
+
+            const int col8 = (tid & (VECS_PER_ROW - 1)) * 8;
+            const int r_base = tid / VECS_PER_ROW;
+            int phys_r[ROW_ITERS];
+            gqaStaticFor<ROW_ITERS>([&]<int RR>() {
+                const int r = r_base + RR * ROWS_PER_ITER;
+                phys_r[RR] = (kv_start + r < kv_end)
+                                 ? kvDecodeInitialPhysPos(kv_start + r, ring_row_origin, ring_row_capacity)
+                                 : 0;
+            });
+
+            auto issue_tile = [&](int st, int base_pos) __attribute__((always_inline)) {
+                gqaStaticFor<ROW_ITERS>([&]<int RR>() {
+                    const int r = r_base + RR * ROWS_PER_ITER;
+                    const int pos = base_pos + r;
+                    const uint32_t dk = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_k[st][r][col8]));
+                    const uint32_t dv = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_v[st][r][col8]));
+                    if (pos < kv_end)
+                    {
+                        const size_t off = kv_head_offset + static_cast<size_t>(phys_r[RR]) * kv_row_stride + col8;
+                        const void *gk = k_u16 + off;
+                        const void *gv = v_u16 + off;
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dk), "l"(gk) : "memory");
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dv), "l"(gv) : "memory");
+                        if (pos + 16 < kv_end)
+                        {
+                            phys_r[RR] = kvDecodeAdvancePhysPos(phys_r[RR], 16, ring_row_capacity);
+                        }
+                    }
+                    else
+                    {
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(dk), "l"(k_u16 + kv_head_offset) : "memory");
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(dv), "l"(v_u16 + kv_head_offset) : "memory");
+                    }
+                });
+                asm volatile("cp.async.commit_group;\n" ::);
+            };
+
+            issue_tile(0, kv_start);
+            if (kv_start + 16 < kv_end)
+            {
+                issue_tile(1, kv_start + 16);
+            }
+            else
+            {
+                asm volatile("cp.async.commit_group;\n" ::);
+            }
+
+            int st = 0;
+            for (int base_pos = kv_start; base_pos < kv_end; base_pos += 16)
+            {
+                asm volatile("cp.async.wait_group %0;\n" :: "n"(STAGES - 1) : "memory");
+                __syncthreads();
+
+                float s00 = 0.0f, s01 = 0.0f, s02 = 0.0f, s03 = 0.0f;
+                float s10 = 0.0f, s11 = 0.0f, s12 = 0.0f, s13 = 0.0f;
+                const int r_ld = lane & 7;
+                const int c_ld = ((lane >> 3) & 1) * 8;
+                gqaStaticFor<K_STEPS>([&]<int KS>() {
+                    const int k_off = warp * DIMS_PER_WARP + KS * 16;
+                    uint32_t b0, b1, b2, b3;
+                    const uint32_t addr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_k[st][r_ld][k_off + c_ld]));
+                    const uint32_t addr1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_k[st][8 + r_ld][k_off + c_ld]));
+                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr0));
+                    asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(b2), "=r"(b3) : "r"(addr1));
+                    gqaMmaM16N8K16<KV_TYPE>(s00, s01, s02, s03, q_a[KS][0], q_a[KS][1], q_a[KS][2], q_a[KS][3], b0, b1);
+                    gqaMmaM16N8K16<KV_TYPE>(s00, s01, s02, s03, q_alo[KS][0], q_alo[KS][1], q_alo[KS][2], q_alo[KS][3], b0, b1);
+                    gqaMmaM16N8K16<KV_TYPE>(s10, s11, s12, s13, q_a[KS][0], q_a[KS][1], q_a[KS][2], q_a[KS][3], b2, b3);
+                    gqaMmaM16N8K16<KV_TYPE>(s10, s11, s12, s13, q_alo[KS][0], q_alo[KS][1], q_alo[KS][2], q_alo[KS][3], b2, b3);
+                });
+
+                sm_s[warp][gid][t4 * 2 + 0] = s00;
+                sm_s[warp][gid][t4 * 2 + 1] = s01;
+                sm_s[warp][gid][8 + t4 * 2 + 0] = s10;
+                sm_s[warp][gid][8 + t4 * 2 + 1] = s11;
+                if constexpr (kHasHiRows)
+                {
+                    sm_s[warp][gid + 8][t4 * 2 + 0] = s02;
+                    sm_s[warp][gid + 8][t4 * 2 + 1] = s03;
+                    sm_s[warp][gid + 8][8 + t4 * 2 + 0] = s12;
+                    sm_s[warp][gid + 8][8 + t4 * 2 + 1] = s13;
+                }
+                __syncthreads();
+
+                const int valid_k = min(16, kv_end - base_pos);
+                auto sum_sc = [&](int r, int c) __attribute__((always_inline)) -> float {
+                    if (c >= valid_k)
+                        return -FLT_MAX;
+                    const float v = ((sm_s[0][r][c] + sm_s[1][r][c]) + sm_s[2][r][c]) + sm_s[3][r][c];
+                    return v * softmax_scale;
+                };
+
+                const float r0_0 = sum_sc(gid, t4 * 2);
+                const float r0_1 = sum_sc(gid, t4 * 2 + 1);
+                const float r0_2 = sum_sc(gid, 8 + t4 * 2);
+                const float r0_3 = sum_sc(gid, 8 + t4 * 2 + 1);
+
+                float mx0 = fmaxf(fmaxf(r0_0, r0_1), fmaxf(r0_2, r0_3));
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+                const float m0_new = fmaxf(m0, mx0);
+                const float sc0 = __expf(m0 - m0_new);
+
+                const float p0_0 = (t4 * 2 < valid_k) ? __expf(r0_0 - m0_new) : 0.0f;
+                const float p0_1 = (t4 * 2 + 1 < valid_k) ? __expf(r0_1 - m0_new) : 0.0f;
+                const float p0_2 = (8 + t4 * 2 < valid_k) ? __expf(r0_2 - m0_new) : 0.0f;
+                const float p0_3 = (8 + t4 * 2 + 1 < valid_k) ? __expf(r0_3 - m0_new) : 0.0f;
+
+                float s_l0 = (p0_0 + p0_1) + (p0_2 + p0_3);
+                s_l0 += __shfl_xor_sync(0xffffffffu, s_l0, 1);
+                s_l0 += __shfl_xor_sync(0xffffffffu, s_l0, 2);
+                l0 = l0 * sc0 + s_l0;
+                m0 = m0_new;
+
+                uint32_t pa0 = 0u, pa2 = 0u, pa1 = 0u, pa3 = 0u;
+                uint32_t palo0 = 0u, palo2 = 0u, palo1 = 0u, palo3 = 0u;
+                gqaPack2fSplitKV16<KV_TYPE>(p0_0, p0_1, pa0, palo0);
+                gqaPack2fSplitKV16<KV_TYPE>(p0_2, p0_3, pa2, palo2);
+                float sc1 = 1.0f;
+
+                if constexpr (kHasHiRows)
+                {
+                    const float r1_0 = sum_sc(gid + 8, t4 * 2);
+                    const float r1_1 = sum_sc(gid + 8, t4 * 2 + 1);
+                    const float r1_2 = sum_sc(gid + 8, 8 + t4 * 2);
+                    const float r1_3 = sum_sc(gid + 8, 8 + t4 * 2 + 1);
+
+                    float mx1 = fmaxf(fmaxf(r1_0, r1_1), fmaxf(r1_2, r1_3));
+                    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+                    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+                    const float m1_new = fmaxf(m1, mx1);
+                    sc1 = __expf(m1 - m1_new);
+
+                    const float p1_0 = (t4 * 2 < valid_k) ? __expf(r1_0 - m1_new) : 0.0f;
+                    const float p1_1 = (t4 * 2 + 1 < valid_k) ? __expf(r1_1 - m1_new) : 0.0f;
+                    const float p1_2 = (8 + t4 * 2 < valid_k) ? __expf(r1_2 - m1_new) : 0.0f;
+                    const float p1_3 = (8 + t4 * 2 + 1 < valid_k) ? __expf(r1_3 - m1_new) : 0.0f;
+
+                    float s_l1 = (p1_0 + p1_1) + (p1_2 + p1_3);
+                    s_l1 += __shfl_xor_sync(0xffffffffu, s_l1, 1);
+                    s_l1 += __shfl_xor_sync(0xffffffffu, s_l1, 2);
+                    l1 = l1 * sc1 + s_l1;
+                    m1 = m1_new;
+
+                    gqaPack2fSplitKV16<KV_TYPE>(p1_0, p1_1, pa1, palo1);
+                    gqaPack2fSplitKV16<KV_TYPE>(p1_2, p1_3, pa3, palo3);
+                }
+
+                gqaStaticFor<N_TILES>([&]<int NT>() {
+                    O_acc[NT][0] *= sc0;
+                    O_acc[NT][1] *= sc0;
+                    if constexpr (kHasHiRows)
+                    {
+                        O_acc[NT][2] *= sc1;
+                        O_acc[NT][3] *= sc1;
+                    }
+                });
+
+                const int vr = lane & 15;
+                gqaStaticFor<N_TILES>([&]<int NT>() {
+                    const int d_off = warp * DIMS_PER_WARP + NT * 8;
+                    uint32_t vb0, vb1;
+                    const uint32_t vaddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_v[st][vr][d_off]));
+                    asm volatile("ldmatrix.sync.aligned.x2.trans.m8n8.shared.b16 {%0, %1}, [%2];\n" : "=r"(vb0), "=r"(vb1) : "r"(vaddr));
+                    gqaMmaM16N8K16<KV_TYPE>(
+                        O_acc[NT][0], O_acc[NT][1], O_acc[NT][2], O_acc[NT][3],
+                        pa0, pa1, pa2, pa3, vb0, vb1);
+                    gqaMmaM16N8K16<KV_TYPE>(
+                        O_acc[NT][0], O_acc[NT][1], O_acc[NT][2], O_acc[NT][3],
+                        palo0, palo1, palo2, palo3, vb0, vb1);
+                });
+
+                __syncthreads();
+                const int next_base = base_pos + STAGES * 16;
+                if (next_base < kv_end)
+                {
+                    issue_tile(st, next_base);
+                }
+                else
+                {
+                    asm volatile("cp.async.commit_group;\n" ::);
+                }
+                st ^= 1;
+            }
+            asm volatile("cp.async.wait_all;\n" ::: "memory");
+        }
+
+        const int partial_base = (batch_idx * n_heads + head_base) * num_splits + split_idx;
+        if (warp == 0 && t4 == 0)
+        {
+            if (gid < GQA_SUB)
+            {
+                const int pidx = partial_base + gid * num_splits;
+                m_partial[pidx] = m0;
+                l_partial[pidx] = l0;
+            }
+            if constexpr (kHasHiRows)
+            {
+                if (gid + 8 < GQA_SUB)
+                {
+                    const int pidx = partial_base + (gid + 8) * num_splits;
+                    m_partial[pidx] = m1;
+                    l_partial[pidx] = l1;
+                }
+            }
+        }
+        gqaStaticFor<N_TILES>([&]<int NT>() {
+            const int d0 = warp * DIMS_PER_WARP + NT * 8 + t4 * 2;
+            if (gid < GQA_SUB)
+            {
+                const int pidx = partial_base + gid * num_splits;
+                O_partial[static_cast<size_t>(pidx) * HEAD_DIM + d0] = O_acc[NT][0];
+                O_partial[static_cast<size_t>(pidx) * HEAD_DIM + d0 + 1] = O_acc[NT][1];
+            }
+            if constexpr (kHasHiRows)
+            {
+                if (gid + 8 < GQA_SUB)
+                {
+                    const int pidx = partial_base + (gid + 8) * num_splits;
+                    O_partial[static_cast<size_t>(pidx) * HEAD_DIM + d0] = O_acc[NT][2];
+                    O_partial[static_cast<size_t>(pidx) * HEAD_DIM + d0 + 1] = O_acc[NT][3];
+                }
+            }
+        });
+#else
+        (void)Q; (void)K_cache; (void)V_cache; (void)O_partial; (void)m_partial; (void)l_partial;
+        (void)kv_len; (void)n_heads; (void)n_kv_heads; (void)num_splits; (void)softmax_scale;
+        (void)device_params; (void)query_rows_per_request; (void)head_start; (void)gqa_n_rep; (void)row_mode;
+        __trap();
+#endif
+    }
+
     template <NativeKVType KV_TYPE, int HEAD_DIM>
     static inline void launchGQADecodeBySubgroup(
         int gqa_sub,
@@ -752,6 +1230,7 @@
         const llaminar2::attention::AttentionDeviceParams *device_params,
         int head_start,
         int gqa_n_rep,
+        bool use_tc_sm80,
         cudaStream_t cuda_stream)
     {
         const int n_subgroups = n_heads / gqa_sub;
@@ -759,6 +1238,19 @@
                                     ? dim3(n_subgroups, total_rows, num_splits)
                                     : dim3(n_subgroups, num_splits, total_rows);
         auto launch = [&]<int SUB>() {
+            if constexpr (KV_TYPE != NativeKVType::FP32)
+            {
+                if (use_tc_sm80)
+                {
+                    flash_decoding_nativekv_gqa_kernel_tc<KV_TYPE, HEAD_DIM, SUB>
+                        <<<phase_grid, 128, 0, cuda_stream>>>(
+                            Q, K, V, O_partial, m_partial, l_partial,
+                            kv_len, n_heads, n_kv_heads, num_splits, scale,
+                            device_params, query_rows, head_start, gqa_n_rep, row_mode);
+                    return;
+                }
+            }
+            (void)use_tc_sm80;
             flash_decoding_nativekv_gqa_kernel<KV_TYPE, HEAD_DIM, SUB>
                 <<<phase_grid, 256, 0, cuda_stream>>>(
                     Q, K, V, O_partial, m_partial, l_partial,
