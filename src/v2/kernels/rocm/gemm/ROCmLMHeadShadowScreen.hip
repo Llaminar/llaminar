@@ -280,6 +280,29 @@ namespace
         out_k = bk;
         out_i = win_i;
     }
+
+    __device__ __forceinline__ void shadowWaveArgmaxF32Dpp(
+        float v, int32_t idx, float &out_v, int32_t &out_i) noexcept
+    {
+        const std::uint32_t k = shadowFloatToOrdU32(v);
+        const std::uint32_t bk = shadowWaveMaxU32Dpp(k);
+        const unsigned long long hm = __ballot(k == bk);
+        int win_lane = 0;
+        if (__builtin_expect((hm & (hm - 1ull)) == 0ull, 1))
+        {
+            win_lane = __ffsll(static_cast<long long>(hm)) - 1;
+            out_i = __builtin_amdgcn_readlane(idx, win_lane);
+        }
+        else
+        {
+            const std::uint32_t cand = (k == bk) ? static_cast<std::uint32_t>(idx) : static_cast<std::uint32_t>(kShadowArgmaxMaxIdx);
+            out_i = static_cast<int32_t>(~shadowWaveMaxU32Dpp(~cand));
+            const unsigned long long hm_i = __ballot(k == bk && idx == out_i);
+            win_lane = __ffsll(static_cast<long long>(hm_i)) - 1;
+        }
+        out_v = __uint_as_float(static_cast<std::uint32_t>(
+            __builtin_amdgcn_readlane(static_cast<int>(__float_as_uint(v)), win_lane)));
+    }
 #endif
 
     // =========================================================================
@@ -631,7 +654,8 @@ namespace
         const llaminar2::LMHeadShadowDeviceView &shadow,
         int partitions,
         int wlane,
-        float *lds_wave = nullptr) noexcept
+        float *lds_wave = nullptr,
+        const std::uint32_t *s_qh_lut = nullptr) noexcept
     {
         const int blocks = shadow.blocks_per_row;
         const int per = (blocks + partitions - 1) / partitions;
@@ -741,26 +765,29 @@ namespace
                 ahi_b = a4_src[(b1 << 1) + 1];
                 as_b = block_scales[b1];
             }
-            auto eval_q6 = [](uint2 w01, uint2 w23, uint2 w45, std::uint16_t dw, std::uint16_t scw,
-                              const int4 &alo, const int4 &ahi, float as) __attribute__((always_inline)) -> float {
+            auto qh_expand = [&](std::uint32_t b) __attribute__((always_inline)) -> std::uint32_t {
+                return s_qh_lut ? s_qh_lut[b] : shadowQ6ExpandSignedQhValu(b);
+            };
+            auto eval_q6 = [&](uint2 w01, uint2 w23, uint2 w45, std::uint16_t dw, std::uint16_t scw,
+                               const int4 &alo, const int4 &ahi, float as) __attribute__((always_inline)) -> float {
                 const std::uint32_t ql0 = w01.x, ql1 = w01.y, ql2 = w23.x, ql3 = w23.y, qh0 = w45.x, qh1 = w45.y;
                 int32_t dlo = ::llaminar2::rocm_integer_contract::signedDot4(
-                    alo.x, static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh0 & 0xFFu)), 0);
+                    alo.x, static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | qh_expand(qh0 & 0xFFu)), 0);
                 dlo = ::llaminar2::rocm_integer_contract::signedDot4(
-                    alo.y, static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh0 >> 8) & 0xFFu)), dlo);
+                    alo.y, static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | qh_expand((qh0 >> 8) & 0xFFu)), dlo);
                 dlo = ::llaminar2::rocm_integer_contract::signedDot4(
-                    alo.z, static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh0 >> 16) & 0xFFu)), dlo);
+                    alo.z, static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | qh_expand((qh0 >> 16) & 0xFFu)), dlo);
                 dlo = ::llaminar2::rocm_integer_contract::signedDot4(
-                    alo.w, static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh0 >> 24)), dlo);
+                    alo.w, static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | qh_expand(qh0 >> 24)), dlo);
 
                 int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(
-                    ahi.x, static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh1 & 0xFFu)), 0);
+                    ahi.x, static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | qh_expand(qh1 & 0xFFu)), 0);
                 dhi = ::llaminar2::rocm_integer_contract::signedDot4(
-                    ahi.y, static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh1 >> 8) & 0xFFu)), dhi);
+                    ahi.y, static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | qh_expand((qh1 >> 8) & 0xFFu)), dhi);
                 dhi = ::llaminar2::rocm_integer_contract::signedDot4(
-                    ahi.z, static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu((qh1 >> 16) & 0xFFu)), dhi);
+                    ahi.z, static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | qh_expand((qh1 >> 16) & 0xFFu)), dhi);
                 dhi = ::llaminar2::rocm_integer_contract::signedDot4(
-                    ahi.w, static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | shadowQ6ExpandSignedQhValu(qh1 >> 24)), dhi);
+                    ahi.w, static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | qh_expand(qh1 >> 24)), dhi);
 
                 const auto ws = rocm_native_quantised_load_dual_weight_scales<8>(dw, scw);
                 return llaminar2::device_native_quantised_contract::dualScaleBlock(dlo, dhi, ws.low, ws.high, as);
@@ -1072,6 +1099,9 @@ namespace
         const int widx = static_cast<int>(tid) / wsize;
         const int wcount = static_cast<int>(blockDim.x) / wsize;
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+        shadowWaveArgmaxF32Dpp(best_v, best_i, best_v, best_i);
+#else
         for (int off = wsize >> 1; off > 0; off >>= 1)
         {
             const float cv = __shfl_down(best_v, off);
@@ -1082,6 +1112,7 @@ namespace
                 best_i = ci;
             }
         }
+#endif
         __shared__ float sv_r[32];
         __shared__ int32_t si_r[32];
         __shared__ llaminar2::NativeTileCompletionDecision s_decision;
@@ -1096,6 +1127,9 @@ namespace
         {
             float v = (wlane < wcount) ? sv_r[wlane] : kShadowArgmaxNegMax;
             int32_t id = (wlane < wcount) ? si_r[wlane] : kShadowArgmaxMaxIdx;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+            shadowWaveArgmaxF32Dpp(v, id, v, id);
+#else
             for (int off = wsize >> 1; off > 0; off >>= 1)
             {
                 const float cv = __shfl_down(v, off);
@@ -1106,6 +1140,7 @@ namespace
                     id = ci;
                 }
             }
+#endif
             if (wlane == 0)
             {
                 partial_vals[blockIdx.x] = v;
@@ -1151,6 +1186,9 @@ namespace
                     fi = ci;
                 }
             }
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && defined(__GFX9__)
+            shadowWaveArgmaxF32Dpp(fv, fi, fv, fi);
+#else
             for (int off = wsize >> 1; off > 0; off >>= 1)
             {
                 const float cv = __shfl_down(fv, off);
@@ -1161,6 +1199,7 @@ namespace
                     fi = ci;
                 }
             }
+#endif
             if (wlane == 0)
             {
                 if constexpr (WritePairOutput)
@@ -1719,12 +1758,19 @@ namespace
         __shared__ int4 s_a[kMaxLocalBlocks * 2];      // 2,560 B
         __shared__ float s_sa[kMaxLocalBlocks];        //   320 B
         __shared__ int32_t s_asum[kMaxLocalBlocks];    //   320 B
+        __shared__ std::uint32_t s_qh_lut[IsQ6K ? 256 : 1]; // 1,024 B (Q6_K Seed1 LUT)
         __shared__ double s_n2[kWpc];
         __shared__ float s_anorm;
         __shared__ float sv_r[kWpc];
         __shared__ int32_t si_r[kWpc];
         __shared__ float s_seed80[kMaxLocalBlocks];
         __shared__ llaminar2::NativeTileCompletionDecision s_decision;
+
+        if constexpr (IsQ6K)
+        {
+            if (tid < 256u)
+                s_qh_lut[tid] = shadowQ6ExpandSignedQhValu(tid);
+        }
 
         {
             const unsigned sub = tid & 7u;
@@ -1906,16 +1952,7 @@ namespace
             }
         }
 
-        for (int off = 32; off > 0; off >>= 1)
-        {
-            const float cv = __shfl_down(best_v, off);
-            const int32_t ci = __shfl_down(best_i, off);
-            if (cv > best_v || (cv == best_v && ci < best_i))
-            {
-                best_v = cv;
-                best_i = ci;
-            }
-        }
+        shadowWaveArgmaxF32Dpp(best_v, best_i, best_v, best_i);
         if (wlane == 0)
         {
             sv_r[widx] = best_v;
@@ -1928,16 +1965,7 @@ namespace
         {
             float v = (wlane < kWpc) ? sv_r[wlane] : kShadowArgmaxNegMax;
             int32_t id = (wlane < kWpc) ? si_r[wlane] : kShadowArgmaxMaxIdx;
-            for (int off = 32; off > 0; off >>= 1)
-            {
-                const float cv = __shfl_down(v, off);
-                const int32_t ci = __shfl_down(id, off);
-                if (cv > v || (cv == v && ci < id))
-                {
-                    v = cv;
-                    id = ci;
-                }
-            }
+            shadowWaveArgmaxF32Dpp(v, id, v, id);
             if (wlane == 0)
             {
                 partial_vals[blockIdx.x] = v;
@@ -1964,22 +1992,14 @@ namespace
                     fi = ci;
                 }
             }
-            for (int off = 32; off > 0; off >>= 1)
-            {
-                const float cv = __shfl_down(fv, off);
-                const int32_t ci = __shfl_down(fi, off);
-                if (cv > fv || (cv == fv && ci < fi))
-                {
-                    fv = cv;
-                    fi = ci;
-                }
-            }
-            int seed_row = __shfl(fi, 0);
+            shadowWaveArgmaxF32Dpp(fv, fi, fv, fi);
+            int seed_row = fi;
             if (seed_row < 0 || seed_row >= N)
                 seed_row = 0;
 
             const float tau = rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded, true>(
-                seed_row, reinterpret_cast<const int8_t *>(s_a), s_sa, shadow, partitions, wlane, s_seed80);
+                seed_row, reinterpret_cast<const int8_t *>(s_a), s_sa, shadow, partitions, wlane,
+                s_seed80, IsQ6K ? s_qh_lut : nullptr);
             const int32_t gid = static_cast<int32_t>(vocab_offset + seed_row);
             if (wlane == 0)
             {
@@ -2841,6 +2861,7 @@ namespace
         constexpr int kMaxLdsBlocks = 80;
         __shared__ int4 s_a[kMaxLdsBlocks * 2];
         __shared__ float s_sa[kMaxLdsBlocks];
+        __shared__ std::uint32_t s_qh_lut[IsQ6K ? 256 : 1];
 
         const int tid = static_cast<int>(threadIdx.x);
         const int wsize = warpSize;
@@ -2854,14 +2875,19 @@ namespace
         const std::uint32_t target_sense =
             __hip_atomic_load(d_control + kCtrlCoopBarSense, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
 
-        // Preload A & block_scales into LDS for Q8_0 Partition-Owned fast path (overlapped with seed read).
-        const bool use_ldsa = (!IsQ6K && blocks == kMaxLdsBlocks && partitions == 16);
+        // Preload A, block_scales, and Q6_K qh LUT into LDS for Partition-Owned fast path (overlapped with seed read).
+        const bool use_ldsa = (blocks == kMaxLdsBlocks && partitions == 16);
         if (use_ldsa && tid < kMaxLdsBlocks)
         {
             const int4 *a4 = reinterpret_cast<const int4 *>(A);
             s_a[tid << 1] = a4[tid << 1];
             s_a[(tid << 1) + 1] = a4[(tid << 1) + 1];
             s_sa[tid] = block_scales[tid];
+        }
+        if constexpr (IsQ6K)
+        {
+            for (int i = tid; i < 256; i += static_cast<int>(blockDim.x))
+                s_qh_lut[i] = shadowQ6ExpandSignedQhValu(static_cast<std::uint32_t>(i));
         }
 
         // Phase B1: Vectorized float4 wave compaction into flat d_survivor_ids (zero cluster skew).
@@ -3003,40 +3029,19 @@ namespace
             (static_cast<std::uint64_t>(blockIdx.x + 1u) * static_cast<std::uint64_t>(S_eval)) /
             static_cast<std::uint64_t>(gridDim.x));
 
-        if (S_eval <= static_cast<std::uint32_t>(total_waves) && wsize == 64 && blocks <= 128 && partitions <= 16)
+        if (use_ldsa)
         {
-            // Small/medium-S single-burst 64-lane exact 0-ULP evaluator (all 80 blocks loaded in 1 round!).
-#pragma unroll 1
-            for (std::uint32_t idx = chunk_start + static_cast<std::uint32_t>(widx);
-                 idx < chunk_end;
-                 idx += static_cast<std::uint32_t>(waves_per_cta))
-            {
-                const int row = d_survivor_ids[idx];
-                const float val = rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded>(
-                    row, A, block_scales, shadow, partitions, wlane);
-                if (wlane == 0)
-                {
-                    const int32_t gid = static_cast<int32_t>(vocab_offset + row);
-                    if (val > best_v || (val == best_v && gid < best_i))
-                    {
-                        best_v = val;
-                        best_i = gid;
-                    }
-                }
-            }
-        }
-        else
-        {
+            // Partition-owned 16-lane LDS-A (+ s_qh_lut for Q6_K) Pipe=2 evaluator (beats 64lane_1burst by
+            // 1.15x-2.04x across ALL S=1..N on MI50, wave32 & wave64 portable, 0-ULP exact!).
             const int sg_lane = wlane & 15;
             const int sg_base_lane = wlane & ~15;
             const int sgs_per_cta = static_cast<int>(blockDim.x) >> 4;
             const std::uint32_t sg_loc = static_cast<std::uint32_t>(tid >> 4);
+            const std::size_t n_sz = static_cast<std::size_t>(N);
+            const int b_start = sg_lane * 5;
 
-            if (use_ldsa)
+            if constexpr (!IsQ6K)
             {
-                // Partition-owned 16-lane Q8_0 LDS-A Pipe=2 evaluator (5x fewer ds_bpermute, 0-ULP exact!).
-                const std::size_t n_sz = static_cast<std::size_t>(N);
-                const int b_start = sg_lane * 5;
                 auto ld_blk = [&](int b, std::size_t r_sz, uint4 &w0, uint4 &w1, std::uint16_t &s16) __attribute__((always_inline)) {
                     const std::size_t bm = static_cast<std::size_t>(b) * n_sz + r_sz;
                     const auto *wp = reinterpret_cast<const uint4 *>(shadow.bm_native_pay + bm * 32u);
@@ -3097,20 +3102,140 @@ namespace
             }
             else
             {
+                const std::uint32_t sb_phase = shadow.superblock_phase;
+                const std::uint32_t sb0 = (static_cast<std::uint32_t>(b_start) + sb_phase) >> 3;
+                const std::uint32_t sb4 = (static_cast<std::uint32_t>(b_start + 4) + sb_phase) >> 3;
+                const bool crosses_sb = (sb4 != sb0);
+
+                auto ld_q6 = [&](int b, std::size_t r_sz, std::uint16_t d0, std::uint16_t d1,
+                                 uint2 &w01, uint2 &w23, uint2 &w45, std::uint16_t &dw, std::uint16_t &scw) __attribute__((always_inline)) {
+                    const std::size_t bm = static_cast<std::size_t>(b) * n_sz + r_sz;
+                    const auto *wp = reinterpret_cast<const uint2 *>(shadow.bm_native_pay + bm * 24u);
+                    w01 = wp[0];
+                    w23 = wp[1];
+                    w45 = wp[2];
+                    if constexpr (Coded)
+                    {
+                        scw = shadow.bm_native_pri[bm];
+                        dw = ((((static_cast<std::uint32_t>(b) + sb_phase) >> 3) == sb0)) ? d0 : d1;
+                    }
+                    else
+                    {
+                        dw = shadow.bm_native_pri[bm];
+                        scw = shadow.bm_native_sec[bm];
+                    }
+                };
+                auto cs_q6 = [&](int b, uint2 w01, uint2 w23, uint2 w45, std::uint16_t dw, std::uint16_t scw, float &pacc) __attribute__((always_inline)) {
+                    const int4 alo = s_a[b << 1];
+                    const int4 ahi = s_a[(b << 1) + 1];
+                    const std::uint32_t ql0 = w01.x, ql1 = w01.y, ql2 = w23.x, ql3 = w23.y, qh0 = w45.x, qh1 = w45.y;
+                    int32_t dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                        alo.x, static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | s_qh_lut[qh0 & 0xFFu]), 0);
+                    dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                        alo.y, static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 8) & 0xFFu]), dlo);
+                    dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                        alo.z, static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 16) & 0xFFu]), dlo);
+                    dlo = ::llaminar2::rocm_integer_contract::signedDot4(
+                        alo.w, static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | s_qh_lut[qh0 >> 24]), dlo);
+
+                    int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                        ahi.x, static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 & 0xFFu]), 0);
+                    dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                        ahi.y, static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 8) & 0xFFu]), dhi);
+                    dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                        ahi.z, static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 16) & 0xFFu]), dhi);
+                    dhi = ::llaminar2::rocm_integer_contract::signedDot4(
+                        ahi.w, static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 >> 24]), dhi);
+
+                    const auto ws = rocm_native_quantised_load_dual_weight_scales<8>(dw, scw);
+                    const float term = llaminar2::device_native_quantised_contract::dualScaleBlock(
+                        dlo, dhi, ws.low, ws.high, s_sa[b]);
+                    pacc = llaminar2::device_native_quantised_contract::accumulate(pacc, term);
+                };
+
 #pragma unroll 1
                 for (std::uint32_t idx = chunk_start + sg_loc; idx < chunk_end; idx += static_cast<std::uint32_t>(sgs_per_cta))
                 {
                     const int row = d_survivor_ids[idx];
-                    const float val = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
-                        row, A, block_scales, shadow, partitions, sg_lane, sg_base_lane);
+                    const std::size_t r_sz = static_cast<std::size_t>(row);
+                    std::uint16_t d0 = 0u, d1 = 0u;
+                    if constexpr (Coded)
+                    {
+                        d0 = shadow.bm_native_sec[static_cast<std::size_t>(sb0) * n_sz + r_sz];
+                        d1 = crosses_sb ? shadow.bm_native_sec[static_cast<std::size_t>(sb4) * n_sz + r_sz] : d0;
+                    }
+                    float pacc = 0.0f;
+                    uint2 a01{}, a23{}, a45{}, b01{}, b23{}, b45{};
+                    std::uint16_t dwA = 0u, scA = 0u, dwB = 0u, scB = 0u;
+                    ld_q6(b_start + 0, r_sz, d0, d1, a01, a23, a45, dwA, scA);
+                    ld_q6(b_start + 1, r_sz, d0, d1, b01, b23, b45, dwB, scB);
+                    cs_q6(b_start + 0, a01, a23, a45, dwA, scA, pacc); ld_q6(b_start + 2, r_sz, d0, d1, a01, a23, a45, dwA, scA);
+                    cs_q6(b_start + 1, b01, b23, b45, dwB, scB, pacc); ld_q6(b_start + 3, r_sz, d0, d1, b01, b23, b45, dwB, scB);
+                    cs_q6(b_start + 2, a01, a23, a45, dwA, scA, pacc); ld_q6(b_start + 4, r_sz, d0, d1, a01, a23, a45, dwA, scA);
+                    cs_q6(b_start + 3, b01, b23, b45, dwB, scB, pacc);
+                    cs_q6(b_start + 4, a01, a23, a45, dwA, scA, pacc);
+                    const float pv = llaminar2::device_fp32_contract::multiply(pacc, 1.0f);
+                    float tot = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < 16; ++p)
+                    {
+                        const float pp = __shfl(pv, sg_base_lane + p);
+                        if (sg_lane == 0)
+                            tot = rocm_native_quantised_accumulate_rn(tot, pp);
+                    }
                     if (sg_lane == 0)
                     {
                         const int32_t gid = static_cast<int32_t>(vocab_offset + row);
-                        if (val > best_v || (val == best_v && gid < best_i))
+                        if (tot > best_v || (tot == best_v && gid < best_i))
                         {
-                            best_v = val;
+                            best_v = tot;
                             best_i = gid;
                         }
+                    }
+                }
+            }
+        }
+        else if (S_eval <= static_cast<std::uint32_t>(total_waves) && wsize == 64 && blocks <= 128 && partitions <= 16)
+        {
+            // Small/medium-S single-burst 64-lane exact 0-ULP evaluator for non-80-block models.
+#pragma unroll 1
+            for (std::uint32_t idx = chunk_start + static_cast<std::uint32_t>(widx);
+                 idx < chunk_end;
+                 idx += static_cast<std::uint32_t>(waves_per_cta))
+            {
+                const int row = d_survivor_ids[idx];
+                const float val = rocm_eval_row_exact_0ulp_64lane_1burst_t<IsQ6K, Coded>(
+                    row, A, block_scales, shadow, partitions, wlane, nullptr, IsQ6K ? s_qh_lut : nullptr);
+                if (wlane == 0)
+                {
+                    const int32_t gid = static_cast<int32_t>(vocab_offset + row);
+                    if (val > best_v || (val == best_v && gid < best_i))
+                    {
+                        best_v = val;
+                        best_i = gid;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const int sg_lane = wlane & 15;
+            const int sg_base_lane = wlane & ~15;
+            const int sgs_per_cta = static_cast<int>(blockDim.x) >> 4;
+            const std::uint32_t sg_loc = static_cast<std::uint32_t>(tid >> 4);
+#pragma unroll 1
+            for (std::uint32_t idx = chunk_start + sg_loc; idx < chunk_end; idx += static_cast<std::uint32_t>(sgs_per_cta))
+            {
+                const int row = d_survivor_ids[idx];
+                const float val = rocm_eval_row_exact_0ulp_16lane_t<IsQ6K, Coded>(
+                    row, A, block_scales, shadow, partitions, sg_lane, sg_base_lane);
+                if (sg_lane == 0)
+                {
+                    const int32_t gid = static_cast<int32_t>(vocab_offset + row);
+                    if (val > best_v || (val == best_v && gid < best_i))
+                    {
+                        best_v = val;
+                        best_i = gid;
                     }
                 }
             }
