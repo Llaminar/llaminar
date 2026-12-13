@@ -124,7 +124,8 @@ namespace
             grid.sync();
         }
         runIngressProjectionWave<GeneralNative>(args.mix, args, scratch.projection, grid);
-        if (blockIdx.x == 0u) cuda_detail::executeHCReadRow(args.read, 0, scratch.hc);
+        if (blockIdx.x == 0u)
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell>(args.read, 0, scratch.hc);
         grid.sync();
         runIngressProjectionWave<GeneralNative>(args.normalized, args, scratch.projection, grid);
 
