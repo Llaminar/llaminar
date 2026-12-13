@@ -621,6 +621,34 @@ void launchFP16TilesOnly(
     const bool tree = (spec_ancestor_mask != nullptr);
     if (p.arithmetic == QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33)
     {
+        if (!transform && !detail::isRotated(p.kv.values) && p.query_heads > 0 && currentDeviceSupportsSm80())
+        {
+            const int firstKvGroup = p.query_head_start / 12;
+            const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+            const int kvGroups = lastKvGroup - firstKvGroup + 1;
+            const dim3 grid(tile_rows, kvGroups, 33);
+            if (tree)
+            {
+                (void)cudaFuncSetAttribute(
+                    cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<true>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<true>
+                    <<<grid, 256, 0, stream>>>(p, spec_ancestor_mask, skip_proven_sparse);
+            }
+            else
+            {
+                (void)cudaFuncSetAttribute(
+                    cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>,
+                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                    cudaSharedmemCarveoutMaxShared);
+                cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>
+                    <<<grid, 256, 0, stream>>>(p, spec_ancestor_mask, skip_proven_sparse);
+            }
+            checkLaunch();
+            return;
+        }
+        // Fallback for pre-RoPE transform or < SM80 devices:
         // At M=1 (tile_rows == 1), G=6 launches 66 CTAs (vs 33 for G=12) to fill SM86's 82 SMs;
         // at M >= 2 (grouped verifier), G=12 saturates all SMs with 2x fewer KV reads and 0 diff bits.
         if (transform)
@@ -737,9 +765,18 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
             {
                 cuda_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 2><<<select_rows, 128, 0, stream>>>(p);
                 checkLaunch();
-                constexpr int KChunk = 64;
-                const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
-                cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                if (p.block_capacity >= 8192)
+                {
+                    constexpr int KChunk = 256;
+                    const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                    cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
+                else
+                {
+                    constexpr int KChunk = 64;
+                    const dim3 grid((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk);
+                    cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                }
                 checkLaunch();
                 break;
             }
@@ -769,11 +806,28 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
         {
             // Decode / grouped MTP (M <= 16, block_capacity >= 2048): Track 76 zero-query-error
             // directed-BF16 Joint-16 screening + dual 992-bin (t_L, t_H) DefIn + P-way 16-lane refine.
-            launchDecodeScreen.template operator()<true>(resolveDecodeMode(select_rows));
-            const int P = std::min(16, p.block_capacity / 1024);
+            const auto mode = resolveDecodeMode(select_rows);
+            const bool fused_m1_hist =
+                (mode == QwenSparseDecodeScreenMode::FP32) && (p.terminal_row_only || p.row_capacity == 1);
+            const int P = (select_rows >= 12)
+                ? std::min(8, p.block_capacity / 1024)
+                : std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
-            cuda_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
-            checkLaunch();
+            if (fused_m1_hist)
+            {
+                cuda_sparse_detail::prepareQueryQ8Kernel<true, 1><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                constexpr int KChunk = 128;
+                const int grid_x = (p.block_capacity + KChunk - 1) / KChunk;
+                cuda_sparse_detail::screenPoolsFP32SingleRow256FusedHist<KChunk><<<grid_x, 256, 0, stream>>>(p);
+                checkLaunch();
+            }
+            else
+            {
+                launchDecodeScreen.template operator()<true>(mode);
+                cuda_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+                checkLaunch();
+            }
             cuda_sparse_detail::refineSliceMultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             cuda_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
@@ -933,9 +987,23 @@ void cudaQwenSparseFP16AttentionG12(const QwenSparseAttention &p, cudaStream_t s
             bank->token_stride_bytes % 16 || bank->head_stride_bytes % 16)
             throw std::invalid_argument("cudaQwenSparseFP16AttentionG12 requires 16-byte aligned native bank rows");
     const int tile_rows = p.terminal_row_only ? 1 : p.row_capacity;
-    const int kvGroups = (p.query_head_start % 12 + p.query_heads + 11) / 12;
-    cuda_sparse_detail::selectedAttentionFP16Tiles<false, 33, false, 12>
-        <<<dim3(tile_rows, kvGroups, 33), 384, 0, stream>>>(p, nullptr, false);
+    const int firstKvGroup = p.query_head_start / 12;
+    const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
+    const int kvGroups = (p.query_heads > 0) ? (lastKvGroup - firstKvGroup + 1) : 0;
+    if (kvGroups > 0 && currentDeviceSupportsSm80())
+    {
+        (void)cudaFuncSetAttribute(
+            cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>
+            <<<dim3(tile_rows, kvGroups, 33), 256, 0, stream>>>(p, nullptr, false);
+    }
+    else if (kvGroups > 0)
+    {
+        cuda_sparse_detail::selectedAttentionFP16Tiles<false, 33, false, 12>
+            <<<dim3(tile_rows, kvGroups, 33), 384, 0, stream>>>(p, nullptr, false);
+    }
     checkLaunch();
     cuda_sparse_detail::reduceAttentionPartitions<TensorType::FP16, 33>
         <<<dim3(tile_rows, p.query_heads), 256, 0, stream>>>(p);
@@ -970,8 +1038,12 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stre
         const int firstKvGroup = p.query_head_start / 12;
         const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
         const int numKvGroups = lastKvGroup - firstKvGroup + 1;
+        (void)cudaFuncSetAttribute(
+            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
         cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC
-            <<<dim3(numKvGroups, p.row_capacity, 1), 128, 0, stream>>>(p);
+            <<<dim3(numKvGroups, p.row_capacity, 1), 256, 0, stream>>>(p);
         checkLaunch();
     }
     else
@@ -1070,9 +1142,18 @@ void cudaQwenSparseScreenIntervalsOnly(const QwenSparseIndexer &p, cudaStream_t 
     {
         cuda_sparse_detail::prepareQueryQ8Kernel<false, 2><<<select_rows, 128, 0, stream>>>(p);
         checkLaunch();
-        constexpr int KChunk = 64;
-        cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk>
-            <<<dim3((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        if (p.block_capacity >= 8192)
+        {
+            constexpr int KChunk = 256;
+            cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk>
+                <<<dim3((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
+        else
+        {
+            constexpr int KChunk = 64;
+            cuda_sparse_detail::screenPools2QImma16x64BF16<KChunk>
+                <<<dim3((select_rows + 15) / 16, (p.block_capacity + KChunk - 1) / KChunk), 256, 0, stream>>>(p);
+        }
         checkLaunch();
         break;
     }

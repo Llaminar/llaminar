@@ -1061,6 +1061,169 @@ __global__ __launch_bounds__(256, 4) void screenPoolsFP32SingleRow256(
     }
 }
 
+/** @brief Exact 2-BF16-ULP histogram bin mapping over `[0x3b80 (2^-8), 0x433e (190.0)]` into `[0, 991]`. */
+__device__ __forceinline__ std::uint32_t q8Bf16ToBin992(std::uint32_t bf16) noexcept
+{
+    const int d = static_cast<int>(bf16) - 0x3b80;
+    if (d <= 0)
+        return 0u;
+    const int b = d >> 1;
+    return (b > 991) ? 991u : static_cast<std::uint32_t>(b);
+}
+
+/**
+ * @brief Track 76 single-row zero-query-error `FP32 Q x K8` screener with fused dual 992-bin SMEM histogram.
+ * @tparam KChunk Pools processed per CTA (`128` amortizes `sQ`/`sMeta` load & histogram flush across 2 tiles).
+ * @details Accumulates exact dual 992-bin `(lo16, hi16)` histograms directly into `p.selected[row, 0..1983]`
+ * while emitting packed BF16 intervals to `p.scores`, eliminating `histBF16Dual992MultiCTAKernel` (zero
+ * global `p.scores` re-read, `19,600 B` SMEM, `3 CTAs/SM` on SM86, `0 B` spills, `0-ULP` bit-exact).
+ */
+template <int KChunk>
+__global__ __launch_bounds__(256, 3) void screenPoolsFP32SingleRow256FusedHist(
+    const __grid_constant__ QwenSparseIndexer p)
+{
+    const auto r = indexerReplay(p);
+    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    const int row = p.terminal_row_only ? (r.live_rows - 1) : 0;
+    const int blocks = (r.prefix_tokens + row + 1) / 4;
+    if (blocks <= QwenSparseBlocks)
+        return;
+    const int k_start = int(blockIdx.x) * KChunk;
+    if (k_start >= blocks)
+        return;
+    const int k_end = (k_start + KChunk < blocks) ? (k_start + KChunk) : blocks;
+
+    __shared__ __align__(16) float sQ[4][128];         // 2,048 B
+    __shared__ __align__(16) std::uint32_t sK[64][33]; // 8,448 B (odd stride -> 0 bank conflicts)
+    __shared__ __align__(16) float4 sKm[64];           // 1,024 B
+    __shared__ __align__(16) QsaFP32RowMetaSmem sMeta; //   144 B
+    __shared__ std::uint32_t sHLo[992];                // 3,968 B
+    __shared__ std::uint32_t sHHi[992];                // 3,968 B -> 19,600 B total
+
+    const int tid = int(threadIdx.x);
+    const float *qb = p.prepared_query + std::size_t(row) * 512;
+    reinterpret_cast<float *>(sQ)[tid] = __ldg(qb + tid);
+    reinterpret_cast<float *>(sQ)[tid + 256] = __ldg(qb + tid + 256);
+
+    if (tid < 16)
+    {
+        const QwenSparseQueryQ8Meta &gm = p.query_q8_meta[row];
+        constexpr float kRadScale = 1.00002f * kQsaInvSqrt128Hi;
+        sMeta.sub_l2_l1[tid] = make_float2(
+            tid ? gm.sub_q_l2[tid] * kRadScale : 0.0f,
+            tid ? gm.sub_q_l1[tid] * kRadScale : 0.0f);
+        if (tid == 0)
+        {
+            sMeta.eps_q = (64.0f * 0x1.0p-24f) * gm.sum_q_l2 * kQsaInvSqrt128Hi;
+            sMeta.flags = gm.flags;
+        }
+    }
+    for (int i = tid; i < 992; i += 256)
+    {
+        sHLo[i] = 0u;
+        sHHi[i] = 0u;
+    }
+    __syncthreads();
+
+    const int pool_local = tid >> 2;
+    const int sub4 = tid & 3;
+    const int wave_lane = tid & 31;
+    const int w_beg = sub4 * 8;
+    const auto *q0_4 = reinterpret_cast<const float4 *>(sQ[0]);
+    const auto *q1_4 = reinterpret_cast<const float4 *>(sQ[1]);
+    const auto *q2_4 = reinterpret_cast<const float4 *>(sQ[2]);
+    const auto *q3_4 = reinterpret_cast<const float4 *>(sQ[3]);
+    auto *packed_out = reinterpret_cast<std::uint32_t *>(p.scores) + std::size_t(row) * p.block_capacity;
+    std::uint32_t zlo = 0u, zhi = 0u;
+
+#pragma unroll 1
+    for (int tb = k_start; tb < k_end; tb += 64)
+    {
+        const int tlen = (k_end - tb < 64) ? (k_end - tb) : 64;
+        const auto *baseRec = reinterpret_cast<const uint2 *>(p.pooled_keys_q8 + tb);
+#pragma unroll
+        for (int it = 0; it < 4; ++it)
+        {
+            const int i = it * 256 + tid;
+            const int kl = i >> 4;
+            const int w2 = i & 15;
+            const uint2 v = (kl < tlen) ? __ldg(baseRec + kl * 17 + w2) : make_uint2(0u, 0u);
+            sK[kl][w2 * 2 + 0] = v.x;
+            sK[kl][w2 * 2 + 1] = v.y;
+        }
+        if (tid < 64)
+        {
+            sKm[tid] = (tid < tlen)
+                ? qsaDecodeKeyMeta(__ldg(baseRec + tid * 17 + 16))
+                : make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(1u));
+        }
+        __syncthreads();
+
+        // Keep all 32 lanes convergent across __shfl_xor_sync; gate only the output + histogram write.
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const int w = w_beg + j;
+            const std::uint32_t kw = sK[pool_local][w];
+            const float k0 = static_cast<float>(static_cast<std::int8_t>(kw & 0xffu));
+            const float k1 = static_cast<float>(static_cast<std::int8_t>((kw >> 8) & 0xffu));
+            const float k2 = static_cast<float>(static_cast<std::int8_t>((kw >> 16) & 0xffu));
+            const float k3 = static_cast<float>(static_cast<std::int8_t>(kw >> 24));
+            const float4 q0 = q0_4[w];
+            d0 = fmaf(q0.w, k3, fmaf(q0.z, k2, fmaf(q0.y, k1, fmaf(q0.x, k0, d0))));
+            const float4 q1 = q1_4[w];
+            d1 = fmaf(q1.w, k3, fmaf(q1.z, k2, fmaf(q1.y, k1, fmaf(q1.x, k0, d1))));
+            const float4 q2 = q2_4[w];
+            d2 = fmaf(q2.w, k3, fmaf(q2.z, k2, fmaf(q2.y, k1, fmaf(q2.x, k0, d2))));
+            const float4 q3 = q3_4[w];
+            d3 = fmaf(q3.w, k3, fmaf(q3.z, k2, fmaf(q3.y, k1, fmaf(q3.x, k0, d3))));
+        }
+        d0 += __shfl_xor_sync(0xffffffffu, d0, 2, 32);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, 2, 32);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, 2, 32);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, 2, 32);
+        d0 += __shfl_xor_sync(0xffffffffu, d0, 1, 32);
+        d1 += __shfl_xor_sync(0xffffffffu, d1, 1, 32);
+        d2 += __shfl_xor_sync(0xffffffffu, d2, 1, 32);
+        d3 += __shfl_xor_sync(0xffffffffu, d3, 1, 32);
+
+        if (pool_local < tlen && sub4 == 0)
+        {
+            const std::uint32_t w = qsaPackFP32Joint16BF16(sMeta, sKm[pool_local], d0, d1, d2, d3);
+            packed_out[tb + pool_local] = w;
+            const std::uint32_t blo = q8Bf16ToBin992(w & 0xffffu);
+            const std::uint32_t bhi = q8Bf16ToBin992(w >> 16);
+            if (blo == 0u) ++zlo; else atomicAdd(&sHLo[blo], 1u);
+            if (bhi == 0u) ++zhi; else atomicAdd(&sHHi[bhi], 1u);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        zlo += __shfl_xor_sync(0xffffffffu, zlo, off, 32);
+        zhi += __shfl_xor_sync(0xffffffffu, zhi, off, 32);
+    }
+    if (wave_lane == 0)
+    {
+        if (zlo != 0u) atomicAdd(&sHLo[0], zlo);
+        if (zhi != 0u) atomicAdd(&sHHi[0], zhi);
+    }
+    __syncthreads();
+
+    auto *gHLo = reinterpret_cast<std::uint32_t *>(p.selected + std::size_t(row) * QwenSparseSelected);
+    auto *gHHi = gHLo + 992;
+    for (int i = tid; i < 992; i += 256)
+    {
+        if (sHLo[i] != 0u) atomicAdd(&gHLo[i], sHLo[i]);
+        if (sHHi[i] != 0u) atomicAdd(&gHHi[i], sHHi[i]);
+    }
+}
+
 /**
  * @brief Track 76 multi-row zero-query-error `FP32 Q x K8` screener (`8 rows x 32 pools`, 0 bank conflicts).
  * @tparam KChunk Pools processed per `blockIdx.y` tile (`64` gives high SM occupancy at 16K..64K).
@@ -1712,16 +1875,6 @@ struct Q8RefineBankStorage final
     std::uint64_t obs_compacted_keys;
     std::uint64_t obs_radix_passes;
 };
-
-/** @brief Exact 2-BF16-ULP histogram bin mapping over `[0x3b80 (2^-8), 0x433e (190.0)]` into `[0, 991]`. */
-__device__ __forceinline__ std::uint32_t q8Bf16ToBin992(std::uint32_t bf16) noexcept
-{
-    const int d = static_cast<int>(bf16) - 0x3b80;
-    if (d <= 0)
-        return 0u;
-    const int b = d >> 1;
-    return (b > 991) ? 991u : static_cast<std::uint32_t>(b);
-}
 
 /**
  * @brief 32-lane parallel suffix scan over a 992-bin 2-BF16-ULP histogram returning sound cutoff.

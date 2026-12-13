@@ -104,6 +104,110 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             return threadIdx.x;
         }
 
+        /** @brief 2-col-per-CTA register-only 2x-unrolled router projection across 64 idle Wave-2 CTAs (0-ULP). */
+        __device__ __forceinline__ void fastFloatRouterProjection2Col(
+            const float *__restrict__ x_fp32,
+            const void *__restrict__ w_ptr,
+            std::uint8_t encoding_u8,
+            float *__restrict__ out,
+            int live_rows,
+            int N,
+            int K,
+            int cta_id,
+            int num_ctas)
+        {
+            const unsigned warp = threadIdx.x >> 5;
+            const unsigned lane = threadIdx.x & 31u;
+            const int r0 = static_cast<int>(warp);
+            const int r1 = r0 + 8;
+            if (r0 >= live_rows)
+                return;
+            const bool has_r1 = (r1 < live_rows);
+            const int k_vec4 = K >> 2;
+            const float4 *xp0 = reinterpret_cast<const float4 *>(x_fp32) + static_cast<std::size_t>(r0) * k_vec4;
+            const float4 *xp1 = reinterpret_cast<const float4 *>(x_fp32) + static_cast<std::size_t>(has_r1 ? r1 : 0) * k_vec4;
+            auto fma4 = [](float s, float4 xf, float4 wf) __attribute__((always_inline)) -> float {
+                s = fmaf(xf.x, wf.x, s); s = fmaf(xf.y, wf.y, s);
+                s = fmaf(xf.z, wf.z, s); s = fmaf(xf.w, wf.w, s);
+                return s;
+            };
+            auto load_wf = [&](std::size_t w_off, int kv) __attribute__((always_inline)) -> float4 {
+                if (encoding_u8 == 3u)
+                {
+                    const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(static_cast<const uint16_t *>(w_ptr) + w_off) + kv);
+                    return make_float4(
+                        __uint_as_float((w2.x & 0xffffu) << 16), __uint_as_float(w2.x & 0xffff0000u),
+                        __uint_as_float((w2.y & 0xffffu) << 16), __uint_as_float(w2.y & 0xffff0000u));
+                }
+                else if (encoding_u8 == 2u)
+                {
+                    const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(static_cast<const uint16_t *>(w_ptr) + w_off) + kv);
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.x));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&w2.y));
+                    return make_float4(f0.x, f0.y, f1.x, f1.y);
+                }
+                else
+                {
+                    return __ldg(reinterpret_cast<const float4 *>(static_cast<const float *>(w_ptr) + w_off) + kv);
+                }
+            };
+#pragma unroll 1
+            for (int c0 = cta_id * 2; c0 < N; c0 += num_ctas * 2)
+            {
+                const std::size_t wo0 = static_cast<std::size_t>(c0) * K;
+                const std::size_t wo1 = static_cast<std::size_t>(c0 + 1) * K;
+                float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+                int kv = static_cast<int>(lane);
+#pragma unroll 1
+                for (; kv + 32 < k_vec4; kv += 64)
+                {
+                    const float4 x0a = __ldg(xp0 + kv), x0b = __ldg(xp0 + kv + 32);
+                    const float4 w0a = load_wf(wo0, kv), w1a = load_wf(wo1, kv);
+                    const float4 w0b = load_wf(wo0, kv + 32), w1b = load_wf(wo1, kv + 32);
+                    a00 = fma4(a00, x0a, w0a); a01 = fma4(a01, x0a, w1a);
+                    a00 = fma4(a00, x0b, w0b); a01 = fma4(a01, x0b, w1b);
+                    if (has_r1)
+                    {
+                        const float4 x1a = __ldg(xp1 + kv), x1b = __ldg(xp1 + kv + 32);
+                        a10 = fma4(a10, x1a, w0a); a11 = fma4(a11, x1a, w1a);
+                        a10 = fma4(a10, x1b, w0b); a11 = fma4(a11, x1b, w1b);
+                    }
+                }
+                for (; kv < k_vec4; kv += 32)
+                {
+                    const float4 x0 = __ldg(xp0 + kv);
+                    const float4 w0 = load_wf(wo0, kv), w1 = load_wf(wo1, kv);
+                    a00 = fma4(a00, x0, w0); a01 = fma4(a01, x0, w1);
+                    if (has_r1)
+                    {
+                        const float4 x1 = __ldg(xp1 + kv);
+                        a10 = fma4(a10, x1, w0); a11 = fma4(a11, x1, w1);
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                {
+                    a00 += __shfl_xor_sync(0xffffffffu, a00, off);
+                    a01 += __shfl_xor_sync(0xffffffffu, a01, off);
+                    if (has_r1)
+                    {
+                        a10 += __shfl_xor_sync(0xffffffffu, a10, off);
+                        a11 += __shfl_xor_sync(0xffffffffu, a11, off);
+                    }
+                }
+                if (lane == 0u)
+                {
+                    out[static_cast<std::size_t>(r0) * N + c0] = a00;
+                    out[static_cast<std::size_t>(r0) * N + c0 + 1] = a01;
+                    if (has_r1)
+                    {
+                        out[static_cast<std::size_t>(r1) * N + c0] = a10;
+                        out[static_cast<std::size_t>(r1) * N + c0 + 1] = a11;
+                    }
+                }
+            }
+        }
+
         /** @brief Fast-path eligibility for block-major 1-ahead coalesced uint4 Q8_0 (19u) 32-col tiles. */
         __device__ __forceinline__ bool q8FastEligible32(const DeviceNativeQuantisedMatrixDesc &w)
         {
@@ -2540,6 +2644,23 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                         ? (inv.qsa_query_float.n >> 2)
                         : max(1, (inv.qsa_query_float.n + 7) >> 3))
                     : 0;
+                const auto enc_k = static_cast<std::uint8_t>(inv.qsa_key_float.encoding);
+                const bool use_kf2 = (!kCompat) && has_key_float && !has_qry_float && (lr_f >= 4) &&
+                    ((inv.hidden & 3) == 0) && ((inv.qsa_key_float.n & 1) == 0) &&
+                    (enc_k == 2u || enc_k == 3u || enc_k == 4u) &&
+                    (free_wave_ctas >= (inv.qsa_key_float.n >> 1));
+                if (use_kf2)
+                {
+                    const int n2 = inv.qsa_key_float.n >> 1;
+                    if (adj_cta < n2)
+                    {
+                        detail::fastFloatRouterProjection2Col(
+                            inv.mixed_out, inv.qsa_key_float.floating_weights, enc_k,
+                            inv.qsa_key_out, lr_f, inv.qsa_key_float.n, inv.hidden, adj_cta, n2);
+                    }
+                }
+                else
+                {
                 const int total_need = key_need + qry_need;
                 const bool split_kq = (has_key_float && has_qry_float && nc_f >= 2);
                 const int key_cap = (!has_qry_float && free_wave_ctas >= 16) ? free_wave_ctas : nc_f;
@@ -2571,6 +2692,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                         inv.mixed_out, f_desc.floating_weights,
                         static_cast<std::uint8_t>(f_desc.encoding),
                         f_out, lr_f, f_desc.n, inv.hidden, eff_cta, eff_nc);
+                }
                 }
             }
             // Hoist read-only KV ring scalars BEFORE Phase 2 grid.sync() to eliminate Phase 3's extra grid.sync()!
