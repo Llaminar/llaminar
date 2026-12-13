@@ -26,6 +26,7 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/rocm/moe/ROCmMappedOverlayDeviceHelpers.cuh"
+#include "kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierCommon.cuh"
 
 #include <cstddef>
@@ -102,6 +103,9 @@ namespace llaminar2::rocm
         float *route_contributions = nullptr; ///< [M, K, H] FP32
         float *shared_output = nullptr;       ///< [M, H] FP32
         mapped_overlay_device::MappedTicketPublishDeviceArgs ticket_publish{};
+        const mapped_overlay_return_fold_gate::MappedOverlayDispatchBatchLane *dispatch_batch_lanes = nullptr;
+        std::uint32_t dispatch_batch_lane_count = 0u;
+        std::uint32_t dynamic_lds_bytes = 0u; ///< Dynamic LDS bytes admitted by prepare().
         NativeEmbeddingIQTables iq_tables{};
     };
     static_assert(std::is_trivially_copyable_v<MappedGroupedVerifierHCFFNArgs>);

@@ -144,11 +144,12 @@ namespace llaminar2::rocm
         // HC prefix needs up to 512 * 10 * 4 = 20,480 B (and 256 + H floats for BranchRMSNorm).
         const std::size_t hc_lds_bytes = std::max<std::size_t>(20480u, ((256u + H) * sizeof(float) + 15u) & ~std::size_t(15u));
         const std::size_t h2_bytes = ((H * 2u) + 15u) & ~std::size_t(15u);
-        const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
+        const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48) + 2048u;
         const std::size_t down_q8_bytes = (std::max(F, S) / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
         const std::size_t dynamic_bytes = std::max({hc_lds_bytes, h2_bytes, hidden_q8_bytes, down_q8_bytes});
         if (!dynamic_bytes || dynamic_bytes > max_dynamic || (dynamic_bytes & 15u))
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN dynamic LDS exceeds device capacity");
+        args.dynamic_lds_bytes = static_cast<std::uint32_t>(dynamic_bytes);
 
         NativeEmbeddingIQTables iq_tables{};
         if (!rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables))
@@ -194,6 +195,7 @@ namespace llaminar2::rocm
         auto hip_stream = static_cast<hipStream_t>(stream);
         MappedGroupedVerifierHCFFNArgs copy = args;
         copy.iq_tables = program.iq_tables;
+        copy.dynamic_lds_bytes = program.dynamic_bytes;
         void *argv[]{&copy};
         const hipError_t status = hipLaunchKernel(
             program.kernel_fn, dim3(program.grid), dim3(256u),

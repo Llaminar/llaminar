@@ -171,7 +171,7 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed))
         {
-            LOG_WARN("[CUDAMappedGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard for "
+            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAMappedGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard for "
                      << "hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
                      << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
                      << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
@@ -182,7 +182,8 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_mapped_verifier_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),
-            {{"gu_mask", std::to_string(inv.routed_gate_up_codebook_mask)},
+            {{"reason", "codebook_or_shape"},
+             {"gu_mask", std::to_string(inv.routed_gate_up_codebook_mask)},
              {"dn_mask", std::to_string(inv.routed_down_codebook_mask)}});
     }
 
@@ -193,12 +194,34 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         NativeResidentLaunchPolicy::Cooperative, co_residency);
     if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
     {
+        const auto original_shard = shard;
+        const bool original_m1 = uses_m1_kernel;
+        const unsigned original_grid = admitted.maximumGrid();
         shard = PrefillHCFFNCodebookShard::GeneralCompat;
         uses_m1_kernel = false;
         entry = detail::lookupMappedVerifierHCFFNShardCompatEntry();
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
             device, entry, kThreads, 0u, workspace_generation,
             NativeResidentLaunchPolicy::Cooperative, co_residency);
+        static std::atomic<bool> occupancy_demote_warned{false};
+        if (!occupancy_demote_warned.exchange(true, std::memory_order_relaxed))
+        {
+            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAMappedGroupedVerifierHCFFN] "
+                     << "Specialized shard=" << static_cast<int>(original_shard)
+                     << " (m1=" << original_m1 << ") demoted to GeneralCompat due to low occupancy "
+                     << "(max_grid=" << original_grid << " <= 32, compat_grid=" << admitted.maximumGrid()
+                     << ") on " << device.toString()
+                     << " gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
+                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec);
+        }
+        PerfStatsCollector::addCounter("qfn_cuda_megakernel",
+            "cuda_mapped_verifier_hcffn_compat_codebook_dispatches", 1.0,
+            "setup", device.toString(),
+            {{"reason", "low_occupancy_demotion"},
+             {"original_shard", std::to_string(static_cast<int>(original_shard))},
+             {"original_grid", std::to_string(original_grid)},
+             {"gu_mask", std::to_string(inv.routed_gate_up_codebook_mask)},
+             {"dn_mask", std::to_string(inv.routed_down_codebook_mask)}});
     }
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAMappedGroupedVerifierHCFFN requires zero register spills");

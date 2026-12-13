@@ -1580,6 +1580,35 @@ namespace llaminar2
                         config.execution_role == DeviceExecutionMemoryRole::ContinuationGraph; });
                 if (!device.is_cuda() || continuation == result.device_inputs.end())
                     captured_inventory.cuda_arrival_owners = {};
+                if (device.is_gpu() && continuation == result.device_inputs.end() &&
+                    endpoint_devices.contains(device) &&
+                    input.activation_batch_inventory &&
+                    profile.flash_next &&
+                    input.overlay_plan &&
+                    input.overlay_plan->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident)
+                {
+                    // Pure RoutedExpertParticipant GPU followers never instantiate
+                    // trunk main-forward, verifier, MTP sidecar, or controller graphs;
+                    // they retain exactly one mapped follower graph per distinct
+                    // (graph_family_ordinal, physical_rows) shape plus optional dynamic
+                    // finite-epoch helpers (added below).
+                    std::set<std::pair<std::size_t, int>> follower_shapes;
+                    for (const auto &source : input.activation_batch_inventory->sources())
+                    {
+                        if (source.physical_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.physical_rows);
+                        if (source.maximum_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.maximum_rows);
+                    }
+                    for (const int rows : input.activation_prefill_graph_rows)
+                    {
+                        if (rows > 0)
+                            follower_shapes.emplace(0u, rows);
+                    }
+                    captured_inventory = CapturedGraphExecutableInventory{};
+                    captured_inventory.auxiliary_executable_count =
+                        std::max<std::size_t>(follower_shapes.size(), input.activation_graph_family_count);
+                }
                 if (device.is_gpu() && continuation != result.device_inputs.end())
                 {
                     const auto query_programs = profile.sparseQueryProgramCount();

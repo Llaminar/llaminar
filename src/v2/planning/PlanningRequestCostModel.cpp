@@ -1254,6 +1254,22 @@ namespace llaminar2
             // Ordinary TP replicas do not become a sparse overlay: their
             // row-parallel joins were already charged above. Overlay routing
             // uses its bound logical root, never vector order or discovery rank.
+            //
+            // Same-node GPU-to-GPU mapped followers share one physical-row
+            // dispatch buffer written once by the continuation root under the
+            // production wire ABI (ExactQ8 dispatch when quantized and d_model%32==0;
+            // FixedPoint32Adaptive16 per-token pre-folded return on MainPrefill rows>1),
+            // and execute concurrently on independent follower PCIe links while the
+            // root gathers all follower returns.
+            uint64_t shared_gpu_rows = 0u;
+            uint64_t shared_gpu_row_bytes = 0u;
+            uint64_t shared_gpu_root_meta_bytes = 0u;
+            uint64_t shared_gpu_root_reply_bytes = 0u;
+            double max_gpu_follower_leg_s = 0.0;
+            double max_gpu_follower_h2d_s = 0.0;
+            double max_gpu_follower_d2h_s = 0.0;
+            int shared_gpu_pages_rank = -1;
+            bool any_same_node_gpu_follower = false;
             for (size_t index = 0; index < work.size(); ++index)
             {
                 const auto *expert = local[index].routed[layer];
@@ -1270,7 +1286,86 @@ namespace llaminar2
                 const auto reply = moeOverlayReturnPayloadBytes(return_entries, profile.d_model);
                 if (entries && (!dispatch || (return_entries && !reply)))
                     throw std::overflow_error("Planning overlay traffic does not fit the production packet ABI");
-                result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
+                const auto &root_work = work[*overlay_root];
+                const auto &follower_work = work[index];
+                const bool same_node_gpu =
+                    root_work.device.is_gpu() && follower_work.device.is_gpu() &&
+                    !(root_work.discovery_rank == follower_work.discovery_rank &&
+                      root_work.device == follower_work.device) &&
+                    inventory_.connectionBetweenRanks(root_work.discovery_rank, follower_work.discovery_rank)
+                            .locality() != RankConnectionLocality::CrossNode;
+                if (!same_node_gpu)
+                {
+                    result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
+                    continue;
+                }
+                const bool quantized_routed =
+                    native_quantised_formats::forQuantType(expert->gate_up_down[0].executionFormat()) != nullptr;
+                const bool use_q8_dispatch = quantized_routed && (profile.d_model % 32 == 0);
+                const bool use_fp16_return =
+                    use_q8_dispatch && phase == PlanningMainForwardPhase::Prefill && rows > 1;
+                const uint64_t row_bytes = use_q8_dispatch
+                    ? (static_cast<uint64_t>(profile.d_model) / 32u) * 36u
+                    : static_cast<uint64_t>(profile.d_model) * sizeof(float);
+                const uint64_t meta_bytes = unique_rows == 0u
+                    ? 0u
+                    : (unique_rows * sizeof(int32_t) + (unique_rows + 1u) * sizeof(int32_t) +
+                       entries * (3u * sizeof(int32_t) + sizeof(float)));
+                const uint64_t follower_dispatch_bytes = meta_bytes + unique_rows * row_bytes;
+                const uint64_t follower_reply_bytes = return_entries == 0u
+                    ? 0u
+                    : (use_fp16_return
+                           ? moeOverlayReturnPayloadBytesWithPolicy(
+                                 unique_rows, return_entries, profile.d_model, /*fp16_row_folded=*/true)
+                           : reply);
+                const double f_h2d = communication_.hostTransfer(
+                    follower_work.discovery_rank, follower_work.device, follower_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice,
+                    payload(follower_dispatch_bytes)).seconds;
+                const double f_d2h = communication_.hostTransfer(
+                    follower_work.discovery_rank, follower_work.device, root_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost,
+                    payload(follower_reply_bytes)).seconds;
+                shared_gpu_rows = std::min<uint64_t>(rows, shared_gpu_rows + unique_rows);
+                shared_gpu_row_bytes = std::max(shared_gpu_row_bytes, row_bytes);
+                shared_gpu_root_meta_bytes += meta_bytes;
+                shared_gpu_root_reply_bytes += follower_reply_bytes;
+                max_gpu_follower_h2d_s = std::max(max_gpu_follower_h2d_s, f_h2d);
+                max_gpu_follower_d2h_s = std::max(max_gpu_follower_d2h_s, f_d2h);
+                max_gpu_follower_leg_s = std::max(max_gpu_follower_leg_s, f_h2d + f_d2h);
+                if (shared_gpu_pages_rank < 0) shared_gpu_pages_rank = follower_work.discovery_rank;
+                any_same_node_gpu_follower = true;
+            }
+            if (any_same_node_gpu_follower)
+            {
+                const auto &root_work = work[*overlay_root];
+                const uint64_t root_dispatch_bytes =
+                    shared_gpu_root_meta_bytes + shared_gpu_rows * shared_gpu_row_bytes;
+                const double root_d2h = communication_.hostTransfer(
+                    root_work.discovery_rank, root_work.device, shared_gpu_pages_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost,
+                    payload(root_dispatch_bytes)).seconds;
+                const double root_h2d = communication_.hostTransfer(
+                    root_work.discovery_rank, root_work.device, root_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice,
+                    payload(shared_gpu_root_reply_bytes)).seconds;
+                double gpu_overlay_s = 0.0;
+                if (staging_stripes >= 2)
+                {
+                    gpu_overlay_s =
+                        planningStripedHostTransferSeconds(root_d2h, max_gpu_follower_h2d_s, staging_stripes, stripe_overhead) +
+                        planningStripedHostTransferSeconds(max_gpu_follower_d2h_s, root_h2d, staging_stripes, stripe_overhead);
+                    result.qualifications.insert("host-staged GPU-GPU exchange prices S-stripe full-duplex D2H/H2D overlap");
+                }
+                else
+                {
+                    gpu_overlay_s = root_d2h + max_gpu_follower_leg_s + root_h2d;
+                }
+                if (!std::isfinite(gpu_overlay_s) || gpu_overlay_s <= 0.0)
+                    throw std::invalid_argument("A nonlocal request edge has no positive measured service basis");
+                result.communication += gpu_overlay_s;
+                result.qualifications.insert("node-local activation epochs use directed mapped-byte primitives; packet/control overhead not separately fitted");
+                result.qualifications.insert("same-node GPU mapped overlay shares physical-row dispatch once and runs followers concurrently under production wire compaction");
             }
             result.stage_seconds.back() +=
                 (result.compute - layer_compute_before) + (result.communication - layer_comm_before);
@@ -1651,6 +1746,12 @@ namespace llaminar2
             if (!continuation_shards)
                 result.communication += reductionWidth(tp, profile.d_model); // Sidecar FFN join.
 
+            uint64_t shared_gpu_rows = 0u;
+            uint64_t shared_gpu_root_meta_bytes = 0u;
+            uint64_t shared_gpu_root_reply_bytes = 0u;
+            double max_gpu_follower_leg_s = 0.0;
+            int shared_gpu_pages_rank = -1;
+            bool any_same_node_gpu_follower = false;
             for (size_t index = 0; index < work.size(); ++index)
             {
                 const auto *expert = local[index].routed[offset];
@@ -1662,7 +1763,54 @@ namespace llaminar2
                 const auto dispatch = moeOverlayDispatchPayloadBytes(unique_rows, entries, profile.d_model);
                 const auto return_entries = expert->shard_work && expert->shard_work->member != 0 ? 0 : entries;
                 const auto reply = moeOverlayReturnPayloadBytes(return_entries, profile.d_model);
-                result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
+                const auto &root_work = work[*overlay_root];
+                const auto &follower_work = work[index];
+                const bool same_node_gpu =
+                    root_work.device.is_gpu() && follower_work.device.is_gpu() &&
+                    !(root_work.discovery_rank == follower_work.discovery_rank &&
+                      root_work.device == follower_work.device) &&
+                    inventory_.connectionBetweenRanks(root_work.discovery_rank, follower_work.discovery_rank)
+                            .locality() != RankConnectionLocality::CrossNode;
+                if (!same_node_gpu)
+                {
+                    result.communication += exchange(*overlay_root, index, payload(dispatch), payload(reply), true);
+                    continue;
+                }
+                // MTPDraft keeps FP32 wire per MoEOverlayActivationEpochABI,
+                // while sharing physical-row dispatch once and running followers concurrently.
+                const uint64_t meta_bytes = unique_rows == 0u
+                    ? 0u
+                    : (unique_rows * sizeof(int32_t) + (unique_rows + 1u) * sizeof(int32_t) +
+                       entries * (3u * sizeof(int32_t) + sizeof(float)));
+                const double f_h2d = communication_.hostTransfer(
+                    follower_work.discovery_rank, follower_work.device, follower_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice,
+                    payload(dispatch)).seconds;
+                const double f_d2h = communication_.hostTransfer(
+                    follower_work.discovery_rank, follower_work.device, root_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost,
+                    payload(reply)).seconds;
+                shared_gpu_rows = std::min<uint64_t>(rows, shared_gpu_rows + unique_rows);
+                shared_gpu_root_meta_bytes += meta_bytes;
+                shared_gpu_root_reply_bytes += reply;
+                max_gpu_follower_leg_s = std::max(max_gpu_follower_leg_s, f_h2d + f_d2h);
+                if (shared_gpu_pages_rank < 0) shared_gpu_pages_rank = follower_work.discovery_rank;
+                any_same_node_gpu_follower = true;
+            }
+            if (any_same_node_gpu_follower)
+            {
+                const auto &root_work = work[*overlay_root];
+                const uint64_t root_dispatch_bytes =
+                    shared_gpu_root_meta_bytes + shared_gpu_rows * static_cast<uint64_t>(profile.d_model) * sizeof(float);
+                const double root_d2h = communication_.hostTransfer(
+                    root_work.discovery_rank, root_work.device, shared_gpu_pages_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::DeviceToHost,
+                    payload(root_dispatch_bytes)).seconds;
+                const double root_h2d = communication_.hostTransfer(
+                    root_work.discovery_rank, root_work.device, root_work.discovery_rank,
+                    PlanningHostTransferMechanism::MappedKernel, MappedTransferDirection::HostToDevice,
+                    payload(shared_gpu_root_reply_bytes)).seconds;
+                result.communication += root_d2h + max_gpu_follower_leg_s + root_h2d;
             }
         }
         return result;

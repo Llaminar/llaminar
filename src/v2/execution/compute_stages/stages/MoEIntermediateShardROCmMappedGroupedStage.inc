@@ -347,11 +347,14 @@ public:
             };
         }
 
-        // Optional 1-kernel O(1)-in-lanes ROCm -> CUDA dispatch pack batch.
+        // Inline zero-node ROCm -> CUDA dispatch pack batch (wakes CUDA followers right after Phase 3 TopK,
+        // overlapping 100% of CUDA follower execution with ROCm Phase 4+5 and deleting 48 HIP graph nodes).
         if (decl_.dispatch_pack_batch)
         {
             if (!dispatch_batch_.prepare(device(), *decl_.dispatch_pack_batch, workspace_, stream))
                 throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage dispatch pack batch preparation failed");
+            args.dispatch_batch_lanes = dispatch_batch_.lanesDevice();
+            args.dispatch_batch_lane_count = dispatch_batch_.laneCount();
         }
 
         auto prog = rocm::prepareMappedGroupedVerifierHCFFN(device(), args, workspace_->id());
@@ -372,10 +375,10 @@ public:
         for (auto *w : weights_) execution.requirePreparedInput(w);
         for (const auto &out : outputs_) execution.requirePreparedOutput(out.tensor);
 
-        rocm::launchMappedGroupedVerifierHCFFN(*program_, *args_, execution.nativeStream(), workspace_id_);
-
         if (decl_.dispatch_pack_batch)
-            dispatch_batch_.launch(device(), execution.nativeStream(), workspace_id_);
+            dispatch_batch_.launchStage0BeginOnly(device(), execution.nativeStream());
+
+        rocm::launchMappedGroupedVerifierHCFFN(*program_, *args_, execution.nativeStream(), workspace_id_);
 
         for (const auto &out : outputs_) execution.publish(out.tensor);
         PerfStatsCollector::addCounter("qfn_grouped_verifier_megakernel",

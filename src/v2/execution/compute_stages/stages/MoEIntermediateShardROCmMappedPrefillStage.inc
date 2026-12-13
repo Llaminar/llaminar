@@ -239,7 +239,19 @@ struct ROCmMappedDispatchBatchRunner
             throw std::logic_error("ROCmMappedDispatchBatchRunner Stage-0 begin storage invalid");
     }
 
-    void launch(DeviceId device, void *stream, std::uint64_t workspace_id) const
+    const rocm_rfg::MappedOverlayDispatchBatchLane *lanesDevice() const noexcept
+    {
+        return lanes_storage_
+                   ? static_cast<const rocm_rfg::MappedOverlayDispatchBatchLane *>(lanes_storage_->deviceData())
+                   : nullptr;
+    }
+
+    std::uint32_t laneCount() const noexcept
+    {
+        return admission_ ? admission_->lane_count : 0u;
+    }
+
+    void launchStage0BeginOnly(DeviceId device, void *stream) const
     {
         if (!admission_)
             throw std::logic_error("ROCmMappedDispatchBatchRunner launched without admission");
@@ -252,6 +264,13 @@ struct ROCmMappedDispatchBatchRunner
                 throw std::runtime_error("ROCmMappedOverlayBeginOriginalInvocationBatch launch failed");
             }
         }
+    }
+
+    void launch(DeviceId device, void *stream, std::uint64_t workspace_id) const
+    {
+        if (!admission_)
+            throw std::logic_error("ROCmMappedDispatchBatchRunner launched without admission");
+        launchStage0BeginOnly(device, stream);
         rocm_rfg::launchROCmMappedOverlayDispatchPackBatch(*admission_, stream, workspace_id);
     }
 
