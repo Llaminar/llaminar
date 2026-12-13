@@ -9,6 +9,7 @@
  */
 #pragma once
 #include "CUDADeepSeekV4PrefillIngressDevice.cuh"
+#include "CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "CUDADeepSeekV4PrefillIngressHopper.h"
 #include <cute/atom/mma_traits_sm90_gmma.hpp>
 #include <cute/arch/copy_sm90_tma.hpp>
@@ -290,6 +291,7 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     if (!rows || gridDim.x!=prefillIngressGrid<Member == IngressMember::HopperGeneral>(a,rows,resident))
         cuda_detail::invalidDeviceState();
     static_assert(sizeof(cuda_detail::HCPrefillReadScratch) <= kHopperIngressDynamicShared &&
+                  sizeof(hc_warp::Scratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::HeadNormRopeTileScratch) <= kHopperIngressDynamicShared &&
                   sizeof(cuda_detail::CompressorIntervalScratch) <= kHopperIngressDynamicShared);
     extern __shared__ __align__(1024) unsigned char storage[];
@@ -358,8 +360,11 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
     }
     grid.sync();
 
-    cuda_detail::publishHCPrefillRows(a.read, rows,
-        *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(alignedStorage));
+    if constexpr (Member == IngressMember::HopperBF16)
+        hc_warp::publishRows<true>(a.read, rows, *reinterpret_cast<hc_warp::Scratch *>(alignedStorage));
+    else
+        cuda_detail::publishHCPrefillRows(a.read, rows,
+            *reinterpret_cast<cuda_detail::HCPrefillReadScratch *>(alignedStorage));
     grid.sync();
     const auto usesBF16 = [](const auto &w) {
         for (auto i=0u;i<w.count;++i)
