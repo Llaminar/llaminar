@@ -70,7 +70,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         {
             ids[row] = row;
             hash[row * topK] = 0;
-            hash[row * topK + 1] = row == 0 ? 2 : 1;
+            // Keep the first 128 chunk rows on two experts (all pairs on
+            // Hopper), then introduce a third expert with a single ticket.
+            hash[row * topK + 1] = row == (replayChunkExtents ? 128 : 0) ? 2 : 1;
         }
         upload(tokens, ids);
         upload(hashTable, hash);
@@ -587,7 +589,9 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
         {
             // Same captured graph owns every width; the last repeat must not
             // inherit a directory or operand from the previous smaller run.
-            for (const int active : {4096, 33, 512, 0, 1024, 1536, 1, 2048, 2560, 3072, 3584, 4096})
+            // M64 tickets: 33 rows gives only singles, 128 only pairs,
+            // 129 a mixed odd expert, 2049 exactly 33 tickets on expert 0.
+            for (const int active : {4096, 33, 128, 129, 512, 0, 1024, 1536, 1, 2048, 2049, 2560, 3072, 3584, 4096})
                 prefixes.push_back({active, static_cast<unsigned>(541 + active), collectDemand});
         }
         else if (routerExperts)
@@ -608,6 +612,7 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 {16, 569u, collectDemand}, {17, 571u, collectDemand}, {32, 577u, collectDemand},
                 {33, 579u, collectDemand}, {64, 583u, collectDemand}, {65, 587u, collectDemand}, {67, 541u, collectDemand}};
         }
+        std::vector<std::uint32_t> firstFullDirectory;
         for (const auto [active, seed, writer] : prefixes)
         {
             SCOPED_TRACE(active);
@@ -681,7 +686,11 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                         }
                 }
                 ASSERT_EQ(sourceSlots.size(), active * topK);
-                if (hashedRoutes) ASSERT_EQ(groupCounts, (std::vector<int>{active, active - 1, 1, 0}));
+                if (hashedRoutes)
+                {
+                    const int singleton = replayChunkExtents && active <= 128 ? 0 : 1;
+                    ASSERT_EQ(groupCounts, (std::vector<int>{active, active - singleton, singleton, 0}));
+                }
                 expectedCounts = groupCounts;
                 expectedOffsets = groupOffsets;
                 std::copy(sourceSlots.begin(), sourceSlots.end(), expectedSlots.begin());
@@ -844,14 +853,25 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
                 for (int e = 0; e < experts; ++e)
                     for (int first = 0; first < expectedCounts[e]; first += ticketRows)
                         expectedDirectory.push_back(static_cast<unsigned>(first * 1024 + e));
+                ASSERT_EQ(after[0], expectedDirectory.size() - 1);
+                ASSERT_LT(after[0], after.size());
+                EXPECT_TRUE(std::is_permutation(expectedDirectory.begin() + 1, expectedDirectory.end(), after.begin() + 1))
+                    << "every original expert/row interval exactly once";
+                if (replayChunkExtents && active == capacity)
+                {
+                    if (firstFullDirectory.empty()) firstFullDirectory = after;
+                    else EXPECT_EQ(after, firstFullDirectory) << "repeat after reset and smaller live prefixes";
+                }
                 if (hopper)
                 {
-                    const auto liveM16 = [&](unsigned word) {
-                        const int live = std::min(ticketRows, expectedCounts[word % 1024] - int(word / 1024));
-                        return (live + 15) / 16;
+                    const auto priority = [&](unsigned word) {
+                        const int count = expectedCounts[word % 1024], row = int(word / 1024);
+                        const int partner = ((row / ticketRows) ^ 1) * ticketRows;
+                        if (partner < count) return 5;
+                        return (count - row + 15) / 16;
                     };
                     std::stable_sort(expectedDirectory.begin() + 1, expectedDirectory.end(),
-                        [&](unsigned lhs, unsigned rhs) { return liveM16(lhs) > liveM16(rhs); });
+                        [&](unsigned lhs, unsigned rhs) { return priority(lhs) > priority(rhs); });
                 }
                 expectedDirectory[0] = expectedDirectory.size() - 1;
                 ASSERT_LE(expectedDirectory[0], directoryCapacity);

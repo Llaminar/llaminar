@@ -103,7 +103,13 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if (threadIdx.x == 0u) *out.extent = base;
     }
 
-    /** @brief On Hopper, emit descending live M16 buckets, stable within each bucket. */
+    /**
+     * @brief Emit adjacent same-expert row pairs, then heavy-first singletons.
+     * @details The first pass emits an even prefix in expert and row order.
+     * An expert with an odd ticket count contributes only its last ticket
+     * to the descending M16 buckets. Each scan still owns disjoint slots;
+     * no extra directory storage or cross-CTA synchronization is needed.
+     */
     template<unsigned TileRows>
     __device__ __forceinline__ void buildHeavyFirstExpertDirectory(const expert::ResidentExpertGroups &g,
         const LiveExpertDirectory &out, unsigned (&scan)[expert::kResidentGroupedImmaThreads])
@@ -111,17 +117,18 @@ namespace llaminar2::deepseek4::cuda::post_attention
         constexpr unsigned threads = expert::kResidentGroupedImmaThreads;
         unsigned base = 0u;
         static_assert((TileRows >= 16u && TileRows % 16u == 0u));
-        for (unsigned bucket = TileRows / 16u; bucket; --bucket)
+        constexpr unsigned pairBucket = TileRows / 16u + 1u;
+        for (unsigned bucket = pairBucket; bucket; --bucket)
         for (auto first = 0u; first < static_cast<unsigned>(g.experts); first += threads)
         {
             const auto tid = threadIdx.x;
             const auto expertID = first + tid;
             const int count = expertID < static_cast<unsigned>(g.experts) ? g.counts[expertID] : 0;
             if (count < 0 || count > g.slots) __trap();
-            const unsigned full = static_cast<unsigned>(count) / TileRows;
-            const unsigned tail = static_cast<unsigned>(count) % TileRows;
-            const unsigned fullInBucket = bucket == TileRows / 16u ? full : 0u;
-            const unsigned n = fullInBucket + (tail != 0u && (groupedTilesFor(tail, 16u) == bucket));
+            const unsigned tiles = groupedTilesFor(static_cast<unsigned>(count), TileRows);
+            const unsigned paired = tiles & ~1u;
+            const unsigned remaining = (tiles & 1u) ? static_cast<unsigned>(count) - paired * TileRows : 0u;
+            const unsigned n = bucket == pairBucket ? paired : unsigned(groupedTilesFor(remaining, 16u) == bucket);
             scan[tid] = n;
             __syncthreads();
             for (unsigned stride = 1u; stride < threads; stride <<= 1u)
@@ -136,7 +143,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto offset = base + scan[tid] - n;
             for (auto tile = 0u; tile < n; ++tile)
             {
-                const auto row = (tile < fullInBucket ? tile : full) * TileRows;
+                const auto row = (bucket == pairBucket ? tile : paired) * TileRows;
                 if (row >= directory::kMaximumRows) __trap();
                 out.tiles[offset + tile] = (row << directory::kExpertBits) | expertID;
             }
@@ -256,6 +263,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
                     const auto remaining = static_cast<std::size_t>(tickets) * columns - base;
                     const auto width = remaining < step ? remaining : step;
                     linear = base + (width - 1u - (linear - base));
+                }
+            }
+            // Interleave equal stripes of adjacent row tickets so both teams
+            // can reuse cached weights. Each team retains its own ring and
+            // barriers. An unpaired final ticket keeps ascending stripes.
+            if constexpr (balance)
+            {
+                if (linear < static_cast<std::size_t>(tickets & ~1u) * columns)
+                {
+                    const auto task = linear / 2u;
+                    linear = (2u * (task / columns) + (linear & 1u)) * columns + task % columns;
                 }
             }
             const auto word=a.groups.directory[linear/columns];
