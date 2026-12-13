@@ -89,6 +89,54 @@ namespace
             const auto &a = args.a;
             constexpr unsigned warps = kThreads / 32u;
             const unsigned lane = threadIdx.x % 32u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+            // SM120 and SM121 spill with dispatch outside the column loop (20 B stores / 28 B loads).
+            const auto project = [&]<WeightFormat Format>()
+            {
+                for (auto col = blockIdx.x * warps + threadIdx.x / 32u;
+                     col < static_cast<unsigned>(a.groups * a.rank); col += gridDim.x * warps)
+                {
+                    const auto *x = a.input + static_cast<std::size_t>(col / a.rank) * a.groupWidth;
+                    const auto base = static_cast<std::size_t>(col) * a.groupWidth;
+                    float acc = 0.0f;
+                    const auto load = [&](unsigned k) {
+                        if constexpr (Format == WeightFormat::Q8_0) {
+                            const auto *b = static_cast<const std::uint8_t *>(a.weight) +
+                                ((base + k) / 32u) * math::kQ8BlockBytes;
+                            return math::halfToFloat(static_cast<std::uint16_t>(b[0] | (b[1] << 8)));
+                        } else if constexpr (Format == WeightFormat::BF16)
+                            return math::bf16ToFloat(static_cast<const std::uint16_t *>(a.weight)[base+k]);
+                        else return static_cast<const float *>(a.weight)[base+k];
+                    };
+                    const auto input = [&](unsigned k) {
+                        if constexpr (Format == WeightFormat::Q8_0) {
+                            const auto *b = static_cast<const std::uint8_t *>(a.weight) +
+                                ((base + k) / 32u) * math::kQ8BlockBytes;
+                            return static_cast<float>(static_cast<std::int8_t>(b[2+lane])) * x[k];
+                        } else return x[k];
+                    };
+                    const unsigned width = a.groupWidth;
+                    const unsigned main = width & ~127u;
+                    unsigned k = lane;
+                    for (; k < main; k += 128u) {
+                        const float w0=load(k), w1=load(k+32), w2=load(k+64), w3=load(k+96);
+                        acc=fmaf(w0,input(k),acc);
+                        acc=fmaf(w1,input(k+32),acc);
+                        acc=fmaf(w2,input(k+64),acc);
+                        acc=fmaf(w3,input(k+96),acc);
+                    }
+                    for (; k < width; k += 32u) acc=fmaf(load(k),input(k),acc);
+                    const float sum = cuda_detail::warpSum(acc);
+                    if (lane == 0u) a.output[col] = sum;
+                }
+            };
+            switch (a.format) {
+            case WeightFormat::Q8_0: project.template operator()<WeightFormat::Q8_0>(); break;
+            case WeightFormat::BF16: project.template operator()<WeightFormat::BF16>(); break;
+            case WeightFormat::FP32: project.template operator()<WeightFormat::FP32>(); break;
+            default: __trap();
+            }
+#else
             for (auto col = blockIdx.x * warps + threadIdx.x / 32u;
                  col < static_cast<unsigned>(a.groups * a.rank); col += gridDim.x * warps)
             {
@@ -131,6 +179,7 @@ namespace
                 const float sum = cuda_detail::warpSum(acc);
                 if (lane == 0u) a.output[col] = sum;
             }
+#endif
         }
         // Every low-rank stripe is complete before any K32 packet, or any
         // floating native reader, consumes the original FP32 intermediate.

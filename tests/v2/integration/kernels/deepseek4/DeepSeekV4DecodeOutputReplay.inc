@@ -251,6 +251,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         ASSERT_NO_FATAL_FAILURE(run(WeightFormat::BF16, aBF16.data, backend::FloatingDecodeProjection{weight, b16.data, n, k}));
     }
     };
-    ASSERT_NO_FATAL_FAILURE(replayWidth(96));
+    // 160 exercises one four-step packet and one ordered tail step in every format.
+    ASSERT_NO_FATAL_FAILURE(replayWidth(160));
     ASSERT_NO_FATAL_FAILURE(replayWidth(4096));
 }
