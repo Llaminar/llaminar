@@ -8,6 +8,6 @@ namespace llaminar2::cuda::retained_prefill_sp_hc::detail
 {
     const void *getCUDASPHCCompatKernelFn() noexcept
     {
-        return reinterpret_cast<const void *>(cudaRetainedPrefillSPHCKernel<true>);
+        return reinterpret_cast<const void *>(cudaRetainedPrefillSPHCKernel<2>);
     }
 } // namespace llaminar2::cuda::retained_prefill_sp_hc::detail

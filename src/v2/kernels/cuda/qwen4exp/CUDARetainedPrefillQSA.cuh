@@ -184,9 +184,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 if (inv.injection.encoding == WeightEncoding::NativeQuantised && inv.injection_out != nullptr)
                 {
                     if (inv.injection.quantised.codebook_id == 19u)
-                        retained_prefill::persistentImmaGemmTileLoop<19>(
-                            sh.imma, norm_codes, norm_scales, nullptr, inv.injection.quantised, live_rows,
-                            cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.injection_out, 4});
+                        retained_prefill::persistentHCInjectionQuant<19u>(
+                            norm_codes, norm_scales, inv.injection.quantised, live_rows,
+                            inv.injection_out, cta_id, num_ctas);
                     else
                         __trap();
                 }

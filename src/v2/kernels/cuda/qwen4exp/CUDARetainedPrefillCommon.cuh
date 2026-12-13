@@ -3307,6 +3307,48 @@ namespace llaminar2::cuda::retained_prefill
         return sk;
     }
 
+    /**
+     * @brief Exact ascending `sk = 1` `BM=16, BN=64` HC Down (`0-ULP` vs `GeneralCompat`, 160 tiles @ `M=512, N=320`).
+     *
+     * Eliminates both Split-K FP32 rounding divergence (matching `GeneralCompat` `dispatchImmaGemmAll19` bit-for-bit!)
+     * and the `BN=128` 24-tile under-occupancy cliff on `IQ4_NL` (`M=512, N=320` -> `32 x 5 = 160` tiles = 100% 1-wave
+     * occupancy on 2-CTA/SM grids with zero Split-K partial buffer writes or fold overhead).
+     */
+    template <uint8_t CodebookId>
+    __device__ __forceinline__ int persistentHCDownImmaBM16Exact(
+        PrefillImmaShared &sh,
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *__restrict__ out,
+        int cta_id,
+        int num_ctas)
+    {
+        const int N = w.n;
+        const int blocks = static_cast<int>(w.blocks_per_row);
+        if (M <= 0 || N <= 0 || blocks <= 0)
+            return 1;
+        if (localTid() == 0)
+        {
+            sh.args.A_codes = A_codes;
+            sh.args.A_scales = A_scales;
+            sh.args.A_sub_sums = nullptr;
+            sh.args.setWeight(w);
+            sh.args.M = M;
+            sh.args.tile_start = cta_id;
+            sh.args.tile_stride = num_ctas;
+            sh.args.tile_end = 0x3fffffff;
+            sh.args.ep_ptr0 = out;
+            sh.args.ep_ptr1 = nullptr;
+            sh.args.ep_i0 = N;
+            sh.args.split_k = 1;
+        }
+        __syncthreads();
+        persistentImmaRegBM16Body<CodebookId, 1, PrefillEpilogueKind::DirectStore>(sh);
+        return 1;
+    }
+
     /** @brief Deterministic fixed-order Split-K fold for HC Down (`sk > 1`, vectorized `float4`). */
     __device__ __forceinline__ void foldHCDownSplitK(
         const float *__restrict__ partials_buf,
@@ -3349,6 +3391,16 @@ namespace llaminar2::cuda::retained_prefill
             out[idx] = s;
         }
     }
+
+    template <uint8_t CB = 19u>
+    __device__ __forceinline__ void persistentHCInjectionQuant(
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *__restrict__ out,
+        int cta_id,
+        int num_ctas);
 
     __device__ __forceinline__ void persistentQ8HCInjection(
         const int8_t *__restrict__ A_codes,
@@ -5080,12 +5132,106 @@ namespace llaminar2::cuda::retained_prefill
     }
 
     /**
-     * @brief Warp-per-(row, col) exact ascending Q8_0 HC injection (`N <= 16`, `K = 4H = 10240`, 0-ULP!).
+     * @brief Warp-per-(row, col) 16-block coalesced exact ascending HC injection (`Q8_0` & `IQ4_NL`, 0-ULP!).
      *
-     * Replaces under-utilized `BM=64, BN=128` IMMA (`8` tiles on `160` CTAs = `5%` GPU!) with `M * N`
-     * full warps (`2,048` warps at `M=512, N=4` -> `100%` GPU utilization!) reading L2-hot `norm_codes`
-     * in coalesced 128B (4-Kblock) lines while accumulating `b = 0..blocks-1` in strict ascending order.
+     * Processes 16 K32 blocks per iteration (2 lanes/block) with coalesced `int4`/`uint2` loads
+     * (`16` concurrent warps/SM saturate memory latency with minimal registers -> `0B` spills across
+     * all megakernels and smaller `.text` than the 4-block scalar version), a single `ptxShflBfly32(d, 1)`
+     * reduction per block, and strict ascending `blk = 0..blocks-1` FP32 `__fadd_rn` accumulation.
      */
+    template <uint8_t CB>
+    __device__ __forceinline__ void persistentHCInjectionQuant(
+        const int8_t *__restrict__ A_codes,
+        const float *__restrict__ A_scales,
+        const DeviceNativeQuantisedMatrixDesc &w,
+        int M,
+        float *__restrict__ out,
+        int cta_id,
+        int num_ctas)
+    {
+        static_assert(CB == 19u || CB == 4u, "persistentHCInjectionQuant supports Q8_0 (19) and IQ4_NL (4)");
+        const int N = w.n;
+        const int blocks = static_cast<int>(w.blocks_per_row);
+        if (M <= 0 || N <= 0 || blocks <= 0)
+            return;
+
+        const int total_tasks = M * N;
+        const int g_warp = cta_id * 8 + (localTid() >> 5);
+        const int stride_warps = num_ctas * 8;
+
+#pragma unroll 1
+        for (int task = g_warp; task < total_tasks; task += stride_warps)
+        {
+            const int row = task / N;
+            const int col = task - row * N;
+            const std::size_t a_row_b = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
+            float acc = 0.0f;
+
+#pragma unroll 1
+            for (int blk0 = 0; blk0 < blocks; blk0 += 16)
+            {
+                const int lane = localTid() & 31;
+                const int b_off = lane >> 1;
+                const int h = lane & 1;
+                const int blk = blk0 + b_off;
+                int32_t d = 0;
+                uint16_t ws = 0u;
+                float as = 0.0f;
+                if (blk < blocks)
+                {
+                    if (h == 0)
+                    {
+                        ws = __ldg(static_cast<const uint16_t *>(w.scales) + static_cast<std::size_t>(blk) * N + col);
+                        as = __ldg(A_scales + a_row_b + blk);
+                    }
+                    if constexpr (CB == 19u)
+                    {
+                        const int4 a0 = __ldg(reinterpret_cast<const int4 *>(
+                            A_codes + (a_row_b + blk) * 32u + static_cast<std::size_t>(h) * 16u));
+                        const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(
+                            w.payload + (static_cast<std::size_t>(blk) * N + col) * 32u + static_cast<std::size_t>(h) * 16u));
+                        d = __dp4a(a0.x, static_cast<int>(w0.x),
+                            __dp4a(a0.y, static_cast<int>(w0.y),
+                            __dp4a(a0.z, static_cast<int>(w0.z),
+                            __dp4a(a0.w, static_cast<int>(w0.w), 0))));
+                    }
+                    else
+                    {
+                        const std::size_t ao0 = (a_row_b + blk) * 32u + static_cast<std::size_t>(h) * 8u;
+                        const int2 alo = __ldg(reinterpret_cast<const int2 *>(A_codes + ao0));
+                        const int2 ahi = __ldg(reinterpret_cast<const int2 *>(A_codes + ao0 + 16u));
+                        const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(
+                            w.payload + (static_cast<std::size_t>(blk) * N + col) * 16u + static_cast<std::size_t>(h) * 8u));
+                        uint32_t b0, b1, b2, b3;
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<4>(w2.x, b0, b1);
+                        ::llaminar2::cuda_native_quantised::nibble_lut_decode_word<4>(w2.y, b2, b3);
+                        d = __dp4a(alo.x, static_cast<int>(b0),
+                            __dp4a(ahi.x, static_cast<int>(b1),
+                            __dp4a(alo.y, static_cast<int>(b2),
+                            __dp4a(ahi.y, static_cast<int>(b3), 0))));
+                    }
+                }
+                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 1));
+                float contrib = 0.0f;
+                if (h == 0 && blk < blocks)
+                {
+                    contrib = device_native_quantised_contract::singleScaleBlock(
+                        d, __half2float(__ushort_as_half(ws)), as);
+                }
+                const int lim = min(16, blocks - blk0);
+#pragma unroll 1
+                for (int i = 0; i < lim; ++i)
+                {
+                    const float ci = ptxShflIdxF32(contrib, i * 2);
+                    if (lane == 0)
+                        acc = __fadd_rn(acc, ci);
+                }
+            }
+            if ((localTid() & 31) == 0)
+                out[static_cast<std::size_t>(row) * N + col] = acc;
+        }
+    }
+
     __device__ __forceinline__ void persistentQ8HCInjection(
         const int8_t *__restrict__ A_codes,
         const float *__restrict__ A_scales,
@@ -5095,66 +5241,7 @@ namespace llaminar2::cuda::retained_prefill
         int cta_id,
         int num_ctas)
     {
-        const int N = w.n;
-        const int blocks = static_cast<int>(w.blocks_per_row);
-        if (M <= 0 || N <= 0 || blocks <= 0)
-            return;
-        const int tid = localTid();
-        const int warp = tid >> 5;
-        const int lane = tid & 31;
-        const int b_off = lane >> 3;
-        const int word  = lane & 7;
-        const int total_tasks = M * N;
-        const int g_warp = cta_id * 8 + warp;
-        const int stride_warps = num_ctas * 8;
-        const auto *a_w  = reinterpret_cast<const int32_t *>(A_codes);
-        const auto *w_w  = reinterpret_cast<const int32_t *>(w.payload);
-        const auto *w_sc = static_cast<const uint16_t *>(w.scales);
-
-#pragma unroll 1
-        for (int task = g_warp; task < total_tasks; task += stride_warps)
-        {
-            const int row = task / N;
-            const int col = task - row * N;
-            const std::size_t a_row_w = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks) * 8u;
-            const std::size_t a_row_b = static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks);
-            float acc = 0.0f;
-#pragma unroll 1
-            for (int blk0 = 0; blk0 < blocks; blk0 += 4)
-            {
-                const int blk = blk0 + b_off;
-                int32_t d = 0;
-                float contrib = 0.0f;
-                if (blk < blocks)
-                {
-                    const int32_t av = __ldg(a_w + a_row_w + static_cast<std::size_t>(blk) * 8u + word);
-                    const int32_t wv = __ldg(w_w + (static_cast<std::size_t>(blk) * N + col) * 8u + word);
-                    d = __dp4a(av, wv, 0);
-                }
-                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 1));
-                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 2));
-                d += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(d), 4));
-                if (word == 0 && blk < blocks)
-                {
-                    const float ws = __half2float(__ushort_as_half(__ldg(w_sc + static_cast<std::size_t>(blk) * N + col)));
-                    const float as = __ldg(A_scales + a_row_b + blk);
-                    contrib = device_native_quantised_contract::singleScaleBlock(d, ws, as);
-                }
-                const float c0 = ptxShflIdxF32(contrib, 0);
-                const float c1 = ptxShflIdxF32(contrib, 8);
-                const float c2 = ptxShflIdxF32(contrib, 16);
-                const float c3 = ptxShflIdxF32(contrib, 24);
-                if (lane == 0)
-                {
-                    acc = __fadd_rn(acc, c0);
-                    if (blk0 + 1 < blocks) acc = __fadd_rn(acc, c1);
-                    if (blk0 + 2 < blocks) acc = __fadd_rn(acc, c2);
-                    if (blk0 + 3 < blocks) acc = __fadd_rn(acc, c3);
-                }
-            }
-            if (lane == 0)
-                out[static_cast<std::size_t>(row) * N + col] = acc;
-        }
+        persistentHCInjectionQuant<19u>(A_codes, A_scales, w, M, out, cta_id, num_ctas);
     }
 
     /** @brief Phase 2b: Optional canonical Split-K fold + /4-SiLU + Two-Term Q8 publication for HC Down output [live_rows, low_rank]. */

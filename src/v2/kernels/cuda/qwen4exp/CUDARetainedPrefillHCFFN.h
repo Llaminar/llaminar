@@ -69,11 +69,13 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
         int router_cb = 19,
         int hc_injection_cb = 19) noexcept
     {
-        if ((hc_injection_quantised && hc_injection_cb != 19) || (router_quantised && router_cb != 19) ||
+        const bool hc_inj_q8_ok = (!hc_injection_quantised || hc_injection_cb == 19);
+        const bool hc_inj_iq4_ok = (hc_inj_q8_ok || hc_injection_cb == 4);
+        if (!hc_inj_iq4_ok || (router_quantised && router_cb != 19) ||
             shared_gate_cb != shared_up_cb)
             return PrefillHCFFNCodebookShard::GeneralCompat;
 
-        const bool hc_q8 = (hc_down_cb == 19 && hc_up_cb == 19);
+        const bool hc_q8 = (hc_down_cb == 19 && hc_up_cb == 19 && hc_inj_q8_ok);
         const bool hc_iq4nl_ok = (hc_down_cb == 19 || hc_down_cb == 4) && (hc_up_cb == 19 || hc_up_cb == 4);
         const bool sh_q8_only = (shared_gate_cb == 19 && shared_up_cb == 19 && shared_down_cb == 19);
         const bool sh_gu_q86_dn_q8 =

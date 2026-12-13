@@ -110,14 +110,22 @@ namespace
             inv.hc_up.quantised.codebook_id == 19u &&
             (inv.hc_injection.encoding != WeightEncoding::NativeQuantised ||
              inv.hc_injection.quantised.codebook_id == 19u);
-        if (!fast_q8 && !inv.hc_normalized_out)
+        if (fast_q8)
+            return reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<0>);
+        const bool fast_iq4nl =
+            inv.hc_down.quantised.codebook_id == 4u &&
+            inv.hc_up.quantised.codebook_id == 4u &&
+            (inv.hc_injection.encoding != WeightEncoding::NativeQuantised ||
+             inv.hc_injection.quantised.codebook_id == 4u ||
+             inv.hc_injection.quantised.codebook_id == 19u);
+        if (fast_iq4nl)
+            return reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<1>);
+        if (!inv.hc_normalized_out)
         {
             valid = false;
             return nullptr;
         }
-        return fast_q8
-            ? reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<false>)
-            : detail::getCUDASPHCCompatKernelFn();
+        return detail::getCUDASPHCCompatKernelFn();
     }
 } // namespace
 
@@ -258,7 +266,7 @@ namespace
         if (!invocation.write_only)
         {
             const int fast_grid = cachedCoopGrid(
-                device_ordinal, reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<false>));
+                device_ordinal, reinterpret_cast<const void *>(detail::cudaRetainedPrefillSPHCKernel<0>));
             invocation.ref_hc_down_ctas = (fast_grid > 0) ? fast_grid : grid;
         }
         out_grid = grid;

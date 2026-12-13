@@ -77,10 +77,13 @@ namespace detail
             global_live, inv.peer_ag_columns, peer_blocks);
     }
 
-    template <bool kCompat>
-    __global__ __launch_bounds__(256, kCompat ? 1 : 2)
+    /** @brief Mode 0 = Fast Q8_0 (2 CTA/SM), Mode 1 = Fast IQ4_NL (2 CTA/SM), Mode 2 = Universal Compat (1 CTA/SM). */
+    template <int kMode>
+    __global__ __launch_bounds__(256, kMode == 2 ? 1 : 2)
     void cudaRetainedPrefillSPHCKernel(PrefillSPHCInvocation inv)
     {
+        constexpr bool kCompat = (kMode == 2);
+        constexpr bool kIQ4NL  = (kMode == 1);
         const int raw_live = inv.live_rows ? *inv.live_rows : inv.row_capacity;
         const int global_live = max(0, min(inv.row_capacity, raw_live));
         if (global_live <= 0)
@@ -168,12 +171,24 @@ namespace detail
                             reinterpret_cast<int16_t *>(sptr(2)), inv.hc_injection.quantised, live_rows,
                             cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_injection_out, 4});
                     }
+                    else if constexpr (kIQ4NL)
+                    {
+                        if (inv.hc_injection.quantised.codebook_id == 4u)
+                            retained_prefill::persistentHCInjectionQuant<4u>(
+                                reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
+                                inv.hc_injection.quantised, live_rows, inv.hc_injection_out, cta_id, num_ctas);
+                        else if (inv.hc_injection.quantised.codebook_id == 19u)
+                            retained_prefill::persistentHCInjectionQuant<19u>(
+                                reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
+                                inv.hc_injection.quantised, live_rows, inv.hc_injection_out, cta_id, num_ctas);
+                        else
+                            __trap();
+                    }
                     else if (inv.hc_injection.quantised.codebook_id == 19u)
                     {
-                        retained_prefill::persistentImmaGemmTileLoop<19>(
-                            sh.imma, reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
-                            nullptr, inv.hc_injection.quantised, live_rows,
-                            cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_injection_out, 4});
+                        retained_prefill::persistentHCInjectionQuant<19u>(
+                            reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
+                            inv.hc_injection.quantised, live_rows, inv.hc_injection_out, cta_id, num_ctas);
                     }
                     else
                     {
@@ -181,7 +196,7 @@ namespace detail
                     }
                 }
 
-                // Phase 2a: HC Down [R, 4H] with sk_ref_m = global_live for exact 0-ULP Split-K parity!
+                // Phase 2a: HC Down [R, 4H] with exact 0-ULP Split-K parity matching GDN/QSA/HCFFN!
                 int hc_dn_sk = 1;
                 if constexpr (kCompat)
                 {
@@ -200,6 +215,13 @@ namespace detail
                             reinterpret_cast<int16_t *>(sptr(2)), inv.hc_down.quantised, live_rows,
                             cta_id, num_ctas, retained_prefill::DirectStoreEpilogue{inv.hc_raw_down_out, inv.low_rank});
                     }
+                }
+                else if constexpr (kIQ4NL)
+                {
+                    hc_dn_sk = retained_prefill::persistentHCDownImmaBM16Exact<4>(
+                        sh.imma, reinterpret_cast<int8_t *>(sptr(0)), reinterpret_cast<float *>(sptr(1)),
+                        inv.hc_down.quantised, live_rows,
+                        inv.hc_raw_down_out, cta_id, num_ctas);
                 }
                 else
                 {
@@ -229,7 +251,7 @@ namespace detail
 
                 if constexpr (!kCompat)
                 {
-                    retained_prefill::persistentFusedHCUpReadQ8(
+                    retained_prefill::persistentFusedHCUpReadQ8<kIQ4NL ? 4u : 19u>(
                         sh.two_term, down_p_codes, down_p_sc, down_r_codes, down_r_sc,
                         inv.hc_up.quantised, live_rows, inv.hidden,
                         inv.trunk_out, inv.hc_norm_gain, reinterpret_cast<const float *>(sptr(2)),
