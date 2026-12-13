@@ -13,35 +13,30 @@ struct alignas(16) PairedScratch
 };
 static_assert(sizeof(PairedScratch) == sizeof(Scratch));
 static_assert(alignof(PairedScratch) == alignof(Scratch));
-__device__ __forceinline__ void issuePairedStage(PairedScratch &bank, unsigned slot, const Projection &p, const Projection &q,
-    unsigned stage, unsigned firstRow, unsigned liveRows, unsigned firstColumn, unsigned secondColumn)
+/** @brief Lane-local copy addresses fixed for one paired ticket. */
+struct PairedCopySources
 {
-    const unsigned tid = threadIdx.x, k = p.reduction, base = stage * kStage;
-    {
-        const unsigned r = tid / 8u, chunk = tid % 8u;
-        const bool valid = r < liveRows && base + chunk * 4u < k;
-        const float *src = valid ? p.activation + static_cast<std::size_t>(firstRow + r) * p.activation_stride + base + chunk * 4u
-                                 : p.activation;
-        copyAsync16(&bank.a[slot][r][aChunk(r, chunk) * 4u], src, valid);
-    }
-    const unsigned c = tid / 4u, chunk = tid % 4u;
-#pragma unroll
-    for (unsigned panel = 0; panel < 2; ++panel)
-    {
-        const auto &proj = panel == 0 ? p : q;
-        const unsigned col = (panel == 0 ? firstColumn : secondColumn) + c;
-        const auto *w = static_cast<const std::uint16_t *>(proj.weight);
-        const bool valid = col < proj.columns && base + chunk * 8u < k;
-        const auto *src = valid ? w + static_cast<std::size_t>(col) * k + base + chunk * 8u : w;
-        copyAsync16(&bank.b[slot][panel][c][bChunk(c, chunk) * 8u], src, valid);
-    }
+    const float *activation;
+    const std::uint16_t *firstWeight, *secondWeight;
+    bool liveRow;
+};
+
+__device__ __forceinline__ void issuePairedStage(PairedScratch &bank, unsigned slot,
+    const PairedCopySources &sources, unsigned stage)
+{
+    const unsigned tid = threadIdx.x, base = stage * kStage;
+    const unsigned r = tid / 8u, aLane = tid % 8u;
+    const unsigned c = tid / 4u, bLane = tid % 4u;
+    copyAsync16(&bank.a[slot][r][aChunk(r, aLane) * 4u], sources.activation + base, sources.liveRow);
+    copyAsync16(&bank.b[slot][0][c][bChunk(c, bLane) * 8u], sources.firstWeight + base, true);
+    copyAsync16(&bank.b[slot][1][c][bChunk(c, bLane) * 8u], sources.secondWeight + base, true);
 }
 __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projection &q,
     unsigned firstRow, unsigned liveRows, unsigned firstColumn, unsigned secondColumn, PairedScratch &bank)
 {
     constexpr unsigned depth = 2;
     // Same aligned, full-K operand contract as the original async leaf.
-    if (p.activation != q.activation || p.reduction != q.reduction || p.reduction % 32 ||
+    if (p.activation != q.activation || p.reduction != q.reduction || p.reduction % kBlock ||
         p.activation_stride != q.activation_stride || p.activation_stride % 4 ||
         (reinterpret_cast<std::uintptr_t>(p.activation) | reinterpret_cast<std::uintptr_t>(p.weight) |
          reinterpret_cast<std::uintptr_t>(q.weight)) % 16) __trap();
@@ -51,12 +46,25 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
     const unsigned kLane = lane % 4u, quad = lane / 4u;
     const auto blocks = contract::halfMMABlocks(static_cast<int>(k));
     const unsigned stages = static_cast<unsigned>(blocks) * (kBlock / kStage);
+    if (firstColumn > p.columns || p.columns - firstColumn < columns ||
+        secondColumn > q.columns || q.columns - secondColumn < columns) __trap();
+    const bool liveRow = tid / 8u < liveRows;
+    // Dead rows use an in-bounds address in the first live input row; the
+    // async copy publishes zeros for them without reading that address.
+    const PairedCopySources sources{
+        p.activation + (liveRow ? static_cast<std::size_t>(firstRow + tid / 8u) * p.activation_stride : 0u)
+            + (tid % 8u) * 4u,
+        static_cast<const std::uint16_t *>(p.weight) + static_cast<std::size_t>(firstColumn + tid / 4u) * k
+            + (tid % 4u) * 8u,
+        static_cast<const std::uint16_t *>(q.weight) + static_cast<std::size_t>(secondColumn + tid / 4u) * k
+            + (tid % 4u) * 8u,
+        liveRow};
     // The previous task's final readers retire before this task's first issue.
     __syncthreads();
 #pragma unroll
     for (unsigned i = 0; i + 1u < depth; ++i)
     {
-        if (i < stages) issuePairedStage(bank, i, p, q, i, firstRow, liveRows, firstColumn, secondColumn);
+        if (i < stages) issuePairedStage(bank, i, sources, i);
         asm volatile("cp.async.commit_group;");
     }
     // j/2 selects the independent N64 panel; j%2 is the original warp fragment.
@@ -71,7 +79,7 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
             asm volatile("cp.async.wait_group %0;" :: "n"(depth - 2u));
             __syncthreads();
             const unsigned next = s + depth - 1u;
-            if (next < stages) issuePairedStage(bank, next % depth, p, q, next, firstRow, liveRows, firstColumn, secondColumn);
+            if (next < stages) issuePairedStage(bank, next % depth, sources, next);
             asm volatile("cp.async.commit_group;");
             const unsigned slot = s % depth;
 #pragma unroll
