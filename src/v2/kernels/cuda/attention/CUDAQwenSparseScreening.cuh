@@ -149,15 +149,32 @@ __global__ __launch_bounds__(128, 4) void quantizePoolsRangeKernel(
 }
 
 /**
+ * @brief 16-byte-aligned 512 B scratch slice inside `p.selected[row]` for pre-packed 2-slice `q2` codes.
+ * @details Used strictly during prefill (`M > 16`) between `prepareQueryQ8Kernel<false, 2, true>` and
+ * `screenPools2QImma32x64BF16_PrePack` before `refineAndSelectSingleCTAKernel` writes final `p.selected`.
+ * Each row slice is `2051 * 4 = 8,204 B`, so rounding up to 16 B (`<= +12 B`) + `512 B` stays well
+ * within the row's exclusive slice while enabling coalesced 16 B `uint4` loads/stores.
+ */
+__device__ __forceinline__ std::int32_t *qsaPackedQ2RowPtr(std::int32_t *selected, int row) noexcept
+{
+    const auto addr = reinterpret_cast<std::uintptr_t>(selected + std::size_t(row) * QwenSparseSelected);
+    return reinterpret_cast<std::int32_t *>((addr + 15u) & ~std::uintptr_t(15u));
+}
+
+/**
  * @brief Quantize each live ranking row's 4 prepared query heads and precompute 16-subset Joint ReLU bounds.
  * @tparam ClearMultiHist When true, also clears `p.selected[row, 0..1983]` for dual 992-bin BF16 histograms.
  * @tparam QueryMode `0 = OneSlice`, `1 = FP32 (e_q == 0)`, `2 = TwoSlice (q = s1*q1 + s2*q2 + e2)`.
+ * @tparam PackQ2 When true (requires `QueryMode == 2 && !ClearMultiHist`), also packs `qi2[4][32]` into
+ *                the 16 B-aligned prefix of `p.selected[row]` for `screenPools2QImma32x64BF16_PrePack`.
  * @details Launches 1 CTA (128 threads) per admitted ranking row.
  */
-template <bool ClearMultiHist, int QueryMode = 0>
+template <bool ClearMultiHist, int QueryMode = 0, bool PackQ2 = false>
 __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
     const __grid_constant__ QwenSparseIndexer p)
 {
+    static_assert(!PackQ2 || (QueryMode == 2 && !ClearMultiHist),
+                  "PackQ2 requires QueryMode == 2 and !ClearMultiHist");
     const auto r = indexerReplay(p);
     require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
     if (r.live_rows <= 0)
@@ -290,6 +307,7 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
                     sHeadWave[wave_id][h] = wmax2;
             }
             __syncthreads();
+            int qi2_arr[4]{};
             #pragma unroll
             for (int h = 0; h < 4; ++h)
             {
@@ -320,10 +338,25 @@ __global__ __launch_bounds__(128, 4) void prepareQueryQ8Kernel(
                         q2s[h] = s2;
                         const float inv2 = qsaExactRcp(s2);
                         const int qi2 = qsaQuantizeSlice2(qv[h], qi[h], qs[h], inv2);
+                        qi2_arr[h] = qi2;
                         e2_val = fmaf(-static_cast<float>(qi2), s2, e1[h]);
                     }
                 }
                 sE[h][d] = e2_val;
+            }
+            if constexpr (PackQ2)
+            {
+                std::int32_t *q2_dst = qsaPackedQ2RowPtr(p.selected, row);
+                #pragma unroll
+                for (int h = 0; h < 4; ++h)
+                {
+                    const std::uint32_t b0 = static_cast<std::uint8_t>(static_cast<std::int8_t>(__shfl_sync(0xffffffffu, qi2_arr[h], wave_group + 0, 32)));
+                    const std::uint32_t b1 = static_cast<std::uint8_t>(static_cast<std::int8_t>(__shfl_sync(0xffffffffu, qi2_arr[h], wave_group + 1, 32)));
+                    const std::uint32_t b2 = static_cast<std::uint8_t>(static_cast<std::int8_t>(__shfl_sync(0xffffffffu, qi2_arr[h], wave_group + 2, 32)));
+                    const std::uint32_t b3 = static_cast<std::uint8_t>(static_cast<std::int8_t>(__shfl_sync(0xffffffffu, qi2_arr[h], wave_group + 3, 32)));
+                    if ((d & 3) == 0)
+                        q2_dst[h * 32 + (d >> 2)] = static_cast<std::int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+                }
             }
         }
         else
@@ -946,6 +979,393 @@ __global__ __launch_bounds__(256, 3) void screenPoolsQ8Imma32x64BF16(
         emitRow(row0, rb0, 0, sMeta[rl0]);
         emitRow(row1, rb1, 2, sMeta[rl1]);
         __syncthreads();
+    }
+}
+
+/**
+ * @brief Compact SMEM-staged per-row metadata for branchless prefill 2-Slice BF16 screening (208 B/row).
+ * @details Keeps total SMEM for `screenPools2QImma32x64BF16_PrePack` at `48,640 B <= 48 KB` (`2 CTAs/SM`
+ * with `cudaSharedmemCarveoutMaxShared`) while enabling single-lookup branchless Joint-ReLU packing.
+ */
+struct alignas(16) Q8RowMeta2SBranchless final
+{
+    float qs1[4];         ///< `q_scale[h] * fl(1/sqrt(128))`.
+    float qs2[4];         ///< `q2_scale[h] * fl(1/sqrt(128))`.
+    float l2[4];          ///< `sub_q_l2[1<<h] * 1.00002f * kQsaInvSqrt128Hi`.
+    float eq[4];          ///< `sub_eq_l2[1<<h] * 1.00002f * kQsaInvSqrt128Hi`.
+    float eps_q;          ///< `(48 * 2^-24) * sum_q_l2 * kQsaInvSqrt128Hi`.
+    std::uint32_t flags;  ///< Non-zero if row query contains non-finite or out-of-range scales.
+    std::uint32_t pad[2]; ///< Align `sub_l2_eq` to 16 B.
+    float2 sub_l2_eq[16]; ///< 16-subset `(||sum q_h||_2, ||sum e_{q,h}||_2)` pre-scaled.
+};
+static_assert(sizeof(Q8RowMeta2SBranchless) == 208u && alignof(Q8RowMeta2SBranchless) == 16u);
+
+/**
+ * @brief Branchless 1-lookup sound outward-rounded BF16 interval packer for prefill 2-Slice QSA screening.
+ * @details Combines exact 2-slice int32 dots with Track 76 cancellation-safe `combine_mass` (`32 * 2^-24`)
+ * and fail-closed `0x7f800000u` (`[0, +Inf]`) sentinel on any non-finite input.
+ */
+__device__ __forceinline__ std::uint32_t q8Pack2SBranchlessBF16(
+    const Q8RowMeta2SBranchless &lm,
+    const float4 &pmf,
+    std::int32_t d1_0, std::int32_t d1_1, std::int32_t d1_2, std::int32_t d1_3,
+    std::int32_t d2_0, std::int32_t d2_1, std::int32_t d2_2, std::int32_t d2_3) noexcept
+{
+    const float ks = pmf.x;
+    const float kr = pmf.y;
+    const float kpl2 = pmf.z;
+    const std::uint32_t bad_k = __float_as_uint(pmf.w);
+    const bool bad_row = (lm.flags != 0u);
+    if (bad_k == 2u && !bad_row)
+        return 0u; // Exact all-zero pool -> exact score +0.0f.
+
+    const float a0 = lm.qs1[0] * static_cast<float>(d1_0), b0 = lm.qs2[0] * static_cast<float>(d2_0);
+    const float a1 = lm.qs1[1] * static_cast<float>(d1_1), b1 = lm.qs2[1] * static_cast<float>(d2_1);
+    const float a2 = lm.qs1[2] * static_cast<float>(d1_2), b2 = lm.qs2[2] * static_cast<float>(d2_2);
+    const float a3 = lm.qs1[3] * static_cast<float>(d1_3), b3 = lm.qs2[3] * static_cast<float>(d2_3);
+    const float c0 = ks * (a0 + b0);
+    const float c1 = ks * (a1 + b1);
+    const float c2 = ks * (a2 + b2);
+    const float c3 = ks * (a3 + b3);
+    const float combine_mass = ks * ((fabsf(a0) + fabsf(b0)) + (fabsf(a1) + fabsf(b1))
+                                   + (fabsf(a2) + fabsf(b2)) + (fabsf(a3) + fabsf(b3)));
+
+    const float r0 = fmaf(lm.l2[0], kr, lm.eq[0] * kpl2);
+    const float r1 = fmaf(lm.l2[1], kr, lm.eq[1] * kpl2);
+    const float r2 = fmaf(lm.l2[2], kr, lm.eq[2] * kpl2);
+    const float r3 = fmaf(lm.l2[3], kr, lm.eq[3] * kpl2);
+    const float cm0 = c0 - r0, cm1 = c1 - r1, cm2 = c2 - r2, cm3 = c3 - r3;
+    const float cp0 = c0 + r0, cp1 = c1 + r1, cp2 = c2 + r2, cp3 = c3 + r3;
+
+    float lo_s = fmaxf(0.0f, cm0) + fmaxf(0.0f, cm1) + fmaxf(0.0f, cm2) + fmaxf(0.0f, cm3);
+    float hi_s = fmaxf(0.0f, cp0) + fmaxf(0.0f, cp1) + fmaxf(0.0f, cp2) + fmaxf(0.0f, cp3);
+
+    const int mask_pos = (c0 > 0.0f ? 1 : 0) | (c1 > 0.0f ? 2 : 0) | (c2 > 0.0f ? 4 : 0) | (c3 > 0.0f ? 8 : 0);
+    const bool any_straddle = ((cm0 <= 0.0f) & (cp0 > 0.0f)) | ((cm1 <= 0.0f) & (cp1 > 0.0f))
+                            | ((cm2 <= 0.0f) & (cp2 > 0.0f)) | ((cm3 <= 0.0f) & (cp3 > 0.0f));
+    const float cS = fmaxf(0.0f, c0) + fmaxf(0.0f, c1) + fmaxf(0.0f, c2) + fmaxf(0.0f, c3);
+    const float2 se = lm.sub_l2_eq[mask_pos];
+    const float rS = fmaf(se.x, kr, se.y * kpl2);
+    lo_s = fmaxf(lo_s, cS - rS);
+    hi_s = any_straddle ? hi_s : fminf(hi_s, cS + rS);
+
+    const float fp_eps = fmaf(32.0f * 0x1.0p-24f, combine_mass, fmaf(lm.eps_q, kpl2 + kr, 1.0e-30f));
+    const float lo = fmaxf(0.0f, lo_s - fp_eps);
+    const float hi = fmaxf(0.0f, hi_s + fp_eps);
+
+    const std::uint32_t u_lo = __float_as_uint(lo);
+    const std::uint32_t u_hi = __float_as_uint(hi);
+    const std::uint32_t lo16 = u_lo >> 16;
+    const std::uint32_t hi16 = (u_hi + 0x0000ffffu) >> 16;
+    const bool bad = bad_row || (bad_k == 1u)
+                   || ((__float_as_uint(combine_mass) & 0x7f800000u) == 0x7f800000u)
+                   || ((__float_as_uint(fp_eps) & 0x7f800000u) == 0x7f800000u)
+                   || (u_lo >= 0x7f800000u) || (u_hi >= 0x7f800000u);
+    const std::uint32_t safe_hi = (hi16 < lo16) ? lo16 : hi16;
+    return bad ? 0x7f800000u : ((safe_hi << 16) | lo16);
+}
+
+/**
+ * @brief Native SM80+ pre-packed 2-Slice INT8 Tensor Core (`mma.m16n8k32.s8`) 32x64 BF16 prefill screener.
+ * @tparam KChunk Complete pools processed per `blockIdx.y` tile (`256` optimal on SM86).
+ * @details
+ * - Reads pre-packed 16 B-aligned `q2` codes from L2-hot `qsaPackedQ2RowPtr(p.selected, row)` written by
+ *   `prepareQueryQ8Kernel<false, 2, true>`, eliminating `64x` redundant FP32 query reads and re-quantization.
+ * - Stages `sQ1[32][4][8]` (16 KB), `sQ2[32][4][8]` (16 KB), `sK[64][8]` (8 KB), `sKm[64]` (1 KB), and
+ *   `sMeta[32]` (`Q8RowMeta2SBranchless`, 6.5 KB) = **48,640 B SMEM** (`<= 48 KB`, `2 CTAs/SM` with
+ *   `cudaSharedmemCarveoutMaxShared`, `0 B` spills).
+ * - Slashes ambiguous pools reaching `refineAndSelectSingleCTAKernel` by eliminating query quantization
+ *   residual `e_q` (`~100 us/L` saved in refinement at `M=512, 64K`), preserving strict `0-ULP` bit-exactness.
+ */
+template <int KChunk>
+__global__ __launch_bounds__(256, 2) void screenPools2QImma32x64BF16_PrePack(
+    const __grid_constant__ QwenSparseIndexer p)
+{
+    const auto r = indexerReplay(p);
+    require(!p.transaction_prior || p.transaction_prior->row_capacity == p.row_capacity);
+    if (r.live_rows <= 0)
+        return;
+    if (p.terminal_row_only && blockIdx.x != 0)
+        return;
+    const int row_base = int(blockIdx.x) * 32;
+    if (!p.terminal_row_only && row_base >= r.live_rows)
+        return;
+    const int max_row = p.terminal_row_only
+        ? (r.live_rows - 1)
+        : ((row_base + 31 < r.live_rows - 1) ? (row_base + 31) : (r.live_rows - 1));
+    const int max_blocks = (r.prefix_tokens + max_row + 1) / 4;
+    if (max_blocks <= QwenSparseBlocks)
+        return;
+    const int ky = (int(blockIdx.y) + int(blockIdx.x) * 7) % int(gridDim.y);
+    const int k_start = ky * KChunk;
+    if (k_start >= max_blocks)
+        return;
+    const int k_end = (k_start + KChunk < max_blocks) ? (k_start + KChunk) : max_blocks;
+
+    __shared__ __align__(16) uint4 sQ1[32][4][8];            // 16,384 B
+    __shared__ __align__(16) uint4 sQ2[32][4][8];            // 16,384 B
+    __shared__ __align__(16) uint4 sK[64][8];                //  8,192 B
+    __shared__ __align__(16) float4 sKm[64];                 //  1,024 B
+    __shared__ __align__(16) Q8RowMeta2SBranchless sMeta[32]; // 6,656 B -> 48,640 B total
+
+    const int tid = int(threadIdx.x);
+    auto mapRow = [&](int rl) noexcept -> int {
+        return p.terminal_row_only ? ((rl == 0) ? (r.live_rows - 1) : r.live_rows) : (row_base + rl);
+    };
+
+    #pragma unroll
+    for (int it = 0; it < 4; ++it)
+    {
+        const int i = it * 256 + tid;
+        const int rl = i >> 5;
+        const int h = (i >> 3) & 3;
+        const int w4 = i & 7;
+        const int row = mapRow(rl);
+        const int rb = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
+        const int sw = w4 ^ (rl & 7);
+        if (rb > QwenSparseBlocks)
+        {
+            sQ1[rl][h][sw] = *reinterpret_cast<const uint4 *>(&p.query_q8_meta[row].q_packed[h][w4 * 4]);
+            const std::int32_t *q2_row = qsaPackedQ2RowPtr(p.selected, row);
+            sQ2[rl][h][sw] = __ldg(reinterpret_cast<const uint4 *>(q2_row + h * 32 + w4 * 4));
+        }
+        else
+        {
+            sQ1[rl][h][sw] = make_uint4(0u, 0u, 0u, 0u);
+            sQ2[rl][h][sw] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    #pragma unroll
+    for (int it = 0; it < 2; ++it)
+    {
+        const int i = it * 256 + tid;
+        const int rl = i >> 4;
+        const int m = i & 15;
+        const int row = mapRow(rl);
+        const int rb = (row < r.live_rows) ? ((r.prefix_tokens + row + 1) / 4) : 0;
+        if (rb > QwenSparseBlocks)
+        {
+            const QwenSparseQueryQ8Meta &gm = p.query_q8_meta[row];
+            constexpr float kRadScale = 1.00002f * kQsaInvSqrt128Hi;
+            sMeta[rl].sub_l2_eq[m] = make_float2(
+                m ? gm.sub_q_l2[m] * kRadScale : 0.0f,
+                m ? gm.sub_eq_l2[m] * kRadScale : 0.0f);
+            if (m < 4)
+            {
+                const int bit = 1 << m;
+                sMeta[rl].qs1[m] = gm.q_scale[m] * kQsaInvSqrt128;
+                sMeta[rl].qs2[m] = gm.q2_scale[m] * kQsaInvSqrt128;
+                sMeta[rl].l2[m] = gm.sub_q_l2[bit] * kRadScale;
+                sMeta[rl].eq[m] = gm.sub_eq_l2[bit] * kRadScale;
+            }
+            if (m == 0)
+            {
+                sMeta[rl].eps_q = (48.0f * 0x1.0p-24f) * gm.sum_q_l2 * kQsaInvSqrt128Hi;
+                sMeta[rl].flags = gm.flags;
+            }
+        }
+        else if (m == 0)
+        {
+            sMeta[rl].flags = 1u;
+        }
+    }
+
+    auto loadKRegs = [&](int tb, int tlen, uint2 pfK[4], float4 &pfKm) __attribute__((always_inline)) {
+        const auto *baseRec = reinterpret_cast<const uint2 *>(p.pooled_keys_q8 + tb);
+        #pragma unroll
+        for (int it = 0; it < 4; ++it)
+        {
+            const int i = it * 256 + tid;
+            const int kl = i >> 4;
+            const int w2 = i & 15;
+            pfK[it] = (kl < tlen) ? __ldg(baseRec + kl * 17 + w2) : make_uint2(0u, 0u);
+        }
+        if (tid < 64)
+        {
+            pfKm = (tid < tlen)
+                ? qsaDecodeKeyMeta(__ldg(baseRec + tid * 17 + 16))
+                : make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(1u));
+        }
+    };
+    auto storeKRegs = [&](const uint2 pfK[4], const float4 &pfKm) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it)
+        {
+            const int i = it * 256 + tid;
+            const int kl = i >> 4;
+            const int w2 = i & 15;
+            uint2 *dst = reinterpret_cast<uint2 *>(&sK[kl][(w2 >> 1) ^ (kl & 7)]) + (w2 & 1);
+            *dst = pfK[it];
+        }
+        if (tid < 64)
+            sKm[tid] = pfKm;
+    };
+
+    uint2 pfK[4];
+    float4 pfKm{};
+    {
+        const int tl0 = (k_end - k_start < 64) ? (k_end - k_start) : 64;
+        loadKRegs(k_start, tl0, pfK, pfKm);
+        storeKRegs(pfK, pfKm);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wr = warp >> 2;
+    const int wk = warp & 3;
+    const int rl0 = wr * 16 + (lane >> 2);
+    const int rl1 = rl0 + 8;
+    const int row0 = mapRow(rl0);
+    const int row1 = mapRow(rl1);
+    const int raw0 = (row0 < r.live_rows) ? ((r.prefix_tokens + row0 + 1) / 4) : 0;
+    const int raw1 = (row1 < r.live_rows) ? ((r.prefix_tokens + row1 + 1) / 4) : 0;
+    const int rb0 = (raw0 > QwenSparseBlocks) ? raw0 : 0;
+    const int rb1 = (raw1 > QwenSparseBlocks) ? raw1 : 0;
+
+    auto *packed_out = reinterpret_cast<std::uint32_t *>(p.scores);
+    const int c_off = wk * 16 + (lane & 3) * 2;
+    const int q_rl = wr * 16 + (lane & 15);
+    const int q_half = lane >> 4;
+    const int k_kl = wk * 16 + (lane >> 4) * 8 + (lane & 7);
+    const int k_half = (lane >> 3) & 1;
+
+    #pragma unroll 1
+    for (int tb = k_start; tb < k_end; tb += 64)
+    {
+        const int tlen = (k_end - tb < 64) ? (k_end - tb) : 64;
+        const bool hasNext = (tb + 64 < k_end);
+        if (hasNext)
+        {
+            const int nextLen = (k_end - (tb + 64) < 64) ? (k_end - (tb + 64)) : 64;
+            loadKRegs(tb + 64, nextLen, pfK, pfKm);
+        }
+
+        std::int32_t d1[4][2][4]{};
+        std::int32_t d2[4][2][4]{};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        #pragma unroll 1
+        for (int k32 = 0; k32 < 4; ++k32)
+        {
+            const unsigned pk = static_cast<unsigned>(
+                __cvta_generic_to_shared(&sK[k_kl][(k32 * 2 + k_half) ^ (k_kl & 7)]));
+            unsigned bf[4];
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(bf[0]), "=r"(bf[1]), "=r"(bf[2]), "=r"(bf[3]) : "r"(pk));
+            #pragma unroll
+            for (int h = 0; h < 4; ++h)
+            {
+                const unsigned pq1 = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&sQ1[q_rl][h][(k32 * 2 + q_half) ^ (q_rl & 7)]));
+                unsigned af1[4];
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(af1[0]), "=r"(af1[1]), "=r"(af1[2]), "=r"(af1[3]) : "r"(pq1));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+r"(d1[h][0][0]), "+r"(d1[h][0][1]), "+r"(d1[h][0][2]), "+r"(d1[h][0][3])
+                    : "r"(af1[0]), "r"(af1[1]), "r"(af1[2]), "r"(af1[3]), "r"(bf[0]), "r"(bf[1]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+r"(d1[h][1][0]), "+r"(d1[h][1][1]), "+r"(d1[h][1][2]), "+r"(d1[h][1][3])
+                    : "r"(af1[0]), "r"(af1[1]), "r"(af1[2]), "r"(af1[3]), "r"(bf[2]), "r"(bf[3]));
+                const unsigned pq2 = static_cast<unsigned>(
+                    __cvta_generic_to_shared(&sQ2[q_rl][h][(k32 * 2 + q_half) ^ (q_rl & 7)]));
+                unsigned af2[4];
+                asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(af2[0]), "=r"(af2[1]), "=r"(af2[2]), "=r"(af2[3]) : "r"(pq2));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+r"(d2[h][0][0]), "+r"(d2[h][0][1]), "+r"(d2[h][0][2]), "+r"(d2[h][0][3])
+                    : "r"(af2[0]), "r"(af2[1]), "r"(af2[2]), "r"(af2[3]), "r"(bf[0]), "r"(bf[1]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                    : "+r"(d2[h][1][0]), "+r"(d2[h][1][1]), "+r"(d2[h][1][2]), "+r"(d2[h][1][3])
+                    : "r"(af2[0]), "r"(af2[1]), "r"(af2[2]), "r"(af2[3]), "r"(bf[2]), "r"(bf[3]));
+            }
+        }
+#else
+        (void)q_rl;
+        (void)q_half;
+        (void)k_kl;
+        (void)k_half;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h)
+        {
+            #pragma unroll 1
+            for (int w4 = 0; w4 < 8; ++w4)
+            {
+                const uint4 q1a = sQ1[rl0][h][w4 ^ (rl0 & 7)];
+                const uint4 q1b = sQ1[rl1][h][w4 ^ (rl1 & 7)];
+                const uint4 q2a = sQ2[rl0][h][w4 ^ (rl0 & 7)];
+                const uint4 q2b = sQ2[rl1][h][w4 ^ (rl1 & 7)];
+                #pragma unroll
+                for (int nh = 0; nh < 2; ++nh)
+                {
+                    const int k0 = c_off + nh * 8;
+                    const int k1 = k0 + 1;
+                    const uint4 ka = sK[k0][w4 ^ (k0 & 7)];
+                    const uint4 kb = sK[k1][w4 ^ (k1 & 7)];
+                    d1[h][nh][0] = qsaSignedDot4(q1a.w, ka.w, qsaSignedDot4(q1a.z, ka.z, qsaSignedDot4(q1a.y, ka.y, qsaSignedDot4(q1a.x, ka.x, d1[h][nh][0]))));
+                    d1[h][nh][1] = qsaSignedDot4(q1a.w, kb.w, qsaSignedDot4(q1a.z, kb.z, qsaSignedDot4(q1a.y, kb.y, qsaSignedDot4(q1a.x, kb.x, d1[h][nh][1]))));
+                    d1[h][nh][2] = qsaSignedDot4(q1b.w, ka.w, qsaSignedDot4(q1b.z, ka.z, qsaSignedDot4(q1b.y, ka.y, qsaSignedDot4(q1b.x, ka.x, d1[h][nh][2]))));
+                    d1[h][nh][3] = qsaSignedDot4(q1b.w, kb.w, qsaSignedDot4(q1b.z, kb.z, qsaSignedDot4(q1b.y, kb.y, qsaSignedDot4(q1b.x, kb.x, d1[h][nh][3]))));
+                    d2[h][nh][0] = qsaSignedDot4(q2a.w, ka.w, qsaSignedDot4(q2a.z, ka.z, qsaSignedDot4(q2a.y, ka.y, qsaSignedDot4(q2a.x, ka.x, d2[h][nh][0]))));
+                    d2[h][nh][1] = qsaSignedDot4(q2a.w, kb.w, qsaSignedDot4(q2a.z, kb.z, qsaSignedDot4(q2a.y, kb.y, qsaSignedDot4(q2a.x, kb.x, d2[h][nh][1]))));
+                    d2[h][nh][2] = qsaSignedDot4(q2b.w, ka.w, qsaSignedDot4(q2b.z, ka.z, qsaSignedDot4(q2b.y, ka.y, qsaSignedDot4(q2b.x, ka.x, d2[h][nh][2]))));
+                    d2[h][nh][3] = qsaSignedDot4(q2b.w, kb.w, qsaSignedDot4(q2b.z, kb.z, qsaSignedDot4(q2b.y, kb.y, qsaSignedDot4(q2b.x, kb.x, d2[h][nh][3]))));
+                }
+            }
+        }
+#endif
+
+        auto emitRow = [&](int row, int rb, int rsub, const Q8RowMeta2SBranchless &lm) __attribute__((always_inline)) {
+            if (rb <= 0)
+                return;
+            std::uint32_t *dst = packed_out + std::size_t(row) * p.block_capacity + tb + c_off;
+            const bool aligned8 = (reinterpret_cast<std::uintptr_t>(dst) & 7u) == 0u;
+            #pragma unroll
+            for (int n = 0; n < 2; ++n)
+            {
+                const int cb = c_off + n * 8;
+                if (cb + 1 < tlen && tb + cb + 1 < rb)
+                {
+                    const std::uint32_t w0 = q8Pack2SBranchlessBF16(
+                        lm, sKm[cb + 0],
+                        d1[0][n][rsub], d1[1][n][rsub], d1[2][n][rsub], d1[3][n][rsub],
+                        d2[0][n][rsub], d2[1][n][rsub], d2[2][n][rsub], d2[3][n][rsub]);
+                    const std::uint32_t w1 = q8Pack2SBranchlessBF16(
+                        lm, sKm[cb + 1],
+                        d1[0][n][rsub + 1], d1[1][n][rsub + 1], d1[2][n][rsub + 1], d1[3][n][rsub + 1],
+                        d2[0][n][rsub + 1], d2[1][n][rsub + 1], d2[2][n][rsub + 1], d2[3][n][rsub + 1]);
+                    if (aligned8)
+                        *reinterpret_cast<uint2 *>(dst + n * 8) = make_uint2(w0, w1);
+                    else
+                    {
+                        dst[n * 8 + 0] = w0;
+                        dst[n * 8 + 1] = w1;
+                    }
+                }
+                else if (cb < tlen && tb + cb < rb)
+                {
+                    dst[n * 8] = q8Pack2SBranchlessBF16(
+                        lm, sKm[cb + 0],
+                        d1[0][n][rsub], d1[1][n][rsub], d1[2][n][rsub], d1[3][n][rsub],
+                        d2[0][n][rsub], d2[1][n][rsub], d2[2][n][rsub], d2[3][n][rsub]);
+                }
+            }
+        };
+        emitRow(row0, rb0, 0, sMeta[rl0]);
+        emitRow(row1, rb1, 2, sMeta[rl1]);
+        if (hasNext)
+        {
+            __syncthreads();
+            storeKRegs(pfK, pfKm);
+            __syncthreads();
+        }
     }
 }
 

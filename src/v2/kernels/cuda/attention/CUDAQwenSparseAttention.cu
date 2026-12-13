@@ -55,6 +55,56 @@ bool currentDeviceSupportsSm80()
         cache[static_cast<std::size_t>(dev)].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
+/** @brief Capture-safe cached query for active CUDA device multiprocessor count. */
+int currentDeviceSmCount()
+{
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
+        return 0;
+    static std::array<std::atomic<int>, 32> cache{};
+    if (dev < static_cast<int>(cache.size()))
+    {
+        const int cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
+        if (cached != 0)
+            return cached;
+    }
+    int sms = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0)
+        sms = 0;
+    if (dev < static_cast<int>(cache.size()) && sms > 0)
+        cache[static_cast<std::size_t>(dev)].store(sms, std::memory_order_relaxed);
+    return sms;
+}
+/**
+ * @brief One-time per-device cached `cudaSharedmemCarveoutMaxShared` setup for one kernel symbol.
+ * @tparam KernelFn Unique kernel function address (distinct static cache per kernel symbol).
+ */
+template <auto KernelFn>
+void ensureMaxSharedCarveout()
+{
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
+        return;
+    static std::array<std::atomic<std::uint8_t>, 32> configured{};
+    if (dev < static_cast<int>(configured.size()))
+    {
+        auto &slot = configured[static_cast<std::size_t>(dev)];
+        if (slot.load(std::memory_order_relaxed) != 0u)
+            return;
+        (void)cudaFuncSetAttribute(
+            KernelFn,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+        slot.store(1u, std::memory_order_relaxed);
+    }
+    else
+    {
+        (void)cudaFuncSetAttribute(
+            KernelFn,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
+    }
+}
 /** @brief Maximum owned query-head count sharing a single 12-head GQA KV group. */
 int maxKvGroupHeads(const QwenSparseAttention &p)
 {
@@ -572,6 +622,74 @@ __global__ __launch_bounds__(256, 2) void reduceAttentionPartitionsSparseGuarded
     output[d] = result;
 }
 
+/**
+ * @brief Adaptive tail-wave `splitK`-part FP16 reducer paired with `selectedAttentionFP16PrefillFA2Sparse1RowTC<true>`.
+ * @details Exits immediately when `r.prefix_tokens < QwenSparseSelected` (where `reduceAttentionPartitionsSparseGuarded8`
+ * already produced all rows); otherwise folds the `splitK` (`2..4`) split partitions for tail rows
+ * `fullRows..row_capacity-1` in exact ascending FP32 FMA order with optional sigmoid gating and exact observations.
+ */
+__global__ __launch_bounds__(256, 4) void reduceAttentionPartitionsSparseTail(
+    const __grid_constant__ QwenSparseAttention p, int fullRows, int splitK)
+{
+    const auto r = cuda_sparse_detail::replay(p.replay, p.row_capacity, p.token_capacity);
+    if (p.terminal_row_only ||
+        p.token_capacity <= QwenSparseSelected ||
+        r.prefix_tokens < QwenSparseSelected)
+        return;
+    const int row = fullRows + int(blockIdx.x);
+    const int head = int(blockIdx.y), d = int(threadIdx.x);
+    if (row < 0 || row >= p.row_capacity)
+        return;
+    if (row >= r.live_rows)
+    {
+        if (d == 0 && p.observations)
+            p.observations[row * p.query_heads + head] = {};
+        return;
+    }
+    const auto *parts = p.gpu_partials + (std::size_t(row) * p.query_heads + head) * 8;
+    float *output = p.output + (std::size_t(row) * p.query_heads + head) * 256;
+    __shared__ float scales[8];
+    __shared__ float denominator;
+    if (d == 0)
+    {
+        float maximum = -INFINITY;
+        for (int part = 0; part < splitK; ++part)
+            maximum = fmaxf(maximum, parts[part].maximum);
+        float sum = 0.0f;
+        for (int part = 0; part < splitK; ++part)
+        {
+            const float pd = parts[part].denominator;
+            scales[part] = (pd == 0.0f) ? 0.0f : expf(parts[part].maximum - maximum);
+            sum = fmaf(pd, scales[part], sum);
+        }
+        cuda_sparse_detail::require(isfinite(sum) && sum > 0.0f);
+        denominator = sum;
+        if (p.observations)
+        {
+            QwenSparseAttentionObservation obs{};
+            for (int part = 0; part < splitK; ++part)
+            {
+                obs.key_elements += parts[part].key_elements;
+                obs.value_elements += parts[part].value_elements;
+            }
+            obs.selected_tokens = static_cast<std::uint32_t>(p.selected_count[row]);
+            p.observations[row * p.query_heads + head] = obs;
+        }
+    }
+    __syncthreads();
+    float numerator = 0.0f;
+    for (int part = 0; part < splitK; ++part)
+    {
+        const float pd = parts[part].denominator;
+        const float w = (pd == 0.0f) ? 0.0f : parts[part].weighted[d];
+        numerator = fmaf(w, scales[part], numerator);
+    }
+    float result = numerator / denominator;
+    if (p.gate)
+        result *= 1.0f / (1.0f + expf(-p.gate[(std::size_t(row) * p.query_heads + head) * 256 + d]));
+    output[d] = result;
+}
+
 /** @brief Validate native FP16 tiled attention alignment and bank contracts before capture/launch. */
 void validateFP16TiledInputs(const QwenSparseAttention &p, const char *context)
 {
@@ -604,10 +722,7 @@ void launchFP16TilesOnly(
         constexpr int Threads = GroupHeads * 32;
         if constexpr (Parts == 33 && !Transform && GroupHeads == 6)
         {
-            (void)cudaFuncSetAttribute(
-                cuda_sparse_detail::selectedAttentionFP16Tiles<Transform, Parts, TreeMask, GroupHeads>,
-                cudaFuncAttributePreferredSharedMemoryCarveout,
-                cudaSharedmemCarveoutMaxShared);
+            ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16Tiles<Transform, Parts, TreeMask, GroupHeads>>();
         }
         const dim3 grid(
             tile_rows,
@@ -629,19 +744,13 @@ void launchFP16TilesOnly(
             const dim3 grid(tile_rows, kvGroups, 33);
             if (tree)
             {
-                (void)cudaFuncSetAttribute(
-                    cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<true>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
+                ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<true>>();
                 cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<true>
                     <<<grid, 256, 0, stream>>>(p, spec_ancestor_mask, skip_proven_sparse);
             }
             else
             {
-                (void)cudaFuncSetAttribute(
-                    cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>,
-                    cudaFuncAttributePreferredSharedMemoryCarveout,
-                    cudaSharedmemCarveoutMaxShared);
+                ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>>();
                 cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>
                     <<<grid, 256, 0, stream>>>(p, spec_ancestor_mask, skip_proven_sparse);
             }
@@ -842,13 +951,26 @@ void cudaQwenSparseIndexer(const QwenSparseIndexer &p, cudaStream_t stream)
         }
         else
         {
-            // Prefill (M > 16): IMMA m16n8k32 BF16 interval + fused 1-CTA/row 2048-bin dual-cutoff refine.
-            cuda_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
-            checkLaunch();
+            // Prefill (M > 16): on SM80+, pre-packed 2-Slice IMMA m16n8k32 BF16 screening slashes
+            // ambiguous pools reaching refineAndSelectSingleCTAKernel while remaining strictly 0-ULP.
             constexpr int KChunk = 256;
             const dim3 grid((select_rows + 31) / 32, (p.block_capacity + KChunk - 1) / KChunk);
-            cuda_sparse_detail::screenPoolsQ8Imma32x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
-            checkLaunch();
+            if (currentDeviceSupportsSm80())
+            {
+                cuda_sparse_detail::prepareQueryQ8Kernel<false, 2, true><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                ensureMaxSharedCarveout<cuda_sparse_detail::screenPools2QImma32x64BF16_PrePack<KChunk>>();
+                cuda_sparse_detail::screenPools2QImma32x64BF16_PrePack<KChunk><<<grid, 256, 0, stream>>>(p);
+                checkLaunch();
+            }
+            else
+            {
+                cuda_sparse_detail::prepareQueryQ8Kernel<false, 0><<<select_rows, 128, 0, stream>>>(p);
+                checkLaunch();
+                cuda_sparse_detail::screenPoolsQ8Imma32x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
+                checkLaunch();
+            }
+            ensureMaxSharedCarveout<cuda_sparse_detail::refineAndSelectSingleCTAKernel>();
             cuda_sparse_detail::refineAndSelectSingleCTAKernel<<<select_rows, 256, 0, stream>>>(p);
             checkLaunch();
         }
@@ -992,10 +1114,7 @@ void cudaQwenSparseFP16AttentionG12(const QwenSparseAttention &p, cudaStream_t s
     const int kvGroups = (p.query_heads > 0) ? (lastKvGroup - firstKvGroup + 1) : 0;
     if (kvGroups > 0 && currentDeviceSupportsSm80())
     {
-        (void)cudaFuncSetAttribute(
-            cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
+        ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>>();
         cuda_sparse_detail::selectedAttentionFP16TilesTC33_8W_WIDE<false>
             <<<dim3(tile_rows, kvGroups, 33), 256, 0, stream>>>(p, nullptr, false);
     }
@@ -1038,13 +1157,41 @@ void cudaQwenSparseFP16Attention(const QwenSparseAttention &p, cudaStream_t stre
         const int firstKvGroup = p.query_head_start / 12;
         const int lastKvGroup = (p.query_head_start + p.query_heads - 1) / 12;
         const int numKvGroups = lastKvGroup - firstKvGroup + 1;
-        (void)cudaFuncSetAttribute(
-            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
-        cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC
-            <<<dim3(numKvGroups, p.row_capacity, 1), 256, 0, stream>>>(p);
-        checkLaunch();
+        const int smCount = currentDeviceSmCount();
+        const int fullWave = 2 * smCount;
+        const int totalCtas = numKvGroups * p.row_capacity;
+        const int tailCtas = (fullWave > 0) ? (totalCtas % fullWave) : 0;
+        int splitK = 1;
+        if (fullWave > 0 && tailCtas > 0 && (tailCtas % numKvGroups) == 0)
+        {
+            // Keep splitK <= 4 so partial write/reduce traffic stays tiny while eliminating tail-wave SM idleness
+            // across all production prefill buckets (M=32/64/256/384/512 on any SM count).
+            if (tailCtas * 4 <= fullWave)
+                splitK = 4;
+            else if (tailCtas * 2 <= fullWave)
+                splitK = 2;
+            else if (tailCtas * 3 <= 2 * fullWave)
+                splitK = 3;
+        }
+        if (splitK > 1)
+        {
+            const int tailRows = tailCtas / numKvGroups;
+            const int fullRows = p.row_capacity - tailRows;
+            ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>>();
+            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<true>
+                <<<dim3(numKvGroups, fullRows + tailRows * splitK, 1), 256, 0, stream>>>(p, fullRows, splitK);
+            checkLaunch();
+            reduceAttentionPartitionsSparseTail
+                <<<dim3(tailRows, p.query_heads, 1), 256, 0, stream>>>(p, fullRows, splitK);
+            checkLaunch();
+        }
+        else
+        {
+            ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<false>>();
+            cuda_sparse_detail::selectedAttentionFP16PrefillFA2Sparse1RowTC<false>
+                <<<dim3(numKvGroups, p.row_capacity, 1), 256, 0, stream>>>(p, p.row_capacity, 1);
+            checkLaunch();
+        }
     }
     else
     {

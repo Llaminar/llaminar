@@ -1473,19 +1473,26 @@ void selectedAttentionFP16TilesTC33_8W_WIDE(
  * @brief Dedicated SM80+ Tensor Core 8-warp 1-row/CTA proven-sparse (`prefix_tokens >= 2051`) FP16 FA2 kernel.
  *
  * Uses native Ampere `mma.sync.aligned.m16n8k16` for BOTH `QK^T` and `PV` with full 256B-K / 32-tok-V
- * wide double-buffered XOR-swizzled SMEM (`43,840 B <= 48 KB`, `2 CTAs/SM` with `cudaSharedmemCarveoutMaxShared`,
- * `256` threads = `8` warps, `0 B` spills) and cross-tile software pipelining:
- * - Grid: `dim3(numKvGroups, p.row_capacity, 1)`, Block: `256` threads (8 warps), `__launch_bounds__(256, 2)`.
+ * wide double-buffered XOR-swizzled SMEM + dedicated `sS[12][68]` (`47,120 B <= 48 KB`, `2 CTAs/SM` with
+ * `cudaSharedmemCarveoutMaxShared`, `256` threads = `8` warps, `0 B` spills) and cross-tile software pipelining:
+ * - Grid: `dim3(numKvGroups, p.row_capacity, 1)` when `SplitTail == false`, or
+ *   `dim3(numKvGroups, fullRows + (p.row_capacity - fullRows) * splitK, 1)` when `SplitTail == true` so
+ *   tail waves split `splitK`-way (`2`, `3`, or `4`) across the GPU into admitted `p.gpu_partials` and
+ *   fold via `reduceAttentionPartitionsSparseTail`.
  * - Shares every 64-token selected KV tile across all up to 12 sibling Q heads of one KV group (`1x` KV reads).
+ * - Dedicated `sS[12][68]` eliminates the pre-store barrier every tile (32 fewer barriers/CTA at 2051 tokens)
+ *   and single-pass 16-lane all-12-head softmax writes `sP[16][8]` in one shot.
  * - Cross-tile overlaps `K(next, half 0)` into `sK[1]` with `PV(32..63)` on `sV[0]`, overlaps `K(half 1)` into
  *   `sK[0]` with `QK(half 0)` on `sK[1]`, overlaps `V(0..31)` into `sV[1]` with `QK(half 1)` + Softmax, and
  *   overlaps `V(32..63)` into `sV[0]` with `PV(0..31)` on `sV[1]`.
- * - Overflow-safe no-cutoff local-max online softmax (`m_old - 64.0f` anchor clamp + `any_nz` ballot,
- *   `0-ULP` bit-identical to the prior 4-warp implementation).
- * - Direct single-pass (`Parts = 1`) output with optional sigmoid gate and exact traffic observations.
+ * - Overflow-safe no-cutoff local-max online softmax (`m_old - 64.0f` anchor clamp + `any_nz` ballot).
+ * - Direct single-pass (`Parts = 1`) output for full-wave rows (and exact 8-part partials for split tail rows)
+ *   with optional sigmoid gate and exact traffic observations.
  */
+template<bool SplitTail = false>
 __global__ __launch_bounds__(256, 2)
-void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSparseAttention p)
+void selectedAttentionFP16PrefillFA2Sparse1RowTC(
+    const __grid_constant__ QwenSparseAttention p, int fullRows = 0, int splitK = 1)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int BN = 64;
@@ -1501,7 +1508,21 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
     const int grpLo = max(0, kvGroup * 12 - p.query_head_start);
     const int grpHi = min(p.query_heads, (kvGroup + 1) * 12 - p.query_head_start);
     const int gSize = grpHi - grpLo;
-    const int row = int(blockIdx.y);
+
+    int row = int(blockIdx.y);
+    int partIdx = 0;
+    bool isSplit = false;
+    if constexpr (SplitTail)
+    {
+        const int bid = int(blockIdx.y);
+        if (bid >= fullRows)
+        {
+            const int t = bid - fullRows;
+            row = fullRows + (t / splitK);
+            partIdx = t % splitK;
+            isSplit = true;
+        }
+    }
     if (gSize <= 0 || row >= p.row_capacity)
         return;
 
@@ -1511,14 +1532,43 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
 
     if (row >= r.live_rows)
     {
-        if (p.observations && tid < gSize)
+        // Split tail rows have their observations zeroed by reduceAttentionPartitionsSparseTail (no split race).
+        if (!isSplit && p.observations && tid < gSize)
             p.observations[row * p.query_heads + (grpLo + tid)] = {};
         return;
     }
 
     const int total = p.selected_count[row];
     require(total > 0 && total <= QwenSparseSelected);
-    __shared__ int sMap[4]; // {origin, capacity, visible, 0} -> frees 3 live regs across the tile loop
+    int tileBeg = 0;
+    int tileEnd = total;
+    if constexpr (SplitTail)
+    {
+        if (isSplit)
+        {
+            const int nTiles = (total + BN - 1) / BN;
+            const int baseTiles = nTiles / splitK;
+            const int remTiles = nTiles % splitK;
+            const int myStartTile = partIdx * baseTiles + min(partIdx, remTiles);
+            const int myEndTile = myStartTile + baseTiles + (partIdx < remTiles ? 1 : 0);
+            tileBeg = myStartTile * BN;
+            tileEnd = min(total, myEndTile * BN);
+            if (tileBeg >= tileEnd)
+            {
+                if (tid < gSize)
+                {
+                    auto& pt = p.gpu_partials[(std::size_t(row) * p.query_heads + (grpLo + tid)) * 8 + partIdx];
+                    pt.maximum = -INFINITY;
+                    pt.denominator = 0.0f;
+                    pt.key_elements = 0u;
+                    pt.value_elements = 0u;
+                }
+                return;
+            }
+        }
+    }
+
+    __shared__ int sMap[8]; // {origin, capacity, visible, splitPart, splitTokens, ...} -> frees live regs across tile loop
     if (tid == 0)
     {
         int origin = 0, capacity = 0;
@@ -1526,21 +1576,24 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         sMap[0] = origin;
         sMap[1] = capacity;
         sMap[2] = r.prefix_tokens + row + 1;
+        sMap[3] = isSplit ? partIdx : -1;
+        sMap[4] = tileEnd - tileBeg;
     }
 
     struct alignas(16) SharedPVWide
     {
-        alignas(16) uint4 sV[2][32][32]; // 32,768 B (sV[0]=0..16384 overlays sS during Softmax)
+        alignas(16) uint4 sV[2][32][32]; // 32,768 B
         alignas(16) uint4 sP[16][8];     //  2,048 B -> 34,816 B
     };
     __shared__ __align__(16) uint4 sQ[16][32]; //  8,192 B (XOR swizzled: c4 ^ (hi & 7))
     __shared__ int sPhys[2][BN];               //    512 B (double-buffered for next-tile K0 prefetch)
+    __shared__ float sS[12][68];               //  3,264 B (dedicated score bank -> eliminates 32 barriers/CTA)
     __shared__ float sM_old[16];               //     64 B
     __shared__ float sML[16][4];               //    256 B
     __shared__ __align__(16) union
     {
         struct { alignas(16) uint4 sK[2][64][16]; } qk; // 32,768 B (sK[0]=sV[0], sK[1]=sV[1])
-        SharedPVWide pv;                                // 34,816 B -> 43,856 B <= 48 KB
+        SharedPVWide pv;                                // 34,816 B -> 47,120 B <= 48 KB
     } u;
 
     if (tid < 16)
@@ -1586,12 +1639,13 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
 
     if (tid < BN)
     {
-        const int c0 = min(BN, total);
+        const int c0 = min(BN, tileEnd - tileBeg);
         if (tid < c0)
         {
             const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
-            const int logical = indices[tid];
-            require(logical >= 0 && logical < sMap[2] && (tid == 0 || logical > indices[tid - 1]));
+            const int pos = tileBeg + tid;
+            const int logical = indices[pos];
+            require(logical >= 0 && logical < sMap[2] && (pos == 0 || logical > indices[pos - 1]));
             sPhys[0][tid] = detail::physicalRow(logical, sMap[0], sMap[1]);
         }
         else
@@ -1606,7 +1660,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                                   std::size_t(kvHead) * p.kv.keys.head_stride_bytes +
                                   std::size_t(half_d) * 256u;
         const std::size_t keyTokStride = p.kv.keys.token_stride_bytes;
-#pragma unroll 2
+#pragma unroll
         for (int iter = 0; iter < 4; ++iter)
         {
             const int idx = tid + iter * 256;
@@ -1630,7 +1684,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         const auto* valHeadBase = static_cast<const unsigned char*>(p.kv.values.data) +
                                   std::size_t(kvHead) * p.kv.values.head_stride_bytes;
         const std::size_t valTokStride = p.kv.values.token_stride_bytes;
-#pragma unroll 2
+#pragma unroll
         for (int iter = 0; iter < 4; ++iter)
         {
             const int idx = tid + iter * 256;
@@ -1660,19 +1714,19 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
 
     // Issue tile 0's K(half 0) into sK[1] (16,384..32,768 B) so every tile begins with K(half 0) in sK[1].
     {
-        const int c0 = min(BN, total);
+        const int c0 = min(BN, tileEnd - tileBeg);
         issueK256(1, 0, 0, c0, c0 == BN);
     }
 
     int ti = 0;
 #pragma unroll 1
-    for (int begin = 0; begin < total; begin += BN, ++ti)
+    for (int begin = tileBeg; begin < tileEnd; begin += BN, ++ti)
     {
         const int pb = ti & 1;
-        const int count = min(BN, total - begin);
+        const int count = min(BN, tileEnd - begin);
         const bool full = (count == BN);
-        const bool hasNext = (begin + BN < total);
-        const int nextCnt = hasNext ? min(BN, total - (begin + BN)) : 0;
+        const bool hasNext = (begin + BN < tileEnd);
+        const int nextCnt = hasNext ? min(BN, tileEnd - (begin + BN)) : 0;
 
         sparseCpAsyncWaitAll();
         __syncthreads();
@@ -1685,7 +1739,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
             const int q_ac = lane >> 4;
             const int k_br = warp * 8 + (lane & 7);
             const int k_bc = (lane >> 3) & 1;
-#pragma unroll 2
+#pragma unroll 4
             for (int kh = 0; kh < 8; ++kh)
             {
                 const unsigned pq = static_cast<unsigned>(
@@ -1709,8 +1763,9 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
             if (tid < nextCnt)
             {
                 const auto* indices = p.selected + std::size_t(row) * QwenSparseSelected;
-                const int logical = indices[begin + BN + tid];
-                require(logical >= 0 && logical < sMap[2] && logical > indices[begin + BN + tid - 1]);
+                const int pos = begin + BN + tid;
+                const int logical = indices[pos];
+                require(logical >= 0 && logical < sMap[2] && logical > indices[pos - 1]);
                 sPhys[pb ^ 1][tid] = detail::physicalRow(logical, sMap[0], sMap[1]);
             }
             else
@@ -1728,7 +1783,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
             const int q_ac = lane >> 4;
             const int k_br = warp * 8 + (lane & 7);
             const int k_bc = (lane >> 3) & 1;
-#pragma unroll 2
+#pragma unroll 4
             for (int kh = 0; kh < 8; ++kh)
             {
                 const unsigned pq = static_cast<unsigned>(
@@ -1747,104 +1802,120 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
                     : "r"(qf[0]), "r"(qf[1]), "r"(qf[2]), "r"(qf[3]), "r"(kf[0]), "r"(kf[1]));
             }
         }
-        __syncthreads();
 
-        // Publish QK^T scores into sV[0] (0..4,352 B) while V(0..31) completes into disjoint sV[1] (16,384..32,768 B).
-        auto* sS = reinterpret_cast<float (*)[68]>(&u.pv.sV[0][0][0]);
+        // Dedicated sS[12][68] does not alias u.qk.sK[0], eliminating the pre-store barrier every tile.
         {
             const int c0 = warp * 8 + (lane & 3) * 2;
-            sS[r0][c0 + 0] = sc[0];
-            sS[r0][c0 + 1] = sc[1];
-            sS[r1][c0 + 0] = sc[2];
-            sS[r1][c0 + 1] = sc[3];
+            if (r0 < 12)
+            {
+                sS[r0][c0 + 0] = sc[0];
+                sS[r0][c0 + 1] = sc[1];
+            }
+            if (r1 < 12)
+            {
+                sS[r1][c0 + 0] = sc[2];
+                sS[r1][c0 + 1] = sc[3];
+            }
         }
         __syncthreads();
 
-        // Exact no-cutoff local-max online softmax -> XOR-swizzled sP[16][8] uint4.
+        // Single-pass 16-lane all-12-head exact no-cutoff local-max online softmax -> XOR-swizzled sP[16][8] uint4.
         {
-            const int st0 = lane * 2;
-            const int st1 = st0 + 1;
-            auto doH = [&](int hi) __attribute__((always_inline)) {
-                half2 packed = __float2half2_rn(0.0f);
-                if (hi < gSize)
+            const int hi = tid >> 4;
+            const int l16 = tid & 15;
+            const int t0 = l16 * 4;
+            const std::uint32_t hmask = ((tid & 16) != 0) ? 0xffff0000u : 0x0000ffffu;
+            half2 pk0 = __float2half2_rn(0.0f);
+            half2 pk1 = __float2half2_rn(0.0f);
+            if (hi < gSize)
+            {
+                const float v0 = (full || t0 + 0 < count) ? sS[hi][t0 + 0] : -INFINITY;
+                const float v1 = (full || t0 + 1 < count) ? sS[hi][t0 + 1] : -INFINITY;
+                const float v2 = (full || t0 + 2 < count) ? sS[hi][t0 + 2] : -INFINITY;
+                const float v3 = (full || t0 + 3 < count) ? sS[hi][t0 + 3] : -INFINITY;
+                float tm = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+#pragma unroll
+                for (int d = 8; d > 0; d >>= 1)
+                    tm = fmaxf(tm, __shfl_xor_sync(hmask, tm, d, 16));
+                const float m_old = sM_old[hi];
+                if (isfinite(m_old) && tm < m_old)
                 {
-                    const float v0 = (full || st0 < count) ? sS[hi][st0] : -INFINITY;
-                    const float v1 = (full || st1 < count) ? sS[hi][st1] : -INFINITY;
-                    float tm = fmaxf(v0, v1);
+                    const float eff_tm = fmaxf(tm, m_old - 64.0f);
+                    const float e0 = (full || t0 + 0 < count) ? expf(v0 - eff_tm) : 0.0f;
+                    const float e1 = (full || t0 + 1 < count) ? expf(v1 - eff_tm) : 0.0f;
+                    const float e2 = (full || t0 + 2 < count) ? expf(v2 - eff_tm) : 0.0f;
+                    const float e3 = (full || t0 + 3 < count) ? expf(v3 - eff_tm) : 0.0f;
+                    const half h0 = __float2half_rn(e0);
+                    const half h1 = __float2half_rn(e1);
+                    const half h2 = __float2half_rn(e2);
+                    const half h3 = __float2half_rn(e3);
+                    pk0 = __halves2half2(h0, h1);
+                    pk1 = __halves2half2(h2, h3);
+                    const unsigned any_nz = __ballot_sync(
+                        hmask,
+                        (__half_as_ushort(h0) | __half_as_ushort(h1) |
+                         __half_as_ushort(h2) | __half_as_ushort(h3)) != 0u);
+                    float td = (e0 + e1) + (e2 + e3);
 #pragma unroll
-                    for (int d = 16; d > 0; d >>= 1)
-                        tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, d, 32));
-                    const float m_old = sM_old[hi];
-                    if (isfinite(m_old) && tm < m_old)
+                    for (int d = 8; d > 0; d >>= 1)
+                        td += __shfl_xor_sync(hmask, td, d, 16);
+                    if (l16 == 0)
                     {
-                        const float eff_tm = fmaxf(tm, m_old - 64.0f);
-                        const float e0 = (full || st0 < count) ? expf(v0 - eff_tm) : 0.0f;
-                        const float e1 = (full || st1 < count) ? expf(v1 - eff_tm) : 0.0f;
-                        const half h0 = __float2half_rn(e0);
-                        const half h1 = __float2half_rn(e1);
-                        packed = __halves2half2(h0, h1);
-                        const unsigned any_nz = __ballot_sync(
-                            0xffffffffu,
-                            (__half_as_ushort(h0) | __half_as_ushort(h1)) != 0u);
-                        float td = e0 + e1;
-#pragma unroll
-                        for (int d = 16; d > 0; d >>= 1)
-                            td += __shfl_xor_sync(0xffffffffu, td, d, 32);
-                        if (lane == 0)
+                        if (any_nz != 0u)
                         {
-                            if (any_nz != 0u)
-                            {
-                                sML[hi][0] = eff_tm;
-                                sML[hi][1] = td;
-                                sML[hi][2] = expf(eff_tm - m_old);
-                                sML[hi][3] = expf(m_old - eff_tm);
-                            }
-                            else
-                            {
-                                sML[hi][0] = m_old;
-                                sML[hi][1] = 0.0f;
-                                sML[hi][2] = 1.0f;
-                                sML[hi][3] = 1.0f;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        const float e0 = (full || st0 < count) ? expf(v0 - tm) : 0.0f;
-                        const float e1 = (full || st1 < count) ? expf(v1 - tm) : 0.0f;
-                        packed = __floats2half2_rn(e0, e1);
-                        float td = e0 + e1;
-#pragma unroll
-                        for (int d = 16; d > 0; d >>= 1)
-                            td += __shfl_xor_sync(0xffffffffu, td, d, 32);
-                        if (lane == 0)
-                        {
-                            sML[hi][0] = tm;
+                            sML[hi][0] = eff_tm;
                             sML[hi][1] = td;
-                            sML[hi][2] = (isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
+                            sML[hi][2] = expf(eff_tm - m_old);
+                            sML[hi][3] = expf(m_old - eff_tm);
+                        }
+                        else
+                        {
+                            sML[hi][0] = m_old;
+                            sML[hi][1] = 0.0f;
+                            sML[hi][2] = 1.0f;
                             sML[hi][3] = 1.0f;
-                            sM_old[hi] = fmaxf(m_old, tm);
                         }
                     }
                 }
-                else if (hi < 12 && lane == 0)
+                else
                 {
-                    sML[hi][0] = -INFINITY;
-                    sML[hi][1] = 0.0f;
-                    sML[hi][2] = 1.0f;
-                    sML[hi][3] = 1.0f;
+                    const float e0 = (full || t0 + 0 < count) ? expf(v0 - tm) : 0.0f;
+                    const float e1 = (full || t0 + 1 < count) ? expf(v1 - tm) : 0.0f;
+                    const float e2 = (full || t0 + 2 < count) ? expf(v2 - tm) : 0.0f;
+                    const float e3 = (full || t0 + 3 < count) ? expf(v3 - tm) : 0.0f;
+                    pk0 = __floats2half2_rn(e0, e1);
+                    pk1 = __floats2half2_rn(e2, e3);
+                    float td = (e0 + e1) + (e2 + e3);
+#pragma unroll
+                    for (int d = 8; d > 0; d >>= 1)
+                        td += __shfl_xor_sync(hmask, td, d, 16);
+                    if (l16 == 0)
+                    {
+                        sML[hi][0] = tm;
+                        sML[hi][1] = td;
+                        sML[hi][2] = (isfinite(m_old) && tm > m_old) ? expf(m_old - tm) : 1.0f;
+                        sML[hi][3] = 1.0f;
+                        sM_old[hi] = fmaxf(m_old, tm);
+                    }
                 }
-                reinterpret_cast<half2*>(&u.pv.sP[hi][(lane >> 2) ^ (hi & 7)])[lane & 3] = packed;
-            };
-            doH(warp);
-            if (warp < 4)
-                doH(warp + 8);
-            else
-                reinterpret_cast<half2*>(&u.pv.sP[warp + 8][(lane >> 2) ^ ((warp + 8) & 7)])[lane & 3] =
-                    __float2half2_rn(0.0f);
+            }
+            else if (hi < 12 && l16 == 0)
+            {
+                sML[hi][0] = -INFINITY;
+                sML[hi][1] = 0.0f;
+                sML[hi][2] = 1.0f;
+                sML[hi][3] = 1.0f;
+            }
+            auto* pDst = reinterpret_cast<half2*>(&u.pv.sP[hi][(l16 >> 1) ^ (hi & 7)]);
+            pDst[(l16 & 1) * 2 + 0] = pk0;
+            pDst[(l16 & 1) * 2 + 1] = pk1;
         }
         sparseCpAsyncWaitAll();
         __syncthreads();
+
+        // Overlap V(32..63) -> sV[0] with rescale + PV(0..31) on sV[1].
+        if (count > 32)
+            issueV32(0, 32, pb, count, full);
 
         // Rescale O[4][4] & rowL[2] for the incoming tile.
 #pragma unroll
@@ -1931,9 +2002,6 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
             }
         };
 
-        // Overlap V(32..63) -> sV[0] with PV(0..31) on sV[1], then overlap K(next, half 0) -> sK[1] with PV(32..63)!
-        if (count > 32)
-            issueV32(0, 32, pb, count, full);
         runV32(1, 0);
         if (count > 32)
         {
@@ -1967,7 +2035,7 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         }
     }
 
-    // --- Phase 4: Direct FP32 output store + optional sigmoid gate + exact observations ---
+    // --- Phase 4: Direct FP32 output store (or 8-way split partial publish) + optional sigmoid gate + observations ---
     const int colPair = (lane & 3) * 2;
 #pragma unroll
     for (int ri = 0; ri < 2; ++ri)
@@ -1977,6 +2045,30 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
         {
             const int dstHead = grpLo + hi;
             require(isfinite(rowL[ri]) && rowL[ri] > 0.0f);
+            if constexpr (SplitTail)
+            {
+                const int splitPart = sMap[3];
+                if (splitPart >= 0)
+                {
+                    auto& pt = p.gpu_partials[(std::size_t(row) * p.query_heads + dstHead) * 8 + splitPart];
+#pragma unroll
+                    for (int nt = 0; nt < 4; ++nt)
+                    {
+                        const int d = warp * 32 + nt * 8 + colPair;
+                        pt.weighted[d] = O[nt][ri * 2 + 0];
+                        pt.weighted[d + 1] = O[nt][ri * 2 + 1];
+                    }
+                    if (warp == 0 && colPair == 0)
+                    {
+                        pt.maximum = rowM[ri];
+                        pt.denominator = rowL[ri];
+                        const std::uint32_t elems = static_cast<std::uint32_t>(sMap[4]) * 256u;
+                        pt.key_elements = (hi == 0) ? elems : 0u;
+                        pt.value_elements = (hi == 0) ? elems : 0u;
+                    }
+                    continue;
+                }
+            }
             const std::size_t rowHeadBase = (std::size_t(row) * p.query_heads + dstHead) * 256;
             float* outRow = p.output + rowHeadBase;
             const float* gateRow = p.gate ? (p.gate + rowHeadBase) : nullptr;
@@ -2006,6 +2098,8 @@ void selectedAttentionFP16PrefillFA2Sparse1RowTC(const __grid_constant__ QwenSpa
     }
 #else
     (void)p;
+    (void)fullRows;
+    (void)splitK;
     require(false);
 #endif
 }
