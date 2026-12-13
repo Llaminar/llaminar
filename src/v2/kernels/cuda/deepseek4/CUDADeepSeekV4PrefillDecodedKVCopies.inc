@@ -116,13 +116,29 @@ __device__ __forceinline__ void stageDecodedSparseTile(const std::uint8_t *compr
             }
         }
         const auto dst = static_cast<unsigned>(__cvta_generic_to_shared(bank + key * tileStride));
-        for (unsigned offset = 16u * (threadIdx.x % kRecordLanes); offset < operandBytes; offset += 16u * kRecordLanes)
+        if (sourceBytes == 1024u && operandBytes == 1024u && source)
         {
-            const bool copy = source && offset < sourceBytes;
-            const auto *const from = copy ? source + offset : compressed;
-            const unsigned bytes = copy ? 16u : 0u;
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
-                :: "r"(dst + offset), "l"(from), "r"(bytes) : "memory");
+            // Valid decoded K512: every operand byte has a source. The 16 B
+            // bank skew is outside the payload and neither path writes it.
+            const unsigned laneOffset = 16u * (threadIdx.x % kRecordLanes);
+#pragma unroll
+            for (unsigned step = 0; step < 4; ++step)
+            {
+                const unsigned offset = laneOffset + 256u * step;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
+                    :: "r"(dst + offset), "l"(source + offset) : "memory");
+            }
+        }
+        else
+        {
+            for (unsigned offset = 16u * (threadIdx.x % kRecordLanes); offset < operandBytes; offset += 16u * kRecordLanes)
+            {
+                const bool copy = source && offset < sourceBytes;
+                const auto *const from = copy ? source + offset : compressed;
+                const unsigned bytes = copy ? 16u : 0u;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;"
+                    :: "r"(dst + offset), "l"(from), "r"(bytes) : "memory");
+            }
         }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");

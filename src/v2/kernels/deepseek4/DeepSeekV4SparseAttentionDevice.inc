@@ -553,7 +553,23 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         // of a head are one half-warp, so XOR trees over 8, 4, 2, 1 stay inside it.
         {
             float sum = 0.0f;
-            for (int w = 0; w < activeWarps; ++w) sum += partial[w][si][sj];
+            if constexpr (predecoded)
+            {
+                if (activeWarps == 8)
+                {
+                    // Expose independent shared loads while retaining ascending FP32 adds.
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) sum += partial[w][si][sj];
+                }
+                else
+                {
+                    for (int w = 0; w < activeWarps; ++w) sum += partial[w][si][sj];
+                }
+            }
+            else
+            {
+                for (int w = 0; w < activeWarps; ++w) sum += partial[w][si][sj];
+            }
             const float logit = sum * a.scale;
             const bool valid = kind != 0; // this lane's (lane % 16) is sj
             float tileMax = valid ? logit : -FLT_MAX;
