@@ -682,7 +682,7 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
             // non-IMMA AMD GPUs across M = 1..16 (14/15 outright wins, up to -47.3 us vs 2Q and 1.96x vs Oracle).
             return QwenSparseDecodeScreenMode::FP32;
         };
-        auto launchDecodeScreen = [&]<bool ClearMultiHist>(QwenSparseDecodeScreenMode mode) {
+        auto launchDecodeScreen = [&]<bool ClearMultiHist>(QwenSparseDecodeScreenMode mode) -> bool {
             switch (mode)
             {
             case QwenSparseDecodeScreenMode::FP32:
@@ -690,6 +690,14 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
                 checkLaunch();
                 if (p.terminal_row_only || p.row_capacity == 1)
                 {
+                    if constexpr (ClearMultiHist)
+                    {
+                        constexpr int KChunk = 128;
+                        const int grid_x = (p.block_capacity + KChunk - 1) / KChunk;
+                        rocm_sparse_detail::screenPoolsFP32SingleRow256FusedHist<KChunk><<<grid_x, 256, 0, stream>>>(p);
+                        checkLaunch();
+                        return true;
+                    }
                     const int grid_x = (p.block_capacity + 63) / 64;
                     rocm_sparse_detail::screenPoolsFP32SingleRow256<<<grid_x, 256, 0, stream>>>(p);
                 }
@@ -706,7 +714,7 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
                     rocm_sparse_detail::screenPoolsFP32Tiled4x64<KChunk><<<grid, 256, 0, stream>>>(p);
                 }
                 checkLaunch();
-                break;
+                return false;
             case QwenSparseDecodeScreenMode::TwoSlice:
                 rocm_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 2><<<select_rows, 128, 0, stream>>>(p);
                 checkLaunch();
@@ -722,7 +730,7 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
                     rocm_sparse_detail::screenPools2QTiled4x64BF16<KChunk><<<grid, 256, 0, stream>>>(p);
                 }
                 checkLaunch();
-                break;
+                return false;
             case QwenSparseDecodeScreenMode::OneSlice:
                 rocm_sparse_detail::prepareQueryQ8Kernel<ClearMultiHist, 0><<<select_rows, 128, 0, stream>>>(p);
                 checkLaunch();
@@ -738,20 +746,25 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
                     rocm_sparse_detail::screenPools1QTiled16x16BF16<KChunk><<<grid, 256, 0, stream>>>(p);
                 }
                 checkLaunch();
-                break;
+                return false;
             case QwenSparseDecodeScreenMode::Auto:
-                break;
+                return false;
             }
+            return false;
         };
 
         const bool use_multi_cta = (select_rows <= 16) && (p.block_capacity >= 2048);
         if (use_multi_cta)
         {
-            launchDecodeScreen.template operator()<true>(resolveDecodeMode(select_rows));
+            const bool fused_hist_emitted =
+                launchDecodeScreen.template operator()<true>(resolveDecodeMode(select_rows));
             const int P = std::min(16, p.block_capacity / 1024);
             const int slice_cap = (p.block_capacity / P) & ~1;
-            rocm_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
-            checkLaunch();
+            if (!fused_hist_emitted)
+            {
+                rocm_sparse_detail::histBF16Dual992MultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
+                checkLaunch();
+            }
             rocm_sparse_detail::refineSliceMultiCTAKernel<<<dim3(P, select_rows), 256, 0, stream>>>(p, P, slice_cap);
             checkLaunch();
             rocm_sparse_detail::mergeSlicesMultiCTAKernel<<<select_rows, 256, 0, stream>>>(p, P, slice_cap);
