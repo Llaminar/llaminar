@@ -877,66 +877,43 @@ void rocmQwenSparseAttention(const QwenSparseAttention &p, hipStream_t stream)
                   p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes));
             if (alignedQ81 && supportedTransform && !detail::isRotated(p.kv.values) && p.query_heads > 0)
             {
+                if (p.row_capacity > 16 && !transforms &&
+                    p.kv.keys.token_stride_bytes == p.kv.values.token_stride_bytes &&
+                    static_cast<std::uint64_t>(p.token_capacity) * p.kv.keys.token_stride_bytes <= 0x7fffffffull)
+                {
+                    const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                    rocm_sparse_detail::selectedAttentionQ81PrefillFA2FD2ROCm
+                        <<<dim3(p.row_capacity, headGroups6, 1), 128, 0, stream>>>(p);
+                    return;
+                }
                 const auto launchQ81 = [&]<bool TransformKeys, bool CanonicalTheta>() {
                     if (p.row_capacity == 1)
                     {
-                        if (p.query_heads >= 2 && p.query_heads < 12)
-                        {
-                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
-                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else
-                        {
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
-                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
+                        rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 1>
+                            <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
-                    else if (p.row_capacity <= 8)
+                    else if (p.query_heads >= 12 && p.row_capacity > 8)
                     {
-                        if (p.query_heads >= 12)
-                        {
-                            const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
-                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 6>
-                                <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else if (p.query_heads >= 2)
-                        {
-                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
-                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else
-                        {
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
-                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
+                        const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                        rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 12>
+                            <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
+                    }
+                    else if (p.query_heads >= 6)
+                    {
+                        const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                        rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 6>
+                            <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
+                    }
+                    else if (p.query_heads >= 2)
+                    {
+                        const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
+                        rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 2>
+                            <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                     else
                     {
-                        if (p.query_heads >= 12)
-                        {
-                            const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
-                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 12>
-                                <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else if (p.query_heads >= 6)
-                        {
-                            const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
-                            rocm_sparse_detail::selectedAttentionQ81SQ4_256T_ROCm<TransformKeys, CanonicalTheta, 6>
-                                <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else if (p.query_heads >= 2)
-                        {
-                            const int headGroups2 = (p.query_head_start % 2 + p.query_heads + 1) / 2;
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 2>
-                                <<<dim3(p.row_capacity, headGroups2, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
-                        else
-                        {
-                            rocm_sparse_detail::selectedAttentionQ81RegQSmallROCm<TransformKeys, CanonicalTheta, 1>
-                                <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
-                        }
+                        rocm_sparse_detail::selectedAttentionQ81Tile8U4Bal8ROCm<TransformKeys, CanonicalTheta, 1>
+                            <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
                     }
                 };
                 if (!transforms)
@@ -946,7 +923,9 @@ void rocmQwenSparseAttention(const QwenSparseAttention &p, hipStream_t stream)
                 else
                     launchQ81.template operator()<true, false>();
                 checkLaunch();
-                rocm_sparse_detail::reduceAttentionPartitions<Value><<<dim3(p.row_capacity, p.query_heads), 256, 0, stream>>>(p);
+                const int reduceHeadPairs = (p.query_heads + 1) / 2;
+                rocm_sparse_detail::reduceAttentionPartitionsQ81Wave64DualHROCm
+                    <<<dim3(p.row_capacity, reduceHeadPairs), 64, 0, stream>>>(p);
                 return;
             }
         }

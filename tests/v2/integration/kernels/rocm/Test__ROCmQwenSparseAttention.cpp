@@ -3665,5 +3665,312 @@ TEST(ROCmQwenSparseAttention, HadamardQ81KVParityAndOutlierAccuracy)
 
     check(hipStreamDestroy(stream));
 }
+
+/**
+ * @test Captured replay parity for ROCm Q8_1 roofline kernels (`Bal8-Tile8U4` + `Wave64DualH` and `PrefillFA2FD2`).
+ * @details Verifies:
+ *   1. Balanced 8-way `Bal8-Tile8U4` + `Wave64DualH` (`M in {1, 8, 16}`, `v=600` all-visible & `s=2051` sparse,
+ *      `FullHead` & `SplitNoPE64` Hadamard + sigmoid gate) matches `cpuQwenSparseAttention` within `1e-5f`,
+ *      preserves `M=1 == M=8 == M=16` exact serial-row byte identity (`memcmp == 0`), and is observation-neutral.
+ *   2. Single-launch `PrefillFA2FD2` (`M=32`, exact `1` captured HIP graph node, partial `live_rows=19 < 32`)
+ *      matches `cpuQwenSparseAttention` within `5e-4f` (exact FP16 `v_dot2_f32_f16`, zero lossy `DOT4 Q`),
+ *      replays byte-identically across 2 captured launches, and leaves inactive rows untouched.
+ */
+TEST(ROCmQwenSparseAttention, Q81RooflineReplay_Bal8AndPrefillFA2Parity)
+{
+    using namespace fp16_attention;
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+
+    constexpr int kQHeads = 6, kKVHeads = 1, kHeadDim = 256, kBph = kHeadDim / 32;
+    constexpr int kCap = 2400, kMaxRows = 32;
+    const std::size_t rowElems = static_cast<std::size_t>(kQHeads) * kHeadDim;
+
+    std::vector<float> hQ(static_cast<std::size_t>(kMaxRows) * rowElems);
+    std::vector<float> hGate(static_cast<std::size_t>(kMaxRows) * rowElems);
+    for (std::size_t i = 0; i < hQ.size(); ++i)
+    {
+        hQ[i] = 0.14f * std::sin(static_cast<float>((i * 19 + 7) % 1009) * 0.017f);
+        hGate[i] = 0.25f * std::cos(static_cast<float>((i * 11 + 5) % 503) * 0.023f);
+    }
+    std::vector<Q8_1Block> hK(static_cast<std::size_t>(kCap) * kKVHeads * kBph);
+    std::vector<Q8_1Block> hV(static_cast<std::size_t>(kCap) * kKVHeads * kBph);
+    for (std::size_t i = 0; i < hK.size(); ++i)
+    {
+        hK[i].d = 0x2400u; hK[i].sum_qs = 0;
+        hV[i].d = 0x2500u; hV[i].sum_qs = 0;
+        for (int j = 0; j < 32; ++j)
+        {
+            hK[i].qs[j] = static_cast<std::int8_t>(((i * 13 + j * 7) % 199) - 99);
+            hV[i].qs[j] = static_cast<std::int8_t>(((i * 17 + j * 5 + 3) % 199) - 99);
+        }
+    }
+
+    Buffer<float> dQ(hQ.size()), dGate(hGate.size()), dOut(hQ.size());
+    Buffer<Q8_1Block> dK(hK.size()), dV(hV.size());
+    Buffer<std::int32_t> dSel(static_cast<std::size_t>(kMaxRows) * QwenSparseSelected);
+    Buffer<std::int32_t> dCnt(kMaxRows);
+    Buffer<QwenSparseReplay> dRep(1);
+    Buffer<QwenSparseAttentionPartial> dParts(static_cast<std::size_t>(kMaxRows) * kQHeads * QwenSparsePartitions);
+    Buffer<QwenSparseAttentionObservation> dObs(static_cast<std::size_t>(kMaxRows) * kQHeads);
+
+    dQ.upload(hQ.data(), stream);
+    dGate.upload(hGate.data(), stream);
+    dK.upload(hK.data(), stream);
+    dV.upload(hV.data(), stream);
+
+    auto makeParams = [&](int rowCap, kv_hadamard::KVHadamardBasis kBasis, kv_hadamard::KVHadamardBasis vBasis,
+                          bool withObs) -> QwenSparseAttention {
+        QwenSparseAttention a{};
+        a.replay = dRep.data;
+        a.query = dQ.data;
+        a.gate = dGate.data;
+        a.selected = dSel.data;
+        a.selected_count = dCnt.data;
+        a.output = dOut.data;
+        a.gpu_partials = dParts.data;
+        a.observations = withObs ? dObs.data : nullptr;
+        a.row_capacity = rowCap;
+        a.token_capacity = kCap;
+        a.query_heads = kQHeads;
+        a.kv_heads = kKVHeads;
+        a.arithmetic = QwenSparseAttentionArithmetic::FixedFP32;
+        a.kv.addressing = QwenSparseKVAddressing::FixedLogicalView;
+        a.kv.logical_view = {.logical_row_origin = 0, .physical_row_capacity = kCap};
+        a.kv.keys.codec = TensorType::Q8_1;
+        a.kv.keys.layout = QwenSparseNativeLayout::TokenMajor;
+        a.kv.keys.data = dK.data;
+        a.kv.keys.head_stride_bytes = static_cast<std::size_t>(kBph) * sizeof(Q8_1Block);
+        a.kv.keys.token_stride_bytes = static_cast<std::size_t>(kKVHeads) * kBph * sizeof(Q8_1Block);
+        a.kv.keys.q81_hadamard_basis = kBasis;
+        a.kv.keys.q81_hadamard_rotary_dim = (kBasis == kv_hadamard::KVHadamardBasis::SplitNoPE64) ? 64 : 0;
+        a.kv.values = a.kv.keys;
+        a.kv.values.data = dV.data;
+        a.kv.values.q81_hadamard_basis = vBasis;
+        a.kv.values.q81_hadamard_rotary_dim = 0;
+        return a;
+    };
+
+    // 1. Decode/Verifier Bal8-Tile8U4 + Wave64DualH: v=600 all-visible AND s=2051 sparse
+    struct Regime { int prefix; bool sparse; kv_hadamard::KVHadamardBasis kb; kv_hadamard::KVHadamardBasis vb; };
+    const std::array<Regime, 2> regimes{{
+        {584, false, kv_hadamard::KVHadamardBasis::FullHead,    kv_hadamard::KVHadamardBasis::FullHead},
+        {2350, true, kv_hadamard::KVHadamardBasis::SplitNoPE64, kv_hadamard::KVHadamardBasis::FullHead},
+    }};
+    for (const auto &reg : regimes)
+    {
+        constexpr int kM16 = 16;
+        std::vector<std::int32_t> hSel(static_cast<std::size_t>(kM16) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> hCnt(kM16, 0);
+        for (int r = 0; r < kM16; ++r)
+        {
+            const int cnt = reg.sparse ? QwenSparseSelected : (reg.prefix + r + 1);
+            hCnt[r] = cnt;
+            for (int k = 0; k < cnt; ++k)
+                hSel[static_cast<std::size_t>(r) * QwenSparseSelected + k] = k;
+        }
+        dSel.upload(hSel.data(), stream);
+        dCnt.upload(hCnt.data(), stream);
+        const QwenSparseReplay rep16{reg.prefix, kM16, 0};
+        dRep.upload(&rep16, stream);
+        check(hipStreamSynchronize(stream));
+
+        auto a16 = makeParams(kM16, reg.kb, reg.vb, false);
+        hipGraph_t g16 = nullptr; hipGraphExec_t e16 = nullptr;
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(a16, stream);
+        check(hipStreamEndCapture(stream, &g16));
+        std::size_t numNodes16 = 0;
+        check(hipGraphGetNodes(g16, nullptr, &numNodes16));
+        ASSERT_EQ(numNodes16, 2u);
+        check(hipGraphInstantiate(&e16, g16, nullptr, nullptr, 0));
+        check(hipGraphLaunch(e16, stream));
+        const auto out16 = dOut.download(stream);
+        check(hipGraphExecDestroy(e16));
+        check(hipGraphDestroy(g16));
+
+        // Observation neutrality (obs ON == OFF memcmp == 0)
+        auto a16Obs = makeParams(kM16, reg.kb, reg.vb, true);
+        rocmQwenSparseAttention(a16Obs, stream);
+        const auto out16Obs = dOut.download(stream);
+        ASSERT_EQ(std::memcmp(out16.data(), out16Obs.data(), kM16 * rowElems * sizeof(float)), 0);
+
+        // CPU FP32 reference parity (<= 1e-5f) on rows 0 & 15
+        std::vector<float> cpuOut(static_cast<std::size_t>(kM16) * rowElems, 0.0f);
+        auto cpuRef = a16;
+        cpuRef.replay = &rep16;
+        cpuRef.query = hQ.data();
+        cpuRef.gate = hGate.data();
+        cpuRef.selected = hSel.data();
+        cpuRef.selected_count = hCnt.data();
+        cpuRef.output = cpuOut.data();
+        cpuRef.kv.keys.data = hK.data();
+        cpuRef.kv.values.data = hV.data();
+        cpuQwenSparseAttention(cpuRef);
+        for (int r : {0, 7, 15})
+        {
+            for (std::size_t i = 0; i < rowElems; ++i)
+                ASSERT_NEAR(out16[r * rowElems + i], cpuOut[r * rowElems + i], 1e-5f) << "row=" << r << " i=" << i;
+        }
+
+        // Serial M=1 vs grouped M=16 exact byte equivalence (memcmp == 0) on row 0 & row 15
+        for (int r : {0, 15})
+        {
+            const QwenSparseReplay rep1{reg.prefix + r, 1, 0};
+            dRep.upload(&rep1, stream);
+            auto a1 = makeParams(1, reg.kb, reg.vb, false);
+            a1.query = dQ.data + r * rowElems;
+            a1.gate = dGate.data + r * rowElems;
+            a1.selected = dSel.data + static_cast<std::size_t>(r) * QwenSparseSelected;
+            a1.selected_count = dCnt.data + r;
+            rocmQwenSparseAttention(a1, stream);
+            const auto out1 = dOut.download(stream);
+            ASSERT_EQ(std::memcmp(out1.data(), out16.data() + r * rowElems, rowElems * sizeof(float)), 0)
+                << "M=1 vs M=16 byte mismatch at row=" << r;
+        }
+    }
+
+    // 2. TP=4 shard (query_heads=6, query_head_start=6, kv_head_start=0) Bal8 G=1 vs G=6 parity at p595 all-visible
+    {
+        constexpr int kQ6 = 6, kM8 = 8, kPrefix = 594;
+        const std::size_t row6Elems = static_cast<std::size_t>(kQ6) * kHeadDim;
+        std::vector<std::int32_t> hSel(static_cast<std::size_t>(kM8) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> hCnt(kM8, 0);
+        for (int r = 0; r < kM8; ++r)
+        {
+            const int cnt = kPrefix + r + 1;
+            hCnt[r] = cnt;
+            for (int k = 0; k < cnt; ++k)
+                hSel[static_cast<std::size_t>(r) * QwenSparseSelected + k] = k;
+        }
+        dSel.upload(hSel.data(), stream);
+        dCnt.upload(hCnt.data(), stream);
+        const QwenSparseReplay rep8{kPrefix, kM8, 0};
+        dRep.upload(&rep8, stream);
+        check(hipStreamSynchronize(stream));
+
+        auto a8 = makeParams(kM8, kv_hadamard::KVHadamardBasis::FullHead, kv_hadamard::KVHadamardBasis::FullHead, true);
+        a8.query_heads = kQ6;
+        a8.query_head_start = 6;
+        a8.kv_head_start = 0;
+        a8.gate = nullptr;
+        rocmQwenSparseAttention(a8, stream);
+        const auto out8 = dOut.download(stream);
+
+        std::vector<float> cpuOut(static_cast<std::size_t>(kM8) * row6Elems, 0.0f);
+        auto cpuRef = a8;
+        cpuRef.replay = &rep8;
+        cpuRef.query = hQ.data();
+        cpuRef.gate = nullptr;
+        cpuRef.selected = hSel.data();
+        cpuRef.selected_count = hCnt.data();
+        cpuRef.output = cpuOut.data();
+        cpuRef.observations = nullptr;
+        cpuRef.kv.keys.data = hK.data();
+        cpuRef.kv.values.data = hV.data();
+        cpuQwenSparseAttention(cpuRef);
+        for (int r : {0, 7})
+            for (std::size_t i = 0; i < row6Elems; ++i)
+                ASSERT_NEAR(out8[r * row6Elems + i], cpuOut[r * row6Elems + i], 1e-5f) << "TP4 G6 row=" << r << " i=" << i;
+
+        const QwenSparseReplay rep1{kPrefix, 1, 0};
+        dRep.upload(&rep1, stream);
+        auto a1 = a8;
+        a1.row_capacity = 1;
+        rocmQwenSparseAttention(a1, stream);
+        const auto out1 = dOut.download(stream);
+        ASSERT_EQ(std::memcmp(out1.data(), out8.data(), row6Elems * sizeof(float)), 0)
+            << "TP4 Bal8 G=1 vs G=6 byte mismatch";
+    }
+
+    // 3. Prefill single-launch PrefillFA2FD2 (M=32, partial live_rows=19 < 32, obs ON/OFF, sparse & all-visible, 2x captured replay)
+    for (int mode = 0; mode < 2; ++mode)
+    {
+        const bool allVis = (mode == 1);
+        constexpr int kM32 = 32, kLive = 19;
+        const int kPrefix = allVis ? 512 : 2350;
+        std::vector<std::int32_t> hSel(static_cast<std::size_t>(kM32) * QwenSparseSelected, 0);
+        std::vector<std::int32_t> hCnt(kM32, QwenSparseSelected);
+        for (int r = 0; r < kLive; ++r)
+        {
+            const int cnt = allVis ? (kPrefix + r + 1) : QwenSparseSelected;
+            hCnt[r] = cnt;
+            for (int k = 0; k < cnt; ++k)
+                hSel[static_cast<std::size_t>(r) * QwenSparseSelected + k] = k;
+        }
+        dSel.upload(hSel.data(), stream);
+        dCnt.upload(hCnt.data(), stream);
+        const QwenSparseReplay rep32{kPrefix, kLive, 0};
+        dRep.upload(&rep32, stream);
+        const std::vector<float> poison(static_cast<std::size_t>(kM32) * rowElems, -777.25f);
+        dOut.upload(poison.data(), stream);
+        const std::vector<QwenSparseAttentionObservation> obsPoison(
+            static_cast<std::size_t>(kM32) * kQHeads, QwenSparseAttentionObservation{99u, 99u, 99u});
+        dObs.upload(obsPoison.data(), stream);
+        check(hipStreamSynchronize(stream));
+
+        auto a32 = makeParams(kM32, kv_hadamard::KVHadamardBasis::FullHead, kv_hadamard::KVHadamardBasis::FullHead, true);
+        hipGraph_t g32 = nullptr; hipGraphExec_t e32 = nullptr;
+        check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+        rocmQwenSparseAttention(a32, stream);
+        check(hipStreamEndCapture(stream, &g32));
+        std::size_t numNodes32 = 0;
+        check(hipGraphGetNodes(g32, nullptr, &numNodes32));
+        ASSERT_EQ(numNodes32, 1u);
+        check(hipGraphInstantiate(&e32, g32, nullptr, nullptr, 0));
+        check(hipGraphLaunch(e32, stream));
+        const auto run1 = dOut.download(stream);
+        const auto obs1 = dObs.download(stream);
+        dOut.upload(poison.data(), stream);
+        check(hipGraphLaunch(e32, stream));
+        const auto run2 = dOut.download(stream);
+        check(hipGraphExecDestroy(e32));
+        check(hipGraphDestroy(g32));
+
+        ASSERT_EQ(std::memcmp(run1.data(), run2.data(), poison.size() * sizeof(float)), 0);
+        // Inactive rows [kLive..kM32) must remain untouched poison and zeroed observations
+        ASSERT_EQ(std::memcmp(
+            run1.data() + kLive * rowElems,
+            poison.data() + kLive * rowElems,
+            (kM32 - kLive) * rowElems * sizeof(float)), 0);
+        for (int r = 0; r < kM32; ++r)
+        {
+            const std::uint32_t expTok = (r < kLive) ? static_cast<std::uint32_t>(hCnt[r]) : 0u;
+            for (int h = 0; h < kQHeads; ++h)
+            {
+                const auto &o = obs1[static_cast<std::size_t>(r) * kQHeads + h];
+                ASSERT_EQ(o.selected_tokens, expTok) << "mode=" << mode << " r=" << r << " h=" << h;
+                ASSERT_EQ(o.key_elements, static_cast<std::uint64_t>(expTok) * 256u);
+                ASSERT_EQ(o.value_elements, static_cast<std::uint64_t>(expTok) * 256u);
+            }
+        }
+
+        // Observation neutrality (obs ON == obs OFF memcmp == 0)
+        auto a32NoObs = makeParams(kM32, kv_hadamard::KVHadamardBasis::FullHead, kv_hadamard::KVHadamardBasis::FullHead, false);
+        dOut.upload(poison.data(), stream);
+        rocmQwenSparseAttention(a32NoObs, stream);
+        const auto runNoObs = dOut.download(stream);
+        ASSERT_EQ(std::memcmp(run1.data(), runNoObs.data(), poison.size() * sizeof(float)), 0);
+
+        std::vector<float> cpuOut(static_cast<std::size_t>(kM32) * rowElems, -777.25f);
+        auto cpuRef = a32;
+        cpuRef.replay = &rep32;
+        cpuRef.query = hQ.data();
+        cpuRef.gate = hGate.data();
+        cpuRef.selected = hSel.data();
+        cpuRef.selected_count = hCnt.data();
+        cpuRef.output = cpuOut.data();
+        cpuRef.observations = nullptr;
+        cpuRef.kv.keys.data = hK.data();
+        cpuRef.kv.values.data = hV.data();
+        cpuQwenSparseAttention(cpuRef);
+        float maxAbs = 0.0f;
+        for (std::size_t i = 0; i < static_cast<std::size_t>(kLive) * rowElems; ++i)
+            maxAbs = std::max(maxAbs, std::fabs(run1[i] - cpuOut[i]));
+        EXPECT_LT(maxAbs, 5e-4f) << "PrefillFA2FD2 mode=" << mode << " max_abs vs CPU FP32 exceeded FP16 budget: " << maxAbs;
+    }
+
+    check(hipStreamDestroy(stream));
+}
 } // namespace llaminar2::qwen4exp::ROCmQwenSparseAttention
 #endif
