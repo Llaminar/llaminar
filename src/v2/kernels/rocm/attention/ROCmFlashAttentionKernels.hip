@@ -50,6 +50,7 @@
 #include "ROCmFlashAttentionLaunchPolicy.h"
 #include "ROCmFlashAttentionQK.h"
 #include "ROCmVerifierAttentionWmma.h"
+#include "ROCmFlashAttentionPrefillTiled.cuh"
 #include "../../../tensors/BlockStructures.h"
 #include <cmath>
 #include <cfloat>
@@ -843,6 +844,15 @@ namespace
      * and rounding operations. The caller owns the producer/consumer barriers;
      * this helper neither synchronizes nor changes online-softmax arithmetic.
      */
+    template <KVTypeTag KV_TYPE>
+    __host__ __device__ constexpr int kv_type_tag_to_kind()
+    {
+        if constexpr (KV_TYPE == KVTypeTag::FP32) return 0;
+        else if constexpr (KV_TYPE == KVTypeTag::FP16) return 1;
+        else if constexpr (KV_TYPE == KVTypeTag::BF16) return 2;
+        else return 3;
+    }
+
     template <KVTypeTag KV_TYPE, int STATIC_HEAD_DIM>
     __device__ __forceinline__ void load_fa2_kv_tile(
         const void *K, const void *V, __half *K_dst, __half *V_dst,
@@ -852,30 +862,15 @@ namespace
     {
         constexpr int threads =
             llaminar2::rocm::fa2_policy::kROCmFA2ThreadsPerBlock;
-        if constexpr (KV_TYPE == KVTypeTag::FP16 && STATIC_HEAD_DIM == 256)
+        if constexpr (STATIC_HEAD_DIM == 64 || STATIC_HEAD_DIM == 128 || STATIC_HEAD_DIM == 256)
         {
-            using CopyPack = unsigned int
-                __attribute__((ext_vector_type(8), aligned(16)));
-            using LocalCopyPack = CopyPack __attribute__((address_space(3)));
-            constexpr int packs_per_row = 256 / 16;
-            for (int i = tid; i < live_rows * packs_per_row; i += threads)
-            {
-                const int row = i / packs_per_row;
-                const int dimension = (i % packs_per_row) * 16;
-                const unsigned physical_row = fa2_physical_kv_row(
-                    first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) *
-                        256 + dimension;
-                const CopyPack keys = *reinterpret_cast<const CopyPack *>(
-                    static_cast<const __half *>(K) + element);
-                const CopyPack values = *reinterpret_cast<const CopyPack *>(
-                    static_cast<const __half *>(V) + element);
-                // This explicit address-space cast names LDS rather than
-                // making generic flat stores rediscover the backing space.
-                *(LocalCopyPack *)(K_dst + row * lds_stride + dimension) = keys;
-                *(LocalCopyPack *)(V_dst + row * lds_stride + dimension) = values;
-            }
+            constexpr int kv_kind = kv_type_tag_to_kind<KV_TYPE>();
+            llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, STATIC_HEAD_DIM, false>(
+                K, K_dst, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+                lds_stride, ring_origin, ring_capacity, tid);
+            llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, STATIC_HEAD_DIM, false>(
+                V, V_dst, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+                lds_stride, ring_origin, ring_capacity, tid);
         }
         else if ((head_dim & 1) == 0)
         {
@@ -940,51 +935,10 @@ namespace
         int first_row, int live_rows, int n_kv_heads, int kv_head,
         int lds_stride, int ring_origin, int ring_capacity, int tid)
     {
-        constexpr int threads = llaminar2::rocm::fa2_policy::kROCmFA2ThreadsPerBlock;
-
-        if constexpr (SWIZZLE_KEYS)
-        {
-            static_assert(KV_TYPE == KVTypeTag::FP16);
-            using Pack=unsigned int __attribute__((ext_vector_type(4),aligned(16)));
-            using LocalPack=Pack __attribute__((address_space(3)));
-            for (int chunk=tid; chunk<live_rows*32; chunk+=threads)
-            {
-                const int row=chunk/32;
-                const int dimension=(chunk%32)*8;
-                const unsigned physical=fa2_physical_kv_row(first_row+row,ring_origin,ring_capacity);
-                const size_t element=request_offset+(static_cast<size_t>(physical)*n_kv_heads+kv_head)*256+dimension;
-                const Pack value=*reinterpret_cast<const Pack *>(static_cast<const __half *>(source)+element);
-                *(LocalPack *)(destination+row*256+(dimension^((row&7)<<3)))=value;
-            }
-        }
-        else if constexpr (KV_TYPE == KVTypeTag::FP16)
-        {
-            using Pack = unsigned int __attribute__((ext_vector_type(8), aligned(16)));
-            using LocalPack = Pack __attribute__((address_space(3)));
-            for (int i = tid; i < live_rows * 16; i += threads)
-            {
-                const int row = i / 16;
-                const int dimension = (i % 16) * 16;
-                const unsigned physical_row = fa2_physical_kv_row(first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) * 256 + dimension;
-                const Pack value = *reinterpret_cast<const Pack *>(static_cast<const __half *>(source) + element);
-                *(LocalPack *)(destination + row * lds_stride + dimension) = value;
-            }
-        }
-        else
-        {
-            for (int i = tid; i < live_rows * 128; i += threads)
-            {
-                const int row = i / 128;
-                const int dimension = (i % 128) * 2;
-                const unsigned physical_row = fa2_physical_kv_row(first_row + row, ring_origin, ring_capacity);
-                const size_t element = request_offset +
-                    (static_cast<size_t>(physical_row) * n_kv_heads + kv_head) * 256 + dimension;
-                reinterpret_cast<__half2 *>(destination + row * lds_stride + dimension)[0] =
-                    load_fa2_kv_pair_as_half2<KV_TYPE>(source, element);
-            }
-        }
+        constexpr int kv_kind = kv_type_tag_to_kind<KV_TYPE>();
+        llaminar2::rocm::fa2_prefill_detail::loadFA2KVPlaneVectorized<kv_kind, 256, SWIZZLE_KEYS>(
+            source, destination, request_offset, first_row, live_rows, n_kv_heads, kv_head,
+            SWIZZLE_KEYS ? 256 : lds_stride, ring_origin, ring_capacity, tid);
     }
 
     /**
@@ -1122,7 +1076,15 @@ namespace
               llaminar2::rocm::FlashAttentionQKBranchPolicy QK_POLICY =
                   llaminar2::rocm::FlashAttentionQKBranchPolicy::Unconditional,
               bool WMMA_FOUR_PLANE = false>
-    __global__ __launch_bounds__(256, REGISTER_SCORE_TILE ? 4 : 2) void flash_attention_2_mi50_kernel(
+    __global__ __launch_bounds__(
+        256,
+        REGISTER_SCORE_TILE
+            ? 4
+            : (((STATIC_HEAD_DIM == 128 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 32) ||
+                (STATIC_HEAD_DIM == 64 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 64))
+                   ? 1
+                   : 2))
+    void flash_attention_2_mi50_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K,
         const void *__restrict__ V,
@@ -1339,13 +1301,38 @@ namespace
             }
         }
 
+        // LDS allocation
+        extern __shared__ char smem[];
+
+        constexpr bool use_wave64_narrow =
+            ((STATIC_HEAD_DIM == 128 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 32) ||
+             (STATIC_HEAD_DIM == 64 && STATIC_TILE_Q == 64 && STATIC_TILE_KV == 64)) &&
+            !REGISTER_SCORE_TILE && !WMMA_FOUR_PLANE;
+
+        if constexpr (use_wave64_narrow)
+        {
+            llaminar2::rocm::fa2_prefill_detail::fa2Wave64NarrowHeadBody<
+                kv_type_tag_to_kind<KV_TYPE>(),
+                STATIC_HEAD_DIM,
+                STATIC_TILE_Q,
+                STATIC_TILE_KV,
+                WRITE_CONTEXT_PARTIAL>(
+                smem, Q, K, V, O,
+                batch_idx, seq_len, kv_len_runtime, kv_stride,
+                n_heads, n_kv_heads, kv_head_idx, head_idx,
+                q_block_start, q_tile_rows, softmax_scale,
+                causal, window_size, position_offset_runtime,
+                mask, mask_stride, ring_row_origin, ring_row_capacity,
+                O_partial, m_partial, l_partial, max_context_partitions,
+                first_context_partition, live_context_partitions,
+                context_partition_stride, tid);
+        }
+        else
+        {
         // Compute LDS layout
         FA2LDSLayout lds_layout;
         if constexpr (REGISTER_SCORE_TILE) lds_layout.computeRegisterScores();
         else lds_layout.compute(kernel_head_dim, kernel_tile_q, kernel_tile_kv, schedule);
-
-        // LDS allocation
-        extern __shared__ char smem[];
 
         __half *Q_tile = reinterpret_cast<__half *>(smem);
         __half *KV_buffers = Q_tile + kernel_tile_q * lds_layout.q_stride;
@@ -1787,15 +1774,12 @@ namespace
                         O_acc[d_local] *= scale_old;
                     l_i *= scale_old;
                     float l_ij = 0.0f;
-                    if ((WRITE_CONTEXT_PARTIAL || REGISTER_SCORE_TILE) && valid == 0xffffU)
+                    if (valid == 0xffffU)
                     {
                         // A complete validity ballot proves all sixteen keys
-                        // contribute, including each lane of a partial query
-                        // tile that reaches this row-owned scope. Unrolling
-                        // four keys removes repeated mask/loop bookkeeping
-                        // while preserving ascending key and FP32 FMA order.
-                        // Larger unrolls increase instruction cost or lose the
-                        // register budget for three resident context groups.
+                        // contribute across all HD=256 schedules (direct,
+                        // context-parallel, and register-score) while preserving
+                        // ascending key and exact FP32 FMA order.
                         #pragma unroll 4
                         for (int j = 0; j < 16; ++j)
                         {
@@ -2152,6 +2136,7 @@ namespace
             // Every thread must finish consuming LDS before this persistent
             // slot advances and reuses it for the next logical partition.
             __syncthreads();
+        }
         }
         }
         }
