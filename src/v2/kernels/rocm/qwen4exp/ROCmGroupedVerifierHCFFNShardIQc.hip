@@ -75,9 +75,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             if (r_gu == kMixedIQ2S_IQ2XXS && r_dn == 26)
             {
-                return (compact_tier == 1)
-                    ? reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 19, 19, kMixedIQ2S_IQ2XXS, 26>)
-                    : reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, kMixedIQ2S_IQ2XXS, 26>);
+                if (compact_tier == 1) return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 19, 19, kMixedIQ2S_IQ2XXS, 26>);
+                if (compact_tier == 2) return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact16Kernel<19, 19, 19, kMixedIQ2S_IQ2XXS, 26>);
+                return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, kMixedIQ2S_IQ2XXS, 26>);
             }
         }
         return nullptr;

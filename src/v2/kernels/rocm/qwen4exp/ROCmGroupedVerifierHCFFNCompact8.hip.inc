@@ -3186,17 +3186,18 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 const auto r_wbuf = fast_cb::makeSlcBufferRsrc(
                     gate_base + static_cast<std::size_t>(e_begin + r_w) * 1280u);
                 const std::uint32_t wb = static_cast<std::uint32_t>(k_base + r_loc) * 16u;
-                const uint4 w0 = fast_cb::loadBufSlc4(r_wbuf, wb + 0u);
-                const uint4 w1 = fast_cb::loadBufSlc4(r_wbuf, wb + 128u);
-                const uint4 w2 = fast_cb::loadBufSlc4(r_wbuf, wb + 256u);
-                const uint4 w3 = fast_cb::loadBufSlc4(r_wbuf, wb + 384u);
-                const uint4 w4 = fast_cb::loadBufSlc4(r_wbuf, wb + 512u);
-                const uint4 warr[5] = {w0, w1, w2, w3, w4};
+                uint4 w0 = fast_cb::loadBufSlc4(r_wbuf, wb + 0u);
+                uint4 w1 = fast_cb::loadBufSlc4(r_wbuf, wb + 128u);
+                uint4 w2 = fast_cb::loadBufSlc4(r_wbuf, wb + 256u);
                 float acc = 0.0f;
 #pragma unroll
                 for (int c = 0; c < 5; ++c)
                 {
-                    my_w[w_swz] = warr[c];
+                    if (c == 0) { my_w[w_swz] = w0; w0 = fast_cb::loadBufSlc4(r_wbuf, wb + 384u); }
+                    else if (c == 1) { my_w[w_swz] = w1; w1 = fast_cb::loadBufSlc4(r_wbuf, wb + 512u); }
+                    else if (c == 2) { my_w[w_swz] = w2; }
+                    else if (c == 3) { my_w[w_swz] = w0; }
+                    else { my_w[w_swz] = w1; }
                     __builtin_amdgcn_wave_barrier();
                     const int j0 = c * 8;
 #pragma unroll
@@ -3844,7 +3845,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                           RoutedGuCB == 24 || RoutedGuCB == 12 ||
                           RoutedGuCB == 13 || RoutedGuCB == 14 || RoutedGuCB == 15 || RoutedGuCB == 4)
             {
-                const bool prefer_64col = (RoutedGuCB == 5 || RoutedGuCB == 7 || RoutedGuCB == 8) || (n_active >= 36);
+                const bool prefer_64col = true;
                 const bool all_active_sb = (RoutedGuCB == 4) || (__builtin_amdgcn_readfirstlane(shared.dyn_tile) != 0u);
                 if (__builtin_expect(
                         prefer_64col && Fr == 160 && inv.routed_gate_k_partitions == 16 &&
@@ -4024,11 +4025,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             }
         }
-        // Invalidate scalar K$ (`s_dcache_inv`) at Bar5 when Phase 6 `runDirectDownLoopCompact8`
-        // (`RoutedDnCB == 7 || 19`) or `tryDirectDownScalarK2560<4,19,26>` issues `s_load` on `routed_q8`/`shared_q8`.
-        constexpr bool kP6UsesScalarK =
-            (RoutedDnCB == 4 || RoutedDnCB == 7 || RoutedDnCB == 19 || RoutedDnCB == 26 ||
-             ShDnCB == 4 || ShDnCB == 7 || ShDnCB == 19 || ShDnCB == 26);
+        // Always invalidate scalar K$ (`s_dcache_inv`) at Bar5 because Phase 6 reads
+        // `slot_wt` (and Scalar-K$ Down activations) via AS4 `s_load`.
+        constexpr bool kP6UsesScalarK = true;
         gridBarrier1024<kP6UsesScalarK>(sc.hc.bar, kGrid, barrier_phase, true);
 
         // =====================================================================
@@ -4037,6 +4036,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         // =====================================================================
         {
             const float *slot_wt = fast_cb::uniformPtr(sc.slotWeight());
+            const auto *s_slot_wt = toPrefixSmemPtr(slot_wt);
             const std::int8_t *routed_q8 = fast_cb::uniformPtr(sc.routedQ8());
             const float2 *routed_meta = fast_cb::uniformPtr(sc.routedMeta());
             float *shared_raw = sc.sharedRaw();
@@ -4133,8 +4133,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         wlane, my_wave_lds, decoder,
                         [&](int r, int c, float raw) __attribute__((always_inline)) {
                             const int sl = slots_k[r];
-                            const float wt = __uint_as_float(__builtin_amdgcn_readfirstlane(
-                                scLoad32(slot_wt, static_cast<std::uint32_t>(sl))));
+                            const float wt = __uint_as_float(
+                                *reinterpret_cast<const std::uint32_t __attribute__((address_space(4))) *>(
+                                    s_slot_wt + static_cast<std::uint32_t>(sl) * 4u));
                             p6_route_partials[static_cast<std::size_t>(sl) * 2560u + c] =
                                 rocm_native_quantised_weight_route_rn(wt, raw);
                         },
@@ -4158,8 +4159,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                             wlane, my_wave_lds, decoder,
                             [&](int r, int c, float raw) __attribute__((always_inline)) {
                                 const int sl = slots_k[r];
-                                const float wt = __uint_as_float(__builtin_amdgcn_readfirstlane(
-                                    scLoad32(slot_wt, static_cast<std::uint32_t>(sl))));
+                                const float wt = __uint_as_float(
+                                    *reinterpret_cast<const std::uint32_t __attribute__((address_space(4))) *>(
+                                        s_slot_wt + static_cast<std::uint32_t>(sl) * 4u));
                                 p6_route_partials[static_cast<std::size_t>(sl) * 2560u + c] =
                                     rocm_native_quantised_weight_route_rn(wt, raw);
                             },

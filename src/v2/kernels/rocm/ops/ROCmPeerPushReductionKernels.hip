@@ -918,18 +918,18 @@ namespace llaminar2
             if (tid < vectors)
             {
                 const std::size_t vec_off = send_offset + 4u * tid;
-                storeGlobal<Vector>(p1_inbox + vec_off, own_vec);
-                storeGlobal<Vector>(p2_inbox + vec_off, own_vec);
-                storeGlobal<Vector>(p3_inbox + vec_off, own_vec);
+                storeUncachedRemote<Vector>(p1_inbox + vec_off, own_vec);
+                storeUncachedRemote<Vector>(p2_inbox + vec_off, own_vec);
+                storeUncachedRemote<Vector>(p3_inbox + vec_off, own_vec);
             }
             if (4u * vectors + tid < count)
             {
                 const std::size_t i = 4u * vectors + tid;
-                storeGlobal<float>(p1_inbox + send_offset + i, own_scalar);
-                storeGlobal<float>(p2_inbox + send_offset + i, own_scalar);
-                storeGlobal<float>(p3_inbox + send_offset + i, own_scalar);
+                storeUncachedRemote<float>(p1_inbox + send_offset + i, own_scalar);
+                storeUncachedRemote<float>(p2_inbox + send_offset + i, own_scalar);
+                storeUncachedRemote<float>(p3_inbox + send_offset + i, own_scalar);
             }
-            __syncthreads();
+            vmBarrier();
             if (tid < 4u)
                 releaseGlobalEpoch(my_release_flag + flag_index, epoch);
 
