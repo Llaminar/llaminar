@@ -2347,8 +2347,17 @@ namespace llaminar2
                 throw std::logic_error("GPU pipeline prefill lost its original retained serving family");
             return forwardHosted(tokens, seq_len, ForwardExecutionPhase::Prefill);
         }
-        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
             family->prefill_bucket_rows, get_position(), seq_len);
+        if (requiresOriginalRankGPUTransport())
+        {
+            std::vector<int> stage_layers;
+            stage_layers.reserve(config_.topology.stages.size());
+            for (const auto &stage : config_.topology.stages)
+                stage_layers.push_back(stage.layerCount());
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
+        }
         return forwardPrefillChunkSchedule(tokens, seq_len, policy, family->prefill_pad_token_id, true);
     }
 
@@ -2367,8 +2376,14 @@ namespace llaminar2
                         {"state_transition", "main_only"}, {"world_rank", std::to_string(config_.rank)}});
                 return true;
             }
-            const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
                 rank_port_family_->prefill_bucket_rows, get_position(), seq_len);
+            std::vector<int> stage_layers;
+            stage_layers.reserve(config_.topology.stages.size());
+            for (const auto &stage : config_.topology.stages)
+                stage_layers.push_back(stage.layerCount());
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                stage_layers, policy.bucket_sizes, seq_len, policy.width_policy);
             return rank_generation_->prefill(tokens, seq_len, policy, rank_port_family_->prefill_pad_token_id, true);
         }
 

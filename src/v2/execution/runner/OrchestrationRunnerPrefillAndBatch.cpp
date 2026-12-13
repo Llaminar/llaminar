@@ -158,10 +158,30 @@ namespace llaminar2
             // nonterminal remainder must use its smaller existing graph too.
             // For example, 448 live rows under a 384-row cap require 384+64,
             // not 384+384. This changes neither row authority nor KV extent.
-            const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
                 buckets, runner_->get_position(), token_count,
                 plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()
                     ? PrefillChunkWidthPolicy::ExactRetained : PrefillChunkWidthPolicy::RetainedPadding);
+            std::vector<int> pp_stage_layers;
+            if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
+            {
+                if (global->originalRankPipelineReady())
+                {
+                    const auto &stages = global->topology().stages;
+                    pp_stage_layers.reserve(stages.size());
+                    for (const auto &stage : stages)
+                        pp_stage_layers.push_back(stage.layerCount());
+                }
+            }
+            else if (plan_.local_pp_layer_boundaries.size() >= 3u)
+            {
+                const auto &bounds = plan_.local_pp_layer_boundaries;
+                pp_stage_layers.reserve(bounds.size() - 1u);
+                for (std::size_t i = 0; i + 1u < bounds.size(); ++i)
+                    pp_stage_layers.push_back(bounds[i + 1u] - bounds[i]);
+            }
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
 
             PrefillChunkSchedule chunk_schedule = planPrefillChunkSchedule(policy);
             if (!chunk_schedule)
