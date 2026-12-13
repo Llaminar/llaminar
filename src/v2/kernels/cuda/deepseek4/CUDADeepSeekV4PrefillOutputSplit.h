@@ -42,7 +42,8 @@ namespace llaminar2::deepseek4::cuda::split_output
      * Passed by value in the captured node, never rebuilt against live rows. */
     struct Maps
     {
-        CUtensorMap a, b;
+        CUtensorMap a, b, pairedWeight;
+        bool pairedWeightBound; ///< N128 descriptor encoded before capture for an admitted fused projection.
         bool mappedWeight; ///< Tight BF16 strides that cannot encode a TMA map use the same MMA via scalar staging.
     };
     struct Descriptors { Maps stripe, full; };

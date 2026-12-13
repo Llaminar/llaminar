@@ -40,7 +40,8 @@ namespace
 {
 #include "CUDADeepSeekV4PrefillOutputSplitDevice.cuh"
 
-__global__ __launch_bounds__(Threads,1) void countedWoSplitKernel(
+// Admission requires two resident CTAs; constrain registers accordingly.
+__global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
     const __grid_constant__ Arguments a,unsigned resident,const __grid_constant__ Descriptors maps)
 {
     const unsigned rows=a.rows.activeRows();
@@ -70,7 +71,7 @@ __global__ __launch_bounds__(Threads,1) void countedWoSplitKernel(
         // its TMA reads through the async proxy after the grid rendezvous.
         asm volatile("fence.proxy.async.global;" ::: "memory");
         grid.sync();
-        project(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(storage),ready,rows,cap);
+        projectLive(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(storage),ready,rows,cap);
         grid.sync();
     }
 }
@@ -114,6 +115,10 @@ Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripe
         maps.mappedWeight=m.reduction%8u==0u && reinterpret_cast<std::uintptr_t>(m.weights)%16u==0u;
         if (maps.mappedWeight)
             set(maps.b,m.weights,m.reduction,std::uint64_t(m.groups)*m.columns,N);
+        maps.pairedWeightBound=maps.mappedWeight && cap>=2*M &&
+            m.columns%N==0 && m.reduction%K==0;
+        if (maps.pairedWeightBound)
+            set(maps.pairedWeight,m.weights,m.reduction,std::uint64_t(m.groups)*m.columns,N/2);
     };
     Descriptors result{};
     bind(result.stripe,a.stripe,stripeActivation); bind(result.full,a.full,a.planes);

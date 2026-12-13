@@ -52,19 +52,23 @@ __device__ __forceinline__ void producePlane(Matrix a,std::uint16_t *plane,unsig
 
 __device__ __forceinline__ unsigned sharedAddress(const void *p) { return static_cast<unsigned>(__cvta_generic_to_shared(p)); }
 
+template<bool Paired>
 __device__ __forceinline__ void issue(const Maps &maps,Element *slot,std::uint64_t *ready,
     Matrix a,unsigned cap,unsigned g,unsigned row,unsigned col,unsigned k)
 {
     if (threadIdx.x==0)
     {
-        const unsigned bytes=(AWords+(maps.mappedWeight?BWords:0u))*sizeof(Element);
+        const unsigned bytes=(Paired ? 2*AWords+BWords/2 : AWords+(maps.mappedWeight?BWords:0u))*sizeof(Element);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
             :: "r"(sharedAddress(ready)),"r"(bytes) : "memory");
         SM90_TMA_LOAD_2D::copy(&maps.a,ready,0,slot,int(k),int(g*cap+row));
-        if (maps.mappedWeight)
+        if constexpr (Paired) {
+            SM90_TMA_LOAD_2D::copy(&maps.a,ready,0,slot+AWords,int(k),int(g*cap+row+M));
+            SM90_TMA_LOAD_2D::copy(&maps.pairedWeight,ready,0,slot+2*AWords,int(k),int(g*a.columns+col));
+        } else if (maps.mappedWeight)
             SM90_TMA_LOAD_2D::copy(&maps.b,ready,0,slot+AWords,int(k),int(g*a.columns+col));
     }
-    if (!maps.mappedWeight)
+    if (!Paired && !maps.mappedWeight)
     {
         // Tight non-16-byte source stride cannot be encoded by TMA. Pack the
         // exact same BF16 words into the same shared layout; only transport
@@ -94,12 +98,13 @@ __device__ __forceinline__ void waitStage(std::uint64_t *ready,unsigned parity)
 }
 
 /** @brief Issue one K64 into the caller-owned FP32 accumulator before releasing the slot. */
-template<class WarpMma, class WarpSlice, class Accumulator>
+template<bool Paired, class WarpMma, class WarpSlice, class Accumulator>
 __device__ __forceinline__ void accumulate(WarpMma mma,WarpSlice thr,Element *base,unsigned wg,Accumulator &c)
 {
-    auto a = make_tensor(make_smem_ptr(base),ALayout{});
-    auto b = make_tensor(make_smem_ptr(base+AWords),BLayout{});
-    auto bb = local_tile(b,Shape<_128,Int<K>>{},make_coord(wg,_0{}));
+    using WeightLayout = decltype(tile_to_shape(Atom{}, Shape<Int<Paired ? N/2 : N>, Int<K>>{}));
+    auto a = make_tensor(make_smem_ptr(base+(Paired ? wg*AWords : 0)),ALayout{});
+    auto b = make_tensor(make_smem_ptr(base+(Paired ? 2*AWords : AWords)),WeightLayout{});
+    auto bb = local_tile(b,Shape<_128,Int<K>>{},make_coord(Paired ? 0u : wg,_0{}));
     auto fa = thr.make_fragment_A(thr.partition_A(a));
     auto fb = thr.make_fragment_B(thr.partition_B(bb));
     warpgroup_fence_operand(c); warpgroup_arrive();
@@ -109,6 +114,7 @@ __device__ __forceinline__ void accumulate(WarpMma mma,WarpSlice thr,Element *ba
 
 /** @brief Consume only live rows and publish just the original FP32 values.
  * Each TMA stage is used by both warp groups before its next write. */
+template<bool Paired = false>
 __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element *storage,std::uint64_t *ready,
     unsigned rows,unsigned cap)
 {
@@ -116,7 +122,10 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     const auto mma = make_tiled_mma(Mma{});
     const auto thr = mma.get_slice(lane);
     const auto loc = thr.partition_C(make_identity_tensor(Shape<Int<M>,_128>{}));
-    const unsigned nc = ceilUnits(a.columns,N), mr = ceilUnits(rows,M), reduce = ceilUnits(a.reduction,K);
+    constexpr unsigned Rows = Paired ? 2*M : M, Cols = Paired ? N/2 : N;
+    constexpr unsigned Words = Paired ? 2*AWords+BWords/2 : SlotWords;
+    static_assert(Slots * Words * sizeof(Element) <= kDynamicShared);
+    const unsigned nc = ceilUnits(a.columns,Cols), mr = ceilUnits(rows,Rows), reduce = ceilUnits(a.reduction,K);
     // Each CTA owns the parity from one tile to the next independent of the
     // device-resident launch width (including partial and one-CTA work grids).
     if (threadIdx.x==0)
@@ -129,28 +138,28 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
     __syncthreads();
     for (unsigned tile=blockIdx.x, round=0; tile<nc*mr*a.groups; tile+=gridDim.x,++round)
     {
-        const unsigned group = tile/(mr*nc), row = tile/nc%mr*M, col = tile%nc*N;
+        const unsigned group = tile/(mr*nc), row = tile/nc%mr*Rows, col = tile%nc*Cols;
         auto c = partition_fragment_C(mma,Shape<Int<M>,_128>{});
         // Keep the FP32 fragment across all ascending K64 stages.
         clear(c);
 #pragma unroll
         for (unsigned i=0;i<Slots;++i)
-            if (i<reduce) issue(maps,storage+i*SlotWords,ready+i,a,cap,group,row,col,i*K);
+            if (i<reduce) issue<Paired>(maps,storage+i*Words,ready+i,a,cap,group,row,col,i*K);
         for (unsigned i=0;i<reduce;++i)
         {
             const unsigned slot = i%Slots;
             const unsigned parity = i/Slots + round*((reduce+Slots-1-slot)/Slots);
             waitStage(ready+slot,parity&1u);
-            auto *base = storage+slot*SlotWords;
-            accumulate(mma,thr,base,wg,c);
+            auto *base = storage+slot*Words;
+            accumulate<Paired>(mma,thr,base,wg,c);
             __syncthreads();
             if (i+Slots<reduce)
-                issue(maps,base,ready+slot,a,cap,group,row,col,(i+Slots)*K);
+                issue<Paired>(maps,base,ready+slot,a,cap,group,row,col,(i+Slots)*K);
         }
 #pragma unroll
         for (unsigned e=0;e<decltype(size(loc))::value;++e)
         {
-            const unsigned r=row+get<0>(loc(e)), n=col+wg*128u+get<1>(loc(e));
+            const unsigned r=row+(Paired ? wg*M : 0)+get<0>(loc(e)), n=col+(Paired ? 0 : wg*128u)+get<1>(loc(e));
             if (r<rows && n<a.columns)
                 a.output[(std::size_t(r)*a.groups+group)*a.columns+n]=c(e);
         }
@@ -163,4 +172,15 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
         for (unsigned i=0;i<Slots;++i)
             asm volatile("mbarrier.inval.shared::cta.b64 [%0];" :: "r"(sharedAddress(ready+i)) : "memory");
     }
+}
+
+/** @brief Select the exact task geometry using live rows, without changing
+ * the tile count: doubling M and halving N preserves complete-grid work. */
+__device__ __forceinline__ void projectLive(Matrix a, const Maps &maps, Element *storage,
+                                           std::uint64_t *ready, unsigned rows, unsigned cap)
+{
+    if (maps.pairedWeightBound && rows%(2*M)==0)
+        project<true>(a,maps,storage,ready,rows,cap);
+    else
+        project(a,maps,storage,ready,rows,cap);
 }

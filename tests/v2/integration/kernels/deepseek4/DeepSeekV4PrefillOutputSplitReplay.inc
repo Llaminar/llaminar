@@ -67,17 +67,19 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
     cudaDeviceProp hardware{};
     CUDA_OK(cudaGetDeviceProperties(&hardware,ordinal));
     if (hardware.major!=9 || hardware.minor!=0) GTEST_SKIP()<<"Hopper split Wo requires sm_90a";
-    // 192 live Wo_b tiles at M4096 cross the one-CTA-per-SM ceiling
-    // on Hopper; short and empty replays still reuse the same graph.
-    constexpr int capacity=4096, groups=2, groupWidth=80, columns=537;
+    // Ranked shape admits paired projections at 128-row multiples;
+    // unpaired, short and empty replays reuse the same graph and banks.
+    constexpr int capacity=4096, groups=2;
     constexpr float guard=-333.25f;
     constexpr std::uint64_t generation=42;
     const auto device=llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     DenseReplayWords words("wo.f32");
-    for (int rank:{128,129})
+    for (int rank:{128,129,256})
     {
         SCOPED_TRACE(rank);
+        const int groupWidth=rank==256 ? 64 : 80;
+        const int columns=rank==256 ? 256 : 537;
         const int fullK=groups*rank;
         DeviceBuffer<int> live(3);
         DeviceBuffer<float> input(capacity*groups*groupWidth), low(capacity*fullK+1u), out(capacity*columns+1u);

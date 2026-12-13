@@ -83,12 +83,15 @@ __global__ __launch_bounds__(Threads,2) void fusedWoKernel(
         cuda_detail::packRawRingRow(raw,int(r),cuda_detail::contiguousStart(raw.positions,int(r))+int(r),scratch);
     __syncthreads();
     auto *const ring=reinterpret_cast<Element *>(aligned);
-    project(a.output.stripe,maps.stripe,ring,ready,rows,cap);
+    // A live pair shares an immutable weight panel; each warpgroup retains
+    // its original accumulator and ascending K order. Odd M64 tails use
+    // the column-paired schedule, never a speculative second row load.
+    projectLive(a.output.stripe,maps.stripe,ring,ready,rows,cap);
     grid.sync();
     producePlane(a.output.full,a.output.planes,rows,cap);
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
-    project(a.output.full,maps.full,ring,ready,rows,cap);
+    projectLive(a.output.full,maps.full,ring,ready,rows,cap);
 #elif defined(__CUDA_ARCH__)
     cuda_detail::invalidDeviceState();
 #endif
