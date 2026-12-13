@@ -293,9 +293,26 @@ namespace
             auto *sb = static_cast<unsigned char *>(inv.scratch);
             auto *compact_q8_p1 = reinterpret_cast<std::int8_t *>(sb + inv.scratch_off[0]);
             auto *compact_sc_p1 = reinterpret_cast<float *>(sb + inv.scratch_off[1]);
-            // Phase 1: Parallel 4-branch hidden norm + exact embedding norm + concat + SingleQ8.
+            // Phase 1: Parallel 4-branch hidden norm + exact embedding norm + concat + SingleQ8,
+            //          while idle CTAs warm up to 4.5 MB of eh_proj into L2!
             if (blockIdx.x < 5u)
+            {
                 runInputMixPhase1(inv, 1, compact_q8_p1, compact_sc_p1, sh.norm256);
+            }
+            else if (gridDim.x > 5u)
+            {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                const std::size_t elems = static_cast<std::size_t>(inv.fc.weights.blocks_per_row) *
+                                          static_cast<std::size_t>(inv.fc.weights.n);
+                const std::size_t p_bytes = elems * 32u;
+                const std::size_t capped = (p_bytes <= (4608u * 1024u)) ? p_bytes : (4608u * 1024u);
+                const unsigned lines = static_cast<unsigned>(capped >> 7);
+                const unsigned pid = blockIdx.x - 5u;
+                const unsigned pctas = gridDim.x - 5u;
+                for (unsigned li = pid * kM1Threads + threadIdx.x; li < lines; li += pctas * kM1Threads)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(inv.fc.weights.payload + (static_cast<std::size_t>(li) << 7)));
+#endif
+            }
         }
         grid.sync();
 
@@ -340,18 +357,20 @@ namespace
                     const int2 *pa = reinterpret_cast<const int2 *>(compact_q8 + b_begin * 32u) + q_part;
                     const float *psc = compact_sc + b_begin;
                     const unsigned row_i2_stride = n << 2;
+                    int2 w_cur = ldGlobalCsInt2(pw);
 #pragma unroll 1
                     for (unsigned b = b_begin; b < b_end; ++b)
                     {
-                        const int2 wv = ldGlobalCsInt2(pw);
-                        const uint16_t sc = (q_part == 0u) ? ldGlobalCsU16(ps) : 0u;
+                        int2 w_nxt{};
+                        if (b + 1u < b_end)
+                            w_nxt = ldGlobalCsInt2(pw + row_i2_stride);
                         const int2 av = *pa;
-                        int d = __dp4a(wv.y, av.y, __dp4a(wv.x, av.x, 0));
+                        int d = __dp4a(w_cur.y, av.y, __dp4a(w_cur.x, av.x, 0));
                         d += __shfl_xor_sync(0xffffffffu, d, 1);
                         d += __shfl_xor_sync(0xffffffffu, d, 2);
                         if (q_part == 0u)
                         {
-                            const float ws = __half2float(__ushort_as_half(sc));
+                            const float ws = __half2float(__ushort_as_half(ldGlobalCsU16(ps)));
                             acc = __fadd_rn(acc,
                                 device_native_quantised_contract::singleScaleBlock(d, ws, *psc));
                         }
@@ -359,6 +378,7 @@ namespace
                         ps += n;
                         pa += 4u;
                         ++psc;
+                        w_cur = w_nxt;
                     }
                 }
                 if (q_part == 0u)
@@ -377,21 +397,27 @@ namespace
                     unsigned elem = b_begin * n + col;
                     unsigned lb = b_begin - blocks_h;
                     const unsigned slot_b = H;
+                    const auto *w_sc_base = static_cast<const uint16_t *>(inv.fc.weights.scales);
+                    int2 w_cur = ldGlobalCsInt2(
+                        reinterpret_cast<const int2 *>(
+                            inv.fc.weights.payload + static_cast<std::size_t>(elem) * 32u) + q_part);
 #pragma unroll 1
                     for (unsigned b = b_begin; b < b_end; ++b)
                     {
-                        const int2 wv = ldGlobalCsInt2(
-                            reinterpret_cast<const int2 *>(
-                                inv.fc.weights.payload + static_cast<std::size_t>(elem) * 32u) + q_part);
-                        const float ws = (q_part == 0u)
-                            ? __half2float(__ushort_as_half(
-                                  ldGlobalCsU16(static_cast<const uint16_t *>(inv.fc.weights.scales) + elem)))
-                            : 0.0f;
+                        int2 w_nxt{};
+                        if (b + 1u < b_end)
+                        {
+                            const unsigned ne = elem + n;
+                            w_nxt = ldGlobalCsInt2(
+                                reinterpret_cast<const int2 *>(
+                                    inv.fc.weights.payload + static_cast<std::size_t>(ne) * 32u) + q_part);
+                        }
+                        const float ws = (q_part == 0u) ? __half2float(__ushort_as_half(ldGlobalCsU16(w_sc_base + elem))) : 0.0f;
                         const unsigned aoff = lb * 32u;
                         auto stepBr = [&](unsigned s, float &ac) __attribute__((always_inline)) {
                             const int2 av = reinterpret_cast<const int2 *>(
                                 compact_q8 + s * slot_b + aoff)[q_part];
-                            int d = __dp4a(wv.y, av.y, __dp4a(wv.x, av.x, 0));
+                            int d = __dp4a(w_cur.y, av.y, __dp4a(w_cur.x, av.x, 0));
                             d += __shfl_xor_sync(0xffffffffu, d, 1);
                             d += __shfl_xor_sync(0xffffffffu, d, 2);
                             if (q_part == 0u)
@@ -404,6 +430,7 @@ namespace
                         stepBr(4u, ac3);
                         elem += n;
                         ++lb;
+                        w_cur = w_nxt;
                     }
                 }
                 if (q_part == 0u)

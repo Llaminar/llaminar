@@ -354,7 +354,8 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
         const float *act_scales,
         unsigned col,
         unsigned blk_begin,
-        unsigned blk_end)
+        unsigned blk_end,
+        const int16_t *act_sums = nullptr)
     {
         constexpr uint8_t kQ5K = 7u;
         const unsigned n = static_cast<unsigned>(w.n);
@@ -415,19 +416,213 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                 d = __dp4a(static_cast<int32_t>(((r2 >> 4) & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes((qh >> 24) & 0xFu)), a_hi.z, d);
                 d = __dp4a(static_cast<int32_t>(((r3 >> 4) & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes(qh >> 28)), a_hi.w, d);
 
-                int sum_a = __dp4a(a_lo.x, 0x01010101, 0);
-                sum_a = __dp4a(a_lo.y, 0x01010101, sum_a);
-                sum_a = __dp4a(a_lo.z, 0x01010101, sum_a);
-                sum_a = __dp4a(a_lo.w, 0x01010101, sum_a);
-                sum_a = __dp4a(a_hi.x, 0x01010101, sum_a);
-                sum_a = __dp4a(a_hi.y, 0x01010101, sum_a);
-                sum_a = __dp4a(a_hi.z, 0x01010101, sum_a);
-                sum_a = __dp4a(a_hi.w, 0x01010101, sum_a);
+                int sum_a;
+                if (act_sums != nullptr)
+                {
+                    sum_a = static_cast<int>(act_sums[b]);
+                }
+                else
+                {
+                    sum_a = __dp4a(a_lo.x, 0x01010101, 0);
+                    sum_a = __dp4a(a_lo.y, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_lo.z, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_lo.w, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_hi.x, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_hi.y, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_hi.z, 0x01010101, sum_a);
+                    sum_a = __dp4a(a_hi.w, 0x01010101, sum_a);
+                }
 
                 sum = __fadd_rn(sum,
                     ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kQ5K>(
                         d, 0, act_scales[b], words.primary, words.secondary,
                         0u, sum_a, 0, 0, 0u, 0, 0, 0, 0));
+            }
+            return sum;
+        };
+
+        using ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm;
+        using ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadFormTag;
+        if (meta.coded())
+            return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::Coded>{});
+        return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::PerBlock>{});
+    }
+
+    /**
+     * @brief 2-lane/col Q6_K (codebook 8) K32 range accumulator (100% active lanes on 8-col tiles, 0-ULP!).
+     *        Lane `sub=0` evaluates elements [0..7, 16..23] and lane `sub=1` evaluates [8..15, 24..31];
+     *        exact integer sums are combined via 1-hop xor shuffle before FP32 block scale multiply.
+     */
+    __device__ __forceinline__ float accumulateQ6KLaneRange2Lane(
+        const DeviceNativeQuantisedMatrixDesc &w,
+        const int8_t *act_codes,
+        const float *act_scales,
+        unsigned col,
+        unsigned sub,
+        unsigned blk_begin,
+        unsigned blk_end)
+    {
+        constexpr uint8_t kQ6K = 8u;
+        const unsigned n = static_cast<unsigned>(w.n);
+        if (blk_begin >= blk_end || col >= n)
+            return 0.0f;
+
+        const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(w);
+        auto run_form = [&](auto form_tag) __attribute__((always_inline)) -> float {
+            constexpr auto kForm = form_tag.value;
+            using namespace ::llaminar2::native_quantised_scale;
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+            [[maybe_unused]] uint16_t cached_sb_raw = 0u;
+            const unsigned qh_sh = sub * 16u;
+            float sum = 0.0f;
+#pragma unroll 1
+            for (unsigned b = blk_begin; b < blk_end; ++b)
+            {
+                const std::size_t linear = static_cast<std::size_t>(b) * n + col;
+                const auto *p2 = reinterpret_cast<const uint2 *>(w.payload + linear * 24u);
+                uint2 ql, qh01;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(ql.x), "=r"(ql.y) : "l"(p2 + sub));
+                asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(qh01.x), "=r"(qh01.y) : "l"(p2 + 2));
+#else
+                ql = p2[sub]; qh01 = p2[2];
+#endif
+                StagedBlockMetadata words{};
+                if (sub == 0u)
+                {
+                    const BlockAddress addr = blockMajorAddress(meta, b, col, n);
+                    if constexpr (kForm == NativeQuantisedMetadataReadForm::CodedByteAligned)
+                    {
+                        uint16_t code_u16;
+                        const uint16_t *code_ptr =
+                            static_cast<const uint16_t *>(static_cast<const void *>(meta.primary)) + addr.linear;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(code_u16) : "l"(code_ptr));
+#else
+                        code_u16 = *code_ptr;
+#endif
+                        if (addr.superblock != cached_sb_idx)
+                        {
+                            cached_sb_idx = addr.superblock;
+                            cached_sb_raw = sb::loadSuperblock<kQ6K>(meta.secondary, addr.superblock);
+                        }
+                        words = sb::decodeSuperblockMetadata<kQ6K>(static_cast<uint32_t>(code_u16), cached_sb_raw);
+                    }
+                    else
+                    {
+                        words = loadBlockMetadataAs<kQ6K, kForm>(meta, addr);
+                    }
+                }
+
+                const int2 a_lo = reinterpret_cast<const int2 *>(act_codes + b * 32u)[sub];
+                const int2 a_hi = reinterpret_cast<const int2 *>(act_codes + b * 32u + 16u)[sub];
+                const uint32_t qhl = qh01.x >> qh_sh;
+                const uint32_t qhh = qh01.y >> qh_sh;
+                using ::llaminar2::cuda_native_quantised::q6k_decode_4_signed;
+                int d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql.x & 0x0F0F0F0Fu, qhl & 0xFFu)), a_lo.x, 0);
+                d_lo = __dp4a(static_cast<int32_t>(q6k_decode_4_signed(ql.y & 0x0F0F0F0Fu, (qhl >> 8) & 0xFFu)), a_lo.y, d_lo);
+                int d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql.x >> 4) & 0x0F0F0F0Fu, qhh & 0xFFu)), a_hi.x, 0);
+                d_hi = __dp4a(static_cast<int32_t>(q6k_decode_4_signed((ql.y >> 4) & 0x0F0F0F0Fu, (qhh >> 8) & 0xFFu)), a_hi.y, d_hi);
+                d_lo += __shfl_xor_sync(0xffffffffu, d_lo, 1);
+                d_hi += __shfl_xor_sync(0xffffffffu, d_hi, 1);
+                if (sub == 0u)
+                {
+                    sum = __fadd_rn(sum,
+                        ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kQ6K>(
+                            d_lo, d_hi, act_scales[b], words.primary, words.secondary,
+                            0u, 0, 0, 0, 0u, 0, 0, 0, 0));
+                }
+            }
+            return sum;
+        };
+
+        using ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm;
+        using ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadFormTag;
+        if (meta.coded())
+        {
+            if (meta.code_bit_shift == 0u)
+                return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::CodedByteAligned>{});
+            return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::Coded>{});
+        }
+        return run_form(NativeQuantisedMetadataReadFormTag<NativeQuantisedMetadataReadForm::PerBlock>{});
+    }
+
+    /**
+     * @brief 2-lane/col Q5_K/Q5_1 (codebook 7) K32 range accumulator (100% active lanes on 8-col tiles, 0-ULP!).
+     */
+    __device__ __forceinline__ float accumulateQ5KLaneRange2Lane(
+        const DeviceNativeQuantisedMatrixDesc &w,
+        const int8_t *act_codes,
+        const float *act_scales,
+        unsigned col,
+        unsigned sub,
+        unsigned blk_begin,
+        unsigned blk_end,
+        const int16_t *act_sums)
+    {
+        constexpr uint8_t kQ5K = 7u;
+        const unsigned n = static_cast<unsigned>(w.n);
+        if (blk_begin >= blk_end || col >= n)
+            return 0.0f;
+
+        const auto meta = ::llaminar2::native_quantised_scale::metadataPlanes(w);
+        auto run_form = [&](auto form_tag) __attribute__((always_inline)) -> float {
+            constexpr auto kForm = form_tag.value;
+            using namespace ::llaminar2::native_quantised_scale;
+            namespace sb = ::llaminar2::native_quantised_superblock;
+            [[maybe_unused]] std::size_t cached_sb_idx = ~std::size_t{0};
+            [[maybe_unused]] uint32_t cached_sb_raw = 0u;
+            const unsigned qh_sh = sub * 8u;
+            float sum = 0.0f;
+#pragma unroll 1
+            for (unsigned b = blk_begin; b < blk_end; ++b)
+            {
+                const std::size_t linear = static_cast<std::size_t>(b) * n + col;
+                const auto *p32 = reinterpret_cast<const uint32_t *>(w.payload + linear * 20u);
+                uint32_t ra, rb, qh;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(ra) : "l"(p32 + sub * 2u));
+                asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(rb) : "l"(p32 + sub * 2u + 1u));
+                asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(qh) : "l"(p32 + 4u));
+#else
+                ra = p32[sub * 2u]; rb = p32[sub * 2u + 1u]; qh = p32[4u];
+#endif
+                StagedBlockMetadata words{};
+                if (sub == 0u)
+                {
+                    const BlockAddress addr = blockMajorAddress(meta, b, col, n);
+                    if constexpr (kForm == NativeQuantisedMetadataReadForm::Coded)
+                    {
+                        const uint32_t code = sb::loadCode<kQ5K>(meta.primary, addr.linear, meta.code_bit_shift);
+                        if (addr.superblock != cached_sb_idx)
+                        {
+                            cached_sb_idx = addr.superblock;
+                            cached_sb_raw = sb::loadSuperblock<kQ5K>(meta.secondary, addr.superblock);
+                        }
+                        words = sb::decodeSuperblockMetadata<kQ5K>(code, cached_sb_raw);
+                    }
+                    else
+                    {
+                        words = loadBlockMetadataAs<kQ5K, kForm>(meta, addr);
+                    }
+                }
+
+                const int2 a_lo = reinterpret_cast<const int2 *>(act_codes + b * 32u)[sub];
+                const int2 a_hi = reinterpret_cast<const int2 *>(act_codes + b * 32u + 16u)[sub];
+                using ::llaminar2::native_quantised::q5HighBitsToPackedBytes;
+                int d = __dp4a(static_cast<int32_t>((ra & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes((qh >> qh_sh) & 0xFu)), a_lo.x, 0);
+                d = __dp4a(static_cast<int32_t>((rb & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes((qh >> (qh_sh + 4u)) & 0xFu)), a_lo.y, d);
+                d = __dp4a(static_cast<int32_t>(((ra >> 4) & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes((qh >> (qh_sh + 16u)) & 0xFu)), a_hi.x, d);
+                d = __dp4a(static_cast<int32_t>(((rb >> 4) & 0x0F0F0F0Fu) | q5HighBitsToPackedBytes((qh >> (qh_sh + 20u)) & 0xFu)), a_hi.y, d);
+                d += __shfl_xor_sync(0xffffffffu, d, 1);
+                if (sub == 0u)
+                {
+                    sum = __fadd_rn(sum,
+                        ::llaminar2::cuda_native_quantised::native_quantised_block_contribution_from_reduced_terms_rn<kQ5K>(
+                            d, 0, act_scales[b], words.primary, words.secondary,
+                            0u, static_cast<int>(act_sums[b]), 0, 0, 0u, 0, 0, 0, 0));
+                }
             }
             return sum;
         };
@@ -769,13 +964,128 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
             {
                 if constexpr (!GeneralCodebooks)
                 {
-                    if (columns % 32u == 0u && prefix.down_partitions.blocks_per_partition <= 32u)
+                    const unsigned bps = static_cast<unsigned>(prefix.down_partitions.blocks_per_partition);
+                    const unsigned total_blocks = static_cast<unsigned>(prefix.down.blocks_per_row);
+                    const bool has_inject = SupportOptionalWriteAndInject && (prefix.injection_weights != nullptr);
+                    const unsigned inject_ctas = has_inject ? 4u : 0u;
+                    const unsigned groups64 = columns >> 6;
+                    const bool use_smem64_down =
+                        ((columns & 63u) == 0u) && (groups64 > 0u) && (groups64 <= 32u) &&
+                        (bps <= 16u) && (hc_down_done != nullptr) &&
+                        (partitions * groups64 + inject_ctas <= gridDim.x);
+                    if (use_smem64_down)
+                    {
+                        // 230-CTA 64-col SMEM-norm_codes HCDown (46x5, 4 lanes/col int2 1-ahead .cs,
+                        // 1 CTA-level atom.acq_rel.gpu per 64-col group, strict 0-ULP!).
+                        const unsigned hd_total = partitions * groups64;
+                        if (blockIdx.x < hd_total)
+                        {
+                            const unsigned p = blockIdx.x / groups64;
+                            const unsigned grp = blockIdx.x - p * groups64;
+                            const unsigned b_begin = p * bps;
+                            const unsigned b_end = min(total_blocks, b_begin + bps);
+                            const unsigned b_cnt = (b_begin < b_end) ? (b_end - b_begin) : 0u;
+
+                            auto *s_codes_i4 = reinterpret_cast<int4 *>(shared.post);
+                            auto *s_scales = reinterpret_cast<float *>(shared.post + 128u);
+                            auto *s_done = reinterpret_cast<uint32_t *>(shared.norm);
+                            const auto *a_i4 = reinterpret_cast<const int4 *>(prefix.norm_codes + b_begin * 32u);
+                            if (tid < b_cnt * 2u)
+                                s_codes_i4[tid] = a_i4[tid];
+                            if (tid < b_cnt)
+                                s_scales[tid] = prefix.norm_scales[b_begin + tid];
+                            __syncthreads();
+
+                            const unsigned col_in_w = lane >> 2;
+                            const unsigned qp = lane & 3u;
+                            const unsigned col = grp * 64u + warp * 8u + col_in_w;
+                            const auto *w_i2 = reinterpret_cast<const int2 *>(prefix.down.payload);
+                            const auto *w_scales = static_cast<const uint16_t *>(prefix.down.scales);
+                            const auto *sa_i2 = reinterpret_cast<const int2 *>(shared.post);
+
+                            float s0 = 0.0f;
+                            if (b_cnt > 0u)
+                            {
+                                std::size_t elem = static_cast<std::size_t>(b_begin) * columns + col;
+                                int2 w_cur = ldCsI2(w_i2 + elem * 4u + qp);
+                                uint16_t sc_cur = (qp == 0u) ? ldCsU16(w_scales + elem) : 0u;
+#pragma unroll 1
+                                for (unsigned bi = 0u; bi < b_cnt; ++bi)
+                                {
+                                    int2 w_nxt{};
+                                    uint16_t sc_nxt = 0u;
+                                    if (bi + 1u < b_cnt)
+                                    {
+                                        const std::size_t e_nxt = elem + columns;
+                                        w_nxt = ldCsI2(w_i2 + e_nxt * 4u + qp);
+                                        if (qp == 0u)
+                                            sc_nxt = ldCsU16(w_scales + e_nxt);
+                                    }
+                                    const int2 av = sa_i2[bi * 4u + qp];
+                                    int32_t d = __dp4a(w_cur.y, av.y, __dp4a(w_cur.x, av.x, 0));
+                                    d += __shfl_xor_sync(0xffffffffu, d, 1);
+                                    d += __shfl_xor_sync(0xffffffffu, d, 2);
+                                    if (qp == 0u)
+                                    {
+                                        const float ws = __half2float(__ushort_as_half(sc_cur));
+                                        s0 = __fadd_rn(s0, device_native_quantised_contract::singleScaleBlock(d, ws, s_scales[bi]));
+                                    }
+                                    elem += columns;
+                                    w_cur = w_nxt;
+                                    sc_cur = sc_nxt;
+                                }
+                            }
+                            if (qp == 0u)
+                                prefix.down_partials[static_cast<std::size_t>(p) * columns + col] = s0;
+                            __syncthreads();
+                            if (tid == 0u)
+                            {
+                                std::uint32_t prev = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                             : "=r"(prev) : "l"(hc_down_done + grp) : "memory");
+#else
+                                __threadfence();
+                                prev = atomicAdd(hc_down_done + grp, 1u);
+#endif
+                                s_done[0] = prev + 1u;
+                            }
+                            __syncthreads();
+                            if (s_done[0] == partitions && warp < 2u)
+                            {
+                                const unsigned column = grp * 64u + warp * 32u + lane;
+                                const float *dp_col = prefix.down_partials + column;
+                                float total = 0.0f;
+                                unsigned part = 0u;
+#pragma unroll 1
+                                for (; part + 4u <= partitions; part += 4u)
+                                {
+                                    const float v0 = __ldcg(dp_col + (part + 0u) * columns);
+                                    const float v1 = __ldcg(dp_col + (part + 1u) * columns);
+                                    const float v2 = __ldcg(dp_col + (part + 2u) * columns);
+                                    const float v3 = __ldcg(dp_col + (part + 3u) * columns);
+                                    total = __fadd_rn(total, v0);
+                                    total = __fadd_rn(total, v1);
+                                    total = __fadd_rn(total, v2);
+                                    total = __fadd_rn(total, v3);
+                                }
+#pragma unroll 1
+                                for (; part < partitions; ++part)
+                                    total = __fadd_rn(total, __ldcg(dp_col + part * columns));
+                                prefix.raw_down[column] = total;
+                                hc_down_publication::publish<hc_down_publication::OriginalScalePublication, PublishActivated>(
+                                    total, prefix.down_publication, column);
+                            }
+                        }
+                        else if constexpr (SupportOptionalWriteAndInject)
+                        {
+                            if (has_inject && blockIdx.x < hd_total + inject_ctas)
+                                retainedHCInjectionRow<Hidden>(prefix, blockIdx.x - hd_total, shared.norm);
+                        }
+                    }
+                    else if (columns % 32u == 0u && prefix.down_partitions.blocks_per_partition <= 32u)
                     {
                         const unsigned col_tiles = columns >> 5;
-                        const unsigned bps = static_cast<unsigned>(prefix.down_partitions.blocks_per_partition);
-                        const unsigned total_blocks = static_cast<unsigned>(prefix.down.blocks_per_row);
-                        const bool has_inject = SupportOptionalWriteAndInject && (prefix.injection_weights != nullptr);
-                        const unsigned inject_ctas = has_inject ? 4u : 0u;
                         const bool fuse_down_publish = (hc_down_done != nullptr && col_tiles <= 32u);
                         const unsigned half_lane = lane >> 1;
                         const unsigned half_part = lane & 1u;
@@ -999,7 +1309,8 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
             }
         }
 
-        // P1c: 320-CTA 8-channel/CTA 1-ahead streaming `.cs` int2 HC Up + Read.
+        // P1c: 320-CTA 8-channel/CTA 100%-balanced 8-warp (4 branches x 2 K-halves = 5 contiguous blks/warp)
+        //      1-ahead streaming `.cs` int2 HC Up + Read (ZERO division, strict 0-ULP!).
         const unsigned hidden = prefix.norm.hidden;
         if constexpr (!GeneralCodebooks)
         {
@@ -1010,6 +1321,8 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                 const unsigned channel_tiles = hidden >> 3;
                 const unsigned up_n = static_cast<unsigned>(prefix.up.weights.n);
                 const auto *up_scales = static_cast<const uint16_t *>(prefix.up.weights.scales);
+                const unsigned bc = warp >> 1;      // 0..3 branch
+                const unsigned bk0 = (warp & 1u) * 5u; // 0 or 5 (5 contiguous blocks/warp!)
                 auto *s_prim = reinterpret_cast<float (*)[10][8]>(shared.up.primary);
                 auto *s_res = reinterpret_cast<float (*)[10][8]>(shared.up.residual);
                 auto *s_log = reinterpret_cast<float (*)[8]>(shared.up.logit);
@@ -1017,32 +1330,23 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                 for (unsigned tile = blockIdx.x; tile < channel_tiles; tile += gridDim.x)
                 {
                     const unsigned first_channel = tile << 3;
-                    const unsigned task_cur = warp;
-                    const unsigned br_cur = (task_cur * 205u) >> 11;
-                    const unsigned grp_cur = task_cur - br_cur * 10u;
-                    const std::size_t elem_cur = static_cast<std::size_t>(grp_cur) * up_n +
-                                                 br_cur * hidden + first_channel + col_in_tile;
-                    int2 w_cur = ldCsI2(reinterpret_cast<const int2 *>(prefix.up.weights.payload + elem_cur * 32u) + q_part);
-                    uint32_t sc_cur = (q_part == 0u) ? static_cast<uint32_t>(ldCsU16(up_scales + elem_cur)) : 0u;
+                    std::size_t elem = static_cast<std::size_t>(bk0) * up_n +
+                                       bc * hidden + first_channel + col_in_tile;
+                    int2 w_cur = ldCsI2(reinterpret_cast<const int2 *>(prefix.up.weights.payload + elem * 32u) + q_part);
+                    uint32_t sc_cur = (q_part == 0u) ? static_cast<uint32_t>(ldCsU16(up_scales + elem)) : 0u;
 #pragma unroll 1
                     for (unsigned step = 0u; step < 5u; ++step)
                     {
+                        const unsigned gc = bk0 + step;
                         int2 w_next{};
                         uint32_t sc_next = 0u;
                         if (step + 1u < 5u)
                         {
-                            const unsigned tn = (step + 1u) * 8u + warp;
-                            const unsigned bn = (tn * 205u) >> 11;
-                            const unsigned gn = tn - bn * 10u;
-                            const std::size_t elem_next = static_cast<std::size_t>(gn) * up_n +
-                                                          bn * hidden + first_channel + col_in_tile;
+                            const std::size_t elem_next = elem + up_n;
                             w_next = ldCsI2(reinterpret_cast<const int2 *>(prefix.up.weights.payload + elem_next * 32u) + q_part);
                             if (q_part == 0u)
                                 sc_next = static_cast<uint32_t>(ldCsU16(up_scales + elem_next));
                         }
-                        const unsigned tc = step * 8u + warp;
-                        const unsigned bc = (tc * 205u) >> 11;
-                        const unsigned gc = tc - bc * 10u;
                         const int2 p2 = reinterpret_cast<const int2 *>(prefix.up.primary + gc * 32u)[q_part];
                         const int2 r2 = reinterpret_cast<const int2 *>(prefix.up.residual + gc * 32u)[q_part];
                         int pd = __dp4a(w_cur.x, p2.x, 0);
@@ -1061,6 +1365,7 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
                             s_res[bc][gc][col_in_tile] =
                                 device_native_quantised_contract::singleScaleBlock(rd, ws, prefix.up.residualScales[gc]);
                         }
+                        elem += up_n;
                         w_cur = w_next;
                         sc_cur = sc_next;
                     }
@@ -1088,7 +1393,7 @@ namespace llaminar2::cuda::qwen4exp::subtile_detail
 #pragma unroll
                         for (unsigned branch = 0u; branch < 4u; ++branch)
                             mixed = appendReadBranch(mixed, s_log[branch][tid],
-                                __ldg(prefix.norm.output + branch * hidden + first_channel + tid));
+                                prefix.norm.output[branch * hidden + first_channel + tid]);
                         prefix.mixed[first_channel + tid] = mixed * 0.25f;
                     }
                     if (tile + gridDim.x < channel_tiles)

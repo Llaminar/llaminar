@@ -5292,9 +5292,9 @@ namespace llaminar2::cuda::grouped_verifier
      */
     template <typename GetDownDescFn>
     __device__ __forceinline__ void verifierColOwnedQ20DownSlice16(
-        unsigned col_base,
-        int n_act,
-        int live_rows,
+        const volatile int *col_base_smem,
+        const volatile int *n_act_smem,
+        const volatile int *live_rows_smem,
         int top_k,
         int inter_dim,
         const std::int32_t *__restrict__ active_experts,
@@ -5315,11 +5315,10 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned hw_id = tid >> 4;   // 0..15 half-warps
         const unsigned c16 = tid & 15u;    // 0..15 (16*8B=128B exact line, 16*2B=32B exact sector!)
         const unsigned lane_b = lane >> 4; // 0 = even block b0, 1 = odd block b0+1 (32 lanes = K=64!)
-        const unsigned col = col_base + c16;
 
         if (tid == 0u)
             sh.q20_fold.next_ae = 8u;
-        if (need_zero_partials && static_cast<int>(hw_id) < live_rows)
+        if (need_zero_partials && static_cast<int>(hw_id) < *live_rows_smem)
         {
             for (int sl = 0; sl < top_k; ++sl)
                 sh.q20_fold.partials[hw_id][sl][c16] = 0.0f;
@@ -5331,7 +5330,7 @@ namespace llaminar2::cuda::grouped_verifier
         unsigned ae = warp;
         bool enter_hw = false;
 #pragma unroll 1
-        while (static_cast<int>(ae) < n_act)
+        while (static_cast<int>(ae) < *n_act_smem)
         {
             const std::int32_t eid = __ldg(active_experts + ae);
             const int rc = static_cast<int>(__ldg(expert_counts + eid));
@@ -5344,6 +5343,8 @@ namespace llaminar2::cuda::grouped_verifier
             const DeviceNativeQuantisedMatrixDesc &w = get_down_desc(eid);
             const unsigned n = static_cast<unsigned>(w.n);
             const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned col_base = static_cast<unsigned>(*col_base_smem);
+            const unsigned col = col_base + c16;
             if (col_base < n)
             {
                 const auto *wp = reinterpret_cast<const uint2 *>(w.payload) + col;
@@ -5513,7 +5514,7 @@ namespace llaminar2::cuda::grouped_verifier
                 if (do2) a1 = one(st_r + 1u, a1);
             };
 #pragma unroll 1
-            while (static_cast<int>(ae_hw) < n_act)
+            while (static_cast<int>(ae_hw) < *n_act_smem)
             {
                 const std::int32_t eid = __ldg(active_experts + ae_hw);
                 const int rc = static_cast<int>(__ldg(expert_counts + eid));
@@ -5521,6 +5522,7 @@ namespace llaminar2::cuda::grouped_verifier
                 const DeviceNativeQuantisedMatrixDesc &w = get_down_desc(eid);
                 const unsigned n = static_cast<unsigned>(w.n);
                 const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+                const unsigned col = static_cast<unsigned>(*col_base_smem) + c16;
                 if (col < n)
                 {
                     const auto *wp = reinterpret_cast<const uint2 *>(w.payload) + col;

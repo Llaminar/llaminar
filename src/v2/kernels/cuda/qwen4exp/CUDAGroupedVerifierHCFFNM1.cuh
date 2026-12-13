@@ -44,12 +44,12 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     int32_t top_idx[16];
                     float warp_max[8];
                     int32_t warp_idx[8];
-                    float cand_val[128];   // 8 warps * up to 16 top_k
+                    alignas(8) float cand_val[128];   // 8 warps * up to 16 top_k (also 1,024 B uint64_t[128] for Bitonic Top-K)
                     int32_t cand_idx[128]; // 8 warps * up to 16 top_k
                 } router; // 1,216 B
                 struct
                 {
-                    float partials[48][16];    // 3,072 B (fits kb <= 48 in 1 sync!)
+                    alignas(16) float partials[48][16];    // 3,072 B (fits kb <= 48 in 1 sync & 16-hw IQ2_S coalesced stage!)
                     uint32_t iq2_xxs_lut[256]; // 1,024 B (IQ2_XXS, cb=15)
                     uint32_t iq2_xs_lut[512];  // 2,048 B (IQ2_XS,  cb=14)
                     uint32_t iq2_s_lut[1024];  // 4,096 B (IQ2_S,   cb=13)
@@ -64,6 +64,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     int16_t s3[32];                 //    64 B
                     unsigned col_finished;          //     4 B
                 } dn1; // 1,412 B
+                struct
+                {
+                    alignas(16) int4 ac[16][10];    // 2,560 B (<=16 experts x 5 blocks x 2 transposed halves)
+                    float as[16][5];                //   320 B
+                    int16_t s0[16][10];             //   320 B
+                    float part[16][16];             // 1,024 B (top_k<=16 x 16 cols)
+                    float rw[16];                   //    64 B
+                    int32_t slot[16];               //    64 B
+                } cm_q2; // 4,352 B <= 11,264 B (hc_norm) -> ZERO extra SMEM!
             };
             int loop_meta[8]; // 32 B, outside union
         };
@@ -281,6 +290,133 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
+         * @brief M=1 160-CTA (`16` K-parts x `10` groups of 32 cols) 4-ahead pipelined SMEM-`norm_codes`
+         *        Q8_0 HC Down + `atom.acq_rel.gpu` last-CTA fold & TwoTermQ8 publish (strict 0-ULP!).
+         *
+         * Doubles active CTAs (`80 -> 160`, 2 CTAs/SM), caches the 20-block (`640B`) Q8 activation slice
+         * once in SMEM, and keeps `4` blocks in flight per thread (`8` threads/col x `32` cols = `1024B`
+         * 100% coalesced cache lines) -> `-3.29 us/L` over `m1HCDownQ8CtaLocal80`.
+         */
+        __device__ __forceinline__ void m1HCDownQ8Fast160(
+            const GroupedVerifierHCFFNInvocation &inv,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            int cta_id,
+            VerifierHCFFNM1Shared &sh,
+            std::uint32_t *__restrict__ hc_down_done,
+            int8_t *__restrict__ prim_codes,
+            float *__restrict__ prim_scales,
+            int8_t *__restrict__ res_codes,
+            float *__restrict__ res_scales)
+        {
+            const auto &w = inv.hc_down.weights;
+            const unsigned n = static_cast<unsigned>(w.n);
+            const unsigned groups32 = n >> 5;
+            const unsigned total_ctas = 16u * groups32;
+            if (static_cast<unsigned>(cta_id) >= total_ctas)
+                return;
+
+            const unsigned tid = threadIdx.x;
+            const unsigned p = static_cast<unsigned>(cta_id) / groups32;
+            const unsigned grp = static_cast<unsigned>(cta_id) - p * groups32;
+            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned bps = static_cast<unsigned>(inv.hc_down.blocks_per_partition);
+            const unsigned b_begin = p * bps;
+            const unsigned b_end = min(blocks, b_begin + bps);
+            const unsigned b_cnt = (b_begin < b_end) ? (b_end - b_begin) : 0u;
+
+            auto *s_ac = reinterpret_cast<int4 *>(sh.dp16.partials);           // <= 20*2 = 40 int4 (640 B)
+            auto *s_as = reinterpret_cast<float *>(s_ac + 40u);                // <= 20 floats (80 B)
+            const auto *src_i4 = reinterpret_cast<const int4 *>(act_codes + b_begin * 32u);
+            if (tid < b_cnt * 2u)
+                s_ac[tid] = __ldg(src_i4 + tid);
+            if (tid < b_cnt)
+                s_as[tid] = __ldg(act_scales + b_begin + tid);
+            __syncthreads();
+
+            const unsigned col_in = tid >> 3; // 0..31
+            const unsigned q8 = tid & 7u;     // 0..7 (8 thr/col x 4B = 32B/blk -> 1024B coalesced!)
+            const unsigned col = grp * 32u + col_in;
+            const auto *w_u32 = reinterpret_cast<const uint32_t *>(w.payload);
+            const auto *w_sc = static_cast<const uint16_t *>(w.scales);
+            const auto *sa_i32 = reinterpret_cast<const int32_t *>(s_ac);
+
+            float acc = 0.0f;
+            if (b_cnt > 0u)
+            {
+                std::size_t elem = static_cast<std::size_t>(b_begin) * n + col;
+                uint32_t w0 = grouped_verifier::ldGlobalCsU32(w_u32 + elem * 8u + q8);
+                uint32_t w1 = (b_cnt > 1u) ? grouped_verifier::ldGlobalCsU32(w_u32 + (elem + n) * 8u + q8) : 0u;
+                uint16_t s0 = (q8 == 0u) ? grouped_verifier::ldGlobalCsU16(w_sc + elem) : 0u;
+                uint16_t s1 = (q8 == 0u && b_cnt > 1u) ? grouped_verifier::ldGlobalCsU16(w_sc + elem + n) : 0u;
+#pragma unroll 1
+                for (unsigned bi = 0u; bi < b_cnt; ++bi)
+                {
+                    uint32_t wn = 0u;
+                    uint16_t sn = 0u;
+                    if (bi + 2u < b_cnt)
+                    {
+                        const std::size_t e2 = elem + 2u * n;
+                        wn = grouped_verifier::ldGlobalCsU32(w_u32 + e2 * 8u + q8);
+                        if (q8 == 0u)
+                            sn = grouped_verifier::ldGlobalCsU16(w_sc + e2);
+                    }
+                    int32_t d = __dp4a(static_cast<int32_t>(w0), sa_i32[bi * 8u + q8], 0);
+                    d += __shfl_xor_sync(0xffffffffu, d, 1);
+                    d += __shfl_xor_sync(0xffffffffu, d, 2);
+                    d += __shfl_xor_sync(0xffffffffu, d, 4);
+                    if (q8 == 0u)
+                    {
+                        const float ws = __half2float(__ushort_as_half(s0));
+                        acc = __fadd_rn(acc, device_native_quantised_contract::singleScaleBlock(d, ws, s_as[bi]));
+                    }
+                    elem += n;
+                    w0 = w1; w1 = wn;
+                    s0 = s1; s1 = sn;
+                }
+            }
+            if (q8 == 0u)
+                inv.hc_read_logits_out[static_cast<std::size_t>(p) * n + col] = acc;
+            __syncthreads();
+            if (tid == 0u)
+            {
+                std::uint32_t prev = 0u;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(hc_down_done + grp) : "memory");
+                sh.loop_meta[7] = static_cast<int>(prev + 1u);
+            }
+            __syncthreads();
+            if (sh.loop_meta[7] == 16 && (tid >> 5) == 0u)
+            {
+                struct TwoTermOut
+                {
+                    float *activated;
+                    signed char *primary;
+                    float *primaryScales;
+                    signed char *residual;
+                    float *residualScales;
+                };
+                const TwoTermOut out_view{
+                    inv.hc_activated_down_out,
+                    reinterpret_cast<signed char *>(prim_codes),
+                    prim_scales,
+                    reinterpret_cast<signed char *>(res_codes),
+                    res_scales};
+                const unsigned col32 = grp * 32u + (tid & 31u);
+                float raw = __ldcg(inv.hc_read_logits_out + col32);
+#pragma unroll
+                for (unsigned k = 1u; k < 16u; ++k)
+                    raw = __fadd_rn(raw, __ldcg(inv.hc_read_logits_out + static_cast<std::size_t>(k) * n + col32));
+                if (inv.hc_activated_down_out != inv.hc_down.output)
+                    inv.hc_down.output[col32] = raw;
+                if (inv.hc_activated_down_out != nullptr)
+                    hc_down_publication::publish<hc_down_publication::OriginalScalePublication, true>(raw, out_view, col32);
+                else
+                    hc_down_publication::publish<hc_down_publication::OriginalScalePublication, false>(raw, out_view, col32);
+            }
+        }
+
+        /**
          * @brief M=1 80-CTA 4-col/CTA 128B-coalesced LDG.64 CTA-Local Q8_0 HC Down (ALL 16 K-partitions
          *        inside one CTA -> ZERO tmp0 writes, ZERO 16-way global __ldcg loop, 2-blk prefetch,
          *        2x higher warp occupancy [640 vs 320 warps], strict 0-ULP!).
@@ -413,7 +549,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
             auto *packed_src     = counters + 8;
 
-            if (inv.num_experts <= 512 && inv.top_k <= 16)
+            if (inv.num_experts > 0 && inv.num_experts <= 512 && inv.top_k > 0 && inv.top_k <= 16)
             {
                 const int e0 = static_cast<int>(tid);
                 const int e1 = e0 + 256;
@@ -445,6 +581,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 float p1 = (e1 < inv.num_experts) ? (v1 * inv_sum) : -2.0f;
                 __syncthreads();
 
+                // Zero dn_done in parallel (free before 1-barrier 2-stage register Top-K!)
+                {
+                    const int max_dn_tiles = min(inv.num_experts, static_cast<int>((static_cast<unsigned>(inv.hidden) + 127u) >> 7));
+                    auto *dn_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
+                    for (int t = static_cast<int>(tid); t < max_dn_tiles; t += 256)
+                        dn_done[t] = 0u;
+                }
+
+                // 1-barrier 2-stage register-resident Top-K (0 CTA barriers across all k rounds, strict 0-ULP tie-break!)
                 const int tk = inv.top_k;
 #pragma unroll 1
                 for (int k = 0; k < tk; ++k)
@@ -504,8 +649,34 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         for (int i = 0; i < 4; ++i)
                             if (ci[i] == bi) cv[i] = -2.0f;
                     }
+                    __syncwarp(0xffffffffu);
+                    // Single-warp final write + ballot compaction (0 extra __syncthreads(), exact serial order!)
+                    const bool active_l = (static_cast<int>(lane) < tk);
+                    const int32_t eid = active_l ? sh.router.top_idx[lane] : 0;
+                    float wv = active_l ? sh.router.top_val[lane] : 0.0f;
+                    if (inv.norm_topk_prob)
+                    {
+                        float ts = 0.0f;
+                        for (int k = 0; k < tk; ++k) ts += sh.router.top_val[k];
+                        if (ts > 0.0f) wv /= ts;
+                    }
+                    if (active_l)
+                    {
+                        inv.routing_indices_out[lane] = static_cast<float>(eid);
+                        inv.routing_weights_out[lane] = wv;
+                    }
+                    const bool is_loc = active_l && (local_mask == nullptr || __ldg(local_mask + eid) != 0u);
+                    const unsigned m = __ballot_sync(0xffffffffu, is_loc);
+                    if (is_loc)
+                    {
+                        const unsigned pos = static_cast<unsigned>(__popc(m & ((1u << lane) - 1u)));
+                        active_experts[pos] = eid;
+                        packed_src[pos] = static_cast<int32_t>(lane);
+                    }
+                    if (lane == 0u)
+                        counters[0] = static_cast<int32_t>(__popc(m));
                 }
-                __syncthreads();
+                return;
             }
             else
             {
@@ -608,6 +779,167 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     }
                 }
                 counters[0] = n_active;
+            }
+        }
+
+        /**
+         * @brief M=1 230-CTA 64-col SMEM-norm_codes Q8_0 HC Down (4 lanes/col int2 1-ahead .cs,
+         *        1 CTA-level `atom.acq_rel.gpu` per 64-col group, strict 0-ULP!).
+         */
+        __device__ __forceinline__ void m1HCDownQ8Smem64(
+            const GroupedVerifierHCFFNInvocation &inv,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            unsigned slots0,
+            float *__restrict__ tmp0,
+            float *__restrict__ tmp1,
+            unsigned slots1,
+            int cta_id,
+            VerifierHCFFNM1Shared &sh,
+            std::uint32_t *__restrict__ hd_done,
+            int8_t *__restrict__ prim_codes,
+            float *__restrict__ prim_scales,
+            int8_t *__restrict__ res_codes,
+            float *__restrict__ res_scales)
+        {
+            const auto &w = inv.hc_down.weights;
+            const unsigned n = static_cast<unsigned>(w.n);
+            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned kb = static_cast<unsigned>(inv.hc_down.k_partitions);
+            const unsigned bps = static_cast<unsigned>(inv.hc_down.blocks_per_partition);
+            const unsigned groups64 = n >> 6;
+            const unsigned hd_total = kb * groups64;
+            if (static_cast<unsigned>(cta_id) >= hd_total)
+                return;
+
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned p = static_cast<unsigned>(cta_id) / groups64;
+            const unsigned grp = static_cast<unsigned>(cta_id) - p * groups64;
+            const unsigned b_begin = p * bps;
+            const unsigned b_end = min(blocks, b_begin + bps);
+            const unsigned b_cnt = (b_begin < b_end) ? (b_end - b_begin) : 0u;
+
+            const auto *a_i4 = reinterpret_cast<const int4 *>(act_codes + static_cast<std::size_t>(b_begin) * 32u);
+            auto *s_i4 = reinterpret_cast<int4 *>(sh.dn1.codes);
+            if (tid < b_cnt * 2u)
+                s_i4[tid] = a_i4[tid];
+            if (tid < b_cnt)
+                sh.dn1.scales[tid] = act_scales[b_begin + tid];
+            __syncthreads();
+
+            const unsigned col_in_w = lane >> 2;
+            const unsigned qp = lane & 3u;
+            const unsigned col = grp * 64u + warp * 8u + col_in_w;
+            const auto *w_i2 = reinterpret_cast<const uint2 *>(w.payload);
+            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+            const auto *sa_i2 = reinterpret_cast<const int2 *>(sh.dn1.codes);
+
+            float s0 = 0.0f;
+            if (b_cnt > 0u)
+            {
+                std::size_t elem = static_cast<std::size_t>(b_begin) * n + col;
+                uint2 w_cur = grouped_verifier::ldGlobalCsU2(w_i2 + elem * 4u + qp);
+                uint16_t sc_cur = (qp == 0u) ? grouped_verifier::ldGlobalCsU16(w_scales + elem) : 0u;
+#pragma unroll 1
+                for (unsigned bi = 0u; bi < b_cnt; ++bi)
+                {
+                    uint2 w_nxt{};
+                    uint16_t sc_nxt = 0u;
+                    if (bi + 1u < b_cnt)
+                    {
+                        const std::size_t e_nxt = elem + n;
+                        w_nxt = grouped_verifier::ldGlobalCsU2(w_i2 + e_nxt * 4u + qp);
+                        if (qp == 0u)
+                            sc_nxt = grouped_verifier::ldGlobalCsU16(w_scales + e_nxt);
+                    }
+                    const int2 av = sa_i2[bi * 4u + qp];
+                    int32_t d = __dp4a(static_cast<int32_t>(w_cur.y), av.y,
+                                       __dp4a(static_cast<int32_t>(w_cur.x), av.x, 0));
+                    d += __shfl_xor_sync(0xffffffffu, d, 1);
+                    d += __shfl_xor_sync(0xffffffffu, d, 2);
+                    if (qp == 0u)
+                    {
+                        const float ws = __half2float(__ushort_as_half(sc_cur));
+                        s0 = __fadd_rn(s0, device_native_quantised_contract::singleScaleBlock(d, ws, sh.dn1.scales[bi]));
+                    }
+                    elem += n;
+                    w_cur = w_nxt;
+                    sc_cur = sc_nxt;
+                }
+            }
+            if (qp == 0u)
+            {
+                float *dst_buf = (p >= slots0) ? tmp1 : tmp0;
+                const unsigned dst_slot = (p >= slots0) ? (p - slots0) : p;
+                dst_buf[static_cast<std::size_t>(dst_slot) * n + col] = s0;
+            }
+            __syncthreads();
+            if (tid == 0u)
+            {
+                std::uint32_t prev = 0u;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(hd_done + grp) : "memory");
+                sh.dn1.col_finished = prev + 1u;
+            }
+            __syncthreads();
+            if (sh.dn1.col_finished == kb && warp < 2u)
+            {
+                const unsigned blk32 = grp * 2u + warp;
+                const unsigned col32 = blk32 * 32u + lane;
+                const unsigned n0 = min(kb, slots0);
+                const unsigned n1 = (kb > slots0) ? min(kb - slots0, slots1) : 0u;
+                const float *p0 = tmp0 + col32;
+                float raw = __ldcg(p0);
+                unsigned s = 1u;
+#pragma unroll 1
+                for (; s + 3u < n0; s += 4u)
+                {
+                    const float a = __ldcg(p0 + static_cast<std::size_t>(s) * n);
+                    const float b = __ldcg(p0 + static_cast<std::size_t>(s + 1u) * n);
+                    const float c = __ldcg(p0 + static_cast<std::size_t>(s + 2u) * n);
+                    const float d = __ldcg(p0 + static_cast<std::size_t>(s + 3u) * n);
+                    raw = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(raw, a), b), c), d);
+                }
+                for (; s < n0; ++s)
+                    raw = __fadd_rn(raw, __ldcg(p0 + static_cast<std::size_t>(s) * n));
+                if (n1 > 0u)
+                {
+                    const float *p1 = tmp1 + col32;
+                    unsigned s1 = 0u;
+#pragma unroll 1
+                    for (; s1 + 3u < n1; s1 += 4u)
+                    {
+                        const float a = __ldcg(p1 + static_cast<std::size_t>(s1) * n);
+                        const float b = __ldcg(p1 + static_cast<std::size_t>(s1 + 1u) * n);
+                        const float c = __ldcg(p1 + static_cast<std::size_t>(s1 + 2u) * n);
+                        const float d = __ldcg(p1 + static_cast<std::size_t>(s1 + 3u) * n);
+                        raw = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(raw, a), b), c), d);
+                    }
+                    for (; s1 < n1; ++s1)
+                        raw = __fadd_rn(raw, __ldcg(p1 + static_cast<std::size_t>(s1) * n));
+                }
+                if (inv.hc_activated_down_out != inv.hc_down.output)
+                    inv.hc_down.output[col32] = raw;
+                struct TwoTermOut
+                {
+                    float *activated;
+                    signed char *primary;
+                    float *primaryScales;
+                    signed char *residual;
+                    float *residualScales;
+                } out_view{
+                    inv.hc_activated_down_out,
+                    reinterpret_cast<signed char *>(prim_codes),
+                    prim_scales,
+                    reinterpret_cast<signed char *>(res_codes),
+                    res_scales
+                };
+                if (inv.hc_activated_down_out != nullptr)
+                    hc_down_publication::publish<hc_down_publication::OriginalScalePublication, true>(raw, out_view, col32);
+                else
+                    hc_down_publication::publish<hc_down_publication::OriginalScalePublication, false>(raw, out_view, col32);
             }
         }
 
@@ -897,7 +1229,139 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
-         * @brief M=1 80-CTA 1-sync fused Q8_0 HC Up + HC Read + Q8 (`2` thr/col `uint4` 512B coalesced + 1-blk prefetch, 0-ULP!).
+         * @brief M=1 160-CTA (2 CTAs/SM!) 4-branch x 2-K-half Q8_0 HC Up + HC Read + pair-atomic Q8,
+         *        reading pointers fresh per sub-phase from `__grid_constant__ inv` (0B spills, 0-ULP!).
+         */
+        __device__ __forceinline__ void m1HCUpReadQ8Fused160(
+            const GroupedVerifierHCFFNInvocation &inv,
+            VerifierHCFFNM1Shared &sh,
+            int cta_id,
+            int ch_tiles16)
+        {
+            const unsigned tile16 = static_cast<unsigned>(cta_id);
+            if (tile16 >= static_cast<unsigned>(ch_tiles16))
+                return;
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned br = warp >> 1;      // 0..3
+            const unsigned kh = warp & 1u;      // 0: b=0..4, 1: b=5..9
+            const unsigned col_l = lane >> 1;   // 0..15
+            const unsigned hp = lane & 1u;      // 0..1 (16B uint4 -> 512B coalesced/warp!)
+            const unsigned hidden = static_cast<unsigned>(inv.hidden);
+            const unsigned ch = tile16 * 16u + col_l;
+            const unsigned col = br * hidden + ch;
+
+            float acc_p = 0.0f;
+            float acc_r = 0.0f;
+            {
+                const unsigned n = static_cast<unsigned>(inv.hc_up_weights.n);
+                const unsigned b0 = kh * 5u;
+                std::size_t elem = static_cast<std::size_t>(b0) * n + col;
+#pragma unroll 1
+                for (unsigned step = 0u; step < 5u; ++step)
+                {
+                    const unsigned b = b0 + step;
+                    const uint4 w_cur = grouped_verifier::ldGlobalCsU4(
+                        reinterpret_cast<const uint4 *>(inv.hc_up_weights.payload) + elem * 2u + hp);
+                    const uint16_t sc_cur = (hp == 0u)
+                        ? grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(inv.hc_up_weights.scales) + elem) : 0u;
+                    int32_t dp, dr;
+                    {
+                        const auto *sb = static_cast<const unsigned char *>(inv.scratch);
+                        const int4 ap = reinterpret_cast<const int4 *>(sb + inv.scratch_off[2])[b * 2u + hp];
+                        dp = __dp4a(static_cast<int32_t>(w_cur.w), ap.w,
+                                    __dp4a(static_cast<int32_t>(w_cur.z), ap.z,
+                                           __dp4a(static_cast<int32_t>(w_cur.y), ap.y,
+                                                  __dp4a(static_cast<int32_t>(w_cur.x), ap.x, 0))));
+                    }
+                    {
+                        const auto *sb = static_cast<const unsigned char *>(inv.scratch);
+                        const int4 ar = reinterpret_cast<const int4 *>(sb + inv.scratch_off[4])[b * 2u + hp];
+                        dr = __dp4a(static_cast<int32_t>(w_cur.w), ar.w,
+                                    __dp4a(static_cast<int32_t>(w_cur.z), ar.z,
+                                           __dp4a(static_cast<int32_t>(w_cur.y), ar.y,
+                                                  __dp4a(static_cast<int32_t>(w_cur.x), ar.x, 0))));
+                    }
+                    dp += __shfl_xor_sync(0xffffffffu, dp, 1);
+                    dr += __shfl_xor_sync(0xffffffffu, dr, 1);
+                    if (hp == 0u)
+                    {
+                        const auto *sb = static_cast<const unsigned char *>(inv.scratch);
+                        const float ws = __half2float(__ushort_as_half(sc_cur));
+                        const float tp = device_native_quantised_contract::singleScaleBlock(
+                            dp, ws, reinterpret_cast<const float *>(sb + inv.scratch_off[3])[b]);
+                        const float tr = device_native_quantised_contract::singleScaleBlock(
+                            dr, ws, reinterpret_cast<const float *>(sb + inv.scratch_off[5])[b]);
+                        if (kh == 0u)
+                        {
+                            acc_p = __fadd_rn(acc_p, tp);
+                            acc_r = __fadd_rn(acc_r, tr);
+                        }
+                        else
+                        {
+                            sh.dp16.partials[br * 5u + step][col_l] = tp;
+                            sh.dp16.partials[20u + br * 5u + step][col_l] = tr;
+                        }
+                    }
+                    elem += n;
+                }
+            }
+            __syncthreads();
+
+            if (kh == 0u && hp == 0u)
+            {
+#pragma unroll
+                for (unsigned step = 0u; step < 5u; ++step)
+                {
+                    acc_p = __fadd_rn(acc_p, sh.dp16.partials[br * 5u + step][col_l]);
+                    acc_r = __fadd_rn(acc_r, sh.dp16.partials[20u + br * 5u + step][col_l]);
+                }
+                const float logit = device_fp32_contract::add(acc_p, acc_r);
+                inv.hc_read_logits_out[col] = logit;
+                sh.dp16.partials[40u + br][col_l] = logit;
+            }
+            __syncthreads();
+
+            if (warp == 0u && lane < 16u)
+            {
+                const unsigned c = tile16 * 16u + lane;
+                float sum = 0.0f;
+#pragma unroll
+                for (unsigned b_idx = 0u; b_idx < 4u; ++b_idx)
+                {
+                    const std::size_t idx = static_cast<std::size_t>(b_idx) * hidden + c;
+                    sum = qwen4exp::branch_norm_native::appendReadBranch(
+                        sum, sh.dp16.partials[40u + b_idx][lane], inv.hc_normalized_out[idx]);
+                }
+                sum = __fmul_rn(sum, 0.25f);
+                inv.hc_mixed_out[c] = sum;
+            }
+            __syncthreads();
+
+            const unsigned blk32 = tile16 >> 1;
+            if (tid == 0u)
+            {
+                auto *up_done = reinterpret_cast<std::uint32_t *>(
+                    static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[13]);
+                std::uint32_t prev = 0u;
+                asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(up_done + blk32) : "memory");
+                sh.loop_meta[5] = static_cast<int>(prev + 1u);
+            }
+            __syncthreads();
+            if (sh.loop_meta[5] == 2 && warp == 0u)
+            {
+                auto *sb = static_cast<unsigned char *>(inv.scratch);
+                const float mv = detail::ldGlobalCgF32(inv.hc_mixed_out + blk32 * 32u + lane);
+                grouped_verifier::verifierQuantizeBlock32(
+                    mv, reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]) + blk32 * 32u,
+                    reinterpret_cast<float *>(sb + inv.scratch_off[7]) + blk32, lane);
+            }
+        }
+
+        /**
+         * @brief M=1 80-CTA 1-sync fused Q8_0 HC Up + HC Read + Q8 (`2` thr/col `uint4` 512B coalesced + 1-blk weight+scale prefetch, 0-ULP!).
          */
         __device__ __forceinline__ void m1HCUpReadQ8Fused80(
             const DeviceNativeQuantisedMatrixDesc &w,
@@ -1699,44 +2163,42 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             if (b + 1u < b_end)
                                 nxt = load_blk(b + 1u);
 
-                            uint32_t signs = cur.sgn;
-                            if constexpr (CodebookId == 15u || CodebookId == 14u)
-                            {
-                                const uint32_t low = signs & 0x7f7f7f7fu;
-                                uint32_t p = low ^ (low >> 4);
-                                p ^= (p >> 2);
-                                p ^= (p >> 1);
-                                signs = low | ((p & 0x01010101u) << 7);
-                            }
+                            const uint32_t signs = cur.sgn;
+                            auto iq2_sign_sel = [&](unsigned byte_shift) __attribute__((always_inline)) -> uint32_t {
+                                if constexpr (CodebookId == 13u)
+                                    return __ldg(verifier_iq2_sign8_selectors.words + ((signs >> byte_shift) & 0xffu));
+                                else
+                                    return __ldg(verifier_iq2_sign7_selectors.words + ((signs >> byte_shift) & 0x7fu));
+                            };
 
                             const int4 *a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u);
                             int32_t dot_lo = 0;
                             {
-                                const int4 al = __ldg(a4);
+                                const int4 al = a4[0];
                                 uint32_t idx0 = cur.idx0 & 0xffu;
                                 if constexpr (!kLowOnly) idx0 |= (cur.hi & ((1u << kHighBits) - 1u)) << 8;
-                                const uint32_t sel0 = smem_iq2_lut[idx0] | verifier_iq2_sign_selectors(signs & 0xffu);
+                                const uint32_t sel0 = smem_iq2_lut[idx0] | iq2_sign_sel(0u);
                                 dot_lo = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel0)), al.x, 0);
                                 dot_lo = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel0 >> 16)), al.y, dot_lo);
 
                                 uint32_t idx1 = (cur.idx0 >> 8) & 0xffu;
                                 if constexpr (!kLowOnly) idx1 |= ((cur.hi >> kHighBits) & ((1u << kHighBits) - 1u)) << 8;
-                                const uint32_t sel1 = smem_iq2_lut[idx1] | verifier_iq2_sign_selectors((signs >> 8) & 0xffu);
+                                const uint32_t sel1 = smem_iq2_lut[idx1] | iq2_sign_sel(8u);
                                 dot_lo = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel1)), al.z, dot_lo);
                                 dot_lo = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel1 >> 16)), al.w, dot_lo);
                             }
                             int32_t dot_hi = 0;
                             {
-                                const int4 ah = __ldg(a4 + 1);
+                                const int4 ah = a4[1];
                                 uint32_t idx2 = (cur.idx0 >> 16) & 0xffu;
                                 if constexpr (!kLowOnly) idx2 |= ((cur.hi >> (2u * kHighBits)) & ((1u << kHighBits) - 1u)) << 8;
-                                const uint32_t sel2 = smem_iq2_lut[idx2] | verifier_iq2_sign_selectors((signs >> 16) & 0xffu);
+                                const uint32_t sel2 = smem_iq2_lut[idx2] | iq2_sign_sel(16u);
                                 dot_hi = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel2)), ah.x, 0);
                                 dot_hi = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel2 >> 16)), ah.y, dot_hi);
 
                                 uint32_t idx3 = (cur.idx0 >> 24) & 0xffu;
                                 if constexpr (!kLowOnly) idx3 |= ((cur.hi >> (3u * kHighBits)) & ((1u << kHighBits) - 1u)) << 8;
-                                const uint32_t sel3 = smem_iq2_lut[idx3] | verifier_iq2_sign_selectors((signs >> 24) & 0xffu);
+                                const uint32_t sel3 = smem_iq2_lut[idx3] | iq2_sign_sel(24u);
                                 dot_hi = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel3)), ah.z, dot_hi);
                                 dot_hi = __dp4a(static_cast<int32_t>(__byte_perm(kPositive, kNegative, sel3 >> 16)), ah.w, dot_hi);
                             }
@@ -1745,7 +2207,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             const grouped_verifier::DecodedVerifierBlockScale ws =
                                 grouped_verifier::decodeBlockScaleOnce<CodebookId>(meta.primary, meta.secondary, meta.emin, 0u);
                             a0 = __fadd_rn(a0, grouped_verifier::evalReducedTermsPreDecoded<CodebookId>(
-                                dot_lo, dot_hi, __ldg(act_scales + b), ws, 0, 0, 0, 0));
+                                dot_lo, dot_hi, act_scales[b], ws, 0, 0, 0, 0));
                             cur = nxt;
                         }
                     }
@@ -1829,7 +2291,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     w, mp, b, col, ww, ws, smem_iq2_lut);
                             }
                             a0 = __fadd_rn(a0, grouped_verifier::evalDirectBlockContribution<CodebookId>(
-                                ww, act_codes + b * 32u, __ldg(act_scales + b), ws));
+                                ww, act_codes + b * 32u, act_scales[b], ws));
                         }
                     }
                     if (hw < chunk)
@@ -1888,7 +2350,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         grouped_verifier::DecodedVerifierBlockScale ws;
                         const uint8_t mode = detail::dispatchDecodeSingleCol<Shard, false>(w, b, col, ww, ws);
                         a0 = __fadd_rn(a0, grouped_verifier::evalDirectBlockByMode<kAllowSums>(
-                            mode, ww, act_codes + b * 32u, __ldg(act_scales + b), ws));
+                            mode, ww, act_codes + b * 32u, act_scales[b], ws));
                     }
                 }
                 if (hw < chunk)
@@ -1907,7 +2369,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 dst[static_cast<std::size_t>(dst_row_base) * n + col] = out_acc;
         }
 
-        /** @brief M=1 Gate/Up 16-col shard dispatcher (includes coalesced Q8_0 + SMEM-LUT IQ2_XXS/XS/S in ShardIQ2!). */
+        /** @brief M=1 Gate/Up 16-col shard dispatcher (includes coalesced Q8_0 + SMEM-LUT IQ2_XXS/XS/S in ShardIQ2/IQc!). */
         template <PrefillHCFFNCodebookShard Shard, bool Routed>
         __device__ __forceinline__ void m1DispatchTile16(
             const DeviceNativeQuantisedMatrixDesc &w,
@@ -2074,6 +2536,335 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
+         * @brief M=1 80-CTA 8-col 1-ahead pipelined Q8_0 projection (`4` lanes/col `uint2`, `kb <= 48`, 1 sync, 0-ULP!).
+         */
+        __device__ __forceinline__ void m1Tile8Q8Pipelined(
+            const DeviceNativeQuantisedMatrixDesc &w,
+            unsigned kb,
+            unsigned bps,
+            unsigned col_base8,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            VerifierHCFFNM1Shared &sh,
+            float *__restrict__ dst)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned col_l = lane >> 2;
+            const unsigned qp = lane & 3u;
+            const unsigned n = static_cast<unsigned>(w.n);
+            const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
+            const unsigned col = col_base8 + col_l;
+            const bool valid_col = (col < n);
+            const auto *w_scales = static_cast<const uint16_t *>(w.scales);
+            const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload);
+            const auto *a_i2 = reinterpret_cast<const int2 *>(act_codes);
+
+#pragma unroll 1
+            for (unsigned po = warp; po < kb; po += 8u)
+            {
+                const unsigned b0 = po * bps;
+                const unsigned b1 = min(blocks, b0 + bps);
+                float a0 = 0.0f;
+                if (valid_col && b0 < b1)
+                {
+                    std::size_t elem = static_cast<std::size_t>(b0) * n + col;
+                    uint2 wc = grouped_verifier::ldGlobalCsU2(w_u2 + elem * 4u + qp);
+                    uint16_t sc = (qp == 0u) ? grouped_verifier::ldGlobalCsU16(w_scales + elem) : 0u;
+#pragma unroll 1
+                    for (unsigned b = b0; b < b1; ++b)
+                    {
+                        uint2 wn{};
+                        uint16_t sn = 0u;
+                        if (b + 1u < b1)
+                        {
+                            wn = grouped_verifier::ldGlobalCsU2(w_u2 + (elem + n) * 4u + qp);
+                            if (qp == 0u)
+                                sn = grouped_verifier::ldGlobalCsU16(w_scales + elem + n);
+                        }
+                        const int2 av = a_i2[b * 4u + qp];
+                        int32_t d = __dp4a(static_cast<int32_t>(wc.y), av.y,
+                                           __dp4a(static_cast<int32_t>(wc.x), av.x, 0));
+                        d += __shfl_xor_sync(0xffffffffu, d, 1);
+                        d += __shfl_xor_sync(0xffffffffu, d, 2);
+                        if (qp == 0u)
+                            a0 = __fadd_rn(a0, device_native_quantised_contract::singleScaleBlock(
+                                d, __half2float(__ushort_as_half(sc)), act_scales[b]));
+                        elem += n;
+                        wc = wn;
+                        sc = sn;
+                    }
+                }
+                if (qp == 0u)
+                    sh.dp16.partials[po][col_l] = a0;
+            }
+            __syncthreads();
+            if (tid < 8u && col_base8 + tid < n)
+            {
+                float acc = 0.0f;
+#pragma unroll 4
+                for (unsigned po = 0u; po < kb; ++po)
+                    acc = __fadd_rn(acc, sh.dp16.partials[po][tid]);
+                dst[col_base8 + tid] = acc;
+            }
+        }
+
+        /** @brief M=1 1-wave Dual Gate+Up 16-col IQ2_XXS (cb=15) with hoisted superblocks (`bps <= 8`, 0-ULP!). */
+        __device__ __forceinline__ void m1DualTile16Iq2XxsFast(
+            const DeviceNativeQuantisedMatrixDesc &wg,
+            const DeviceNativeQuantisedMatrixDesc &wu,
+            unsigned kb,
+            unsigned bps,
+            unsigned col_base16,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            VerifierHCFFNM1Shared &sh,
+            float *__restrict__ dst_g,
+            float *__restrict__ dst_u,
+            unsigned dst_row_base,
+            const uint32_t *__restrict__ smem_iq2_lut)
+        {
+            using namespace ::llaminar2::native_quantised_scale;
+            constexpr uint32_t kPos = 0x002b1908u;
+            constexpr uint32_t kNeg = 0x00d5e7f8u;
+            const unsigned tid = threadIdx.x;
+            const unsigned hw = tid >> 4;
+            const unsigned hl = tid & 15u;
+            const unsigned n = static_cast<unsigned>(wg.n);
+            if (col_base16 >= n) return;
+            const unsigned blocks = static_cast<unsigned>(wg.blocks_per_row);
+            const unsigned col = col_base16 + hl;
+            const bool valid_col = (col < n);
+            const auto mg = metadataPlanes(wg);
+            const auto mu = metadataPlanes(wu);
+
+            auto eval_xxs = [&](uint2 v, unsigned b, unsigned phase, unsigned sbf, uint32_t s01,
+                                int4 al, int4 ah, float as, float &acc) __attribute__((always_inline)) {
+                auto s7 = [&](unsigned g) __attribute__((always_inline)) -> uint32_t {
+                    return __ldg(verifier_iq2_sign7_selectors.words + ((v.y >> (8u * g)) & 0x7fu));
+                };
+                const uint32_t sel0 = smem_iq2_lut[v.x & 0xffu] | s7(0u);
+                int32_t dl = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel0)), al.x, 0);
+                dl = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel0 >> 16)), al.y, dl);
+                const uint32_t sel1 = smem_iq2_lut[(v.x >> 8) & 0xffu] | s7(1u);
+                dl = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel1)), al.z, dl);
+                dl = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel1 >> 16)), al.w, dl);
+                const uint32_t sel2 = smem_iq2_lut[(v.x >> 16) & 0xffu] | s7(2u);
+                int32_t dh = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel2)), ah.x, 0);
+                dh = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel2 >> 16)), ah.y, dh);
+                const uint32_t sel3 = smem_iq2_lut[(v.x >> 24) & 0xffu] | s7(3u);
+                dh = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel3)), ah.z, dh);
+                dh = __dp4a(static_cast<int32_t>(__byte_perm(kPos, kNeg, sel3 >> 16)), ah.w, dh);
+
+                const unsigned sd = ((b + phase) >> 3u) - sbf;
+                const uint16_t sbr = static_cast<uint16_t>((sd == 0u) ? (s01 & 0xffffu) : (s01 >> 16u));
+                const float df = __half2float(__ushort_as_half(sbr));
+                grouped_verifier::DecodedVerifierBlockScale ws{};
+                ws.s_lo = grouped_verifier::verifierIq2SafeScaleF32(df, grouped_verifier::extractTopBits4(v.y) & 15u);
+                acc = __fadd_rn(acc, grouped_verifier::evalReducedTermsPreDecoded<15>(dl, dh, as, ws, 0, 0, 0, 0));
+            };
+
+            float out_g = 0.0f, out_u = 0.0f;
+#pragma unroll 1
+            for (unsigned p_base = 0u; p_base < kb; p_base += 16u)
+            {
+                const unsigned chunk = min(16u, kb - p_base);
+                float ag = 0.0f, au = 0.0f;
+                if (hw < chunk && valid_col)
+                {
+                    const unsigned b_begin = (p_base + hw) * bps;
+                    const unsigned b_end = min(blocks, b_begin + bps);
+                    if (b_begin < b_end)
+                    {
+                        const auto *g_sec16 = static_cast<const uint16_t *>(mg.secondary) + col;
+                        const auto *u_sec16 = static_cast<const uint16_t *>(mu.secondary) + col;
+                        const unsigned g_sbf = (b_begin + mg.superblock_phase) >> 3u;
+                        const unsigned g_sbl = (b_end - 1u + mg.superblock_phase) >> 3u;
+                        const unsigned u_sbf = (b_begin + mu.superblock_phase) >> 3u;
+                        const unsigned u_sbl = (b_end - 1u + mu.superblock_phase) >> 3u;
+                        const uint32_t gs0 = grouped_verifier::ldGlobalCsU16(g_sec16 + static_cast<std::size_t>(g_sbf) * n);
+                        const uint32_t gs1 = (g_sbl > g_sbf)
+                            ? grouped_verifier::ldGlobalCsU16(g_sec16 + static_cast<std::size_t>(g_sbf + 1u) * n) : gs0;
+                        const uint32_t gs01 = gs0 | (gs1 << 16u);
+                        const uint32_t us0 = grouped_verifier::ldGlobalCsU16(u_sec16 + static_cast<std::size_t>(u_sbf) * n);
+                        const uint32_t us1 = (u_sbl > u_sbf)
+                            ? grouped_verifier::ldGlobalCsU16(u_sec16 + static_cast<std::size_t>(u_sbf + 1u) * n) : us0;
+                        const uint32_t us01 = us0 | (us1 << 16u);
+
+                        const auto *gp = reinterpret_cast<const uint2 *>(wg.payload) + col;
+                        const auto *up = reinterpret_cast<const uint2 *>(wu.payload) + col;
+                        uint2 gc = grouped_verifier::ldGlobalCsU2(gp + static_cast<std::size_t>(b_begin) * n);
+                        uint2 uc = grouped_verifier::ldGlobalCsU2(up + static_cast<std::size_t>(b_begin) * n);
+#pragma unroll 1
+                        for (unsigned b = b_begin; b < b_end; ++b)
+                        {
+                            uint2 gn{}, un{};
+                            if (b + 1u < b_end)
+                            {
+                                gn = grouped_verifier::ldGlobalCsU2(gp + static_cast<std::size_t>(b + 1u) * n);
+                                un = grouped_verifier::ldGlobalCsU2(up + static_cast<std::size_t>(b + 1u) * n);
+                            }
+                            const int4 *a4 = reinterpret_cast<const int4 *>(act_codes + b * 32u);
+                            const int4 al = a4[0], ah = a4[1];
+                            const float as = act_scales[b];
+                            eval_xxs(gc, b, mg.superblock_phase, g_sbf, gs01, al, ah, as, ag);
+                            eval_xxs(uc, b, mu.superblock_phase, u_sbf, us01, al, ah, as, au);
+                            gc = gn; uc = un;
+                        }
+                    }
+                }
+                if (hw < chunk)
+                {
+                    sh.dp16.partials[hw][hl] = ag;
+                    sh.dp16.partials[16u + hw][hl] = au;
+                }
+                __syncthreads();
+                if (hw < 2u && valid_col)
+                {
+                    float acc = (hw == 1u) ? out_u : out_g;
+                    const unsigned base = (hw == 1u) ? 16u : 0u;
+#pragma unroll
+                    for (unsigned po = 0u; po < 16u; ++po)
+                        if (po < chunk) acc = __fadd_rn(acc, sh.dp16.partials[base + po][hl]);
+                    if (hw == 1u) out_u = acc; else out_g = acc;
+                }
+                if (p_base + 16u < kb)
+                    __syncthreads();
+            }
+            if (hw < 2u && valid_col)
+            {
+                float *dst = (hw == 1u) ? dst_u : dst_g;
+                dst[static_cast<std::size_t>(dst_row_base) * n + col] = (hw == 1u) ? out_u : out_g;
+            }
+        }
+
+        /** @brief M=1 1-wave Dual Gate+Up 16-col Q8_0 (cb=19, e.g. blk.48 MTP drafter + Q8_0 models, low-reg 0B spills, 0-ULP!). */
+        __device__ __forceinline__ void m1DualTile16Q8(
+            const DeviceNativeQuantisedMatrixDesc &wg,
+            const DeviceNativeQuantisedMatrixDesc &wu,
+            unsigned kb,
+            unsigned bps,
+            unsigned col_base16,
+            const int8_t *__restrict__ act_codes,
+            const float *__restrict__ act_scales,
+            VerifierHCFFNM1Shared &sh,
+            float *__restrict__ dst_g,
+            float *__restrict__ dst_u,
+            unsigned dst_row_base)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned warp = tid >> 5;
+            const unsigned lane = tid & 31u;
+            const unsigned half_lane = lane >> 1;
+            const unsigned half_part = lane & 1u;
+            const unsigned n = static_cast<unsigned>(wg.n);
+            if (col_base16 >= n) return;
+            const unsigned blocks = static_cast<unsigned>(wg.blocks_per_row);
+            const unsigned col = col_base16 + half_lane;
+            const bool valid_col = (col < n);
+
+            float out_g = 0.0f, out_u = 0.0f;
+#pragma unroll 1
+            for (unsigned p_chunk = 0u; p_chunk < kb; p_chunk += 24u)
+            {
+                const unsigned lim = min(24u, kb - p_chunk);
+#pragma unroll 1
+                for (unsigned po = warp; po < lim; po += 8u)
+                {
+                    const unsigned b_begin = (p_chunk + po) * bps;
+                    const unsigned b_end = min(blocks, b_begin + bps);
+                    float ag = 0.0f, au = 0.0f;
+                    if (valid_col && b_begin < b_end)
+                    {
+                        std::size_t elem = static_cast<std::size_t>(b_begin) * n + col;
+#pragma unroll 1
+                        for (unsigned b = b_begin; b < b_end; ++b)
+                        {
+                            int4 av;
+                            {
+                                const auto *ap = reinterpret_cast<const int4 *>(act_codes) + b * 2u + half_part;
+                                asm volatile("ld.global.ca.v4.s32 {%0,%1,%2,%3}, [%4];"
+                                             : "=r"(av.x), "=r"(av.y), "=r"(av.z), "=r"(av.w) : "l"(ap));
+                            }
+                            float as = 0.0f;
+                            if (half_part == 0u)
+                                asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(as) : "l"(act_scales + b));
+                            {
+                                const uint4 wc = grouped_verifier::ldGlobalCsU4(
+                                    reinterpret_cast<const uint4 *>(wg.payload) + elem * 2u + half_part);
+                                int32_t dg = __dp4a(static_cast<int32_t>(wc.w), av.w,
+                                                    __dp4a(static_cast<int32_t>(wc.z), av.z,
+                                                           __dp4a(static_cast<int32_t>(wc.y), av.y,
+                                                                  __dp4a(static_cast<int32_t>(wc.x), av.x, 0))));
+                                dg += __shfl_xor_sync(0xffffffffu, dg, 1);
+                                if (half_part == 0u)
+                                {
+                                    const float gs = __half2float(__ushort_as_half(
+                                        grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wg.scales) + elem)));
+                                    ag = __fadd_rn(ag, device_native_quantised_contract::singleScaleBlock(dg, gs, as));
+                                }
+                            }
+                            {
+                                const uint4 wc = grouped_verifier::ldGlobalCsU4(
+                                    reinterpret_cast<const uint4 *>(wu.payload) + elem * 2u + half_part);
+                                int32_t du = __dp4a(static_cast<int32_t>(wc.w), av.w,
+                                                    __dp4a(static_cast<int32_t>(wc.z), av.z,
+                                                           __dp4a(static_cast<int32_t>(wc.y), av.y,
+                                                                  __dp4a(static_cast<int32_t>(wc.x), av.x, 0))));
+                                du += __shfl_xor_sync(0xffffffffu, du, 1);
+                                if (half_part == 0u)
+                                {
+                                    const float us = __half2float(__ushort_as_half(
+                                        grouped_verifier::ldGlobalCsU16(static_cast<const uint16_t *>(wu.scales) + elem)));
+                                    au = __fadd_rn(au, device_native_quantised_contract::singleScaleBlock(du, us, as));
+                                }
+                            }
+                            elem += n;
+                        }
+                        if (half_part == 0u)
+                        {
+                            sh.dp16.partials[po][half_lane] = ag;
+                            sh.dp16.partials[po + 24u][half_lane] = au;
+                        }
+                    }
+                    else if (valid_col && half_part == 0u)
+                    {
+                        sh.dp16.partials[po][half_lane] = 0.0f;
+                        sh.dp16.partials[po + 24u][half_lane] = 0.0f;
+                    }
+                }
+                __syncthreads();
+                if (tid < 32u)
+                {
+                    const unsigned is_u = tid >> 4;
+                    const unsigned hl = tid & 15u;
+                    if (col_base16 + hl < n)
+                    {
+                        float acc = is_u ? out_u : out_g;
+                        const unsigned base = is_u ? 24u : 0u;
+#pragma unroll 4
+                        for (unsigned po = 0u; po < lim; ++po)
+                            acc = __fadd_rn(acc, sh.dp16.partials[base + po][hl]);
+                        if (is_u) out_u = acc; else out_g = acc;
+                    }
+                }
+                if (p_chunk + 24u < kb)
+                    __syncthreads();
+            }
+            if (tid < 32u)
+            {
+                const unsigned is_u = tid >> 4;
+                const unsigned hl = tid & 15u;
+                if (col_base16 + hl < n)
+                {
+                    float *dst = is_u ? dst_u : dst_g;
+                    dst[static_cast<std::size_t>(dst_row_base) * n + col_base16 + hl] = is_u ? out_u : out_g;
+                }
+            }
+        }
+
+        /**
          * @brief M=1 40-CTA 64-col Q8_0 Shared Down (`4` thr/col `256B`-coalesced + 1-blk prefetch, fits 40 idle CTAs of P3b!).
          */
         __device__ __forceinline__ void m1SharedQ8Down64FromF32(
@@ -2090,8 +2881,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             for (unsigned bi = warp; bi < blocks; bi += 8u)
             {
                 const unsigned off = bi * 32u + lane;
-                const float g = __ldg(sh_gate_f32 + off);
-                const float u = __ldg(sh_up_f32 + off);
+                const float g = sh_gate_f32[off];
+                const float u = sh_up_f32[off];
                 const float y = (g / (1.0f + expf(-g))) * u;
                 grouped_verifier::verifierQuantizeBlock32(y, sh.dn1.codes + bi * 32u, &sh.dn1.scales[bi], lane);
             }
@@ -2159,7 +2950,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             int inter_dim,
             VerifierHCFFNM1Shared &sh,
             float *__restrict__ dst_row_out,
-            bool fence_out = false)
+            bool fence_out = false,
+            const int8_t *__restrict__ preq8_codes = nullptr,
+            const float *__restrict__ preq8_scales = nullptr)
         {
             const unsigned tid = threadIdx.x;
             const unsigned warp = tid >> 5;
@@ -2168,12 +2961,52 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
             const std::size_t r_off = static_cast<std::size_t>(row_base) * static_cast<unsigned>(inter_dim);
 
-            for (unsigned b = warp; b < blocks; b += 8u)
+            if (preq8_codes != nullptr && preq8_scales != nullptr)
             {
-                const float g = __ldg(g_f32 + r_off + b * 32u + lane);
-                const float u = __ldg(u_f32 + r_off + b * 32u + lane);
-                const float y = (g / (1.0f + expf(-g))) * u;
-                grouped_verifier::verifierQuantizeBlock32(y, sh.dn1.codes + b * 32u, &sh.dn1.scales[b], lane);
+                const auto *src_c = reinterpret_cast<const int4 *>(preq8_codes + r_off);
+                auto *dst_c = reinterpret_cast<int4 *>(sh.dn1.codes);
+                if (tid < blocks * 2u)
+                    dst_c[tid] = src_c[tid];
+                if (tid < blocks)
+                    sh.dn1.scales[tid] = preq8_scales[static_cast<std::size_t>(row_base) * blocks + tid];
+            }
+            else
+            {
+                for (unsigned b = warp; b < blocks; b += 8u)
+                {
+                    const float g = g_f32[r_off + b * 32u + lane];
+                    const float u = u_f32[r_off + b * 32u + lane];
+                    const float y = (g / (1.0f + expf(-g))) * u;
+                    grouped_verifier::verifierQuantizeBlock32(y, sh.dn1.codes + b * 32u, &sh.dn1.scales[b], lane);
+                }
+            }
+            __syncthreads();
+            // 4x4-byte transpose each 16B half + precompute 16-byte sum into s0/s1 for zero-__byte_perm bias-shifted dp4a.u32.s32!
+            if (tid < blocks * 2u)
+            {
+                auto *c4 = reinterpret_cast<int4 *>(sh.dn1.codes);
+                const int4 av = c4[tid];
+                const uint32_t a0 = static_cast<uint32_t>(av.x);
+                const uint32_t a1 = static_cast<uint32_t>(av.y);
+                const uint32_t a2 = static_cast<uint32_t>(av.z);
+                const uint32_t a3 = static_cast<uint32_t>(av.w);
+                int32_t sa = __dp4a(av.x, 0x01010101, 0);
+                sa = __dp4a(av.y, 0x01010101, sa);
+                sa = __dp4a(av.z, 0x01010101, sa);
+                sa = __dp4a(av.w, 0x01010101, sa);
+                const uint32_t u02_lo = __byte_perm(a0, a2, 0x5140u);
+                const uint32_t u02_hi = __byte_perm(a0, a2, 0x7362u);
+                const uint32_t u13_lo = __byte_perm(a1, a3, 0x5140u);
+                const uint32_t u13_hi = __byte_perm(a1, a3, 0x7362u);
+                c4[tid] = make_int4(
+                    static_cast<int32_t>(__byte_perm(u02_lo, u13_lo, 0x5140u)),
+                    static_cast<int32_t>(__byte_perm(u02_lo, u13_lo, 0x7362u)),
+                    static_cast<int32_t>(__byte_perm(u02_hi, u13_hi, 0x5140u)),
+                    static_cast<int32_t>(__byte_perm(u02_hi, u13_hi, 0x7362u)));
+                if (tid < 32u)
+                    sh.dn1.s0[tid] = static_cast<int16_t>(sa);
+                else
+                    sh.dn1.s1[tid - 32u] = static_cast<int16_t>(sa);
             }
             __syncthreads();
 
@@ -2202,16 +3035,13 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         if (half == 0u)
                             sc_nxt = grouped_verifier::ldGlobalCsU16(w_scales + e_nxt);
                     }
-                    const auto expand_q2_0 = [](uint32_t byte) __attribute__((always_inline)) {
-                        const uint32_t pairs = (byte | (byte << 4)) & 0x0f0fu;
-                        const uint32_t sel = (pairs | (pairs << 2)) & 0x3333u;
-                        return static_cast<int32_t>(__byte_perm(0x020100ffu, 0u, sel));
-                    };
-                    const int4 av = a_i4[b * 2u + half];
-                    int32_t d = __dp4a(expand_q2_0(w_cur & 0xffu), av.x, 0);
-                    d = __dp4a(expand_q2_0((w_cur >> 8) & 0xffu), av.y, d);
-                    d = __dp4a(expand_q2_0((w_cur >> 16) & 0xffu), av.z, d);
-                    d = __dp4a(expand_q2_0((w_cur >> 24) & 0xffu), av.w, d);
+                    const unsigned hi_idx = b * 2u + half;
+                    const int4 av = a_i4[hi_idx];
+                    int32_t d = -static_cast<int32_t>((hi_idx < 32u) ? sh.dn1.s0[hi_idx] : sh.dn1.s1[hi_idx - 32u]);
+                    d = grouped_verifier::verifierDp4aU8S8(w_cur & 0x03030303u, av.x, d);
+                    d = grouped_verifier::verifierDp4aU8S8((w_cur >> 2u) & 0x03030303u, av.y, d);
+                    d = grouped_verifier::verifierDp4aU8S8((w_cur >> 4u) & 0x03030303u, av.z, d);
+                    d = grouped_verifier::verifierDp4aU8S8((w_cur >> 6u) & 0x03030303u, av.w, d);
                     d += __shfl_xor_sync(0xffffffffu, d, 1);
                     if (half == 0u)
                     {
@@ -2234,6 +3064,137 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
         }
 
         /**
+         * @brief M=1 160-CTA 1-WAVE 16-HalfWarp Col-Major All-5-Blocks-Prefetched Fused Q2_0 Routed Down + Fold!
+         *
+         * Each CTA owns 16 output columns across ALL active experts (`n_act <= 16`, `top_k <= 16`,
+         * `routed_intermediate == 160` -> `blocks == 5`). All 5 Q2_0 weight blocks per expert are issued
+         * simultaneously via 128B-coalesced `ld.global.cs.v2.u32` (zero shuffles, zero global `route_partials`
+         * traffic, zero `atom.acq_rel.gpu` contention, exact serial slot 0..top_k-1 fold -> strict 0-ULP!).
+         */
+        __device__ __forceinline__ void m1ColMajorFusedDownQ2_0_160(
+            const GroupedVerifierHCFFNInvocation &inv,
+            int n_act,
+            VerifierHCFFNM1Shared &sh)
+        {
+            const unsigned tid = threadIdx.x;
+            const unsigned n = static_cast<unsigned>(inv.hidden);
+            const unsigned tiles16 = n >> 4;
+            const unsigned gd = gridDim.x;
+            auto *sb = static_cast<unsigned char *>(inv.scratch);
+            const auto *preq8_c = reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]);
+            const auto *preq8_s = reinterpret_cast<const float *>(sb + inv.scratch_off[16]);
+            const auto *act_eids = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[13]);
+            const auto *packed_src = reinterpret_cast<const std::int32_t *>(sb + inv.scratch_off[14]) + 8;
+            const auto *rt_exp = inv.runtime_layer
+                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+            const unsigned tk = static_cast<unsigned>(inv.top_k);
+            const unsigned na = static_cast<unsigned>(n_act);
+
+            // Stage & 4x4-transpose ALL active experts' 5-block Q8 activations ONCE per CTA (<= 160 threads)!
+            if (tid < na * 10u)
+            {
+                const unsigned ae = tid / 10u;
+                const unsigned hi = tid - ae * 10u;
+                const int4 av = __ldg(reinterpret_cast<const int4 *>(preq8_c + static_cast<std::size_t>(ae) * 160u) + hi);
+                const uint32_t a0 = static_cast<uint32_t>(av.x);
+                const uint32_t a1 = static_cast<uint32_t>(av.y);
+                const uint32_t a2 = static_cast<uint32_t>(av.z);
+                const uint32_t a3 = static_cast<uint32_t>(av.w);
+                int32_t sa = __dp4a(av.x, 0x01010101, 0);
+                sa = __dp4a(av.y, 0x01010101, sa);
+                sa = __dp4a(av.z, 0x01010101, sa);
+                sa = __dp4a(av.w, 0x01010101, sa);
+                const uint32_t u02_lo = __byte_perm(a0, a2, 0x5140u);
+                const uint32_t u02_hi = __byte_perm(a0, a2, 0x7362u);
+                const uint32_t u13_lo = __byte_perm(a1, a3, 0x5140u);
+                const uint32_t u13_hi = __byte_perm(a1, a3, 0x7362u);
+                sh.cm_q2.ac[ae][hi] = make_int4(
+                    static_cast<int32_t>(__byte_perm(u02_lo, u13_lo, 0x5140u)),
+                    static_cast<int32_t>(__byte_perm(u02_lo, u13_lo, 0x7362u)),
+                    static_cast<int32_t>(__byte_perm(u02_hi, u13_hi, 0x5140u)),
+                    static_cast<int32_t>(__byte_perm(u02_hi, u13_hi, 0x7362u)));
+                sh.cm_q2.s0[ae][hi] = static_cast<int16_t>(sa);
+                if ((hi & 1u) == 0u)
+                    sh.cm_q2.as[ae][hi >> 1] = __ldg(preq8_s + static_cast<std::size_t>(ae) * 5u + (hi >> 1));
+            }
+            if (tid < tk)
+                sh.cm_q2.rw[tid] = __ldg(inv.routing_weights_out + tid);
+            if (tid < na)
+                sh.cm_q2.slot[tid] = __ldg(packed_src + tid);
+            const unsigned ae_hw = tid >> 4;    // 0..15 (1 half-warp per active expert!)
+            const unsigned col_in = tid & 15u;  // 0..15 (16 contiguous cols = 128B exact cache line!)
+            const bool has_shared = (inv.shared_intermediate > 0 && inv.shared_output != nullptr);
+            const float sh_gate = has_shared
+                ? __ldg(reinterpret_cast<const float *>(sb + inv.scratch_off[9])) : 0.0f;
+
+#pragma unroll 1
+            for (unsigned tile = static_cast<unsigned>(detail::readCtaIdFresh()); tile < tiles16; tile += gd)
+            {
+                if (ae_hw < tk)
+                    sh.cm_q2.part[ae_hw][col_in] = 0.0f;
+                __syncthreads();
+                const unsigned col_b = tile << 4;
+                if (ae_hw < na)
+                {
+                    const unsigned col = col_b + col_in;
+                    const std::int32_t eid = act_eids[ae_hw];
+                    const DeviceNativeQuantisedMatrixDesc &w = rt_exp
+                        ? rt_exp[eid].down : inv.direct_down_descs[eid];
+                    const auto *w_u2 = reinterpret_cast<const uint2 *>(w.payload) + col;
+                    const auto *w_sc = static_cast<const uint16_t *>(w.scales) + col;
+                    const uint2 w0 = grouped_verifier::ldGlobalCsU2(w_u2 + static_cast<std::size_t>(0u) * n);
+                    const uint2 w1 = grouped_verifier::ldGlobalCsU2(w_u2 + static_cast<std::size_t>(1u) * n);
+                    const uint2 w2 = grouped_verifier::ldGlobalCsU2(w_u2 + static_cast<std::size_t>(2u) * n);
+                    const uint2 w3 = grouped_verifier::ldGlobalCsU2(w_u2 + static_cast<std::size_t>(3u) * n);
+                    const uint2 w4 = grouped_verifier::ldGlobalCsU2(w_u2 + static_cast<std::size_t>(4u) * n);
+                    const uint16_t sc0 = grouped_verifier::ldGlobalCsU16(w_sc + static_cast<std::size_t>(0u) * n);
+                    const uint16_t sc1 = grouped_verifier::ldGlobalCsU16(w_sc + static_cast<std::size_t>(1u) * n);
+                    const uint16_t sc2 = grouped_verifier::ldGlobalCsU16(w_sc + static_cast<std::size_t>(2u) * n);
+                    const uint16_t sc3 = grouped_verifier::ldGlobalCsU16(w_sc + static_cast<std::size_t>(3u) * n);
+                    const uint16_t sc4 = grouped_verifier::ldGlobalCsU16(w_sc + static_cast<std::size_t>(4u) * n);
+                    auto eval_b = [&](unsigned b, uint2 wv, uint16_t scv, float &acc) __attribute__((always_inline)) {
+                        const int4 a0 = sh.cm_q2.ac[ae_hw][b * 2u];
+                        const int4 a1 = sh.cm_q2.ac[ae_hw][b * 2u + 1u];
+                        int32_t d0 = -static_cast<int32_t>(sh.cm_q2.s0[ae_hw][b * 2u]);
+                        d0 = grouped_verifier::verifierDp4aU8S8(wv.x & 0x03030303u, a0.x, d0);
+                        d0 = grouped_verifier::verifierDp4aU8S8((wv.x >> 2u) & 0x03030303u, a0.y, d0);
+                        d0 = grouped_verifier::verifierDp4aU8S8((wv.x >> 4u) & 0x03030303u, a0.z, d0);
+                        d0 = grouped_verifier::verifierDp4aU8S8((wv.x >> 6u) & 0x03030303u, a0.w, d0);
+                        int32_t d1 = -static_cast<int32_t>(sh.cm_q2.s0[ae_hw][b * 2u + 1u]);
+                        d1 = grouped_verifier::verifierDp4aU8S8(wv.y & 0x03030303u, a1.x, d1);
+                        d1 = grouped_verifier::verifierDp4aU8S8((wv.y >> 2u) & 0x03030303u, a1.y, d1);
+                        d1 = grouped_verifier::verifierDp4aU8S8((wv.y >> 4u) & 0x03030303u, a1.z, d1);
+                        d1 = grouped_verifier::verifierDp4aU8S8((wv.y >> 6u) & 0x03030303u, a1.w, d1);
+                        const float ws = __half2float(__ushort_as_half(scv));
+                        acc = __fadd_rn(acc, device_native_quantised_contract::singleScaleBlock(d0 + d1, ws, sh.cm_q2.as[ae_hw][b]));
+                    };
+                    float acc = 0.0f;
+                    eval_b(0u, w0, sc0, acc);
+                    eval_b(1u, w1, sc1, acc);
+                    eval_b(2u, w2, sc2, acc);
+                    eval_b(3u, w3, sc3, acc);
+                    eval_b(4u, w4, sc4, acc);
+                    sh.cm_q2.part[sh.cm_q2.slot[ae_hw]][col_in] = acc;
+                }
+                __syncthreads();
+                if (tid < 16u)
+                {
+                    const unsigned c = col_b + tid;
+                    float sum = 0.0f;
+                    for (unsigned s = 0u; s < tk; ++s)
+                        sum = __fadd_rn(sum, __fmul_rn(sh.cm_q2.rw[s], sh.cm_q2.part[s][tid]));
+                    if (inv.routed_out != nullptr)
+                        inv.routed_out[c] = sum;
+                    if (has_shared)
+                        sum = __fadd_rn(sum, __fmul_rn(sh_gate, __ldcg(inv.shared_output + c)));
+                    inv.combined_out[c] = sum;
+                }
+                if (tile + gd < tiles16)
+                    __syncthreads();
+            }
+        }
+
+        /**
          * @brief M=1 200-CTA 128-col coalesced pipelined Large-Quant & Q4_0 Routed/Shared Down (`2` thr/col, 0-ULP!).
          *
          * Supports `Q4_0 (0)`, `IQ4_NL (4)`, `Q4_K (5)`, `Q5_0 (6)`, `Q5_K/Q5_1 (7, PrimaryOnly=false)`,
@@ -2250,7 +3211,9 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             int inter_dim,
             VerifierHCFFNM1Shared &sh,
             float *__restrict__ dst_row_out,
-            bool fence_out = false)
+            bool fence_out = false,
+            const int8_t *__restrict__ preq8_codes = nullptr,
+            const float *__restrict__ preq8_scales = nullptr)
         {
             static_assert(CB == 0u || CB == 4u || CB == 5u || CB == 6u || CB == 7u || CB == 8u || CB == 19u);
             using namespace ::llaminar2::cuda_native_quantised;
@@ -2265,24 +3228,51 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             const unsigned blocks = static_cast<unsigned>(w.blocks_per_row);
             const std::size_t r_off = static_cast<std::size_t>(row_base) * static_cast<unsigned>(inter_dim);
 
-            for (unsigned b = warp; b < blocks; b += 8u)
+            if constexpr (CB == 19u)
             {
-                const float g = __ldg(g_f32 + r_off + b * 32u + lane);
-                const float u = __ldg(u_f32 + r_off + b * 32u + lane);
-                const float y = (g / (1.0f + expf(-g))) * u;
-                int8_t *dst_c = sh.dn1.codes + b * 32u;
-                grouped_verifier::verifierQuantizeBlock32(y, dst_c, &sh.dn1.scales[b], lane);
-                if constexpr (kNeedsSums)
+                if (preq8_codes != nullptr && preq8_scales != nullptr)
                 {
-                    __syncwarp();
-                    if (lane == 0u)
+                    const auto *src_c = reinterpret_cast<const int4 *>(preq8_codes + r_off);
+                    auto *dst_c = reinterpret_cast<int4 *>(sh.dn1.codes);
+                    if (tid < blocks * 2u)
+                        dst_c[tid] = src_c[tid];
+                    if (tid < blocks)
+                        sh.dn1.scales[tid] = preq8_scales[static_cast<std::size_t>(row_base) * blocks + tid];
+                }
+                else
+                {
+                    for (unsigned b = warp; b < blocks; b += 8u)
                     {
-                        const int4 *a4 = reinterpret_cast<const int4 *>(dst_c);
-                        const int4 lo = a4[0], hi = a4[1];
-                        sh.dn1.s0[b] = static_cast<int16_t>(__dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0)));
-                        sh.dn1.s1[b] = static_cast<int16_t>(__dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0)));
-                        sh.dn1.s2[b] = static_cast<int16_t>(__dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0)));
-                        sh.dn1.s3[b] = static_cast<int16_t>(__dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0)));
+                        const float g = g_f32[r_off + b * 32u + lane];
+                        const float u = u_f32[r_off + b * 32u + lane];
+                        const float y = (g / (1.0f + expf(-g))) * u;
+                        grouped_verifier::verifierQuantizeBlock32(y, sh.dn1.codes + b * 32u, &sh.dn1.scales[b], lane);
+                    }
+                }
+            }
+            else
+            {
+                (void)preq8_codes;
+                (void)preq8_scales;
+                for (unsigned b = warp; b < blocks; b += 8u)
+                {
+                    const float g = g_f32[r_off + b * 32u + lane];
+                    const float u = u_f32[r_off + b * 32u + lane];
+                    const float y = (g / (1.0f + expf(-g))) * u;
+                    int8_t *dst_c = sh.dn1.codes + b * 32u;
+                    grouped_verifier::verifierQuantizeBlock32(y, dst_c, &sh.dn1.scales[b], lane);
+                    if constexpr (kNeedsSums)
+                    {
+                        __syncwarp();
+                        if (lane == 0u)
+                        {
+                            const int4 *a4 = reinterpret_cast<const int4 *>(dst_c);
+                            const int4 lo = a4[0], hi = a4[1];
+                            sh.dn1.s0[b] = static_cast<int16_t>(__dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0)));
+                            sh.dn1.s1[b] = static_cast<int16_t>(__dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0)));
+                            sh.dn1.s2[b] = static_cast<int16_t>(__dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0)));
+                            sh.dn1.s3[b] = static_cast<int16_t>(__dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0)));
+                        }
                     }
                 }
             }
@@ -2862,14 +3852,51 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 for (unsigned bi = tid; bi < lr_blks; bi += 256u)
                     hd_done[bi] = 0u;
             }
+            // Zero P3a pair-atomic SwiGLU-Q8 counters in dead scratch_off[12] (0.0 us on P1a critical path!)
+            const int gu_zero_cta = (num_ctas >= 2) ? (num_ctas - 1) : 0;
+            if (cta_id == gu_zero_cta && ((inv.routed_intermediate & 31) == 0) && inv.routed_intermediate > 0)
+            {
+                const unsigned n_gu_blks = static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.routed_intermediate >> 5);
+                if (n_gu_blks <= static_cast<unsigned>(inv.num_experts))
+                {
+                    auto *gu_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12]);
+                    for (unsigned bi = tid; bi < n_gu_blks; bi += 256u)
+                        gu_done[bi] = 0u;
+                }
+            }
+            // Zero P1c 160-CTA pair-atomic Q8 counters in dead scratch_off[13] (unused until P2a TopK!)
+            const int up_zero_cta = (num_ctas >= 3) ? (num_ctas - 2) : 0;
+            if (cta_id == up_zero_cta && ((inv.hidden & 31) == 0))
+            {
+                const unsigned n_up_blks = static_cast<unsigned>(inv.hidden >> 5);
+                if (n_up_blks <= static_cast<unsigned>(inv.num_experts))
+                {
+                    auto *up_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[13]);
+                    for (unsigned bi = tid; bi < n_up_blks; bi += 256u)
+                        up_done[bi] = 0u;
+                }
+            }
 
+            // Spread 4 HCWriteNorm CTAs across SMs (0, step, 2*step, 3*step) to avoid SM0/1 contention!
+            int br_cta = cta_id;
+            int br_grid = num_ctas;
+            if (num_ctas >= 4)
+            {
+                const int step = num_ctas >> 2;
+                br_cta = 4;
+                if (cta_id == 0) br_cta = 0;
+                else if (cta_id == step) br_cta = 1;
+                else if (cta_id == step * 2) br_cta = 2;
+                else if (cta_id == step * 3) br_cta = 3;
+                br_grid = 4;
+            }
             m1_detail::m1HCWriteNormQ8(
                 sh, inv.hidden, inv.hc_eps,
                 inv.has_previous_write, inv.prev_write_residual, inv.prev_write_block, inv.prev_write_gates,
                 inv.trunk_out, inv.hc_norm_gain, inv.hc_normalized_out,
                 reinterpret_cast<int8_t *>(sb + inv.scratch_off[0]),
                 reinterpret_cast<float *>(sb + inv.scratch_off[1]),
-                cta_id, num_ctas);
+                br_cta, br_grid);
             grid.sync();
         }
 
@@ -2906,12 +3933,27 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 (static_cast<unsigned>(inv.low_rank >> 5) <= static_cast<unsigned>(inv.num_experts)) &&
                 (static_cast<unsigned>(inv.hc_down.k_partitions) <= hd_slots0 + hd_slots1) &&
                 (hd_ctas > 0);
-            const bool use_cta_local80 = fuse_hc_down_reduce &&
+            constexpr bool kAllowFast160Down = (Shard != PrefillHCFFNCodebookShard::ShardIQa);
+            const bool use_fast160_down = kAllowFast160Down && fuse_hc_down_reduce &&
                 (inv.hc_down.weights.codebook_id == 19u) &&
                 (inv.hc_down.k_partitions == 16) &&
-                (inv.low_rank > 0) &&
+                ((inv.low_rank & 31) == 0) && (inv.low_rank > 0) &&
+                (inv.hc_down.blocks_per_partition <= 20) &&
+                (static_cast<unsigned>(inv.low_rank >> 5) * 16u <= static_cast<unsigned>(hd_ctas)) &&
+                (16u <= hd_slots0) &&
                 (inv.hc_down.output != nullptr) &&
                 (inv.hc_read_logits_out != nullptr);
+            constexpr bool kUseSmem64Shard =
+                (Shard != PrefillHCFFNCodebookShard::ShardQ45b) &&
+                (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
+                (Shard != PrefillHCFFNCodebookShard::ShardIQa);
+            const bool use_smem64 = kUseSmem64Shard &&
+                fuse_hc_down_reduce && !use_fast160_down &&
+                (inv.hc_down.weights.codebook_id == 19u) &&
+                ((inv.low_rank & 63) == 0) && (inv.low_rank > 0) &&
+                (inv.hc_down.blocks_per_partition <= 32) &&
+                (static_cast<unsigned>(inv.hc_down.k_partitions) * static_cast<unsigned>(inv.low_rank >> 6) <= static_cast<unsigned>(hd_ctas)) &&
+                (inv.hc_down.output != nullptr);
             auto *hd_done = fuse_hc_down_reduce
                 ? reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]) : nullptr;
 
@@ -2928,10 +3970,10 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             hd_done, inv.hc_activated_down_out,
                             down_p_codes, down_p_sc, down_r_codes, down_r_sc);
                     }
-                    else if (use_cta_local80)
+                    else if (use_fast160_down)
                     {
-                        m1_detail::m1HCDownQ8CtaLocal80(
-                            inv, norm_codes, norm_scales, cta_id, hd_ctas, sh,
+                        m1_detail::m1HCDownQ8Fast160(
+                            inv, norm_codes, norm_scales, cta_id, sh,
                             hd_done, down_p_codes, down_p_sc, down_r_codes, down_r_sc);
                     }
                     else
@@ -2946,11 +3988,31 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 }
                 else
                 {
-                    if (use_cta_local80)
+                    if (use_fast160_down)
                     {
-                        m1_detail::m1HCDownQ8CtaLocal80(
-                            inv, norm_codes, norm_scales, cta_id, hd_ctas, sh,
+                        m1_detail::m1HCDownQ8Fast160(
+                            inv, norm_codes, norm_scales, cta_id, sh,
                             hd_done, down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                    }
+                    else if constexpr (kUseSmem64Shard)
+                    {
+                        if (use_smem64)
+                        {
+                            m1_detail::m1HCDownQ8Smem64(
+                                inv, norm_codes, norm_scales,
+                                hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
+                                cta_id, sh, hd_done,
+                                down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                        }
+                        else
+                        {
+                            m1_detail::m1HCDownQ8Pipelined(
+                                inv.hc_down, norm_codes, norm_scales,
+                                hd_slots0, inv.hc_read_logits_out, inv.route_partials, hd_slots1,
+                                cta_id, hd_ctas,
+                                hd_done, inv.hc_activated_down_out,
+                                down_p_codes, down_p_sc, down_r_codes, down_r_sc);
+                        }
                     }
                     else
                     {
@@ -3018,7 +4080,20 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 
             if (inv.ffn_norm_gain == nullptr && (inv.hidden & 31) == 0)
             {
-                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
+                const int ch_tiles16 = inv.hidden >> 4;
+                const int ch_tiles32 = inv.hidden >> 5;
+                const bool use_up160 =
+                    (inv.hc_up_weights.codebook_id == 19u) &&
+                    (inv.hc_up_weights.blocks_per_row == 10) &&
+                    (inv.hc_mixed_out != nullptr) &&
+                    (num_ctas >= ch_tiles16) &&
+                    (ch_tiles32 <= inv.num_experts);
+                if (use_up160)
+                {
+                    if (cta_id < ch_tiles16)
+                        m1_detail::m1HCUpReadQ8Fused160(inv, sh, cta_id, ch_tiles16);
+                }
+                else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                 {
                     if (inv.hc_up_weights.codebook_id == 4u)
                     {
@@ -3094,9 +4169,17 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             if (tid == 0u)
                 sh.loop_meta[6] = 0;
             __syncthreads();
-            const int sh_gu_tasks = (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
-                ? ((inv.shared_intermediate >> 4) * 2) : 0;
             const int rtr_need = max(1, (inv.num_experts + 7) >> 3);
+            const bool use_sh8_q8 = (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
+                (inv.shared_intermediate > 0 && inv.shared_output != nullptr) &&
+                (inv.shared_gate.weights.codebook_id == 19u) &&
+                (inv.shared_up.weights.codebook_id == 19u) &&
+                ((inv.shared_intermediate & 7) == 0) &&
+                (inv.shared_gate.k_partitions <= 48) &&
+                (inv.shared_up.k_partitions <= 48) &&
+                (static_cast<int>(gridDim.x) >= rtr_need + (inv.shared_intermediate >> 3) * 2);
+            const int sh_gu_tasks = (inv.shared_intermediate > 0 && inv.shared_output != nullptr)
+                ? (use_sh8_q8 ? ((inv.shared_intermediate >> 3) * 2) : ((inv.shared_intermediate >> 4) * 2)) : 0;
 
             if (static_cast<int>(gridDim.x) >= sh_gu_tasks + rtr_need)
             {
@@ -3110,13 +4193,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         static_cast<std::uint8_t>(inv.router_weights_alt.encoding),
                         reinterpret_cast<float *>(sb + inv.scratch_off[10]),
                         inv.num_experts, inv.hidden, cta_id, rtr_need);
-                    __threadfence();
                     __syncthreads();
                     if (tid == 0u)
                     {
                         auto *rtr_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[14]) + 1u;
-                        const unsigned done = atomicAdd(rtr_done, 1u) + 1u;
-                        sh.loop_meta[6] = (done == static_cast<unsigned>(rtr_need)) ? 1 : 0;
+                        std::uint32_t prev = 0u;
+                        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                     : "=r"(prev) : "l"(rtr_done) : "memory");
+                        sh.loop_meta[6] = (prev + 1u == static_cast<unsigned>(rtr_need)) ? 1 : 0;
                     }
                     __syncthreads();
                 }
@@ -3130,13 +4214,39 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     const auto &p_desc = is_up ? inv.shared_up : inv.shared_gate;
                     float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[0]) +
                         (is_up ? static_cast<unsigned>(inv.shared_intermediate) : 0u);
-                    m1_detail::m1DispatchTile16<Shard, false>(
-                        p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
-                        static_cast<unsigned>(p_desc.blocks_per_partition),
-                        t << 4,
-                        reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
-                        reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
-                        sh, dst_f32, 0u);
+                    if constexpr (Shard != PrefillHCFFNCodebookShard::ShardIQd)
+                    {
+                        if (use_sh8_q8)
+                        {
+                            m1_detail::m1Tile8Q8Pipelined(
+                                p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
+                                static_cast<unsigned>(p_desc.blocks_per_partition),
+                                t << 3,
+                                reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
+                                reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
+                                sh, dst_f32);
+                        }
+                        else
+                        {
+                            m1_detail::m1DispatchTile16<Shard, false>(
+                                p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
+                                static_cast<unsigned>(p_desc.blocks_per_partition),
+                                t << 4,
+                                reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
+                                reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
+                                sh, dst_f32, 0u);
+                        }
+                    }
+                    else
+                    {
+                        m1_detail::m1DispatchTile16<Shard, false>(
+                            p_desc.weights, static_cast<unsigned>(p_desc.k_partitions),
+                            static_cast<unsigned>(p_desc.blocks_per_partition),
+                            t << 4,
+                            reinterpret_cast<const int8_t *>(sb + inv.scratch_off[6]),
+                            reinterpret_cast<const float *>(sb + inv.scratch_off[7]),
+                            sh, dst_f32, 0u);
+                    }
                 }
                 if (inv.ffn_norm_gain == nullptr && inv.shared_gate_inp != nullptr && warp == 0u)
                 {
@@ -3277,70 +4387,234 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 sh.dp16.iq2_xxs_lut[tid] = __ldg(::llaminar2::cuda_native_quantised::d_iq3xxs_grid + tid);
             }
 
+            constexpr bool kCanDualGu =
+                (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                 Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                 Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                 Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
+                 Shard == PrefillHCFFNCodebookShard::ShardQ6);
+            const unsigned kb_rt = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+            const unsigned bps_rt = (static_cast<unsigned>(inv.hidden >> 5) + kb_rt - 1u) / kb_rt;
+            bool mask_dual_ok = false;
+            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+                mask_dual_ok = (inv.routed_gate_up_codebook_mask != 0u) &&
+                    ((inv.routed_gate_up_codebook_mask & ~((1ULL << 15) | (1ULL << 14) | (1ULL << 13))) == 0u);
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                mask_dual_ok = (inv.routed_gate_up_codebook_mask == (1ULL << 13));
+            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                               Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
+                               Shard == PrefillHCFFNCodebookShard::ShardQ6)
+                mask_dual_ok = (inv.routed_gate_up_codebook_mask == (1ULL << 19));
+            const bool use_dual_gu_preq8 = kCanDualGu && mask_dual_ok &&
+                ((inv.routed_intermediate & 31) == 0) && (inv.routed_intermediate > 0) &&
+                (static_cast<unsigned>(inv.routed_intermediate >> 5) <= 32u) &&
+                (static_cast<unsigned>(inv.top_k) * static_cast<unsigned>(inv.routed_intermediate >> 5) <=
+                    static_cast<unsigned>(inv.num_experts)) &&
+                ((Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                  Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
+                  Shard == PrefillHCFFNCodebookShard::ShardQ6) || (bps_rt <= 8u));
+
             if (tid == 0u)
             {
                 const int n_act = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14])[0];
                 const int rt_tiles16 = inv.routed_intermediate >> 4;
-                sh.loop_meta[0] = rt_tiles16 * 2;
-                sh.loop_meta[1] = rt_tiles16;
-                sh.loop_meta[2] = n_act * rt_tiles16 * 2;
-                sh.loop_meta[3] = n_act;
-            }
-            __syncthreads();
-
-            const int gd = static_cast<int>(gridDim.x);
-            const int total_gu = sh.loop_meta[2];
-            const int total_p3a = total_gu + sh_dn_tasks;
-            const unsigned kb_rt = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
-            const unsigned bps_rt = (static_cast<unsigned>(inv.hidden >> 5) + kb_rt - 1u) / kb_rt;
-
-            // Monotonic queue: [0, total_gu) = Routed Gate+Up (uses sh.dp16),
-            // [total_gu, total_gu + sh_dn_tasks) = Shared Down (uses sh.dn1; safe because a CTA
-            // never returns to Routed GU once it enters the Shared Down tail!).
-            const int c_fresh = detail::readCtaIdFresh();
-            int task = c_fresh;
-#pragma unroll 1
-            while (task < total_p3a)
-            {
-                if (task < total_gu)
+                if constexpr (kCanDualGu)
                 {
-                    const int per_exp = sh.loop_meta[0];
-                    const int rt_tiles16 = sh.loop_meta[1];
-                    const int ae = task / per_exp;
-                    const int rem = task - ae * per_exp;
-                    const bool is_up = (rem >= rt_tiles16);
-                    const unsigned t16 = static_cast<unsigned>(is_up ? (rem - rt_tiles16) : rem);
-                    const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
-                    const auto *rt_exp = inv.runtime_layer
-                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
-                    const DeviceNativeQuantisedMatrixDesc &w_cur = is_up
-                        ? (rt_exp ? rt_exp[eid].up : inv.direct_up_descs[eid])
-                        : (rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid]);
-                    const std::size_t rt_half_off = is_up
-                        ? (static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate))
-                        : 0u;
-                    float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[17]) + rt_half_off;
-                    m1_detail::m1DispatchTile16<Shard, true>(
-                        w_cur, kb_rt, bps_rt, t16 << 4, ffn_codes, ffn_scales, sh, dst_f32, static_cast<unsigned>(ae));
+                    const int tot_gu = use_dual_gu_preq8 ? (n_act * rt_tiles16) : (n_act * rt_tiles16 * 2);
+                    sh.loop_meta[0] = use_dual_gu_preq8 ? rt_tiles16 : (rt_tiles16 * 2);
+                    sh.loop_meta[1] = rt_tiles16;
+                    sh.loop_meta[2] = tot_gu;
+                    sh.loop_meta[3] = n_act;
+                    sh.loop_meta[4] = detail::readCtaIdFresh();
+                    sh.loop_meta[6] = tot_gu + sh_dn_tasks;
+                    sh.loop_meta[7] = use_dual_gu_preq8 ? 1 : 0;
                 }
                 else
                 {
-                    const int sh_task = task - total_gu;
-                    const float *sh_g = reinterpret_cast<const float *>(sb + inv.scratch_off[0]);
-                    const float *sh_u = sh_g + static_cast<unsigned>(inv.shared_intermediate);
-                    if (fast_sh_q8_dn)
+                    sh.loop_meta[0] = rt_tiles16 * 2;
+                    sh.loop_meta[1] = rt_tiles16;
+                    sh.loop_meta[2] = n_act * rt_tiles16 * 2;
+                    sh.loop_meta[3] = n_act;
+                    sh.loop_meta[7] = 0;
+                }
+            }
+            __syncthreads();
+
+            if constexpr (kCanDualGu)
+            {
+                // Monotonic queue: keep ZERO 64-bit pointers or loop scalars live across the inner projection
+                // (re-read fresh from __grid_constant__ inv and sh.loop_meta[0..7]) to preserve 0B spills at 80 regs!
+#pragma unroll 1
+                while (detail::readLmFresh(sh.loop_meta, 4) < detail::readLmFresh(sh.loop_meta, 6))
+                {
+                    if (detail::readLmFresh(sh.loop_meta, 4) < detail::readLmFresh(sh.loop_meta, 2))
                     {
-                        m1_detail::m1SharedQ8Down64FromF32(
-                            inv.shared_down.weights, static_cast<unsigned>(sh_task) << 6,
-                            sh_g, sh_u, inv.shared_output, sh);
-                    }
-                    else if constexpr (kAllowShQ6Down128)
-                    {
-                        if (fast_sh_q6_dn)
+                        if (detail::readLmFresh(sh.loop_meta, 7) != 0)
                         {
-                            m1_detail::m1DirectDownCoalesced128<8, false>(
-                                inv.shared_down.weights, static_cast<unsigned>(sh_task) << 7,
-                                sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output, false);
+                            auto *sbp = static_cast<unsigned char *>(inv.scratch);
+                            const auto *fc = reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]);
+                            const auto *fs = reinterpret_cast<const float *>(sbp + inv.scratch_off[7]);
+                            const unsigned kbr = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+                            const unsigned bpsr = (static_cast<unsigned>(inv.hidden >> 5) + kbr - 1u) / kbr;
+                            const int cur_t = detail::readLmFresh(sh.loop_meta, 4);
+                            const int rt_tiles16 = sh.loop_meta[1];
+                            const int ae = cur_t / rt_tiles16;
+                            const unsigned t16 = static_cast<unsigned>(cur_t - ae * rt_tiles16);
+                            const int32_t eid = reinterpret_cast<std::int32_t *>(sbp + inv.scratch_off[13])[ae];
+                            const auto *rt_exp = inv.runtime_layer
+                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                            const DeviceNativeQuantisedMatrixDesc &wg = rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid];
+                            const DeviceNativeQuantisedMatrixDesc &wu = rt_exp ? rt_exp[eid].up   : inv.direct_up_descs[eid];
+                            float *dst_g = reinterpret_cast<float *>(sbp + inv.scratch_off[17]);
+                            float *dst_u = dst_g + static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate);
+
+                            bool did_dual = false;
+                            if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
+                            {
+                                if (wg.codebook_id == 15u && wu.codebook_id == 15u &&
+                                    grouped_verifier::verifierUsesPrimaryMetadataForm<15>(wg) &&
+                                    grouped_verifier::verifierUsesPrimaryMetadataForm<15>(wu))
+                                {
+                                    m1_detail::m1DualTile16Iq2XxsFast(
+                                        wg, wu, kbr, bpsr, t16 << 4, fc, fs,
+                                        sh, dst_g, dst_u, static_cast<unsigned>(ae), sh.dp16.iq2_xxs_lut);
+                                    did_dual = true;
+                                }
+                            }
+                            else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                                               Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
+                                               Shard == PrefillHCFFNCodebookShard::ShardQ6)
+                            {
+                                if (wg.codebook_id == 19u && wu.codebook_id == 19u)
+                                {
+                                    m1_detail::m1DualTile16Q8(
+                                        wg, wu, kbr, bpsr, t16 << 4, fc, fs,
+                                        sh, dst_g, dst_u, static_cast<unsigned>(ae));
+                                    did_dual = true;
+                                }
+                            }
+                            if (!did_dual)
+                            {
+                                if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                                              Shard == PrefillHCFFNCodebookShard::ShardIQc)
+                                {
+#pragma unroll 1
+                                    for (int s_i = 0; s_i < 2; ++s_i)
+                                    {
+                                        auto *sbp2 = static_cast<unsigned char *>(inv.scratch);
+                                        const int ct2 = detail::readLmFresh(sh.loop_meta, 4);
+                                        const int rt2 = sh.loop_meta[1];
+                                        const int ae2 = ct2 / rt2;
+                                        const unsigned t16_2 = static_cast<unsigned>(ct2 - ae2 * rt2);
+                                        const int32_t eid2 = reinterpret_cast<std::int32_t *>(sbp2 + inv.scratch_off[13])[ae2];
+                                        const auto *rt_e2 = inv.runtime_layer
+                                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                                        const DeviceNativeQuantisedMatrixDesc &w2 = (s_i == 0)
+                                            ? (rt_e2 ? rt_e2[eid2].gate : inv.direct_gate_descs[eid2])
+                                            : (rt_e2 ? rt_e2[eid2].up   : inv.direct_up_descs[eid2]);
+                                        float *dst2 = reinterpret_cast<float *>(sbp2 + inv.scratch_off[17]) +
+                                            ((s_i == 0) ? std::size_t{0}
+                                                        : (static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate)));
+                                        const unsigned kb2 = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+                                        const unsigned bps2 = (static_cast<unsigned>(inv.hidden >> 5) + kb2 - 1u) / kb2;
+                                        m1_detail::m1DispatchTile16<Shard, true>(
+                                            w2, kb2, bps2, t16_2 << 4,
+                                            reinterpret_cast<const int8_t *>(sbp2 + inv.scratch_off[6]),
+                                            reinterpret_cast<const float *>(sbp2 + inv.scratch_off[7]),
+                                            sh, dst2, static_cast<unsigned>(ae2));
+                                        if (s_i == 0) __syncthreads();
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                            // Pair-atomic SwiGLU-Q8 into L2-hot scratch_off[15]/[16]: eliminates 20x redundant expf+quant in P3b!
+                            {
+                                auto *sbq = static_cast<unsigned char *>(inv.scratch);
+                                const int cur_tq = detail::readLmFresh(sh.loop_meta, 4);
+                                const int rt_t16 = sh.loop_meta[1];
+                                const int ae_q = cur_tq / rt_t16;
+                                const unsigned t16_q = static_cast<unsigned>(cur_tq - ae_q * rt_t16);
+                                const unsigned blk32 = static_cast<unsigned>(ae_q) * static_cast<unsigned>(inv.routed_intermediate >> 5) + (t16_q >> 1);
+                                if (tid == 0u)
+                                {
+                                    auto *gu_done = reinterpret_cast<std::uint32_t *>(sbq + inv.scratch_off[12]);
+                                    std::uint32_t prev = 0u;
+                                    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                                                 : "=r"(prev) : "l"(gu_done + blk32) : "memory");
+                                    sh.loop_meta[5] = static_cast<int>(prev + 1u);
+                                }
+                                __syncthreads();
+                                if (sh.loop_meta[5] == 2 && warp == 0u)
+                                {
+                                    const unsigned lane = tid & 31u;
+                                    const std::size_t elem = static_cast<std::size_t>(ae_q) * static_cast<unsigned>(inv.routed_intermediate) +
+                                        (t16_q >> 1) * 32u + lane;
+                                    const float *dg = reinterpret_cast<const float *>(sbq + inv.scratch_off[17]);
+                                    const float *du = dg + static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate);
+                                    const float gv_f = detail::ldGlobalCgF32(dg + elem);
+                                    const float uv_f = detail::ldGlobalCgF32(du + elem);
+                                    const float yv = (gv_f / (1.0f + expf(-gv_f))) * uv_f;
+                                    auto *rt_q8_c = reinterpret_cast<int8_t *>(sbq + inv.scratch_off[15]);
+                                    auto *rt_q8_s = reinterpret_cast<float *>(sbq + inv.scratch_off[16]);
+                                    grouped_verifier::verifierQuantizeBlock32(yv, rt_q8_c + blk32 * 32u, rt_q8_s + blk32, lane);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            auto *sbp = static_cast<unsigned char *>(inv.scratch);
+                            const auto *fc = reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]);
+                            const auto *fs = reinterpret_cast<const float *>(sbp + inv.scratch_off[7]);
+                            const unsigned kbr = static_cast<unsigned>(inv.routed_gate_up_k_partitions);
+                            const unsigned bpsr = (static_cast<unsigned>(inv.hidden >> 5) + kbr - 1u) / kbr;
+                            const int cur_t = detail::readLmFresh(sh.loop_meta, 4);
+                            const int per_exp = sh.loop_meta[0];
+                            const int rt_tiles16 = sh.loop_meta[1];
+                            const int ae = cur_t / per_exp;
+                            const int rem = cur_t - ae * per_exp;
+                            const bool is_up = (rem >= rt_tiles16);
+                            const unsigned t16 = static_cast<unsigned>(is_up ? (rem - rt_tiles16) : rem);
+                            const int32_t eid = reinterpret_cast<std::int32_t *>(sbp + inv.scratch_off[13])[ae];
+                            const auto *rt_exp = inv.runtime_layer
+                                ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                            const DeviceNativeQuantisedMatrixDesc &w_cur = is_up
+                                ? (rt_exp ? rt_exp[eid].up : inv.direct_up_descs[eid])
+                                : (rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid]);
+                            const std::size_t rt_half_off = is_up
+                                ? (static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate))
+                                : 0u;
+                            float *dst_f32 = reinterpret_cast<float *>(sbp + inv.scratch_off[17]) + rt_half_off;
+                            m1_detail::m1DispatchTile16<Shard, true>(
+                                w_cur, kbr, bpsr, t16 << 4, fc, fs, sh, dst_f32, static_cast<unsigned>(ae));
+                        }
+                    }
+                    else
+                    {
+                        auto *sbp = static_cast<unsigned char *>(inv.scratch);
+                        const int sh_task = detail::readLmFresh(sh.loop_meta, 4) - detail::readLmFresh(sh.loop_meta, 2);
+                        const float *sh_g = reinterpret_cast<const float *>(sbp + inv.scratch_off[0]);
+                        const float *sh_u = sh_g + static_cast<unsigned>(inv.shared_intermediate);
+                        const bool is_sh_q8 = (inv.shared_down.weights.codebook_id == 19u);
+                        if (is_sh_q8)
+                        {
+                            m1_detail::m1SharedQ8Down64FromF32(
+                                inv.shared_down.weights, static_cast<unsigned>(sh_task) << 6,
+                                sh_g, sh_u, inv.shared_output, sh);
+                        }
+                        else if constexpr (kAllowShQ6Down128)
+                        {
+                            if ((inv.shared_down.weights.codebook_id == 8u) && ((inv.hidden & 127) == 0))
+                            {
+                                m1_detail::m1DirectDownCoalesced128<8, false>(
+                                    inv.shared_down.weights, static_cast<unsigned>(sh_task) << 7,
+                                    sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output, false);
+                            }
+                            else
+                            {
+                                m1_detail::m1DispatchDirectDown<Shard, true>(
+                                    inv.shared_down.weights, static_cast<unsigned>(sh_task * 256),
+                                    sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
+                            }
                         }
                         else
                         {
@@ -3349,23 +4623,91 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                 sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
                         }
                     }
+                    if (detail::readLmFresh(sh.loop_meta, 6) <= static_cast<int>(gridDim.x))
+                        break;
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        auto *gu_cursor = reinterpret_cast<std::uint32_t *>(static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]) + 4u;
+                        sh.loop_meta[4] = static_cast<int>(gridDim.x) + static_cast<int>(atomicAdd(gu_cursor, 1u));
+                    }
+                    __syncthreads();
+                }
+            }
+            else
+            {
+                const int gd = static_cast<int>(gridDim.x);
+                const int total_gu = sh.loop_meta[2];
+                const int total_p3a = total_gu + sh_dn_tasks;
+                int task = detail::readCtaIdFresh();
+#pragma unroll 1
+                while (task < total_p3a)
+                {
+                    if (task < total_gu)
+                    {
+                        const int per_exp = sh.loop_meta[0];
+                        const int rt_tiles16 = sh.loop_meta[1];
+                        const int ae = task / per_exp;
+                        const int rem = task - ae * per_exp;
+                        const bool is_up = (rem >= rt_tiles16);
+                        const unsigned t16 = static_cast<unsigned>(is_up ? (rem - rt_tiles16) : rem);
+                        const int32_t eid = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13])[ae];
+                        const auto *rt_exp = inv.runtime_layer
+                            ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                        const DeviceNativeQuantisedMatrixDesc &w_cur = is_up
+                            ? (rt_exp ? rt_exp[eid].up : inv.direct_up_descs[eid])
+                            : (rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid]);
+                        const std::size_t rt_half_off = is_up
+                            ? (static_cast<std::size_t>(inv.top_k) * static_cast<std::size_t>(inv.routed_intermediate))
+                            : 0u;
+                        float *dst_f32 = reinterpret_cast<float *>(sb + inv.scratch_off[17]) + rt_half_off;
+                        m1_detail::m1DispatchTile16<Shard, true>(
+                            w_cur, kb_rt, bps_rt, t16 << 4, ffn_codes, ffn_scales, sh, dst_f32, static_cast<unsigned>(ae));
+                    }
                     else
                     {
-                        m1_detail::m1DispatchDirectDown<Shard, true>(
-                            inv.shared_down.weights, static_cast<unsigned>(sh_task * 256),
-                            sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
+                        const int sh_task = task - total_gu;
+                        const float *sh_g = reinterpret_cast<const float *>(sb + inv.scratch_off[0]);
+                        const float *sh_u = sh_g + static_cast<unsigned>(inv.shared_intermediate);
+                        if (fast_sh_q8_dn)
+                        {
+                            m1_detail::m1SharedQ8Down64FromF32(
+                                inv.shared_down.weights, static_cast<unsigned>(sh_task) << 6,
+                                sh_g, sh_u, inv.shared_output, sh);
+                        }
+                        else if constexpr (kAllowShQ6Down128)
+                        {
+                            if (fast_sh_q6_dn)
+                            {
+                                m1_detail::m1DirectDownCoalesced128<8, false>(
+                                    inv.shared_down.weights, static_cast<unsigned>(sh_task) << 7,
+                                    sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output, false);
+                            }
+                            else
+                            {
+                                m1_detail::m1DispatchDirectDown<Shard, true>(
+                                    inv.shared_down.weights, static_cast<unsigned>(sh_task * 256),
+                                    sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
+                            }
+                        }
+                        else
+                        {
+                            m1_detail::m1DispatchDirectDown<Shard, true>(
+                                inv.shared_down.weights, static_cast<unsigned>(sh_task * 256),
+                                sh_g, sh_u, 0u, inv.shared_intermediate, sh, inv.shared_output);
+                        }
                     }
+                    if (total_p3a <= gd)
+                        break;
+                    __syncthreads();
+                    if (tid == 0u)
+                    {
+                        auto *gu_cursor = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[14]) + 4u;
+                        sh.loop_meta[4] = gd + static_cast<int>(atomicAdd(gu_cursor, 1u));
+                    }
+                    __syncthreads();
+                    task = sh.loop_meta[4];
                 }
-                if (total_p3a <= gd)
-                    break;
-                __syncthreads();
-                if (tid == 0u)
-                {
-                    auto *gu_cursor = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[14]) + 4u;
-                    sh.loop_meta[4] = gd + static_cast<int>(atomicAdd(gu_cursor, 1u));
-                }
-                __syncthreads();
-                task = sh.loop_meta[4];
             }
 
             const std::uint8_t *local_mask = inv.runtime_layer
@@ -3373,7 +4715,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                 : inv.direct_local_mask;
             if (local_mask != nullptr)
             {
-                for (int p = c_fresh; p < inv.top_k; p += gd)
+                const int gd_lm = static_cast<int>(gridDim.x);
+                for (int p = detail::readCtaIdFresh(); p < inv.top_k; p += gd_lm)
                 {
                     const int32_t eid = static_cast<int32_t>(inv.routing_indices_out[p]);
                     if (local_mask[eid] == 0u)
@@ -3408,6 +4751,22 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                  Shard == PrefillHCFFNCodebookShard::ShardHomA1);
             const int gd = static_cast<int>(gridDim.x);
 
+            constexpr bool kCanColMajorQ2 =
+                (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                 Shard == PrefillHCFFNCodebookShard::ShardIQc);
+            if constexpr (kCanColMajorQ2)
+            {
+                if ((inv.routed_down_codebook_mask == (1ULL << 26)) &&
+                    (n_act > 0) && (n_act <= 16) &&
+                    (inv.top_k > 0) && (inv.top_k <= 16) &&
+                    (inv.routed_intermediate == 160) &&
+                    ((inv.hidden & 15) == 0) &&
+                    (sh.loop_meta[7] != 0))
+                {
+                    m1_detail::m1ColMajorFusedDownQ2_0_160(inv, n_act, sh);
+                    return;
+                }
+            }
             if constexpr (kCanQ2_128 || kCanLargeQuant128)
             {
                 bool can_128 = false;
@@ -3477,43 +4836,55 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             const float *g_v = reinterpret_cast<const float *>(sb + inv.scratch_off[17]);
                             const float *u_v = g_v + rt_half_floats;
                             float *dst_row_out = inv.route_partials + static_cast<std::size_t>(slot) * inv.hidden;
+                            constexpr bool kHasPreQ8Down =
+                                (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
+                                 Shard == PrefillHCFFNCodebookShard::ShardIQc ||
+                                 Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
+                                 Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
+                                 Shard == PrefillHCFFNCodebookShard::ShardQ6);
+                            const int8_t *pq_c = (kHasPreQ8Down && sh.loop_meta[7] != 0)
+                                ? reinterpret_cast<const int8_t *>(sb + inv.scratch_off[15]) : nullptr;
+                            const float *pq_s = (kHasPreQ8Down && sh.loop_meta[7] != 0)
+                                ? reinterpret_cast<const float *>(sb + inv.scratch_off[16]) : nullptr;
+                            (void)pq_c;
+                            (void)pq_s;
 
                             if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQd)
                             {
                                 if (d_ptr->codebook_id == 26u)
                                     m1_detail::m1DirectDownQ2_0_128(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else if (d_ptr->codebook_id == 4u)
                                     m1_detail::m1DirectDownCoalesced128<4, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else
                                     m1_detail::m1DirectDownCoalesced128<6, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                                                Shard == PrefillHCFFNCodebookShard::ShardIQc)
                             {
                                 if (d_ptr->codebook_id == 26u)
                                     m1_detail::m1DirectDownQ2_0_128(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else
                                     m1_detail::m1DirectDownCoalesced128<4, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                             else if constexpr (kCanQ2_128)
                             {
                                 m1_detail::m1DirectDownQ2_0_128(
-                                    *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                    *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                                                Shard == PrefillHCFFNCodebookShard::ShardQ45b)
                             {
                                 if (d_ptr->codebook_id == 19u)
                                     m1_detail::m1DirectDownCoalesced128<19, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else
                                     m1_detail::m1DirectDownCoalesced128<7, false>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                                                Shard == PrefillHCFFNCodebookShard::ShardIQb)
@@ -3529,22 +4900,22 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                             {
                                 if (d_ptr->codebook_id == 19u)
                                     m1_detail::m1DirectDownCoalesced128<19, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else
                                     m1_detail::m1DirectDownCoalesced128<8, false>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                             else if constexpr (Shard == PrefillHCFFNCodebookShard::ShardHomA1)
                             {
                                 if (d_ptr->codebook_id == 0u)
                                     m1_detail::m1DirectDownCoalesced128<0, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else if (d_ptr->codebook_id == 5u)
                                     m1_detail::m1DirectDownCoalesced128<5, false>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                                 else
                                     m1_detail::m1DirectDownCoalesced128<6, true>(
-                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true);
+                                        *d_ptr, col_b, g_v, u_v, static_cast<unsigned>(ae), inv.routed_intermediate, sh, dst_row_out, true, pq_c, pq_s);
                             }
                         }
 

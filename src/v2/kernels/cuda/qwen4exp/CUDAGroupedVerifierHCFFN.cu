@@ -153,13 +153,31 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     if (!entry) entry = detail::lookupVerifierHCFFNShard4Entry(shard);
     if (!entry) entry = detail::lookupVerifierHCFFNShardCompatEntry();
 
+    // 23,072 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave M1 DN!).
+    const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
+        hardware.sm_count > 4 ? 2u : 0u);
+    auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+        device, entry, kThreads, 0u, workspace_generation,
+        NativeResidentLaunchPolicy::Cooperative, co_residency);
+    bool occupancy_demoted = false;
+    if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
+    {
+        occupancy_demoted = true;
+        shard = PrefillHCFFNCodebookShard::GeneralCompat;
+        uses_m1_kernel = false;
+        entry = detail::lookupVerifierHCFFNShardCompatEntry();
+        admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
+            device, entry, kThreads, 0u, workspace_generation,
+            NativeResidentLaunchPolicy::Cooperative, co_residency);
+    }
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)
     {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true, std::memory_order_relaxed))
         {
-            LOG_WARN("[CUDAGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard for "
-                     << "hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
+            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard"
+                     << (occupancy_demoted ? " (occupancy demotion: maxGrid<=32)" : "")
+                     << " for hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
                      << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
                      << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
                      << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec
@@ -172,23 +190,8 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
             "cuda_verifier_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),
             {{"gu_mask", std::to_string(inv.routed_gate_up_codebook_mask)},
-             {"dn_mask", std::to_string(inv.routed_down_codebook_mask)}});
-    }
-
-    // 23,072 B CTA SMEM fits 2 CTAs/SM (160 CTAs on 82-SM sm_86 -> exact 1-wave M1 DN!).
-    const auto co_residency = NativeCoResidencyReservation::reserveProcessors(
-        hardware.sm_count > 4 ? 2u : 0u);
-    auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
-        device, entry, kThreads, 0u, workspace_generation,
-        NativeResidentLaunchPolicy::Cooperative, co_residency);
-    if (shard != PrefillHCFFNCodebookShard::GeneralCompat && admitted.maximumGrid() <= 32u)
-    {
-        shard = PrefillHCFFNCodebookShard::GeneralCompat;
-        uses_m1_kernel = false;
-        entry = detail::lookupVerifierHCFFNShardCompatEntry();
-        admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
-            device, entry, kThreads, 0u, workspace_generation,
-            NativeResidentLaunchPolicy::Cooperative, co_residency);
+             {"dn_mask", std::to_string(inv.routed_down_codebook_mask)},
+             {"occupancy_demoted", occupancy_demoted ? "1" : "0"}});
     }
     if (admitted.resources().private_bytes != 0u)
         throw std::invalid_argument("CUDAGroupedVerifierHCFFN requires zero register spills");

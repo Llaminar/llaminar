@@ -1598,40 +1598,86 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             grid.sync();
 
             const int lr_up = kCompat ? live_rows : sh.loop_meta[7];
-            if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
+            const bool apply_ffn_norm_loc = (inv.ffn_norm_gain != nullptr);
+            if constexpr (!kAllowSlowHC && Shard != PrefillHCFFNCodebookShard::ShardIQ1 &&
+                              Shard != PrefillHCFFNCodebookShard::ShardHomA1 &&
+                              Shard != PrefillHCFFNCodebookShard::ShardHomB1 &&
+                              Shard != PrefillHCFFNCodebookShard::ShardHomB2)
             {
-                grouped_verifier::verifierTwoTermUpQ8Fast(
-                    inv.hc_up_weights, lr_up,
-                    down_p_codes, down_p_sc, down_r_codes, down_r_sc,
-                    inv.hc_read_logits_out, sh.proj, cta_id, num_ctas);
-            }
-            else if constexpr (kAllowSlowHC)
-            {
-                const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
-                for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if (!apply_ffn_norm_loc &&
+                    (inv.hc_up_weights.codebook_id == 19u) &&
+                    (lr_up >= 1) && (lr_up <= 8) &&
+                    (inv.low_rank == 320) && (inv.hidden == 2560) &&
+                    (inv.hc_up_weights.n == 10240) && (inv.hc_up_weights.blocks_per_row == 10) &&
+                    (num_ctas >= 80) &&
+                    ((reinterpret_cast<std::uintptr_t>(inv.hc_up_weights.payload) & 15u) == 0u))
                 {
-                    if constexpr (kCompat)
-                        grouped_verifier::verifierTwoTermUpTile256Dynamic(
-                            inv.hc_up_weights, tile << 8, lr_up,
-                            down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
-                    else
-                        grouped_verifier::verifierTwoTermUpTile256<4>(
-                            inv.hc_up_weights, tile << 8, lr_up,
-                            down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                    roofline_detail::gvFastHCUpReadQ8Fused80(
+                        sh.proj, inv.hc_up_weights, lr_up,
+                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
+                        reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
+                        reinterpret_cast<float *>(sb + inv.scratch_off[7]),
+                        static_cast<unsigned>(cta_id));
+                    grid.sync();
+                }
+                else
+#endif
+                {
+                    grouped_verifier::verifierTwoTermUpQ8Fast(
+                        inv.hc_up_weights, lr_up,
+                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_read_logits_out, sh.proj, cta_id, num_ctas);
+                    grid.sync();
+
+                    grouped_verifier::verifierHCReadNormQ8(
+                        sh.proj, lr_up, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
+                        apply_ffn_norm_loc, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                        reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
+                        reinterpret_cast<float *>(sb + inv.scratch_off[7]),
+                        inv.shared_gate_inp,
+                        reinterpret_cast<float *>(sb + inv.scratch_off[9]),
+                        cta_id, num_ctas, nullptr);
+                    grid.sync();
                 }
             }
-            grid.sync();
+            else
+            {
+                if (!kAllowSlowHC || inv.hc_up_weights.codebook_id == 19u)
+                {
+                    grouped_verifier::verifierTwoTermUpQ8Fast(
+                        inv.hc_up_weights, lr_up,
+                        down_p_codes, down_p_sc, down_r_codes, down_r_sc,
+                        inv.hc_read_logits_out, sh.proj, cta_id, num_ctas);
+                }
+                else if constexpr (kAllowSlowHC)
+                {
+                    const unsigned up_tiles = (static_cast<unsigned>(inv.hidden * 4) + 255u) >> 8;
+                    for (unsigned tile = static_cast<unsigned>(cta_id); tile < up_tiles; tile += static_cast<unsigned>(num_ctas))
+                    {
+                        if constexpr (kCompat)
+                            grouped_verifier::verifierTwoTermUpTile256Dynamic(
+                                inv.hc_up_weights, tile << 8, lr_up,
+                                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                        else
+                            grouped_verifier::verifierTwoTermUpTile256<4>(
+                                inv.hc_up_weights, tile << 8, lr_up,
+                                down_p_codes, down_p_sc, down_r_codes, down_r_sc, inv.hc_read_logits_out);
+                    }
+                }
+                grid.sync();
 
-            const bool apply_ffn_norm_loc = (inv.ffn_norm_gain != nullptr);
-            grouped_verifier::verifierHCReadNormQ8(
-                sh.proj, lr_up, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
-                apply_ffn_norm_loc, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
-                reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
-                reinterpret_cast<float *>(sb + inv.scratch_off[7]),
-                inv.shared_gate_inp,
-                reinterpret_cast<float *>(sb + inv.scratch_off[9]),
-                cta_id, num_ctas, nullptr);
-            grid.sync();
+                grouped_verifier::verifierHCReadNormQ8(
+                    sh.proj, lr_up, inv.hidden, inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
+                    apply_ffn_norm_loc, inv.ffn_norm_gain, inv.ffn_eps, inv.ffn_norm_subtract_one, inv.ffn_normalized_out,
+                    reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
+                    reinterpret_cast<float *>(sb + inv.scratch_off[7]),
+                    inv.shared_gate_inp,
+                    reinterpret_cast<float *>(sb + inv.scratch_off[9]),
+                    cta_id, num_ctas, nullptr);
+                grid.sync();
+            }
         }
 
         // Phase 2: Full-Grid Router (FP32 activations x FP16/BF16/FP32 weights) + Overlapped SharedGU -> Top-K/Compaction || SharedDown
@@ -1719,6 +1765,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                              Shard == PrefillHCFFNCodebookShard::ShardQ6 ||
                                              Shard == PrefillHCFFNCodebookShard::ShardIQa ||
                                              Shard == PrefillHCFFNCodebookShard::ShardIQb ||
+                                             Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                                              Shard == PrefillHCFFNCodebookShard::ShardHomA1 ||
                                              Shard == PrefillHCFFNCodebookShard::ShardHomA2);
                                         if constexpr (kUseLeanSharedTile)
@@ -2691,6 +2738,15 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     mode = 1;
                                 }
                             }
+                            else if constexpr (kAllowAll)
+                            {
+                                if (rc <= 8 && bps_rt <= 8u && wg.codebook_id == 15u && wu.codebook_id == 15u &&
+                                    grouped_verifier::verifierIq2FastPrimaryEligible<15>(wg) &&
+                                    grouped_verifier::verifierIq2FastPrimaryEligible<15>(wu))
+                                {
+                                    mode = 4;
+                                }
+                            }
                             sh.loop_meta[5 + dst_slot] = mode;
                         }
                     };
@@ -2811,6 +2867,32 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                                     const auto *rt_exp = inv.runtime_layer
                                         ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
                                     grouped_verifier::verifierIq2NineByteDualGateUpDp4a32<14>(
+                                        rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid],
+                                        rt_exp ? rt_exp[eid].up   : inv.direct_up_descs[eid],
+                                        static_cast<unsigned>(inv.routed_gate_up_k_partitions),
+                                        static_cast<unsigned>(sh.loop_meta[1]), blk << 5, rc,
+                                        reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]) + 8 + st,
+                                        reinterpret_cast<const int8_t *>(sbp + inv.scratch_off[6]),
+                                        reinterpret_cast<const float *>(sbp + inv.scratch_off[7]),
+                                        sh.proj, fg0, fu0);
+                                    do_fast_q = true;
+                                }
+                            }
+                            else if (kAllowAll && cur_m == 4)
+                            {
+                                if constexpr (kAllowAll)
+                                {
+                                    auto *sbp = static_cast<unsigned char *>(inv.scratch);
+                                    const int task = sh.loop_meta[3];
+                                    const int rt_tiles32 = sh.loop_meta[0];
+                                    const int ae = task / rt_tiles32;
+                                    const unsigned blk = static_cast<unsigned>(task - ae * rt_tiles32);
+                                    const std::int32_t eid = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[13])[ae];
+                                    const int rc = static_cast<int>(reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[11])[eid]);
+                                    const std::uint32_t st = reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[12])[eid];
+                                    const auto *rt_exp = inv.runtime_layer
+                                        ? inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].experts : nullptr;
+                                    roofline_detail::gvIq2XxsDualImma32(
                                         rt_exp ? rt_exp[eid].gate : inv.direct_gate_descs[eid],
                                         rt_exp ? rt_exp[eid].up   : inv.direct_up_descs[eid],
                                         static_cast<unsigned>(inv.routed_gate_up_k_partitions),
@@ -3427,6 +3509,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                     {
                         sh.loop_meta[0] = detail::readCtaIdFresh() * 16;
                         sh.loop_meta[1] = static_cast<int>(gridDim.x) * 16;
+                        sh.loop_meta[2] = reinterpret_cast<const std::int32_t *>(
+                            static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14])[0];
                     }
                     __syncthreads();
 #pragma unroll 1
@@ -3435,15 +3519,14 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         {
                             auto *sbp = static_cast<unsigned char *>(inv.scratch);
                             const auto *ctrs = reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[14]);
-                            const int n_act_f = ctrs[0];
                             const bool has_lm_f =
                                 (inv.runtime_layer
                                      ? (inv.runtime_layer->banks[inv.runtime_layer->active_bank & 1u].local_compute_mask != nullptr)
                                      : (inv.direct_local_mask != nullptr)) ||
-                                (n_act_f == 0);
+                                (sh.loop_meta[2] == 0);
                             grouped_verifier::verifierColOwnedQ20DownSlice16(
-                                static_cast<unsigned>(sh.loop_meta[0]),
-                                n_act_f, sh.loop_meta[7], inv.top_k, inv.routed_intermediate,
+                                &sh.loop_meta[0],
+                                &sh.loop_meta[2], &sh.loop_meta[7], inv.top_k, inv.routed_intermediate,
                                 reinterpret_cast<const std::int32_t *>(sbp + inv.scratch_off[13]),
                                 reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[11]),
                                 reinterpret_cast<const std::uint32_t *>(sbp + inv.scratch_off[12]),

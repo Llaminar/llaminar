@@ -703,7 +703,7 @@ namespace
                             {
                                 wf = reinterpret_cast<const float4 *>(static_cast<const float *>(fw) + w_off)[kv];
                             }
-                            const float4 xf = __ldg(xp + kv);
+                            const float4 xf = xp[kv];
                             s = fmaf(xf.x, wf.x, s);
                             s = fmaf(xf.y, wf.y, s);
                             s = fmaf(xf.z, wf.z, s);
