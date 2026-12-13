@@ -825,45 +825,101 @@ __device__ __forceinline__ void publishSparseAttentionPartition(const Args &a, R
         __syncwarp();
         if (sliceActive)
         {
-            for (int jj = 0; jj < kAttentionKeyTile; ++jj)
+#if defined(DSV4_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+            // Only SM90 has qualified this register schedule; other targets retain their existing gather.
+            if constexpr (fixed)
             {
-                int keyKind;
-                const void *keySource;
-                if constexpr (fixed)
-                {
-                    const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
-                    keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
-                    keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
-                        ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
-                        : a.pool + static_cast<std::size_t>(keySlot) * entryBytes;
-                }
-                else
-                {
-                    keyKind = __shfl_sync(0xffffffffu, kind, jj);
-                    keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
-                        __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
-                }
                 const int d = slice0 + 2 * lane;
-                std::uint32_t pair = 0u;
-                if (keyKind != 0 && d < dim)
+                const bool nope = d < a.format.nopeDim();
+                for (int base = 0; base < kAttentionKeyTile; base += 4)
                 {
-                    float v0, v1;
-                    if (keyKind == 1)
+                    int tags[4];
+                    unsigned bits[4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
                     {
-                        const float *chunkKey = static_cast<const float *>(keySource);
-                        v0 = chunkKey[d];
-                        v1 = chunkKey[d + 1];
+                        const int id = __shfl_sync(0xffffffffu, slot, base + k);
+                        tags[k] = d >= dim || id == INT_MIN ? 0 : id == INT_MAX ? 1 : 2;
+                        bits[k] = 0;
+                        if (tags[k] == 2)
+                        {
+                            const auto *entry = id < 0 ? a.rawRing + static_cast<std::size_t>(~id) * entryBytes
+                                                     : a.pool + static_cast<std::size_t>(id) * entryBytes;
+                            const int off = nope ? d : a.format.ropeOffset() + 2 * (d - a.format.nopeDim());
+                            unsigned word = unsigned(entry[off]) | (unsigned(entry[off + 1]) << 8);
+                            if (nope) word |= unsigned(entry[a.format.scaleOffset() + d / kFP8BlockSize]) << 16;
+                            else word |= (unsigned(entry[off + 2]) << 16) | (unsigned(entry[off + 3]) << 24);
+                            bits[k] = word;
+                        }
+                    }
+                    // Keep all four loaded records live before conversion starts.
+                    asm volatile("" :: "r"(bits[0]), "r"(bits[1]), "r"(bits[2]), "r"(bits[3]) : "memory");
+#pragma unroll
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        std::uint32_t pair = 0;
+                        if (tags[k] != 0)
+                        {
+                            float lo, hi;
+                            if (tags[k] == 1) { lo = a.chunkKV[d]; hi = a.chunkKV[d + 1]; }
+                            else if (nope) {
+                                const float scale = qat::exp2i(static_cast<int>(bits[k] >> 16) - 127);
+                                lo = qat::mulRn(qat::decodeE4M3(bits[k] & 255), scale);
+                                hi = qat::mulRn(qat::decodeE4M3((bits[k] >> 8) & 255), scale);
+                            } else {
+                                lo = qat::decodeBF16(bits[k] & 65535);
+                                hi = qat::decodeBF16(bits[k] >> 16);
+                            }
+                            pair = unsigned(exactKeyBF16(lo, tags[k] == 1)) |
+                                   (unsigned(exactKeyBF16(hi, tags[k] == 1)) << 16);
+                        }
+                        reinterpret_cast<std::uint32_t *>(keys[warp][base+k])[lane] = pair;
+                    }
+                }
+            }
+            else
+#endif
+            {
+                for (int jj = 0; jj < kAttentionKeyTile; ++jj)
+                {
+                    int keyKind;
+                    const void *keySource;
+                    if constexpr (fixed)
+                    {
+                        const int keySlot = __shfl_sync(0xffffffffu, slot, jj);
+                        keyKind = keySlot == INT_MIN ? 0 : keySlot == INT_MAX ? 1 : 2;
+                        keySource = keyKind != 2 ? static_cast<const void *>(a.chunkKV) : keySlot < 0
+                            ? a.rawRing + static_cast<std::size_t>(~keySlot) * entryBytes
+                            : a.pool + static_cast<std::size_t>(keySlot) * entryBytes;
                     }
                     else
                     {
-                        const auto *entry = static_cast<const std::uint8_t *>(keySource);
-                        v0 = qat::decodeKVChannel(a.format, entry, d);
-                        v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                        keyKind = __shfl_sync(0xffffffffu, kind, jj);
+                        keySource = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                            __shfl_sync(0xffffffffu, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(source)), jj)));
                     }
-                    pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
-                           (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
+                    const int d = slice0 + 2 * lane;
+                    std::uint32_t pair = 0u;
+                    if (keyKind != 0 && d < dim)
+                    {
+                        float v0, v1;
+                        if (keyKind == 1)
+                        {
+                            const float *chunkKey = static_cast<const float *>(keySource);
+                            v0 = chunkKey[d];
+                            v1 = chunkKey[d + 1];
+                        }
+                        else
+                        {
+                            const auto *entry = static_cast<const std::uint8_t *>(keySource);
+                            v0 = qat::decodeKVChannel(a.format, entry, d);
+                            v1 = qat::decodeKVChannel(a.format, entry, d + 1);
+                        }
+                        pair = static_cast<std::uint32_t>(exactKeyBF16(v0, keyKind == 1)) |
+                               (static_cast<std::uint32_t>(exactKeyBF16(v1, keyKind == 1)) << 16);
+                    }
+                    reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
                 }
-                reinterpret_cast<std::uint32_t *>(keys[warp][jj])[lane] = pair;
             }
         }
         __syncwarp();

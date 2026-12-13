@@ -151,7 +151,7 @@ TEST_F(DeepSeekV4CUDAKernels, ResidentNativeAttentionRoleReplay)
         EXPECT_EQ(graph.computeNodeCount(), decode ? 2u : 1u + countedSites);
         EXPECT_EQ(graph.loweredLiveLaunchSiteCount(), decode ? 1u : countedSites);
         for (const auto [recordedRows, start] : {std::pair{19, 0}, {7, 2037}, {0, 8}, {1, 23}, {19, 4087},
-                                                {7, 255}, {3, 125}, {0, 0}, {19, 0}, {1, scoreDominantStart}})
+                                                {7, 255}, {3, 125}, {1, 70}, {0, 0}, {19, 0}, {1, scoreDominantStart}})
         {
             if (start == scoreDominantStart && (!decode || ratio != 4)) continue;
             const int rows = decode ? 1 : recordedRows;
