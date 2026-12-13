@@ -92,7 +92,7 @@ enum class HCCoefficientOwnership { RowColumn, Cell };
  * @details Retire Standard per caller after its byte/economy gates qualify
  * the grouped schedule; unrelated callers do not change with decode ingress.
  */
-enum class HCReadSchedule { Standard, DecodeIngress };
+enum class HCReadSchedule { Standard, DecodeIngress, GroupedCellSum };
 
 /**
  * @brief Execute the original HC read for one live row independently of grid shape.
@@ -189,7 +189,7 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
             for (int k = 1; k < hc; ++k) maximum = fmaxf(maximum, __shfl_sync(mask, v, row+k));
             v = expf(v - maximum);
             const auto sum = [&](float x, int start, int step) {
-                if constexpr (Schedule == HCReadSchedule::DecodeIngress)
+                if constexpr (Schedule == HCReadSchedule::DecodeIngress || Schedule == HCReadSchedule::GroupedCellSum)
                 {
                     if (hc == 4)
                     {

@@ -68,7 +68,8 @@ namespace
             native_projection::publishDecodeTile<true>(a.mix, a.read.trunk, a.mixCodes, a.mixScales, tile, scratch.mix);
         grid.sync();
         if (blockIdx.x == 0u)
-            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell>(a.read, 0, scratch.hc);
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell,
+                cuda_detail::HCReadSchedule::GroupedCellSum>(a.read, 0, scratch.hc);
         grid.sync();
     }
 
