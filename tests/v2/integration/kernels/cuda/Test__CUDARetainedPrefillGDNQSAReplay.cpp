@@ -22,8 +22,10 @@
 #include <gtest/gtest.h>
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.h"
+#include "tensors/BlockStructures.h"
 #include "tensors/TensorClasses.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -793,6 +795,322 @@ namespace
                     expectBitwiseEqual(std::get<5>(term), std::get<5>(fast), "QSAPre terminal_row_only kv_values 0-ULP");
                 }
             }
+        }
+    }
+
+    /**
+     * @test Stage 2B: Always-on matrix-free Hadamard Q8_1 KV-append for CUDA Prefill QSA Pre.
+     *
+     * Proves across all 5 QSA Pre codebook modes (Q8Only/Q6Fast/Q5Fast/Q4Fast/GeneralCompat),
+     * short & long chunks with ring wraparound, PostRotary (FullHead) & PreRotary (SplitNoPE64) & None:
+     *  1. Exact 0-ULP (memcmp == 0) GPU == CPU Q8_1Block bytes vs kv_hadamard::quantizeHeadToQ81Host.
+     *  2. Exact 0-ULP FP16 non-regression on spatial Q / fa_gate / K / V outputs.
+     *  3. CUDA graph capture + 2x pre-poisoned deterministic reset replay (memcmp == 0).
+     *  4. 0B spills and >= 2 CTAs/SM residency on sm_86+.
+     *  5. Negative admission guards rejecting unaligned pointers, bad strides, and invalid SplitNoPE64 rotary_dim.
+     */
+    TEST(Test__CUDARetainedPrefillGDNQSAReplay, PrefillQSAPre_HadamardQ81KVAppend_BitExactAndCapturedReplay)
+    {
+        const DeviceId device = DeviceId::cuda(selectVisibleCUDA0());
+        const auto &hw = cudaHardwareMetadata().at(device.ordinal);
+        ScopedCUDAStream stream;
+
+        constexpr int kCap = 384;
+        constexpr int kBlocksPerHead = 256 / static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        static_assert(kBlocksPerHead == 8);
+        const std::size_t q81_head_bytes = static_cast<std::size_t>(kBlocksPerHead) * sizeof(Q8_1Block);
+        const std::size_t q81_tok_bytes = static_cast<std::size_t>(kLocalKVHeads) * q81_head_bytes;
+        const std::size_t fp16_head_bytes = 256u * sizeof(std::uint16_t);
+        const std::size_t fp16_tok_bytes = static_cast<std::size_t>(kLocalKVHeads) * fp16_head_bytes;
+
+        struct Q81Case
+        {
+            const char *label;
+            const char *fmt;
+            qsa::PrefillQSAPreCodebookMode expected_mode;
+            int capacity;
+            int live;
+            int init_cursor;
+            int init_prefix;
+            bool skip_k_rope;
+            llaminar2::kv_hadamard::KVHadamardBasis k_basis;
+            llaminar2::kv_hadamard::KVHadamardBasis v_basis;
+            bool force_compat;
+            std::uint32_t seed;
+        };
+
+        const std::array<Q81Case, 9> cases{{
+            {"Q8_Short_PostRoPE_FullHead",  "Q8_0", qsa::PrefillQSAPreCodebookMode::Q8Only,        64,  49,  20,  20, false, llaminar2::kv_hadamard::KVHadamardBasis::FullHead,    llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2100u},
+            {"Q8_Long_PostRoPE_FullHead",   "Q8_0", qsa::PrefillQSAPreCodebookMode::Q8Only,       160, 137, 340, 190, false, llaminar2::kv_hadamard::KVHadamardBasis::FullHead,    llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2200u},
+            {"Q8_Long_PreRoPE_SplitNoPE64", "Q8_0", qsa::PrefillQSAPreCodebookMode::Q8Only,       160, 137, 355, 190, true,  llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64, llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2300u},
+            {"Q6_Short_PostRoPE_FullHead",  "Q6_K", qsa::PrefillQSAPreCodebookMode::Q6Fast,        64,  49, 365,  15, false, llaminar2::kv_hadamard::KVHadamardBasis::FullHead,    llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2400u},
+            {"Q6_Long_PreRoPE_SplitNoPE64", "Q6_K", qsa::PrefillQSAPreCodebookMode::Q6Fast,       160, 137, 330, 180, true,  llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64, llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2500u},
+            {"Q5_Long_PostRoPE_FullHead",   "Q5_K", qsa::PrefillQSAPreCodebookMode::Q5Fast,       160, 137, 345, 175, false, llaminar2::kv_hadamard::KVHadamardBasis::FullHead,    llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2600u},
+            {"Q4_Short_PreRoPE_SplitNoPE64","Q4_K", qsa::PrefillQSAPreCodebookMode::Q4Fast,        64,  49, 360, 230, true,  llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64, llaminar2::kv_hadamard::KVHadamardBasis::FullHead, false, 2700u},
+            {"Gen_Short_PostRoPE_None",     "Q8_0", qsa::PrefillQSAPreCodebookMode::GeneralCompat, 64,  49,  32,  32, false, llaminar2::kv_hadamard::KVHadamardBasis::None,        llaminar2::kv_hadamard::KVHadamardBasis::None,     true,  2800u},
+            {"Gen_Long_PreRoPE_SplitNoPE64","Q6_K", qsa::PrefillQSAPreCodebookMode::GeneralCompat,160, 137, 350, 200, true,  llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64, llaminar2::kv_hadamard::KVHadamardBasis::FullHead, true,  2900u},
+        }};
+
+        auto hc_down = PreparedMatrix::create("qsa_q81_hc_down", "Q8_0", kLowRank, 4 * kHidden, device, stream.stream, 71u);
+        auto hc_up   = PreparedMatrix::create("qsa_q81_hc_up", "Q8_0", 4 * kHidden, kLowRank, device, stream.stream, 72u);
+        DeviceArray<float> norm_gain(4u * kHidden);
+        norm_gain.upload(makeDeterministicFloats(4u * kHidden, 73u, 0.3f), stream.stream);
+        DeviceArray<float> q_gamma(256u), k_gamma(256u);
+        q_gamma.upload(makeDeterministicFloats(256u, 74u, 0.5f), stream.stream);
+        k_gamma.upload(makeDeterministicFloats(256u, 75u, 0.5f), stream.stream);
+        DeviceArray<std::uint16_t> qsa_key_bf16(128u * kHidden);
+        qsa_key_bf16.upload(floatsToBf16(makeDeterministicFloats(128u * kHidden, 76u, 0.15f)), stream.stream);
+
+        bool checked_negative_admission = false;
+        for (const auto &tc : cases)
+        {
+            SCOPED_TRACE(tc.label);
+            const std::size_t M = static_cast<std::size_t>(tc.capacity);
+            auto wq = PreparedMatrix::create("wq_q81", tc.fmt, kLocalQHeads * 512, kHidden, device, stream.stream, tc.seed + 1u);
+            auto wk = PreparedMatrix::create("wk_q81", tc.fmt, kKVDim, kHidden, device, stream.stream, tc.seed + 2u);
+            auto wv = PreparedMatrix::create("wv_q81", tc.fmt, kKVDim, kHidden, device, stream.stream, tc.seed + 3u);
+
+            const auto trunk_h = makeDeterministicFloats(M * 4u * kHidden, tc.seed + 10u, 0.35f);
+            DeviceArray<std::int32_t> d_live(1u);
+            d_live.upload({tc.live}, stream.stream);
+            DeviceArray<float> d_trunk(M * 4u * kHidden), d_norm(M * 4u * kHidden);
+            DeviceArray<float> d_raw_down(M * kLowRank), d_act_down(M * kLowRank);
+            DeviceArray<float> d_read_logits(M * 4u * kHidden), d_mixed(M * kHidden);
+            DeviceArray<float> d_Q(M * kQDim), d_gate(M * kQDim), d_K(M * kKVDim), d_V(M * kKVDim);
+            DeviceArray<float> d_qkey(M * 128u);
+            DeviceArray<int> d_ring_head(1u), d_cached(1u);
+            DeviceArray<std::uint16_t> d_fp16_k(static_cast<std::size_t>(kCap) * kKVDim);
+            DeviceArray<std::uint16_t> d_fp16_v(static_cast<std::size_t>(kCap) * kKVDim);
+            DeviceArray<Q8_1Block> d_q81_k(static_cast<std::size_t>(kCap) * kLocalKVHeads * kBlocksPerHead);
+            DeviceArray<Q8_1Block> d_q81_v(static_cast<std::size_t>(kCap) * kLocalKVHeads * kBlocksPerHead);
+            DeviceArray<llaminar2::qwen4exp::QwenSparseReplay> d_replay(1u);
+            DeviceArray<llaminar2::attention::AttentionDeviceParams> d_row_params(M);
+            const std::size_t sb = qsa::retainedCUDAPrefillQSAPreScratchBytes(tc.capacity, kHidden, kLowRank);
+            DeviceArray<std::uint8_t> d_scratch(sb);
+
+            qsa::PrefillQSAPreInvocation base_inv{};
+            base_inv.row_capacity = tc.capacity;
+            base_inv.live_rows = d_live.ptr;
+            base_inv.hidden = kHidden;
+            base_inv.low_rank = kLowRank;
+            base_inv.hc_eps = 1e-6f;
+            base_inv.trunk_out = d_trunk.ptr;
+            base_inv.norm_gain = norm_gain.ptr;
+            base_inv.normalized_out = d_norm.ptr;
+            if (tc.force_compat)
+            {
+                base_inv.injection.encoding = qsa::WeightEncoding::NativeQuantised;
+                base_inv.injection.quantised.codebook_id = 0u;
+                base_inv.injection_out = nullptr;
+            }
+            base_inv.hc_down = makeQOp(hc_down.desc);
+            base_inv.raw_down_out = d_raw_down.ptr;
+            base_inv.activated_down_out = d_act_down.ptr;
+            base_inv.hc_up = makeQOp(hc_up.desc);
+            base_inv.read_logits_out = d_read_logits.ptr;
+            base_inv.mixed_out = d_mixed.ptr;
+            base_inv.wq = makeQOp(wq.desc);
+            base_inv.wk = makeQOp(wk.desc);
+            base_inv.wv = makeQOp(wv.desc);
+            base_inv.qsa_key.encoding = qsa::WeightEncoding::BF16;
+            base_inv.qsa_key.floating_weights = qsa_key_bf16.ptr;
+            base_inv.qsa_key.n = 128;
+            base_inv.qsa_key.k = kHidden;
+            base_inv.Q = d_Q.ptr;
+            base_inv.fa_gate = d_gate.ptr;
+            base_inv.K = d_K.ptr;
+            base_inv.V = d_V.ptr;
+            base_inv.qsa_key_out = d_qkey.ptr;
+            base_inv.q_norm_gamma = q_gamma.ptr;
+            base_inv.k_norm_gamma = k_gamma.ptr;
+            base_inv.qk_norm_eps = 1e-6f;
+            base_inv.local_q_heads = kLocalQHeads;
+            base_inv.local_kv_heads = kLocalKVHeads;
+            base_inv.rotary_dim = 64;
+            base_inv.rope_neg_log_theta = -std::log(1000000.0f);
+            base_inv.skip_k_rope = tc.skip_k_rope;
+            base_inv.first_position = tc.init_prefix;
+            base_inv.d_ring_head = d_ring_head.ptr;
+            base_inv.d_cached_tokens = d_cached.ptr;
+            base_inv.kv_token_capacity = kCap;
+            base_inv.replay_out = d_replay.ptr;
+            base_inv.row_params_out = d_row_params.ptr;
+            base_inv.scratch = d_scratch.ptr;
+            base_inv.scratch_bytes = sb;
+
+            // Negative admission validation (once)
+            if (!checked_negative_admission)
+            {
+                checked_negative_admission = true;
+                auto bad_stride = base_inv;
+                bad_stride.kv_is_q8_1 = true;
+                bad_stride.kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::FullHead;
+                bad_stride.kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::FullHead;
+                bad_stride.kv_keys_data = d_q81_k.ptr;
+                bad_stride.kv_values_data = d_q81_v.ptr;
+                bad_stride.kv_token_stride_bytes = q81_tok_bytes;
+                bad_stride.kv_head_stride_bytes = q81_head_bytes - sizeof(Q8_1Block);
+                EXPECT_THROW((void)qsa::prepareCUDARetainedPrefillQSAPre(device, bad_stride, 0x51900001u), std::invalid_argument);
+
+                auto bad_align = base_inv;
+                bad_align.kv_is_q8_1 = true;
+                bad_align.kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::FullHead;
+                bad_align.kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::FullHead;
+                bad_align.kv_keys_data = reinterpret_cast<void *>(reinterpret_cast<std::uintptr_t>(d_q81_k.ptr) + 1u);
+                bad_align.kv_values_data = d_q81_v.ptr;
+                bad_align.kv_token_stride_bytes = q81_tok_bytes;
+                bad_align.kv_head_stride_bytes = q81_head_bytes;
+                EXPECT_THROW((void)qsa::prepareCUDARetainedPrefillQSAPre(device, bad_align, 0x51900002u), std::invalid_argument);
+
+                auto bad_rotary = base_inv;
+                bad_rotary.kv_is_q8_1 = true;
+                bad_rotary.rotary_dim = 32;
+                bad_rotary.kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64;
+                bad_rotary.kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::FullHead;
+                bad_rotary.kv_keys_data = d_q81_k.ptr;
+                bad_rotary.kv_values_data = d_q81_v.ptr;
+                bad_rotary.kv_token_stride_bytes = q81_tok_bytes;
+                bad_rotary.kv_head_stride_bytes = q81_head_bytes;
+                EXPECT_THROW((void)qsa::prepareCUDARetainedPrefillQSAPre(device, bad_rotary, 0x51900003u), std::invalid_argument);
+            }
+
+            // 1. Run FP16 baseline to prove 0-ULP spatial Q/fa_gate/K/V non-regression
+            qsa::PrefillQSAPreInvocation fp16_inv = base_inv;
+            fp16_inv.kv_is_q8_1 = false;
+            fp16_inv.kv_keys_data = d_fp16_k.ptr;
+            fp16_inv.kv_values_data = d_fp16_v.ptr;
+            fp16_inv.kv_token_stride_bytes = fp16_tok_bytes;
+            fp16_inv.kv_head_stride_bytes = fp16_head_bytes;
+            const auto fp16_adm = qsa::prepareCUDARetainedPrefillQSAPre(device, fp16_inv, 0x51910001u);
+            EXPECT_EQ(fp16_adm.mode, tc.expected_mode);
+            EXPECT_EQ(fp16_adm.native.resources().private_bytes, 0u);
+            if (!tc.force_compat && hw.sm_major == 8 && hw.sm_minor >= 6)
+                EXPECT_GE(fp16_adm.native.resources().blocks_per_processor, 2u);
+
+            d_trunk.upload(trunk_h, stream.stream);
+            d_ring_head.upload({tc.init_cursor}, stream.stream);
+            d_cached.upload({tc.init_prefix}, stream.stream);
+            d_Q.zero(stream.stream);
+            d_gate.zero(stream.stream);
+            d_K.zero(stream.stream);
+            d_V.zero(stream.stream);
+            d_fp16_k.zero(stream.stream);
+            d_fp16_v.zero(stream.stream);
+            d_scratch.zero(stream.stream);
+            qsa::launchCUDARetainedPrefillQSAPre(fp16_adm, stream.stream, 0x51910001u);
+            requireCUDA(cudaStreamSynchronize(stream.stream), "Sync FP16 Q81 baseline");
+            const auto fp16_Q = d_Q.download(stream.stream);
+            const auto fp16_gate = d_gate.download(stream.stream);
+            const auto fp16_K = d_K.download(stream.stream);
+            const auto fp16_V = d_V.download(stream.stream);
+
+            // 2. Capture Q8_1 Hadamard invocation in CUDA graph & run 2x pre-poisoned replay
+            qsa::PrefillQSAPreInvocation q81_inv = base_inv;
+            q81_inv.kv_is_q8_1 = true;
+            q81_inv.kv_k_hadamard_basis = tc.k_basis;
+            q81_inv.kv_v_hadamard_basis = tc.v_basis;
+            q81_inv.kv_keys_data = d_q81_k.ptr;
+            q81_inv.kv_values_data = d_q81_v.ptr;
+            q81_inv.kv_token_stride_bytes = q81_tok_bytes;
+            q81_inv.kv_head_stride_bytes = q81_head_bytes;
+            constexpr std::uint64_t kQ81Gen = 0x51920001u;
+            const auto q81_adm = qsa::prepareCUDARetainedPrefillQSAPre(device, q81_inv, kQ81Gen);
+            EXPECT_EQ(q81_adm.mode, tc.expected_mode);
+            EXPECT_EQ(q81_adm.native.resources().private_bytes, 0u);
+            if (!tc.force_compat && hw.sm_major == 8 && hw.sm_minor >= 6)
+                EXPECT_GE(q81_adm.native.resources().blocks_per_processor, 2u);
+
+            ScopedCUDAGraphExec cap;
+            requireCUDA(cudaStreamBeginCapture(stream.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture Q81");
+            qsa::launchCUDARetainedPrefillQSAPre(q81_adm, stream.stream, kQ81Gen);
+            requireCUDA(cudaStreamEndCapture(stream.stream, &cap.graph), "EndCapture Q81");
+            requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate Q81");
+
+            auto exec_q81_poisoned = [&](std::uint8_t poison_byte) {
+                d_trunk.upload(trunk_h, stream.stream);
+                d_ring_head.upload({tc.init_cursor}, stream.stream);
+                d_cached.upload({tc.init_prefix}, stream.stream);
+                requireCUDA(cudaMemsetAsync(d_Q.ptr, poison_byte, d_Q.count * sizeof(float), stream.stream), "poison Q");
+                requireCUDA(cudaMemsetAsync(d_gate.ptr, poison_byte, d_gate.count * sizeof(float), stream.stream), "poison gate");
+                requireCUDA(cudaMemsetAsync(d_K.ptr, poison_byte, d_K.count * sizeof(float), stream.stream), "poison K");
+                requireCUDA(cudaMemsetAsync(d_V.ptr, poison_byte, d_V.count * sizeof(float), stream.stream), "poison V");
+                requireCUDA(cudaMemsetAsync(d_q81_k.ptr, poison_byte, d_q81_k.count * sizeof(Q8_1Block), stream.stream), "poison q81_k");
+                requireCUDA(cudaMemsetAsync(d_q81_v.ptr, poison_byte, d_q81_v.count * sizeof(Q8_1Block), stream.stream), "poison q81_v");
+                requireCUDA(cudaMemsetAsync(d_scratch.ptr, poison_byte, d_scratch.count, stream.stream), "poison scratch");
+                requireCUDA(cudaGraphLaunch(cap.exec, stream.stream), "Launch Q81");
+                requireCUDA(cudaStreamSynchronize(stream.stream), "Sync Q81");
+                return std::tuple{
+                    d_Q.download(stream.stream), d_gate.download(stream.stream),
+                    d_K.download(stream.stream), d_V.download(stream.stream),
+                    d_q81_k.download(stream.stream), d_q81_v.download(stream.stream),
+                    d_ring_head.download(stream.stream)[0], d_cached.download(stream.stream)[0]};
+            };
+
+            const auto r1 = exec_q81_poisoned(0x5Au);
+            const auto r2 = exec_q81_poisoned(0xA5u);
+
+            // Check ring_head & cached_tokens advance
+            EXPECT_EQ(std::get<6>(r1), (tc.init_cursor + tc.live) % kCap);
+            EXPECT_EQ(std::get<7>(r1), std::min(kCap, tc.init_prefix + tc.live));
+            EXPECT_EQ(std::get<6>(r2), std::get<6>(r1));
+            EXPECT_EQ(std::get<7>(r2), std::get<7>(r1));
+
+            // Check 0-ULP spatial Q/fa_gate/K/V match between FP16 and Q8_1 AND across 2x poisoned replays
+            const std::size_t live_q = static_cast<std::size_t>(tc.live) * kQDim;
+            const std::size_t live_kv = static_cast<std::size_t>(tc.live) * kKVDim;
+            expectBitwiseEqual(
+                std::vector<float>(std::get<0>(r1).begin(), std::get<0>(r1).begin() + live_q),
+                std::vector<float>(fp16_Q.begin(), fp16_Q.begin() + live_q),
+                std::string(tc.label) + " Q spatial 0-ULP vs FP16");
+            expectBitwiseEqual(
+                std::vector<float>(std::get<1>(r1).begin(), std::get<1>(r1).begin() + live_q),
+                std::vector<float>(fp16_gate.begin(), fp16_gate.begin() + live_q),
+                std::string(tc.label) + " fa_gate spatial 0-ULP vs FP16");
+            expectBitwiseEqual(
+                std::vector<float>(std::get<2>(r1).begin(), std::get<2>(r1).begin() + live_kv),
+                std::vector<float>(fp16_K.begin(), fp16_K.begin() + live_kv),
+                std::string(tc.label) + " K spatial 0-ULP vs FP16");
+            expectBitwiseEqual(
+                std::vector<float>(std::get<3>(r1).begin(), std::get<3>(r1).begin() + live_kv),
+                std::vector<float>(fp16_V.begin(), fp16_V.begin() + live_kv),
+                std::string(tc.label) + " V spatial 0-ULP vs FP16");
+
+            // Check exact 0-ULP (memcmp == 0) GPU == CPU Q8_1Block bytes for every live (row, kv_head) + 2x poisoned replay
+            const auto &gpu_k1 = std::get<4>(r1);
+            const auto &gpu_v1 = std::get<5>(r1);
+            const auto &gpu_k2 = std::get<4>(r2);
+            const auto &gpu_v2 = std::get<5>(r2);
+            std::array<float, 256> host_scratch{};
+            std::array<Q8_1Block, kBlocksPerHead> expected_k{};
+            std::array<Q8_1Block, kBlocksPerHead> expected_v{};
+
+            std::size_t k_byte_diffs = 0u, v_byte_diffs = 0u, replay_byte_diffs = 0u;
+            for (int r = 0; r < tc.live; ++r)
+            {
+                const int phys = (tc.init_cursor + r) % kCap;
+                for (int h = 0; h < kLocalKVHeads; ++h)
+                {
+                    const float *k_src = fp16_K.data() + static_cast<std::size_t>(r) * kKVDim + h * 256;
+                    const float *v_src = fp16_V.data() + static_cast<std::size_t>(r) * kKVDim + h * 256;
+                    llaminar2::kv_hadamard::quantizeHeadToQ81Host(
+                        k_src, expected_k.data(), host_scratch.data(), 256, tc.k_basis, 64);
+                    llaminar2::kv_hadamard::quantizeHeadToQ81Host(
+                        v_src, expected_v.data(), host_scratch.data(), 256, tc.v_basis, 64);
+
+                    const std::size_t blk_base =
+                        (static_cast<std::size_t>(phys) * kLocalKVHeads + static_cast<std::size_t>(h)) * kBlocksPerHead;
+                    if (std::memcmp(&gpu_k1[blk_base], expected_k.data(), q81_head_bytes) != 0)
+                        ++k_byte_diffs;
+                    if (std::memcmp(&gpu_v1[blk_base], expected_v.data(), q81_head_bytes) != 0)
+                        ++v_byte_diffs;
+                    if (std::memcmp(&gpu_k2[blk_base], &gpu_k1[blk_base], q81_head_bytes) != 0 ||
+                        std::memcmp(&gpu_v2[blk_base], &gpu_v1[blk_base], q81_head_bytes) != 0)
+                        ++replay_byte_diffs;
+                }
+            }
+            EXPECT_EQ(k_byte_diffs, 0u) << tc.label << " GPU K Q8_1Block != CPU quantizeHeadToQ81Host";
+            EXPECT_EQ(v_byte_diffs, 0u) << tc.label << " GPU V Q8_1Block != CPU quantizeHeadToQ81Host";
+            EXPECT_EQ(replay_byte_diffs, 0u) << tc.label << " GPU Q8_1Block 2x poisoned replay drift";
         }
     }
 } // namespace

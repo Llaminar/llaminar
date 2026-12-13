@@ -571,10 +571,31 @@ namespace llaminar2::cuda::retained_prefill_qsa
                 const std::size_t byte_off =
                     static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
-                auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
-                k_dst[tid] = __float2half_rn(kval);
-                v_dst[tid] = __float2half_rn(vval);
+                if (!inv.kv_is_q8_1)
+                {
+                    auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
+                    auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
+                    k_dst[tid] = __float2half_rn(kval);
+                    v_dst[tid] = __float2half_rn(vval);
+                }
+                else
+                {
+                    // Ensure all warps finish reading sh.post.vals[pp] from RoPE before reusing it for FWHT.
+                    __syncthreads();
+                    const int blk = tid >> 5;
+                    const int lane = tid & 31;
+#pragma unroll 1
+                    for (int is_v = 0; is_v < 2; ++is_v)
+                    {
+                        const float src_val = is_v ? vval : kval;
+                        const auto basis = is_v ? inv.kv_v_hadamard_basis : inv.kv_k_hadamard_basis;
+                        void *const bank = is_v ? inv.kv_values_data : inv.kv_keys_data;
+                        const float rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            src_val, sh.post.vals[pp], tid, 256, basis, rotary_dim);
+                        auto *dst = reinterpret_cast<Q8_1Block *>(static_cast<unsigned char *>(bank) + byte_off);
+                        llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(rot, dst + blk, lane);
+                    }
+                }
             }
         };
 
@@ -590,50 +611,44 @@ namespace llaminar2::cuda::retained_prefill_qsa
             __syncthreads();
         };
 
-        if (inv.terminal_row_only)
+        // Single unified task loop keeps Phase 5 process_head instantiated once per kernel (saving .text!).
+        const bool term = inv.terminal_row_only;
+        const int grp_sz = term ? 1 : ((live_rows >= num_ctas) ? heads_per_row : ((live_rows >= 64) ? 2 : 1));
+        const int n_hgrps = term ? 1 : ((heads_per_row + grp_sz - 1) / grp_sz);
+        const int kv_prefix_tasks = (live_rows - 1) * n_kv;
+        const int total_tasks = term ? (kv_prefix_tasks + heads_per_row) : (live_rows * n_hgrps);
+        int pp = 0;
+        for (int task = cta_id; task < total_tasks; task += num_ctas)
         {
-            const int kv_prefix_tasks = (live_rows - 1) * n_kv;
-            const int total_tasks = kv_prefix_tasks + heads_per_row;
-            int pp = 0;
-            for (int task = cta_id; task < total_tasks; task += num_ctas)
+            int row, h0, h1;
+            if (term)
             {
-                int row, h;
                 if (task < kv_prefix_tasks)
                 {
                     row = task / n_kv;
-                    h = n_q + (task - row * n_kv);
+                    h0 = n_q + (task - row * n_kv);
                 }
                 else
                 {
                     row = live_rows - 1;
-                    h = task - kv_prefix_tasks;
+                    h0 = task - kv_prefix_tasks;
                 }
-                if (h < n_q || !inv.skip_k_rope)
-                    load_rope_row(row);
-                process_head(row, (cursor + row) % cap, h, pp);
-                pp ^= 1;
+                h1 = h0 + 1;
             }
-        }
-        else
-        {
-            const int grp_sz = (live_rows >= num_ctas) ? heads_per_row : ((live_rows >= 64) ? 2 : 1);
-            const int n_hgrps = (heads_per_row + grp_sz - 1) / grp_sz;
-            const int total_tasks = live_rows * n_hgrps;
-            int pp = 0;
-            for (int task = cta_id; task < total_tasks; task += num_ctas)
+            else
             {
-                const int row = task / n_hgrps;
+                row = task / n_hgrps;
                 const int hg = task - row * n_hgrps;
-                const int h0 = hg * grp_sz;
-                const int h1 = min(heads_per_row, h0 + grp_sz);
-                if (h0 < n_q || !inv.skip_k_rope)
-                    load_rope_row(row);
-                const int phys = (cursor + row) % cap;
-                for (int h = h0; h < h1; ++h)
-                {
-                    process_head(row, phys, h, pp);
-                    pp ^= 1;
-                }
+                h0 = hg * grp_sz;
+                h1 = min(heads_per_row, h0 + grp_sz);
+            }
+            if (h0 < n_q || !inv.skip_k_rope)
+                load_rope_row(row);
+            const int phys = (cursor + row) % cap;
+            for (int h = h0; h < h1; ++h)
+            {
+                process_head(row, phys, h, pp);
+                pp ^= 1;
             }
         }
     }

@@ -88,6 +88,27 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
         throw std::invalid_argument("CUDARetainedPrefillQSAPre received invalid operands or scratch");
     }
 
+    if (inv.kv_is_q8_1)
+    {
+        constexpr std::size_t kQ81HeadBytes =
+            (256u / static_cast<std::size_t>(Q8_1Block::BLOCK_SIZE)) * sizeof(Q8_1Block);
+        if ((reinterpret_cast<std::uintptr_t>(inv.kv_keys_data) % alignof(Q8_1Block)) != 0u ||
+            (reinterpret_cast<std::uintptr_t>(inv.kv_values_data) % alignof(Q8_1Block)) != 0u ||
+            (inv.kv_token_stride_bytes % alignof(Q8_1Block)) != 0u ||
+            (inv.kv_head_stride_bytes % alignof(Q8_1Block)) != 0u ||
+            inv.kv_head_stride_bytes < kQ81HeadBytes ||
+            !llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+                inv.kv_k_hadamard_basis, 256, inv.rotary_dim) ||
+            !llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(
+                inv.kv_v_hadamard_basis, 256, inv.rotary_dim) ||
+            (inv.kv_k_hadamard_basis == llaminar2::kv_hadamard::KVHadamardBasis::SplitNoPE64 &&
+             (inv.rotary_dim % 64) != 0))
+        {
+            throw std::invalid_argument(
+                "CUDARetainedPrefillQSAPre received invalid Q8_1 KV alignment, stride, or Hadamard basis");
+        }
+    }
+
     if (!llaminar2::cudamoe_detail::ensureCudaMoEIQGridTablesInitialized(device.ordinal) ||
         !cudaNativeEmbeddingIQTableView(device.ordinal, &inv.iq_tables))
         throw std::runtime_error("CUDARetainedPrefillQSAPre failed to initialize device IQ lookup tables");

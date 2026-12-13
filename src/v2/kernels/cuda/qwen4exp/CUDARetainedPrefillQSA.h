@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
@@ -144,6 +145,11 @@ namespace llaminar2::cuda::retained_prefill_qsa
         void *kv_values_data = nullptr;
         std::size_t kv_token_stride_bytes = 0;
         std::size_t kv_head_stride_bytes = 0;
+        bool kv_is_q8_1 = false; ///< True when appending canonical Hadamard Q8_1Block rows instead of FP16.
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis =
+            llaminar2::kv_hadamard::KVHadamardBasis::None; ///< Canonical Hadamard basis for Q8_1 key bank.
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis =
+            llaminar2::kv_hadamard::KVHadamardBasis::None; ///< Canonical Hadamard basis for Q8_1 value bank.
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
