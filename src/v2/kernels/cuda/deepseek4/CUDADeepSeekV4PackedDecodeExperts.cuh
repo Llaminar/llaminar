@@ -219,7 +219,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @details Outbound dispatch is allowed to be in-flight. The local program
      * has no CPU completion dependency until the separate return/fold phase.
      */
-    template<bool Hosted, bool PackedRoutes = true>
+    enum class DecodeHiddenPublication { PackAndJoin, SharedGateFrontier };
+
+    template<bool Hosted, bool PackedRoutes = true,
+        DecodeHiddenPublication Hidden = DecodeHiddenPublication::PackAndJoin>
     __device__ __forceinline__ void publishPackedDecodeExperts(const PackedDecodeExperts &a,
         const PreweightedFFNCommit &commit, expert::ResidentExpertDecodeScratch &scratch,
         cooperative_groups::grid_group grid)
@@ -230,8 +233,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
         if constexpr (!Hosted && PackedRoutes)
             if (locals != static_cast<unsigned>(a.routes.topK)) __trap();
         if (!locals && !shared) return;
-        packDecodeExpertHidden(a);
-        grid.sync();
+        if constexpr (Hidden == DecodeHiddenPublication::PackAndJoin)
+        {
+            packDecodeExpertHidden(a);
+            grid.sync();
+        }
         const auto routedTiles = static_cast<unsigned>(a.routed.intermediate / 32);
         const auto sharedTiles = shared ? static_cast<unsigned>(a.shared.rows.intermediate / 32) : 0u;
         const auto gateLocalWork = locals * routedTiles;

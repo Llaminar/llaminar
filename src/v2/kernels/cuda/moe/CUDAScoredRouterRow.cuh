@@ -9,12 +9,15 @@
  */
 #pragma once
 
+#include "CUDAOriginalRouterTopK.cuh"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
 
 namespace llaminar2::cuda::moe
 {
+    enum class ScoredRouterRanking { BlockTournament, WarpTournament };
+
     /** @brief One CTA's workspace; concurrent rows may not share the bank. */
     template<int Experts, int TopK, int Threads> struct ScoredRouterRowScratch
     {
@@ -47,7 +50,7 @@ namespace llaminar2::cuda::moe
      * @details All lanes participate with the original power-of-two CTA width.
      * The owner has already authenticated positive dimensions and live rows.
      */
-    template<int Experts, int TopK, int Threads>
+    template<ScoredRouterRanking Ranking = ScoredRouterRanking::BlockTournament, int Experts, int TopK, int Threads>
     __device__ __forceinline__ void transformScoredRouterRow(float *logits, int tokenRow,
         const ScoredRouterRowSelection &selection, ScoredRouterRowScratch<Experts, TopK, Threads> &scratch)
     {
@@ -83,6 +86,11 @@ namespace llaminar2::cuda::moe
                 for (int k = 0; k < topK; ++k)
                     chosen[k] = selection.hashTable[static_cast<std::size_t>(token) * topK + k];
             }
+        }
+        else if constexpr (Ranking == ScoredRouterRanking::WarpTournament)
+        {
+            // Same stable (score, ID) comparison; publish chosen slots once per row.
+            selectOriginalRouterTopK<Experts>(keys, numExperts, topK, chosen, bestValue);
         }
         else
         {

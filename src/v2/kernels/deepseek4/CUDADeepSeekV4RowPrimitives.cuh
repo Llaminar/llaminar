@@ -85,6 +85,8 @@ struct HCReadScratch
     float comb[16];
 };
 
+enum class HCCoefficientOwnership { RowColumn, Cell };
+
 /**
  * @brief Execute the original HC read for one live row independently of grid shape.
  * @details Threads 0 through hc-1 of the first warp own the coefficients
@@ -93,7 +95,7 @@ struct HCReadScratch
  * @param r Live request row owned by this CTA.
  * @param scratch Shared CTA storage; the caller must join before recycling it.
  */
-template<bool StageHidden = false>
+template<bool StageHidden = false, HCCoefficientOwnership Ownership = HCCoefficientOwnership::RowColumn>
 __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCReadScratch &scratch,
                                                float *hiddenStage = nullptr)
 {
@@ -117,47 +119,79 @@ __device__ __forceinline__ void executeHCReadRow(const HCReadArgs &a, int r, HCR
         pre[lane] = math::sigmoid(m[lane] * rs * a.scale[0] + a.base[lane]) + a.hcEps;
         if (!a.head)
         {
-            constexpr unsigned firstLane = 1u;
-            const unsigned owners = (firstLane << hc) - firstLane;
             float *post = a.post + static_cast<std::size_t>(r) * hc;
             post[lane] = 2.0f * math::sigmoid(m[hc + lane] * rs * a.scale[1] + a.base[hc + lane]);
-            float *const row = scratch.comb + lane * hc;
-            for (int k = 0; k < hc; ++k)
+            if constexpr (Ownership == HCCoefficientOwnership::RowColumn)
             {
-                const int i = lane * hc + k;
-                row[k] = m[2 * hc + i] * rs * a.scale[2] + a.base[2 * hc + i];
-            }
-            float maximum = row[0];
-            for (int k = 1; k < hc; ++k) maximum = fmaxf(maximum, row[k]);
-            float sum = 0.0f;
-            for (int k = 0; k < hc; ++k)
-            {
-                row[k] = expf(row[k] - maximum);
-                sum += row[k];
-            }
-            for (int k = 0; k < hc; ++k) row[k] = row[k] / sum + a.hcEps;
-            __syncwarp(owners); // row softmax → column owners
-            const auto normalizeColumn = [&]
-            {
-                float total = 0.0f;
-                for (int j = 0; j < hc; ++j) total += scratch.comb[j * hc + lane];
-                const float d = total + a.hcEps;
-                for (int j = 0; j < hc; ++j) scratch.comb[j * hc + lane] /= d;
-            };
-            normalizeColumn();
-            __syncwarp(owners); // all column writes before their row consumers
-            for (int it = 1; it < a.sinkhornIters; ++it)
-            {
-                float total = 0.0f;
-                for (int k = 0; k < hc; ++k) total += row[k];
-                const float d = total + a.hcEps;
-                for (int k = 0; k < hc; ++k) row[k] /= d;
-                __syncwarp(owners);
+                constexpr unsigned firstLane = 1u;
+                const unsigned owners = (firstLane << hc) - firstLane;
+                float *const row = scratch.comb + lane * hc;
+                for (int k = 0; k < hc; ++k)
+                {
+                    const int i = lane * hc + k;
+                    row[k] = m[2 * hc + i] * rs * a.scale[2] + a.base[2 * hc + i];
+                }
+                float maximum = row[0];
+                for (int k = 1; k < hc; ++k) maximum = fmaxf(maximum, row[k]);
+                float sum = 0.0f;
+                for (int k = 0; k < hc; ++k)
+                {
+                    row[k] = expf(row[k] - maximum);
+                    sum += row[k];
+                }
+                for (int k = 0; k < hc; ++k) row[k] = row[k] / sum + a.hcEps;
+                __syncwarp(owners); // row softmax → column owners
+                const auto normalizeColumn = [&]
+                {
+                    float total = 0.0f;
+                    for (int j = 0; j < hc; ++j) total += scratch.comb[j * hc + lane];
+                    const float d = total + a.hcEps;
+                    for (int j = 0; j < hc; ++j) scratch.comb[j * hc + lane] /= d;
+                };
                 normalizeColumn();
-                __syncwarp(owners);
+                __syncwarp(owners); // all column writes before their row consumers
+                for (int it = 1; it < a.sinkhornIters; ++it)
+                {
+                    float total = 0.0f;
+                    for (int k = 0; k < hc; ++k) total += row[k];
+                    const float d = total + a.hcEps;
+                    for (int k = 0; k < hc; ++k) row[k] /= d;
+                    __syncwarp(owners);
+                    normalizeColumn();
+                    __syncwarp(owners);
+                }
+                float *dst = a.comb + static_cast<std::size_t>(r) * hc * hc + lane * hc;
+                for (int k = 0; k < hc; ++k) dst[k] = row[k];
             }
-            float *dst = a.comb + static_cast<std::size_t>(r) * hc * hc + lane * hc;
-            for (int k = 0; k < hc; ++k) dst[k] = row[k];
+        }
+    }
+    if constexpr (Ownership == HCCoefficientOwnership::Cell)
+    {
+        // Every cell owns its value in registers; preserve the leading zero,
+        // peer order, and epsilon placement of the row/column recurrence.
+        if (!a.head && lane < hc * hc)
+        {
+            const unsigned mask = (1u << (hc * hc)) - 1u;
+            const int row = (lane / hc) * hc, col = lane % hc;
+            const float rs = originalRMSInverse(ss, width, a.normEps);
+            const float *m = a.mixes + static_cast<std::size_t>(r) * mixWidth;
+            const int index = 2 * hc + lane;
+            float v = m[index] * rs * a.scale[2] + a.base[index];
+            float maximum = __shfl_sync(mask, v, row);
+            for (int k = 1; k < hc; ++k) maximum = fmaxf(maximum, __shfl_sync(mask, v, row+k));
+            v = expf(v - maximum);
+            const auto sum = [&](float x, int start, int step) {
+                float total = 0.0f;
+                for (int k = 0; k < hc; ++k) total = __fadd_rn(total, __shfl_sync(mask,x,start+k*step));
+                return total;
+            };
+            v = v / sum(v,row,1) + a.hcEps;
+            v /= sum(v,col,hc) + a.hcEps;
+            for (int it = 1; it < a.sinkhornIters; ++it) {
+                v /= sum(v,row,1) + a.hcEps;
+                v /= sum(v,col,hc) + a.hcEps;
+            }
+            a.comb[static_cast<std::size_t>(r)*hc*hc + lane] = v;
         }
     }
     __syncthreads();

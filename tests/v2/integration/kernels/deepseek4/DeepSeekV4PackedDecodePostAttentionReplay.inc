@@ -336,12 +336,22 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             upload(owners, std::vector<int>(topK, -919));
             upload(runtime, originalRuntime);
         };
-        for (const int frame : {1, 2, 1})
+        for (const int frame : {1, 2, 3, 1})
         {
             SCOPED_TRACE(frame);
             upload(attention, randomVector(attention.count, 7917u + frame, 0.71875f));
             upload(residual, randomVector(residual.count, 4041u + frame, 0.21875f));
-            upload(bias, frame == 1 ? std::vector{1.5f, 0.125f, -0.75f} : std::vector{-0.75f, 0.125f, 1.5f});
+            // Replay distinct scores, then a tie across the selection cutoff, then reset.
+            if (frame == 3)
+            {
+                upload(routerGate, std::vector<std::uint16_t>(routerGate.count, 0));
+                upload(bias, std::vector<float>(experts, 0.f));
+            }
+            else
+            {
+                upload(routerGate, bits);
+                upload(bias, frame == 1 ? std::vector{1.5f, 0.125f, -0.75f} : std::vector{-0.75f, 0.125f, 1.5f});
+            }
             reset();
             gpu_->groupedProjection(grouped, stream_);
             if (const auto *native = std::get_if<backend::NativeDecodeProjection>(&projectionWeights))
@@ -366,6 +376,7 @@ void DeepSeekV4CUDAKernels::replayPackedDecodePost(const char *packedFormat, int
             ASSERT_TRUE(cudaMoE_softmax_topk(logits.data, ids.data, weights.data, 1, experts, topK, true, ordinal, stream_, nullptr));
             ASSERT_TRUE(cudaMoE_scale_route_weights(weights.data, 1, topK, routeScale, nullptr, ordinal, stream_));
             const auto selected = download(ids);
+            if (frame == 3) EXPECT_EQ(selected, (std::vector<float>{0.f, 1.f}));
             upload(controlIDs, std::vector<int>(selected.begin(), selected.end()));
             const auto x = download(normalized);
             std::vector<std::int8_t> hidden(width);

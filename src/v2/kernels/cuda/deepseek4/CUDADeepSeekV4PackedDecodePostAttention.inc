@@ -67,7 +67,8 @@ namespace
         for (auto tile = blockIdx.x; tile < a.mix.tiles; tile += gridDim.x)
             native_projection::publishDecodeTile<true>(a.mix, a.read.trunk, a.mixCodes, a.mixScales, tile, scratch.mix);
         grid.sync();
-        if (blockIdx.x == 0u) cuda_detail::executeHCReadRow(a.read, 0, scratch.hc);
+        if (blockIdx.x == 0u)
+            cuda_detail::executeHCReadRow<false, cuda_detail::HCCoefficientOwnership::Cell>(a.read, 0, scratch.hc);
         grid.sync();
     }
 
@@ -85,7 +86,8 @@ namespace
             __syncthreads();
         }
         grid.sync();
-        pa::publishScoredPostAttentionRoutes(a.routes, 1u, scratch.routing, grid);
+        pa::publishScoredPostAttentionRoutes<pa::routing::ScoredRouterRanking::WarpTournament>(
+            a.routes, 1u, scratch.routing, grid);
         if (blockIdx.x == 0u) rank_experts::publishResidentDecodeRoutePlan(a.experts.routes);
         if constexpr (Hosted) pa::publishHostedTicket(a.ticket.outbound, scratch.ticket, grid);
         else grid.sync();
@@ -107,9 +109,25 @@ namespace
         else pa::publishResidentAttentionHC(a.output.hc, 1u, grid);
         publishDecodeFFNRead(a, scratch, grid);
         publishDecodeRoutes<Hosted>(a, scratch, grid);
-        if (a.sharedFloating.output)
-            pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
-        pa::publishPackedDecodeExperts<Hosted, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
+        if constexpr (!Hosted && !FloatingRoutes)
+        {
+            if (a.sharedFloating.output)
+            {
+                // The shared Gate/Up frontier publishes the independent routed K32 pack.
+                pa::packDecodeExpertHidden(a.experts);
+                pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
+                pa::publishPackedDecodeExperts<false, true, pa::DecodeHiddenPublication::SharedGateFrontier>(
+                    a.experts, a.terminal, scratch.experts, grid);
+            }
+            else
+                pa::publishPackedDecodeExperts<false>(a.experts, a.terminal, scratch.experts, grid);
+        }
+        else
+        {
+            if (a.sharedFloating.output)
+                pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
+            pa::publishPackedDecodeExperts<Hosted, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
+        }
         if constexpr (FloatingRoutes)
             pa::publishFloatingDecodeRouted<Hosted>(a.experts, a.routedFloating, a.terminal, grid);
         if constexpr (Hosted)

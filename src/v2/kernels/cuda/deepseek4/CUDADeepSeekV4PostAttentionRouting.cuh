@@ -41,7 +41,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
      * @param grid The parent's publication frontier shared by subsequent GPU and CPU operands.
      * @pre Original router-logit producers joined, and a complete single continuation owns its rows.
      */
-    template<int Experts, int TopK, int Threads>
+    template<routing::ScoredRouterRanking Ranking = routing::ScoredRouterRanking::BlockTournament,
+        int Experts, int TopK, int Threads>
     __device__ __forceinline__ void publishScoredPostAttentionRoutes(const ScoredPostAttentionRoutes &a,
         unsigned rows, ScoredPostAttentionScratch<Experts, TopK, Threads> &scratch, cooperative_groups::grid_group grid)
     {
@@ -49,7 +50,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             auto *const logits = a.logits + static_cast<std::size_t>(row) * a.selection.experts;
             const auto first = static_cast<std::size_t>(row) * a.selection.topK;
-            routing::transformScoredRouterRow(logits, static_cast<int>(row), a.selection, scratch.scored);
+            routing::transformScoredRouterRow<Ranking>(logits, static_cast<int>(row), a.selection, scratch.scored);
             __syncthreads(); // Complete the original FP32 log-score bank before softmax reloads it.
             routing::publishOriginalRouterTopKRow(logits, a.selection.experts, a.selection.topK, true,
                 scratch.selected, [&](int k, int expert, float probability) {
