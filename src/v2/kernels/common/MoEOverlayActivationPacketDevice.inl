@@ -3356,6 +3356,7 @@ namespace llaminar2::moe_activation_packet_device
         std::uint64_t block_return_timeline;
         std::uint32_t block_header_ready;
         std::uint32_t block_valid;
+        std::int32_t single_row_id_staged;
         std::int32_t orig_chunk[257];
         std::int32_t comp_chunk[256];
     };
@@ -3500,6 +3501,8 @@ namespace llaminar2::moe_activation_packet_device
                     (block_live_entries - base) < chunk_cap ? (block_live_entries - base) : chunk_cap);
                 if (threadIdx.x == 0u)
                     shared.orig_chunk[0] = prev_chunk_last;
+                if (base == 0u && block_live_rows == 1u && threadIdx.x == blockDim.x - 1u)
+                    shared.single_row_id_staged = loadPeerPublished(packet.dispatch.row_ids);
                 const std::uint32_t vec_count = chunk_len >> 2u;
                 const std::uint32_t vec_tail = vec_count << 2u;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
@@ -3603,7 +3606,9 @@ namespace llaminar2::moe_activation_packet_device
         packet.grant->live_entries = block_live_entries;
         packet.grant->single_row_id =
             block_live_rows == 1u
-                ? loadPeerPublished(packet.dispatch.row_ids)
+                ? (block_live_entries > 0u
+                       ? shared.single_row_id_staged
+                       : loadPeerPublished(packet.dispatch.row_ids))
                 : -1;
         publishSuccess(
             control,

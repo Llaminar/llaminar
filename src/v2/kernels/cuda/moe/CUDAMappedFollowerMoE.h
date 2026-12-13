@@ -62,7 +62,8 @@ namespace llaminar2::cuda::mapped_follower_moe
         std::uint32_t hist_source;
         const void *experts_table;       ///< Opaque `const DeviceMoEExpertDescriptorView *`.
         const std::uint8_t *local_compute_mask;
-        std::uint64_t pad0;
+        std::uint32_t num_groups;
+        std::uint32_t pad0;
         std::uint64_t pad1;
     };
     static_assert(sizeof(MappedFollowerHeader) == 64u &&
@@ -94,6 +95,10 @@ namespace llaminar2::cuda::mapped_follower_moe
         std::size_t hidden_q8_scales_offset = 0u;
         std::size_t swiglu_q8_codes_offset = 0u;
         std::size_t swiglu_q8_scales_offset = 0u;
+        std::size_t row_fixed32_offset = 0u;
+        std::size_t group_eid_offset = 0u;
+        std::size_t group_meta_offset = 0u;
+        std::size_t sorted_entries_offset = 0u;
         std::size_t total_bytes = 0u;
 
         static constexpr MappedFollowerScratchLayout compute(
@@ -144,6 +149,18 @@ namespace llaminar2::cuda::mapped_follower_moe
             l.swiglu_q8_scales_offset = cur;
             cur += align64(entries * (F / 32u) * sizeof(float));
 
+            l.row_fixed32_offset = cur;
+            cur += align64(rows * H * sizeof(std::int32_t));
+
+            l.group_eid_offset = cur;
+            cur += align64(entries * sizeof(std::int32_t));
+
+            l.group_meta_offset = cur;
+            cur += align64(entries * sizeof(std::uint32_t));
+
+            l.sorted_entries_offset = cur;
+            cur += align64(entries * sizeof(std::int32_t));
+
             l.total_bytes = cur;
             return l;
         }
@@ -169,6 +186,10 @@ namespace llaminar2::cuda::mapped_follower_moe
         float *scratch_hidden_q8_scales = nullptr;
         std::int8_t *scratch_swiglu_q8_codes = nullptr;
         float *scratch_swiglu_q8_scales = nullptr;
+        std::int32_t *scratch_row_fixed32 = nullptr;
+        std::int32_t *scratch_group_eid = nullptr;
+        std::uint32_t *scratch_group_meta = nullptr;
+        std::int32_t *scratch_sorted_entries = nullptr;
 
         MoEOverlayActivationDispatchConsumeLaunch dispatch{};
         MoEOverlayActivationReturnPackLaunch returned{};
@@ -209,6 +230,10 @@ namespace llaminar2::cuda::mapped_follower_moe
         args.scratch_hidden_q8_scales = reinterpret_cast<float *>(scratch_base + layout.hidden_q8_scales_offset);
         args.scratch_swiglu_q8_codes = reinterpret_cast<std::int8_t *>(scratch_base + layout.swiglu_q8_codes_offset);
         args.scratch_swiglu_q8_scales = reinterpret_cast<float *>(scratch_base + layout.swiglu_q8_scales_offset);
+        args.scratch_row_fixed32 = reinterpret_cast<std::int32_t *>(scratch_base + layout.row_fixed32_offset);
+        args.scratch_group_eid = reinterpret_cast<std::int32_t *>(scratch_base + layout.group_eid_offset);
+        args.scratch_group_meta = reinterpret_cast<std::uint32_t *>(scratch_base + layout.group_meta_offset);
+        args.scratch_sorted_entries = reinterpret_cast<std::int32_t *>(scratch_base + layout.sorted_entries_offset);
     }
 
     /** @brief Cold-admitted resident cooperative launch state for one CUDA follower layer. */

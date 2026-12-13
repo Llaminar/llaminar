@@ -642,9 +642,13 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         int loaded_row = -1;
 
         // Phase 4a: Shared Expert Gate + Up + SwiGLU (8 cols/tile across 4 waves: 2 cols/wave)
+        // Contiguous per-CTA tile chunks keep `loaded_row` resident in LDS across adjacent col tiles!
         {
             const unsigned tiles_per_row = (S + 7u) >> 3;
             const unsigned total_sh_tiles = live * tiles_per_row;
+            const unsigned sh_chunk = (total_sh_tiles + gdim - 1u) / gdim;
+            const unsigned sh_begin = bid * sh_chunk;
+            const unsigned sh_end = min(total_sh_tiles, sh_begin + sh_chunk);
             const FastPhaseProjection s_g_rec = makeFastProjectionDescFromValue(
                 inv.shared_gate, inv.shared_gate_policy.maximum, inv.execution.shared_gate, H);
             const FastPhaseProjection s_u_rec = makeFastProjectionDescFromValue(
@@ -656,7 +660,7 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                     __builtin_trap();
             }
 #pragma unroll 1
-            for (unsigned tile_idx = bid; tile_idx < total_sh_tiles; tile_idx += gdim)
+            for (unsigned tile_idx = sh_begin; tile_idx < sh_end; ++tile_idx)
             {
                 const unsigned row = tile_idx / tiles_per_row;
                 const unsigned col_tile = (tile_idx - row * tiles_per_row) * 8u;
@@ -748,17 +752,21 @@ namespace llaminar2::rocm::fast_full_hc_ffn
         }
 
         // Phase 4b: Compact Active Local Routed Gate + Up + SwiGLU (16 cols/tile across 4 waves: 4 cols/wave)
+        // Contiguous per-CTA tile chunks keep `loaded_row` Q8 LDS resident across consecutive col tiles!
         if (local_count > 0u)
         {
             const unsigned tiles_per_task = (F + 15u) >> 4;
             const unsigned total_rt_tiles = local_count * tiles_per_task;
+            const unsigned rt_chunk = (total_rt_tiles + gdim - 1u) / gdim;
+            const unsigned rt_begin = bid * rt_chunk;
+            const unsigned rt_end = min(total_rt_tiles, rt_begin + rt_chunk);
             auto bank = asLds<const FastValidatedRuntimeBank>(&shared.bank);
             const DeviceMoEExpertDescriptorView *experts_table = waveUniform(bank->experts);
             const std::uint8_t *local_mask = waveUniform(bank->local_compute_mask);
             const unsigned expert_count = waveUniform(bank->expert_count);
             constexpr bool kDynamicGate = (GateCB == kFastDynamicCodebook);
 #pragma unroll 1
-            for (unsigned tile_idx = bid; tile_idx < total_rt_tiles; tile_idx += gdim)
+            for (unsigned tile_idx = rt_begin; tile_idx < rt_end; ++tile_idx)
             {
                 const unsigned task_i = tile_idx / tiles_per_task;
                 const unsigned col_tile = (tile_idx - task_i * tiles_per_task) * 16u;
@@ -903,13 +911,17 @@ namespace llaminar2::rocm::fast_full_hc_ffn
             const bool unweighted = waveUniform(inv.route_partials_unweighted);
 
             // Phase 5a: Compact Active Local Routed Down (256 cols/tile across 4 waves: 64 cols/wave)
+            // Contiguous per-CTA tile chunks eliminate ~10x redundant `routed_gate_partials` Q8 quantizations!
             if (local_count > 0u)
             {
                 const unsigned total_dn_tiles = local_count * h_tiles;
+                const unsigned dn_chunk = (total_dn_tiles + gdim - 1u) / gdim;
+                const unsigned dn_begin = bid * dn_chunk;
+                const unsigned dn_end = min(total_dn_tiles, dn_begin + dn_chunk);
                 const unsigned f_blocks = F >> 5;
                 int loaded_task = -1;
 #pragma unroll 1
-                for (unsigned tile_idx = bid; tile_idx < total_dn_tiles; tile_idx += gdim)
+                for (unsigned tile_idx = dn_begin; tile_idx < dn_end; ++tile_idx)
                 {
                     const unsigned task_i = tile_idx / h_tiles;
                     const unsigned col_base = (tile_idx - task_i * h_tiles) * 256u;
@@ -978,10 +990,13 @@ namespace llaminar2::rocm::fast_full_hc_ffn
                         __builtin_trap();
                 }
                 const unsigned total_sh_dn_tiles = live * h_tiles;
+                const unsigned sh_dn_chunk = (total_sh_dn_tiles + gdim - 1u) / gdim;
+                const unsigned sh_dn_begin = bid * sh_dn_chunk;
+                const unsigned sh_dn_end = min(total_sh_dn_tiles, sh_dn_begin + sh_dn_chunk);
                 const unsigned s_blocks = S >> 5;
                 int loaded_sh_row = -1;
 #pragma unroll 1
-                for (unsigned tile_idx = bid; tile_idx < total_sh_dn_tiles; tile_idx += gdim)
+                for (unsigned tile_idx = sh_dn_begin; tile_idx < sh_dn_end; ++tile_idx)
                 {
                     const unsigned row = tile_idx / h_tiles;
                     const unsigned col_base = (tile_idx - row * h_tiles) * 256u;

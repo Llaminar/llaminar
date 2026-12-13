@@ -77,7 +77,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
             const DeviceMoEPlacementBank *bank;
             const DeviceMoEExpertDescriptor *rt_exp;
             const std::uint8_t *local_mask;
-            std::uint32_t phase_flags; // bit0: sh_gu_done, bit1: sh_dn_done, bit2: zero_done, bit3: nl_begin_done
+            std::uint32_t phase_flags; // bit0: sh_gu_done, bit1: sh_dn_done, bit2: zero_done, bit3: nl_begin_done, bit4: early_wake
+            int rtr_ctas;
             alignas(grouped_verifier::VerifierProjection)
                 unsigned char sh_gu_proj_bytes[sizeof(grouped_verifier::VerifierProjection)];
             alignas(16) unsigned char phase3_args[112];
@@ -1836,7 +1837,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 {
                     auto *sh_done = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[17]);
                     const unsigned sh_tiles = static_cast<unsigned>(inv.shared_intermediate >> 5);
-                    if (tid < sh_tiles)
+                    if (tid <= sh_tiles)
                         sh_done[tid] = 0u;
                 }
             }
@@ -2014,7 +2015,6 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         // ---------------------------------------------------------------------
         {
             {
-                int rtr_ctas = 0;
                 {
                     const int cta_id = detail::gv::readCtaIdFresh();
                     const int num_ctas = static_cast<int>(gridDim.x);
@@ -2037,51 +2037,105 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         ((inv.num_experts & 3) == 0) && ((inv.hidden & 3) == 0) &&
                         (!kRtrUnroll2 || (rtr_enc == 3u) || (rtr_enc == 2u) || (((inv.hidden >> 2) & 63) == 0));
                     const int rtr_tasks = use_4col_rtr ? (inv.num_experts >> 2) : ((inv.num_experts + 7) >> 3);
-                    rtr_ctas = (rtr_tasks < num_ctas) ? rtr_tasks : num_ctas;
-                    if (cta_id < rtr_ctas)
+                    const int rc_loc = (rtr_tasks < num_ctas) ? rtr_tasks : num_ctas;
+                    bool ew_loc = false;
+                    if constexpr (!kCompat)
+                    {
+                        const bool has_sh_q8_dn_ew =
+                            (inv.shared_intermediate > 0 && inv.shared_output != nullptr &&
+                             inv.shared_down.weights.codebook_id == 19u);
+                        ew_loc =
+                            (!inv.has_node_local_publish) &&
+                            (!has_sh_q8_dn_ew || shPreQ8Ok(lr_p2)) &&
+                            (inv.dispatch_lane_count > 0u && inv.dispatch_lanes != nullptr) &&
+                            (inv.num_experts <= 512) && (inv.top_k <= 16) &&
+                            (lr_p2 >= 1) && (lr_p2 <= 16) &&
+                            protocol::canPrepackExactQ8MappedDispatch(
+                                inv.dispatch_lanes, inv.dispatch_lane_count, lr_p2,
+                                inv.dispatch_has_begin_original, inv.dispatch_uses_shared_physical_hidden) &&
+                            (num_ctas > rc_loc + lr_p2) &&
+                            (rc_loc > static_cast<int>(inv.dispatch_lane_count) + lr_p2);
+                    }
+                    if (threadIdx.x == 0u)
+                    {
+                        mapped_bank_sh.rtr_ctas = rc_loc;
+                        mapped_bank_sh.phase_flags = ew_loc ? (4u | 16u) : 0u;
+                    }
+                    __syncthreads();
+                    if (cta_id < rc_loc)
                     {
                         if constexpr (kUse4ColRouter)
                         {
                             grouped_verifier::verifierFloatRouterProjection4Col<kRtrUnroll2, true, true>(
                                 ffn_in, inv.router_weights_alt.floating_weights, rtr_enc,
-                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
+                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rc_loc);
                         }
                         else
                         {
                             grouped_verifier::verifierFloatRouterProjectionWarp<8, true>(
                                 ffn_in, inv.router_weights_alt.floating_weights, rtr_enc,
-                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rtr_ctas);
+                                router_logits, lr_p2, inv.num_experts, inv.hidden, cta_id, rc_loc);
+                        }
+                        if constexpr (!kCompat)
+                        {
+                            if ((mapped_bank_sh.phase_flags & 16u) != 0u)
+                            {
+                                __threadfence();
+                                __syncthreads();
+                                if (threadIdx.x == 0u)
+                                {
+                                    auto *ctrs_u = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[14]);
+                                    protocol::atomicAddAcqRelGpuU32(&ctrs_u[5], 1u);
+                                }
+                            }
                         }
                     }
                 }
                 if constexpr (!kCompat)
                 {
                     // Overlap Shared GU (both Q8 PreQ8 TMMA+atomic-SwiGLU-Q8 AND non-PreQ8) + Peer NodeLocalBegin
-                    // on free CTAs [rtr_ctas .. gridDim.x - 1] alongside Router (0 delay to TopK/MI50 wake,
-                    // eliminates Phase 2c + 2 grid.sync()s!).
+                    // (and when use_early_wake, SMEM-prepacked ExactQ8 DispatchHidden on [rtr_ctas .. rtr_ctas+lr-1])
+                    // on free CTAs [rtr_ctas .. gridDim.x - 1] alongside Router (wakes MI50 ~35-40 us/L earlier!).
                     const int lr_sh_gu = detail::gv::readLmFresh(sh.loop_meta, 7);
                     const int c_fresh = detail::gv::readCtaIdFresh();
                     const int gd_fresh = static_cast<int>(gridDim.x);
+                    const int rc_sh = mapped_bank_sh.rtr_ctas;
+                    const bool ew_sh = (mapped_bank_sh.phase_flags & 16u) != 0u;
                     const int sh_preq8_tasks = (inv.shared_intermediate >> 5) * 2;
                     const int nl_reserve = inv.has_node_local_publish ? 1 : 0;
+                    const int sh_gu_base = ew_sh ? (rc_sh + lr_sh_gu) : rc_sh;
                     const bool overlap_sh_preq8 = shPreQ8Ok(lr_sh_gu) &&
-                        (gd_fresh >= rtr_ctas + sh_preq8_tasks + nl_reserve);
+                        (ew_sh
+                            ? (gd_fresh > sh_gu_base)
+                            : (gd_fresh >= rc_sh + sh_preq8_tasks + nl_reserve));
                     const bool has_shared_loc = (inv.shared_intermediate > 0 && inv.shared_output != nullptr) &&
                         !overlap_sh_preq8;
                     const int max_sh_ctas = overlap_sh_preq8
                         ? sh_preq8_tasks
                         : (has_shared_loc ? ((inv.shared_intermediate >> 4) * 2) : 0);
-                    const bool overlap_nl_begin = inv.has_node_local_publish &&
-                        (gd_fresh > rtr_ctas + max_sh_ctas);
+                    const bool overlap_nl_begin = (!ew_sh) && inv.has_node_local_publish &&
+                        (gd_fresh > rc_sh + max_sh_ctas);
                     if (threadIdx.x == 0u)
                     {
-                        std::uint32_t pf = 0u;
+                        std::uint32_t pf = ew_sh ? (4u | 16u) : 0u;
                         if (overlap_sh_preq8) pf |= 1u;
                         if (overlap_nl_begin) pf |= 8u;
                         mapped_bank_sh.phase_flags = pf;
                     }
                     __syncthreads();
 
+                    if (ew_sh && c_fresh >= rc_sh && c_fresh < sh_gu_base)
+                    {
+                        auto *ctrs_u = reinterpret_cast<std::uint32_t *>(
+                            static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]);
+                        const std::uint32_t L = inv.dispatch_lane_count;
+                        protocol::phaseMappedDispatchHiddenPrepackAndFlushRow(
+                            inv.dispatch_lanes, L,
+                            static_cast<std::uint32_t>(c_fresh - rc_sh),
+                            &ctrs_u[6], &ctrs_u[7],
+                            L + static_cast<std::uint32_t>(lr_sh_gu) - 1u,
+                            &sh.proj);
+                    }
                     if (overlap_nl_begin && c_fresh == gd_fresh - 1)
                     {
                         auto *nl_state = reinterpret_cast<protocol::NodeLocalPublishSharedState *>(
@@ -2092,12 +2146,13 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     if constexpr (Shard != PrefillHCFFNCodebookShard::ShardIQd &&
                                   Shard != PrefillHCFFNCodebookShard::ShardIQ1)
                     {
-                        if (overlap_sh_preq8 && c_fresh >= rtr_ctas && c_fresh < rtr_ctas + sh_preq8_tasks)
+                        if (overlap_sh_preq8 && c_fresh >= sh_gu_base &&
+                            (ew_sh || c_fresh < sh_gu_base + sh_preq8_tasks))
                         {
                             if (threadIdx.x == 0u)
                             {
-                                sh.loop_meta[0] = c_fresh - rtr_ctas;
-                                sh.loop_meta[1] = sh_preq8_tasks;
+                                sh.loop_meta[0] = c_fresh - sh_gu_base;
+                                sh.loop_meta[1] = ew_sh ? (gd_fresh - sh_gu_base) : sh_preq8_tasks;
                                 sh.loop_meta[2] = sh_preq8_tasks;
                             }
                             __syncthreads();
@@ -2185,6 +2240,16 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                             const std::size_t bi = static_cast<std::size_t>(r_sq) * static_cast<unsigned>(half_q) + t_q;
                                             grouped_verifier::verifierQuantizeBlock32(yv, sh_qc + bi * 32u, sh_qs + bi, l_sq);
                                         }
+                                        if ((mapped_bank_sh.phase_flags & 16u) != 0u)
+                                        {
+                                            __syncthreads();
+                                            if (threadIdx.x == 0u)
+                                            {
+                                                __threadfence();
+                                                auto *sh_done = reinterpret_cast<std::uint32_t *>(sbq + inv.scratch_off[17]);
+                                                protocol::atomicAddAcqRelGpuU32(&sh_done[half_q], 1u);
+                                            }
+                                        }
                                     }
                                     __syncthreads();
                                 }
@@ -2198,9 +2263,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     if (has_shared_loc)
                     {
                         const int eff_gd = overlap_nl_begin ? (gd_fresh - 1) : gd_fresh;
-                        const bool sep = (eff_gd > rtr_ctas);
-                        const int sh_base = sep ? (c_fresh - rtr_ctas) : c_fresh;
-                        const int sh_stride = sep ? (eff_gd - rtr_ctas) : eff_gd;
+                        const bool sep = ew_sh || (eff_gd > sh_gu_base);
+                        const int sh_base = sep ? (c_fresh - sh_gu_base) : c_fresh;
+                        const int sh_stride = sep ? (eff_gd - sh_gu_base) : eff_gd;
                         if (sh_base >= 0 && c_fresh < eff_gd)
                         {
                             bool ran_sh_q8_iq1 = false;
@@ -2283,7 +2348,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         }
                     }
                 }
-                cooperative_groups::this_grid().sync();
+                if ((mapped_bank_sh.phase_flags & 16u) == 0u)
+                    cooperative_groups::this_grid().sync();
             }
 
             const bool fuse_topk_compact = (!kCompat) && (inv.num_experts <= 512) && (inv.top_k <= 16);
@@ -2295,8 +2361,16 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     const int c_tk = detail::gv::readCtaIdFresh();
                     const int gd_tk = static_cast<int>(gridDim.x);
                     const int tk_ctas = (lr < gd_tk) ? lr : gd_tk;
+                    const bool is_ew = (mapped_bank_sh.phase_flags & 16u) != 0u;
                     if (c_tk < tk_ctas)
                     {
+                        if (is_ew)
+                        {
+                            auto *ctrs_u = reinterpret_cast<std::uint32_t *>(
+                                static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]);
+                            protocol::waitDeviceCountAtLeastU32(
+                                &ctrs_u[5], static_cast<std::uint32_t>(mapped_bank_sh.rtr_ctas));
+                        }
                         const unsigned t_loc = threadIdx.x;
                         const unsigned w_loc = t_loc >> 5;
                         const unsigned l_loc = t_loc & 31u;
@@ -2410,11 +2484,20 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                     expert_offsets[E] = static_cast<std::uint32_t>(n_active);
                                     counters[0] = n_active;
                                     counters[4] = n_active;
-                                    counters[5] = 0;
                                 }
                             }
                             if (r + tk_ctas < lr)
                                 __syncthreads();
+                        }
+
+                        if (lr == 1 && is_ew)
+                        {
+                            __syncthreads();
+                            if (t_loc == 0u)
+                            {
+                                __threadfence();
+                                protocol::storeReleaseGpuU32(reinterpret_cast<std::uint32_t *>(&counters[6]), 1u);
+                            }
                         }
 
                         if (lr > 1)
@@ -2423,7 +2506,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             if (t_loc == 0u)
                             {
                                 __threadfence();
-                                sh.loop_meta[6] = (atomicAdd(&counters[3], 1) == tk_ctas - 1) ? 1 : 0;
+                                const std::uint32_t prev_tk = protocol::atomicAddAcqRelGpuU32(
+                                    reinterpret_cast<std::uint32_t *>(&counters[3]), 1u);
+                                sh.loop_meta[6] = (prev_tk == static_cast<std::uint32_t>(tk_ctas - 1)) ? 1 : 0;
+                                if (is_ew && sh.loop_meta[6] != 0)
+                                    protocol::storeReleaseGpuU32(reinterpret_cast<std::uint32_t *>(&counters[6]), 1u);
                             }
                             if (t_loc < 16u)
                                 sh.router.warp_act_sum[t_loc] = 0u;
@@ -2507,7 +2594,6 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                     expert_offsets[E] = rc;
                                     counters[0] = static_cast<std::int32_t>(ra);
                                     counters[4] = static_cast<std::int32_t>(sh.router.warp_act_sum[14]);
-                                    counters[5] = 0;
                                 }
                                 __syncthreads();
                                 if (static_cast<int>(t_loc) < E)
@@ -2784,6 +2870,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 const int lr = detail::gv::readLmFresh(sh.loop_meta, 7);
                 const int c_fresh = detail::gv::readCtaIdFresh();
                 const int gd_fresh = static_cast<int>(gridDim.x);
+                const bool is_ew = (mapped_bank_sh.phase_flags & 16u) != 0u;
                 const bool has_sh_q8_dn = (inv.shared_intermediate > 0 && inv.shared_output != nullptr &&
                     inv.shared_down.weights.codebook_id == 19u);
                 bool did_act_sums = false;
@@ -2807,15 +2894,75 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     }
                 }
 #endif
-                if (has_sh_q8_dn)
+                if (threadIdx.x == 0u)
+                {
+                    sh.loop_meta[0] = 0;
+                    sh.loop_meta[1] = 1;
+                    sh.loop_meta[2] = 0;
+                }
+                __syncthreads();
+                if (is_ew)
+                {
+                    if (c_fresh >= lr && c_fresh < mapped_bank_sh.rtr_ctas)
+                    {
+                        const int disp_end = lr + static_cast<int>(inv.dispatch_lane_count);
+                        if (c_fresh < disp_end)
+                        {
+                            {
+                                auto *ctrs_u = reinterpret_cast<std::uint32_t *>(
+                                    static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]);
+                                protocol::waitDeviceCountAtLeastU32(&ctrs_u[6], 1u);
+                            }
+                            protocol::phaseMappedDispatchMetadataSingleLane(
+                                inv.dispatch_lanes,
+                                static_cast<std::uint32_t>(
+                                    detail::gv::readCtaIdFresh() - detail::gv::readLmFresh(sh.loop_meta, 7)),
+                                &sh.proj);
+                            auto *ctrs_u = reinterpret_cast<std::uint32_t *>(
+                                static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[14]);
+                            protocol::phaseMappedDispatchSignalAndRelease(
+                                &ctrs_u[7],
+                                static_cast<std::uint32_t>(inv.dispatch_lane_count) +
+                                    static_cast<std::uint32_t>(detail::gv::readLmFresh(sh.loop_meta, 7)) - 1u,
+                                inv.dispatch_lanes, inv.dispatch_lane_count);
+                        }
+                        else if (has_sh_q8_dn && ((mapped_bank_sh.phase_flags & 1u) != 0u))
+                        {
+                            auto *sh_done = reinterpret_cast<std::uint32_t *>(
+                                static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[17]);
+                            const std::uint32_t sh_tiles = static_cast<std::uint32_t>(inv.shared_intermediate >> 5);
+                            protocol::waitDeviceCountAtLeastU32(&sh_done[sh_tiles], sh_tiles);
+                            if (threadIdx.x == 0u)
+                            {
+                                sh.loop_meta[0] = c_fresh - disp_end;
+                                sh.loop_meta[1] = mapped_bank_sh.rtr_ctas - disp_end;
+                                sh.loop_meta[2] = 1;
+                            }
+                            __syncthreads();
+                        }
+                    }
+                }
+                else if (has_sh_q8_dn)
                 {
                     const int skip_ctas = (lr < gd_fresh) ? lr : gd_fresh;
                     const bool sep = (gd_fresh > skip_ctas);
                     if (!sep || did_act_sums) __syncthreads();
-                    const int sh_base = sep ? (c_fresh - skip_ctas) : c_fresh;
-                    const int sh_stride = sep ? (gd_fresh - skip_ctas) : gd_fresh;
-                    if (sh_base >= 0)
-                        runSharedQ8DownRange(lr, sh_base, sh_stride);
+                    const int s_base = sep ? (c_fresh - skip_ctas) : c_fresh;
+                    const int s_stride = sep ? (gd_fresh - skip_ctas) : gd_fresh;
+                    if (threadIdx.x == 0u)
+                    {
+                        sh.loop_meta[0] = s_base;
+                        sh.loop_meta[1] = s_stride;
+                        sh.loop_meta[2] = (s_base >= 0) ? 1 : 0;
+                    }
+                    __syncthreads();
+                }
+                if (detail::gv::readLmFresh(sh.loop_meta, 2) != 0)
+                {
+                    runSharedQ8DownRange(
+                        detail::gv::readLmFresh(sh.loop_meta, 7),
+                        detail::gv::readLmFresh(sh.loop_meta, 0),
+                        detail::gv::readLmFresh(sh.loop_meta, 1));
                 }
             }
             cooperative_groups::this_grid().sync();
@@ -2828,18 +2975,18 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
             {
                 if (detail::gv::readCtaIdFresh() == 0)
                 {
-                    const unsigned tid = threadIdx.x;
-                    const unsigned warp = tid >> 5;
-                    const unsigned lane = tid & 31u;
-                    auto *sb = static_cast<unsigned char *>(inv.scratch);
-                    const std::uint8_t *local_mask = mapped_bank_sh.local_mask;
-                    auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
-                    auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12]);
-                    auto *active_experts = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13]);
-                    auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
-                    auto *packed_src     = counters + 8;
                     if (kCompat && inv.num_experts <= 512)
                     {
+                        const unsigned tid = threadIdx.x;
+                        const unsigned warp = tid >> 5;
+                        const unsigned lane = tid & 31u;
+                        auto *sb = static_cast<unsigned char *>(inv.scratch);
+                        const std::uint8_t *local_mask = mapped_bank_sh.local_mask;
+                        auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
+                        auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12]);
+                        auto *active_experts = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13]);
+                        auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
+                        auto *packed_src     = counters + 8;
                         const int E = inv.num_experts;
                         uint32_t c0 = (static_cast<int>(tid) < E) ? expert_counts[tid] : 0u;
                         uint32_t c1 = (static_cast<int>(tid + 256u) < E) ? expert_counts[tid + 256u] : 0u;
@@ -2909,8 +3056,15 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             }
                         }
                     }
-                    else if (tid == 0u)
+                    else if (threadIdx.x == 0u)
                     {
+                        auto *sb = static_cast<unsigned char *>(inv.scratch);
+                        const std::uint8_t *local_mask = mapped_bank_sh.local_mask;
+                        auto *expert_counts  = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[11]);
+                        auto *expert_offsets = reinterpret_cast<std::uint32_t *>(sb + inv.scratch_off[12]);
+                        auto *active_experts = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[13]);
+                        auto *counters       = reinterpret_cast<std::int32_t *>(sb + inv.scratch_off[14]);
+                        auto *packed_src     = counters + 8;
                         std::uint32_t running = 0u;
                         int n_active = 0;
                         for (int e = 0; e < inv.num_experts; ++e)
@@ -2948,100 +3102,56 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         // ---------------------------------------------------------------------
         // Phase 2b: 1-Wave Super-Overlapped DispatchMeta || DispatchHidden ||
         //           RuntimeLedger || NonLocalZero (CUDA root) OR Ledger || NonLocalZero (peer)
+        //           (Skipped when use_early_wake already dispatched & released MI50 in Phase 2!)
         // ---------------------------------------------------------------------
         if constexpr (!kCompat)
         {
-            const int lr_d = detail::gv::readLmFresh(sh.loop_meta, 7);
-            const int cta_id = detail::gv::readCtaIdFresh();
-            const int num_ctas = static_cast<int>(gridDim.x);
-            const int total_pairs_d = lr_d * inv.top_k;
-            if (inv.dispatch_lane_count > 0u && inv.dispatch_lanes != nullptr)
+            if ((mapped_bank_sh.phase_flags & 16u) == 0u &&
+                inv.dispatch_lane_count > 0u && inv.dispatch_lanes != nullptr)
             {
-                const std::uint32_t L = inv.dispatch_lane_count;
-                const bool can_overlap_disp = protocol::canOverlapMappedDispatchMetaAndHidden(
-                    inv.dispatch_lanes, L, lr_d, inv.dispatch_has_begin_original,
-                    inv.dispatch_uses_shared_physical_hidden);
-                if (can_overlap_disp && num_ctas >= static_cast<int>(L) + lr_d + 1)
+                detail::invokePublishRuntimeLedger(
+                    &sh.proj, inv, mapped_bank_sh, detail::gv::readLmFresh(sh.loop_meta, 7));
+                if (inv.dispatch_has_begin_original)
                 {
-                    const int ledger_cta = static_cast<int>(L) + lr_d;
-                    const int zero_base_cta = ledger_cta + 1;
-                    const bool overlap_zero = (mapped_bank_sh.local_mask != nullptr) && (num_ctas > zero_base_cta);
-                    if (cta_id < static_cast<int>(L))
-                    {
-                        protocol::phaseMappedDispatchMetadata(inv.dispatch_lanes, L, &sh.proj);
-                    }
-                    else if (cta_id < ledger_cta)
-                    {
-                        protocol::phaseMappedDispatchHiddenSingleRow(
-                            inv.dispatch_lanes, L, static_cast<std::uint32_t>(cta_id - static_cast<int>(L)), &sh.proj);
-                    }
-                    else if (cta_id == ledger_cta)
-                    {
-                        detail::invokePublishRuntimeLedgerSingleCta(&sh.proj, inv, mapped_bank_sh, lr_d);
-                    }
-                    else if (overlap_zero)
-                    {
-                        protocol::phaseMappedZeroNonLocalSlotsRange(
-                            inv.route_partials, inv.routing_indices_out, mapped_bank_sh.local_mask,
-                            total_pairs_d, inv.hidden, cta_id - zero_base_cta, num_ctas - zero_base_cta);
-                    }
-                    if (overlap_zero || mapped_bank_sh.local_mask == nullptr)
-                    {
-                        if (threadIdx.x == 0u)
-                            mapped_bank_sh.phase_flags |= 4u;
-                    }
+                    protocol::phaseMappedDispatchBeginOriginal(
+                        inv.dispatch_lanes, inv.dispatch_lane_count, &sh.proj);
                     cooperative_groups::this_grid().sync();
-                    if (cta_id == 0)
-                        protocol::phaseMappedDispatchReleaseTimelines(inv.dispatch_lanes, L);
                 }
-                else
-                {
-                    detail::invokePublishRuntimeLedger(&sh.proj, inv, mapped_bank_sh, lr_d);
-                    if (inv.dispatch_has_begin_original)
-                    {
-                        protocol::phaseMappedDispatchBeginOriginal(inv.dispatch_lanes, L, &sh.proj);
-                        cooperative_groups::this_grid().sync();
-                    }
-                    protocol::phaseMappedDispatchAcquireStage0(inv.dispatch_lanes, L, &sh.proj);
-                    protocol::phaseMappedDispatchMetadata(inv.dispatch_lanes, L, &sh.proj);
-                    cooperative_groups::this_grid().sync();
-                    protocol::phaseMappedDispatchHidden(inv.dispatch_lanes, L, lr_d, &sh.proj);
-                    if (mapped_bank_sh.local_mask != nullptr)
-                    {
-                        protocol::phaseMappedZeroNonLocalSlotsRange(
-                            inv.route_partials, inv.routing_indices_out, mapped_bank_sh.local_mask,
-                            total_pairs_d, inv.hidden, cta_id, num_ctas);
-                    }
-                    if (threadIdx.x == 0u)
-                        mapped_bank_sh.phase_flags |= 4u;
-                    cooperative_groups::this_grid().sync();
-                    if (cta_id == 0)
-                        protocol::phaseMappedDispatchReleaseTimelines(inv.dispatch_lanes, L);
-                }
+                protocol::phaseMappedDispatchAcquireStage0(
+                    inv.dispatch_lanes, inv.dispatch_lane_count, &sh.proj);
+                protocol::phaseMappedDispatchMetadata(
+                    inv.dispatch_lanes, inv.dispatch_lane_count, &sh.proj);
+                cooperative_groups::this_grid().sync();
+                protocol::phaseMappedDispatchHidden(
+                    inv.dispatch_lanes, inv.dispatch_lane_count,
+                    detail::gv::readLmFresh(sh.loop_meta, 7), &sh.proj);
+                cooperative_groups::this_grid().sync();
+                if (detail::gv::readCtaIdFresh() == 0)
+                    protocol::phaseMappedDispatchReleaseTimelines(
+                        inv.dispatch_lanes, inv.dispatch_lane_count);
             }
             else
             {
-                // Non-root peer (CUDA:1) or local-only: publish ledger on CTA 0 and zero non-local
-                // slots on remaining CTAs with ZERO extra grid.sync() (Phase 3a does not touch
-                // route_partials or runtime_layer, and ends with an unconditional grid.sync()!).
-                if (cta_id == 0)
-                    detail::invokePublishRuntimeLedgerSingleCta(&sh.proj, inv, mapped_bank_sh, lr_d);
+                // Early-wake root (MI50 already released in Phase 2!), non-root peer (CUDA:1),
+                // or local-only: publish ledger on CTA 0 and zero non-local slots on remaining CTAs
+                // with ZERO extra grid.sync() (Phase 3a does not touch route_partials or runtime_layer,
+                // and ends with an unconditional grid.sync()!).
+                if (detail::gv::readCtaIdFresh() == 0)
+                {
+                    detail::invokePublishRuntimeLedgerSingleCta(
+                        &sh.proj, inv, mapped_bank_sh, detail::gv::readLmFresh(sh.loop_meta, 7));
+                }
                 if (mapped_bank_sh.local_mask != nullptr)
                 {
-                    if (num_ctas > 1)
-                    {
-                        if (cta_id > 0)
-                        {
-                            protocol::phaseMappedZeroNonLocalSlotsRange(
-                                inv.route_partials, inv.routing_indices_out, mapped_bank_sh.local_mask,
-                                total_pairs_d, inv.hidden, cta_id - 1, num_ctas - 1);
-                        }
-                    }
-                    else
+                    const int z_cta = detail::gv::readCtaIdFresh();
+                    const int z_num = static_cast<int>(gridDim.x);
+                    const int z_id = (z_num > 1) ? (z_cta - 1) : 0;
+                    const int z_cnt = (z_num > 1) ? (z_num - 1) : 1;
+                    if (z_id >= 0)
                     {
                         protocol::phaseMappedZeroNonLocalSlotsRange(
                             inv.route_partials, inv.routing_indices_out, mapped_bank_sh.local_mask,
-                            total_pairs_d, inv.hidden, 0, 1);
+                            detail::gv::readLmFresh(sh.loop_meta, 7) * inv.top_k, inv.hidden, z_id, z_cnt);
                     }
                 }
                 if (threadIdx.x == 0u)
@@ -3398,6 +3508,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     const int tot_t32 = ctrs[0] * rt_tiles32;
                     sh.loop_meta[0] = rt_tiles32;
                     sh.loop_meta[2] = tot_t32;
+                    sh.loop_meta[1] = -1;
                 }
                 __syncthreads();
 #pragma unroll 1
@@ -3407,7 +3518,19 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                     {
                         auto *sbp = static_cast<unsigned char *>(inv.scratch);
                         auto *ctrs = reinterpret_cast<std::int32_t *>(sbp + inv.scratch_off[14]);
-                        const int task = (sh.loop_meta[2] > 0) ? atomicAdd(&ctrs[1], 1) : 0;
+                        int task = 0;
+                        if (sh.loop_meta[2] > 0)
+                        {
+                            if (sh.loop_meta[1] < 0)
+                            {
+                                task = detail::gv::readCtaIdFresh();
+                                sh.loop_meta[1] = 0;
+                            }
+                            else
+                            {
+                                task = static_cast<int>(gridDim.x) + atomicAdd(&ctrs[1], 1);
+                            }
+                        }
                         sh.loop_meta[3] = task;
                         sh.loop_meta[6] = 0;
                         if (task < sh.loop_meta[2])

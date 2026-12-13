@@ -50,7 +50,8 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
 
     inline constexpr float kPrefillFixedScale = 4096.0f;
     inline constexpr float kPrefillFixedClamp = 16000.0f;
-    inline constexpr int kSmemPrefillRowMaxHidden = 4096;
+    inline constexpr unsigned kFollowerMaxGroupC = 4u;
+    inline constexpr unsigned kFollowerHistMaxE = 512u;
 
     /** @brief Convert typed protocol enum to raw ABI integer. */
     template <typename Enum>
@@ -472,7 +473,152 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
         return weighted;
     }
 
-    /** @brief Per-CTA static shared memory layout (`18.5 KB`, fits >= 2 CTAs/SM on sm_86). */
+    /**
+     * @brief Multi-row (`1..4` entries sharing expert `eid`) Q8_0 paired Gate+Up partition kernel.
+     *
+     * Loads each `(block_idx, col)` weight block (`32 B` int8 + `2 B` fp16 scale) ONCE for Gate
+     * and ONCE for Up, amortizing HBM weight bandwidth up to `4x` across grouped rows while
+     * executing the exact `device_native_quantised_contract::singleScaleBlock` + `__fadd_rn`
+     * order (`0-ULP` bit-identical to serial `M=1`).
+     */
+    __device__ __forceinline__ void followerQ8PairMultiRowRange(
+        const DeviceNativeQuantisedMatrixDesc &gate_desc,
+        const DeviceNativeQuantisedMatrixDesc &up_desc,
+        int col,
+        const std::int8_t *const (&act_codes)[kFollowerMaxGroupC],
+        const float *const (&act_scales)[kFollowerMaxGroupC],
+        int g_cnt,
+        int N,
+        int b_start,
+        int b_end,
+        float (&g_acc)[kFollowerMaxGroupC],
+        float (&u_acc)[kFollowerMaxGroupC]) noexcept
+    {
+#pragma unroll
+        for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+        {
+            g_acc[r] = 0.0f;
+            u_acc[r] = 0.0f;
+        }
+        if (col < 0 || col >= N || b_start >= b_end ||
+            !gate_desc.payload || !gate_desc.scales || !up_desc.payload || !up_desc.scales)
+            return;
+
+        const auto *g_sc = static_cast<const std::uint16_t *>(gate_desc.scales);
+        const auto *u_sc = static_cast<const std::uint16_t *>(up_desc.scales);
+
+#pragma unroll 1
+        for (int b = b_start; b < b_end; ++b)
+        {
+            const std::size_t linear = static_cast<std::size_t>(b) * static_cast<std::size_t>(N) + static_cast<std::size_t>(col);
+            const auto *gp4 = reinterpret_cast<const int4 *>(gate_desc.payload + linear * 32u);
+            const int4 gw0 = __ldg(gp4 + 0);
+            const int4 gw1 = __ldg(gp4 + 1);
+            const float g_sw = llaminar2::cuda_native_quantised::fp16_bits_to_float(__ldg(g_sc + linear));
+
+            const auto *up4 = reinterpret_cast<const int4 *>(up_desc.payload + linear * 32u);
+            const int4 uw0 = __ldg(up4 + 0);
+            const int4 uw1 = __ldg(up4 + 1);
+            const float u_sw = llaminar2::cuda_native_quantised::fp16_bits_to_float(__ldg(u_sc + linear));
+
+            const std::size_t b_off32 = static_cast<std::size_t>(b) * 32u;
+#pragma unroll
+            for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+            {
+                if (r < g_cnt)
+                {
+                    const auto *ap4 = reinterpret_cast<const int4 *>(act_codes[r] + b_off32);
+                    const int4 a0 = ap4[0];
+                    const int4 a1 = ap4[1];
+                    const float sa = act_scales[r][b];
+
+                    int gd = 0;
+                    gd = __dp4a(a0.x, gw0.x, gd);
+                    gd = __dp4a(a0.y, gw0.y, gd);
+                    gd = __dp4a(a0.z, gw0.z, gd);
+                    gd = __dp4a(a0.w, gw0.w, gd);
+                    gd = __dp4a(a1.x, gw1.x, gd);
+                    gd = __dp4a(a1.y, gw1.y, gd);
+                    gd = __dp4a(a1.z, gw1.z, gd);
+                    gd = __dp4a(a1.w, gw1.w, gd);
+                    g_acc[r] = __fadd_rn(
+                        g_acc[r], llaminar2::device_native_quantised_contract::singleScaleBlock(gd, g_sw, sa));
+
+                    int ud = 0;
+                    ud = __dp4a(a0.x, uw0.x, ud);
+                    ud = __dp4a(a0.y, uw0.y, ud);
+                    ud = __dp4a(a0.z, uw0.z, ud);
+                    ud = __dp4a(a0.w, uw0.w, ud);
+                    ud = __dp4a(a1.x, uw1.x, ud);
+                    ud = __dp4a(a1.y, uw1.y, ud);
+                    ud = __dp4a(a1.z, uw1.z, ud);
+                    ud = __dp4a(a1.w, uw1.w, ud);
+                    u_acc[r] = __fadd_rn(
+                        u_acc[r], llaminar2::device_native_quantised_contract::singleScaleBlock(ud, u_sw, sa));
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Multi-row (`1..4` entries sharing expert `eid`) Q8_0 single-matrix Down partition kernel.
+     *
+     * Loads `down_desc` ONCE per `(block_idx, col)` across up to 4 grouped entries (`0-ULP` exact).
+     */
+    __device__ __forceinline__ void followerQ8SingleMultiRowRange(
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        int col,
+        const std::int8_t *const (&act_codes)[kFollowerMaxGroupC],
+        const float *const (&act_scales)[kFollowerMaxGroupC],
+        int g_cnt,
+        int N,
+        int b_start,
+        int b_end,
+        float (&acc)[kFollowerMaxGroupC]) noexcept
+    {
+#pragma unroll
+        for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+            acc[r] = 0.0f;
+        if (col < 0 || col >= N || b_start >= b_end || !desc.payload || !desc.scales)
+            return;
+
+        const auto *w_sc = static_cast<const std::uint16_t *>(desc.scales);
+#pragma unroll 1
+        for (int b = b_start; b < b_end; ++b)
+        {
+            const std::size_t linear = static_cast<std::size_t>(b) * static_cast<std::size_t>(N) + static_cast<std::size_t>(col);
+            const auto *wp4 = reinterpret_cast<const int4 *>(desc.payload + linear * 32u);
+            const int4 w0 = __ldg(wp4 + 0);
+            const int4 w1 = __ldg(wp4 + 1);
+            const float sw = llaminar2::cuda_native_quantised::fp16_bits_to_float(__ldg(w_sc + linear));
+
+            const std::size_t b_off32 = static_cast<std::size_t>(b) * 32u;
+#pragma unroll
+            for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+            {
+                if (r < g_cnt)
+                {
+                    const auto *ap4 = reinterpret_cast<const int4 *>(act_codes[r] + b_off32);
+                    const int4 a0 = ap4[0];
+                    const int4 a1 = ap4[1];
+                    const float sa = act_scales[r][b];
+                    int d = 0;
+                    d = __dp4a(a0.x, w0.x, d);
+                    d = __dp4a(a0.y, w0.y, d);
+                    d = __dp4a(a0.z, w0.z, d);
+                    d = __dp4a(a0.w, w0.w, d);
+                    d = __dp4a(a1.x, w1.x, d);
+                    d = __dp4a(a1.y, w1.y, d);
+                    d = __dp4a(a1.z, w1.z, d);
+                    d = __dp4a(a1.w, w1.w, d);
+                    acc[r] = __fadd_rn(
+                        acc[r], llaminar2::device_native_quantised_contract::singleScaleBlock(d, sw, sa));
+                }
+            }
+        }
+    }
+
+    /** @brief Per-CTA static shared memory layout (`~4.6 KB`, fits >= 4 CTAs/SM on sm_86). */
     struct alignas(64) MappedFollowerCtaShared
     {
         MappedFollowerHeader header; // 64 B
@@ -492,6 +638,8 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                 std::uint64_t *h_sel;
                 std::uint64_t *h_loc;
                 std::uint32_t warp_local_counts[kFollowerWarps];
+                std::uint32_t exp_cnt[kFollowerHistMaxE];
+                std::uint32_t exp_pos[kFollowerHistMaxE];
             } phase0;
             struct
             {
@@ -500,11 +648,10 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
             struct
             {
                 float partials[kOrderedKPartitions][32];    // 2,048 B
-                std::int32_t row_i32[kSmemPrefillRowMaxHidden]; // 16,384 B
             } down;
         } u;
     };
-    static_assert(sizeof(MappedFollowerCtaShared) <= 20480u);
+    static_assert(sizeof(MappedFollowerCtaShared) <= 8192u);
 
     /**
      * @brief Persistent cooperative CUDA mapped-overlay follower megakernel.
@@ -789,21 +936,30 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                     sh.header.hist_source = hist_source;
                     sh.header.experts_table = bank.experts;
                     sh.header.local_compute_mask = bank.local_compute_mask;
+                    sh.header.num_groups = 0u;
                     sh.header.pad0 = 0u;
                     sh.header.pad1 = 0u;
                 }
             }
             __syncthreads();
 
-            // Parallel route local-mask filter & histogram observation across all 256 threads.
+            // Parallel route local-mask filter, histogram observation, and expert-grouped chunking (<= 4/group).
             if (sh.header.valid_active != 0u)
             {
                 const std::uint32_t le = sh.header.live_entries;
                 const std::uint32_t ec = sh.header.expert_count;
                 const std::uint8_t *local_mask = sh.header.local_compute_mask;
                 const bool admit_hist = (sh.u.phase0.admit_hist != 0u);
+                const bool fast_hist = (ec <= kFollowerHistMaxE);
                 std::uint64_t *h_sel = sh.u.phase0.h_sel;
                 std::uint64_t *h_loc = sh.u.phase0.h_loc;
+
+                if (fast_hist)
+                {
+                    for (std::uint32_t e = tid; e < ec; e += kFollowerThreads)
+                        sh.u.phase0.exp_cnt[e] = 0u;
+                    __syncthreads();
+                }
 
                 std::uint32_t local_cnt = 0u;
                 for (std::uint32_t e = tid; e < le; e += kFollowerThreads)
@@ -814,6 +970,8 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                     if (is_local)
                     {
                         ++local_cnt;
+                        if (fast_hist)
+                            atomicAdd(&sh.u.phase0.exp_cnt[eid], 1u);
                         if (admit_hist)
                         {
                             if (h_sel)
@@ -840,12 +998,66 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                     for (unsigned w = 0u; w < kFollowerWarps; ++w)
                         total_local += sh.u.phase0.warp_local_counts[w];
                     sh.header.local_live_count = total_local;
+
+                    std::uint32_t num_groups = 0u;
+                    if (fast_hist)
+                    {
+                        std::uint32_t running = 0u;
+                        for (std::uint32_t ex = 0u; ex < ec; ++ex)
+                        {
+                            const std::uint32_t cnt = sh.u.phase0.exp_cnt[ex];
+                            sh.u.phase0.exp_pos[ex] = running;
+                            if (cnt > 0u)
+                            {
+                                std::uint32_t rem = cnt;
+                                std::uint32_t off = running;
+                                while (rem > 0u)
+                                {
+                                    const std::uint32_t take = (rem > kFollowerMaxGroupC) ? kFollowerMaxGroupC : rem;
+                                    args.scratch_group_eid[num_groups] = static_cast<std::int32_t>(ex);
+                                    args.scratch_group_meta[num_groups] = (off << 8u) | take;
+                                    ++num_groups;
+                                    off += take;
+                                    rem -= take;
+                                }
+                                running += cnt;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (std::uint32_t e = 0u; e < le; ++e)
+                        {
+                            const std::int32_t eid = args.scratch_entry_expert[e];
+                            if (eid >= 0)
+                            {
+                                args.scratch_sorted_entries[num_groups] = static_cast<std::int32_t>(e);
+                                args.scratch_group_eid[num_groups] = eid;
+                                args.scratch_group_meta[num_groups] = (num_groups << 8u) | 1u;
+                                ++num_groups;
+                            }
+                        }
+                    }
+                    sh.header.num_groups = num_groups;
                     *args.scratch_header = sh.header;
+                }
+                __syncthreads();
+                if (fast_hist && sh.header.local_live_count > 0u)
+                {
+                    for (std::uint32_t e = tid; e < le; e += kFollowerThreads)
+                    {
+                        const std::int32_t eid = args.scratch_entry_expert[e];
+                        if (eid >= 0)
+                        {
+                            const std::uint32_t pos = atomicAdd(&sh.u.phase0.exp_pos[eid], 1u);
+                            args.scratch_sorted_entries[pos] = static_cast<std::int32_t>(e);
+                        }
+                    }
                 }
             }
         }
 
-        // Barrier 0: Block 0 published either empty/abort return OR active L2 header + metadata.
+        // Barrier 0: Block 0 published either empty/abort return OR active L2 header + metadata + expert groups.
         grid.sync();
 
         if (bid != 0u && tid == 0u)
@@ -857,13 +1069,15 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
 
         const std::uint32_t live_rows = sh.header.live_rows;
         const std::uint32_t live_entries = sh.header.live_entries;
+        const std::uint32_t num_groups = sh.header.num_groups;
         const int H = args.hidden_columns;
         const int F = args.routed_columns;
         const int h_blocks = H >> 5;
         const int f_blocks = F >> 5;
 
         // =====================================================================
-        // Phase 1 (Grid): Single-Read Coalesced PCIe Hidden Q8 Quantization
+        // Phase 1 (Grid): Direct Coalesced PCIe ExactQ8 Copy OR FP32->Q8 Quantize
+        //                 + Fused L2 `scratch_row_fixed32` Zero (0 extra grid.sync!)
         // =====================================================================
         {
             const std::uint32_t total_h_blocks = live_rows * static_cast<std::uint32_t>(h_blocks);
@@ -873,6 +1087,7 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                  MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows);
             const bool use_q8_wire = (sh.header.use_q8_wire != 0u);
             const float *src_hidden_base = args.dispatch.packet.hidden_rows_fp32;
+            const bool aligned16_base = ((reinterpret_cast<std::uintptr_t>(src_hidden_base) & 15u) == 0u);
 
             for (std::uint32_t gb = bid * kFollowerWarps + warp;
                  gb < total_h_blocks;
@@ -884,15 +1099,48 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                     ? static_cast<std::size_t>(args.scratch_row_ids[r])
                     : static_cast<std::size_t>(r);
                 const float *src_row = src_hidden_base + src_row_idx * static_cast<std::size_t>(H);
+                std::int8_t *dst_codes =
+                    args.scratch_hidden_q8_codes + static_cast<std::size_t>(r) * static_cast<std::size_t>(H) + b * 32u;
+                float *dst_scale =
+                    args.scratch_hidden_q8_scales + static_cast<std::size_t>(r) * static_cast<std::size_t>(h_blocks) + b;
 
                 float val = 0.0f;
                 if (use_q8_wire)
                 {
-                    const auto *src_qs = reinterpret_cast<const std::int8_t *>(src_row);
+                    // Coalesced 16-byte PCIe burst (2 uint4 + 1 float per 32-elem block = 16x fewer PCIe ops!)
+                    // followed by exact warp-register dequantize/requantize preserving 0-ULP bit-identity
+                    // with FP32Canonical round-tripped hidden wires.
+                    const auto *src_qs = reinterpret_cast<const std::int8_t *>(src_row) + b * 32u;
                     const auto *src_scales = reinterpret_cast<const float *>(
                         reinterpret_cast<const std::uint8_t *>(src_row) + static_cast<std::size_t>(H));
-                    const std::int8_t q = loadPeerPublished(src_qs + b * 32u + lane);
-                    const float s = loadPeerPublished(src_scales + b);
+                    std::int8_t q = 0;
+                    float s = 0.0f;
+                    if (aligned16_base)
+                    {
+                        uint4 pk = make_uint4(0u, 0u, 0u, 0u);
+                        if (lane < 2u)
+                            pk = loadPeerPublished(reinterpret_cast<const uint4 *>(src_qs) + lane);
+                        if (lane == 0u)
+                            s = loadPeerPublished(src_scales + b);
+                        const std::uint32_t src_lane = lane >> 4u;
+                        const std::uint32_t word_idx = (lane >> 2u) & 3u;
+                        const std::uint32_t byte_shift = (lane & 3u) << 3u;
+                        const std::uint32_t w0 = __shfl_sync(0xffffffffu, pk.x, src_lane);
+                        const std::uint32_t w1 = __shfl_sync(0xffffffffu, pk.y, src_lane);
+                        const std::uint32_t w2 = __shfl_sync(0xffffffffu, pk.z, src_lane);
+                        const std::uint32_t w3 = __shfl_sync(0xffffffffu, pk.w, src_lane);
+                        const std::uint32_t word =
+                            (word_idx == 0u) ? w0 : ((word_idx == 1u) ? w1 : ((word_idx == 2u) ? w2 : w3));
+                        q = static_cast<std::int8_t>(static_cast<std::uint8_t>((word >> byte_shift) & 0xFFu));
+                        s = __shfl_sync(0xffffffffu, s, 0);
+                    }
+                    else
+                    {
+                        q = loadPeerPublished(src_qs + lane);
+                        if (lane == 0u)
+                            s = loadPeerPublished(src_scales + b);
+                        s = __shfl_sync(0xffffffffu, s, 0);
+                    }
                     val = static_cast<float>(q) * s;
                 }
                 else
@@ -909,148 +1157,233 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                 }
                 const float scale = llaminar2::device_q8_activation_contract::scale(amax);
                 if (lane == 0u)
+                    *dst_scale = scale;
+                dst_codes[lane] = static_cast<std::int8_t>(
+                    llaminar2::device_q8_activation_contract::quantize(val, scale));
+            }
+
+            if (sh.header.use_fp_return != 0u)
+            {
+                const std::size_t total_z4 =
+                    (static_cast<std::size_t>(live_rows) * static_cast<std::size_t>(H)) >> 2u;
+                auto *dst4 = reinterpret_cast<int4 *>(args.scratch_row_fixed32);
+                for (std::size_t i = static_cast<std::size_t>(bid) * kFollowerThreads + tid;
+                     i < total_z4;
+                     i += static_cast<std::size_t>(gdim) * kFollowerThreads)
                 {
-                    args.scratch_hidden_q8_scales[
-                        static_cast<std::size_t>(r) * static_cast<std::size_t>(h_blocks) + b] = scale;
+                    dst4[i] = make_int4(0, 0, 0, 0);
                 }
-                args.scratch_hidden_q8_codes[
-                    static_cast<std::size_t>(r) * static_cast<std::size_t>(H) + b * 32u + lane] =
-                    static_cast<std::int8_t>(
-                        llaminar2::device_q8_activation_contract::quantize(val, scale));
             }
         }
 
-        // Barrier 1: All live_rows Q8 hidden vectors visible in L2.
+        // Barrier 1: All live_rows Q8 hidden vectors (+ zeroed row_fixed32) visible in L2.
         grid.sync();
 
         // =====================================================================
-        // Phase 2 (Grid): Resident Paired Gate + Up + Fused SwiGLU-Q8
+        // Phase 2 (Grid): Resident Expert-Grouped Paired Gate + Up + Fused SwiGLU-Q8
         // =====================================================================
         {
             const auto *experts_table =
                 static_cast<const DeviceMoEExpertDescriptorView *>(sh.header.experts_table);
             const std::uint32_t expert_count = sh.header.expert_count;
-            const std::uint32_t total_f_packets = live_entries * static_cast<std::uint32_t>(f_blocks);
+            const std::uint32_t total_f_packets = num_groups * static_cast<std::uint32_t>(f_blocks);
             const int blocks_per_part = (h_blocks + kOrderedKPartitions - 1) / kOrderedKPartitions;
 
             for (std::uint32_t pkt = bid; pkt < total_f_packets; pkt += gdim)
             {
-                const std::uint32_t entry = pkt / static_cast<std::uint32_t>(f_blocks);
+                const std::uint32_t g = pkt / static_cast<std::uint32_t>(f_blocks);
                 const std::uint32_t f_pkt = pkt % static_cast<std::uint32_t>(f_blocks);
-                const std::int32_t eid = args.scratch_entry_expert[entry];
+                const std::int32_t eid = args.scratch_group_eid[g];
                 if (eid < 0 || static_cast<std::uint32_t>(eid) >= expert_count)
                     continue;
 
+                const std::uint32_t meta = args.scratch_group_meta[g];
+                const std::uint32_t g_start = meta >> 8u;
+                const int g_cnt = static_cast<int>(meta & 0xFFu);
                 const auto &exp = experts_table[eid];
                 if (exp.projection_set != DeviceMoEProjectionSet::CompleteExpert ||
                     exp.weight_format != DeviceMoEWeightFormat::NativeQuantised)
                 {
                     asm("trap;");
                 }
-
-                const std::int32_t row = args.scratch_entry_row[entry];
-                const std::int8_t *act_codes =
-                    args.scratch_hidden_q8_codes + static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
-                const float *act_scales =
-                    args.scratch_hidden_q8_scales + static_cast<std::size_t>(row) * static_cast<std::size_t>(h_blocks);
                 const int col = static_cast<int>(f_pkt * 32u + lane);
 
-                if constexpr (GateCB == kDynamicCodebook)
+                if constexpr (GateCB == 19u && UpCB == 19u)
                 {
-                    // Single switch instantiation shared across Gate & Up for 0B spills!
-#pragma unroll 1
-                    for (int role = 0; role < 2; ++role)
-                    {
-                        const DeviceNativeQuantisedMatrixDesc &w = (role == 0) ? exp.gate : exp.up;
+                    const std::int8_t *act_c[kFollowerMaxGroupC]{};
+                    const float *act_s[kFollowerMaxGroupC]{};
+                    std::int32_t entries[kFollowerMaxGroupC]{};
 #pragma unroll
-                        for (int p = static_cast<int>(warp);
-                             p < kOrderedKPartitions;
-                             p += static_cast<int>(kFollowerWarps))
+                    for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+                    {
+                        if (r < g_cnt)
                         {
-                            const int b_start = p * blocks_per_part;
-                            const int b_end = min(h_blocks, b_start + blocks_per_part);
-                            sh.u.gate_up.partials[role][p][lane] = followerDotPartition<kDynamicCodebook>(
-                                w, col, act_codes, act_scales, F, H, b_start, b_end);
+                            const std::int32_t entry = args.scratch_sorted_entries[g_start + static_cast<std::uint32_t>(r)];
+                            const std::int32_t row = args.scratch_entry_row[entry];
+                            entries[r] = entry;
+                            act_c[r] = args.scratch_hidden_q8_codes + static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+                            act_s[r] = args.scratch_hidden_q8_scales + static_cast<std::size_t>(row) * static_cast<std::size_t>(h_blocks);
                         }
                     }
-                }
-                else if constexpr (GateCB == UpCB &&
-                                   (GateCB == 5u || GateCB == 7u || GateCB == 19u))
-                {
-#pragma unroll
-                    for (int p = static_cast<int>(warp);
-                         p < kOrderedKPartitions;
-                         p += static_cast<int>(kFollowerWarps))
+
+                    // Each warp handles 2 ordered partitions (p = warp and p = warp + 8),
+                    // loading Q8_0 Gate+Up weights ONCE for all g_cnt (1..4) rows!
+                    float g_p0[kFollowerMaxGroupC], u_p0[kFollowerMaxGroupC];
+                    float g_p1[kFollowerMaxGroupC], u_p1[kFollowerMaxGroupC];
                     {
-                        const int b_start = p * blocks_per_part;
-                        const int b_end = min(h_blocks, b_start + blocks_per_part);
-                        float g_part = 0.0f;
-                        float u_part = 0.0f;
-                        if (b_start < b_end)
+                        const int p0 = static_cast<int>(warp);
+                        const int b0_start = p0 * blocks_per_part;
+                        const int b0_end = min(h_blocks, b0_start + blocks_per_part);
+                        followerQ8PairMultiRowRange(
+                            exp.gate, exp.up, col, act_c, act_s, g_cnt, F, b0_start, b0_end, g_p0, u_p0);
+                    }
+                    {
+                        const int p1 = static_cast<int>(warp) + static_cast<int>(kFollowerWarps);
+                        const int b1_start = p1 * blocks_per_part;
+                        const int b1_end = min(h_blocks, b1_start + blocks_per_part);
+                        followerQ8PairMultiRowRange(
+                            exp.gate, exp.up, col, act_c, act_s, g_cnt, F, b1_start, b1_end, g_p1, u_p1);
+                    }
+
+#pragma unroll
+                    for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+                    {
+                        if (r < g_cnt)
                         {
-                            native_quantised_dot_desc_pair_range<GateCB>(
-                                exp.gate, exp.up, col, act_codes, act_scales,
-                                F, H, b_start, b_end, g_part, u_part);
+                            sh.u.gate_up.partials[0][warp][lane] = g_p0[r];
+                            sh.u.gate_up.partials[1][warp][lane] = u_p0[r];
+                            sh.u.gate_up.partials[0][warp + kFollowerWarps][lane] = g_p1[r];
+                            sh.u.gate_up.partials[1][warp + kFollowerWarps][lane] = u_p1[r];
+                            __syncthreads();
+                            if (warp == 0u)
+                            {
+                                float gate_sum = 0.0f;
+                                float up_sum = 0.0f;
+#pragma unroll
+                                for (int p = 0; p < kOrderedKPartitions; ++p)
+                                {
+                                    gate_sum = moe_accumulate_rn(gate_sum, sh.u.gate_up.partials[0][p][lane]);
+                                    up_sum = moe_accumulate_rn(up_sum, sh.u.gate_up.partials[1][p][lane]);
+                                }
+                                const std::int32_t entry = entries[r];
+                                publish_decode_swiglu_q8(
+                                    gate_sum, up_sum,
+                                    args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F) + f_pkt * 32u,
+                                    args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks) + f_pkt,
+                                    static_cast<int>(lane));
+                            }
+                            __syncthreads();
                         }
-                        sh.u.gate_up.partials[0][p][lane] = g_part;
-                        sh.u.gate_up.partials[1][p][lane] = u_part;
                     }
                 }
                 else
                 {
-#pragma unroll
-                    for (int p = static_cast<int>(warp);
-                         p < kOrderedKPartitions;
-                         p += static_cast<int>(kFollowerWarps))
+#pragma unroll 1
+                    for (int r = 0; r < g_cnt; ++r)
                     {
-                        const int b_start = p * blocks_per_part;
-                        const int b_end = min(h_blocks, b_start + blocks_per_part);
-                        float g_part = 0.0f;
-                        float u_part = 0.0f;
-                        if constexpr (GateCB != UpCB)
-                        {
-                            if (exp.gate.codebook_id == GateCB)
-                                g_part = followerDotPartition<GateCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
-                            else if (exp.gate.codebook_id == UpCB)
-                                g_part = followerDotPartition<UpCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
-                            else
-                                asm("trap;");
+                        const std::int32_t entry = args.scratch_sorted_entries[g_start + static_cast<std::uint32_t>(r)];
+                        const std::int32_t row = args.scratch_entry_row[entry];
+                        const std::int8_t *act_codes =
+                            args.scratch_hidden_q8_codes + static_cast<std::size_t>(row) * static_cast<std::size_t>(H);
+                        const float *act_scales =
+                            args.scratch_hidden_q8_scales + static_cast<std::size_t>(row) * static_cast<std::size_t>(h_blocks);
 
-                            if (exp.up.codebook_id == UpCB)
-                                u_part = followerDotPartition<UpCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
-                            else if (exp.up.codebook_id == GateCB)
-                                u_part = followerDotPartition<GateCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
-                            else
-                                asm("trap;");
+                        if constexpr (GateCB == kDynamicCodebook)
+                        {
+#pragma unroll 1
+                            for (int role = 0; role < 2; ++role)
+                            {
+                                const DeviceNativeQuantisedMatrixDesc &w = (role == 0) ? exp.gate : exp.up;
+#pragma unroll
+                                for (int p = static_cast<int>(warp);
+                                     p < kOrderedKPartitions;
+                                     p += static_cast<int>(kFollowerWarps))
+                                {
+                                    const int b_start = p * blocks_per_part;
+                                    const int b_end = min(h_blocks, b_start + blocks_per_part);
+                                    sh.u.gate_up.partials[role][p][lane] = followerDotPartition<kDynamicCodebook>(
+                                        w, col, act_codes, act_scales, F, H, b_start, b_end);
+                                }
+                            }
+                        }
+                        else if constexpr (GateCB == UpCB && (GateCB == 5u || GateCB == 7u))
+                        {
+#pragma unroll
+                            for (int p = static_cast<int>(warp);
+                                 p < kOrderedKPartitions;
+                                 p += static_cast<int>(kFollowerWarps))
+                            {
+                                const int b_start = p * blocks_per_part;
+                                const int b_end = min(h_blocks, b_start + blocks_per_part);
+                                float g_part = 0.0f;
+                                float u_part = 0.0f;
+                                if (b_start < b_end)
+                                {
+                                    native_quantised_dot_desc_pair_range<GateCB>(
+                                        exp.gate, exp.up, col, act_codes, act_scales,
+                                        F, H, b_start, b_end, g_part, u_part);
+                                }
+                                sh.u.gate_up.partials[0][p][lane] = g_part;
+                                sh.u.gate_up.partials[1][p][lane] = u_part;
+                            }
                         }
                         else
                         {
-                            g_part = followerDotPartition<GateCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
-                            u_part = followerDotPartition<GateCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
-                        }
-                        sh.u.gate_up.partials[0][p][lane] = g_part;
-                        sh.u.gate_up.partials[1][p][lane] = u_part;
-                    }
-                }
-                __syncthreads();
-
-                if (warp == 0u)
-                {
-                    float gate_sum = 0.0f;
-                    float up_sum = 0.0f;
 #pragma unroll
-                    for (int p = 0; p < kOrderedKPartitions; ++p)
-                    {
-                        gate_sum = moe_accumulate_rn(gate_sum, sh.u.gate_up.partials[0][p][lane]);
-                        up_sum = moe_accumulate_rn(up_sum, sh.u.gate_up.partials[1][p][lane]);
+                            for (int p = static_cast<int>(warp);
+                                 p < kOrderedKPartitions;
+                                 p += static_cast<int>(kFollowerWarps))
+                            {
+                                const int b_start = p * blocks_per_part;
+                                const int b_end = min(h_blocks, b_start + blocks_per_part);
+                                float g_part = 0.0f;
+                                float u_part = 0.0f;
+                                if constexpr (GateCB != UpCB)
+                                {
+                                    if (exp.gate.codebook_id == GateCB)
+                                        g_part = followerDotPartition<GateCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
+                                    else if (exp.gate.codebook_id == UpCB)
+                                        g_part = followerDotPartition<UpCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
+                                    else
+                                        asm("trap;");
+
+                                    if (exp.up.codebook_id == UpCB)
+                                        u_part = followerDotPartition<UpCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
+                                    else if (exp.up.codebook_id == GateCB)
+                                        u_part = followerDotPartition<GateCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
+                                    else
+                                        asm("trap;");
+                                }
+                                else
+                                {
+                                    g_part = followerDotPartition<GateCB>(exp.gate, col, act_codes, act_scales, F, H, b_start, b_end);
+                                    u_part = followerDotPartition<GateCB>(exp.up, col, act_codes, act_scales, F, H, b_start, b_end);
+                                }
+                                sh.u.gate_up.partials[0][p][lane] = g_part;
+                                sh.u.gate_up.partials[1][p][lane] = u_part;
+                            }
+                        }
+                        __syncthreads();
+
+                        if (warp == 0u)
+                        {
+                            float gate_sum = 0.0f;
+                            float up_sum = 0.0f;
+#pragma unroll
+                            for (int p = 0; p < kOrderedKPartitions; ++p)
+                            {
+                                gate_sum = moe_accumulate_rn(gate_sum, sh.u.gate_up.partials[0][p][lane]);
+                                up_sum = moe_accumulate_rn(up_sum, sh.u.gate_up.partials[1][p][lane]);
+                            }
+                            publish_decode_swiglu_q8(
+                                gate_sum, up_sum,
+                                args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F) + f_pkt * 32u,
+                                args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks) + f_pkt,
+                                static_cast<int>(lane));
+                        }
+                        __syncthreads();
                     }
-                    publish_decode_swiglu_q8(
-                        gate_sum, up_sum,
-                        args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F) + f_pkt * 32u,
-                        args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks) + f_pkt,
-                        static_cast<int>(lane));
                 }
-                __syncthreads();
             }
         }
 
@@ -1058,7 +1391,9 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
         grid.sync();
 
         // =====================================================================
-        // Phase 3 (Grid): Direct-to-Mapped Preweighted Down
+        // Phase 3 (Grid): Full-Grid Expert-Grouped Preweighted Down
+        //                 (Both Direct-to-Mapped FP32 AND Full-Grid Atomic L2
+        //                  FixedPoint32Adaptive16 + Coalesced Pack!)
         // =====================================================================
         {
             const auto *experts_table =
@@ -1066,72 +1401,163 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
             const std::uint32_t expert_count = sh.header.expert_count;
             float *mapped_out = args.returned.returned.canonical_route_contributions_fp32;
             const std::size_t slot_cap = args.returned.returned.route_slot_capacity;
+            const bool use_fp_ret = (sh.header.use_fp_return != 0u);
+            const std::uint32_t col_tiles = static_cast<std::uint32_t>(h_blocks);
+            const std::uint32_t total_tiles = num_groups * col_tiles;
+            const bool mapped_aligned =
+                ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 31) == 0);
+            const int blocks_per_part_dn = (f_blocks + kOrderedKPartitions - 1) / kOrderedKPartitions;
 
-            if (sh.header.use_fp_return == 0u)
-            {
-                // Case 3A: Standard Direct-to-Mapped FP32 Route Contributions
-                // (`M=1`, `M=2..16` MTP Verifier, and FP32 Prefill).
-                const std::uint32_t col_tiles = static_cast<std::uint32_t>(h_blocks);
-                const std::uint32_t total_tiles = live_entries * col_tiles;
-                const bool mapped_aligned =
-                    ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 3) == 0);
-
-                for (std::uint32_t tile = bid; tile < total_tiles; tile += gdim)
+            auto emit_down_tile = [&](std::int32_t entry, int col_base, float weighted) __attribute__((always_inline)) {
+                if (warp != 0u)
+                    return;
+                const int col = col_base + static_cast<int>(lane);
+                if (col >= H)
+                    return;
+                if (use_fp_ret)
                 {
-                    const std::uint32_t entry = tile / col_tiles;
-                    const std::uint32_t col_tile = tile % col_tiles;
-                    const int col_base = static_cast<int>(col_tile * 32u);
+                    const std::int32_t row = args.scratch_entry_row[entry];
+                    const std::int32_t qval = quantizePrefillFixed32(weighted);
+                    if (qval != 0)
+                        atomicAdd(args.scratch_row_fixed32 + static_cast<std::size_t>(row) * static_cast<std::size_t>(H) + col, qval);
+                }
+                else
+                {
                     const std::int32_t orig_slot = args.scratch_entry_orig_slot[entry];
                     if (orig_slot < 0 || static_cast<std::size_t>(orig_slot) >= slot_cap)
-                        continue;
-
-                    const std::int32_t eid = args.scratch_entry_expert[entry];
-                    const bool exp_ok = (eid >= 0 && static_cast<std::uint32_t>(eid) < expert_count);
-                    const float rw = exp_ok ? args.scratch_entry_weight[entry] : 0.0f;
-                    const DeviceNativeQuantisedMatrixDesc &down_desc =
-                        experts_table[exp_ok ? eid : 0].down;
-                    const std::int8_t *sw_codes =
-                        args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F);
-                    const float *sw_scales =
-                        args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks);
-
-                    const float weighted = followerComputeDownTile32<DownCB>(
-                        down_desc, sw_codes, sw_scales, col_base, H, F, rw, exp_ok, sh.u.down.partials);
-
-                    if (warp == 0u)
+                        return;
+                    float *dst = mapped_out + static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(H) + col_base;
+                    if (mapped_aligned)
                     {
-                        float *dst = mapped_out +
-                            static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(H) + col_base;
-                        if (mapped_aligned)
+                        sh.u.down.partials[0][lane] = weighted;
+                        __syncwarp(0xffffffffu);
+                        if (lane < 8u)
                         {
-                            sh.u.down.partials[0][lane] = weighted;
-                            __syncwarp(0xffffffffu);
-                            if (lane < 8u)
-                            {
-                                const float4 *src4 = reinterpret_cast<const float4 *>(sh.u.down.partials[0]);
-                                reinterpret_cast<float4 *>(dst)[lane] = src4[lane];
-                            }
-                        }
-                        else
-                        {
-                            dst[lane] = weighted;
+                            const float4 *src4 = reinterpret_cast<const float4 *>(sh.u.down.partials[0]);
+                            reinterpret_cast<float4 *>(dst)[lane] = src4[lane];
                         }
                     }
-                    __syncthreads();
+                    else
+                    {
+                        dst[lane] = weighted;
+                    }
+                }
+            };
+
+            for (std::uint32_t tile = bid; tile < total_tiles; tile += gdim)
+            {
+                const std::uint32_t g = tile / col_tiles;
+                const std::uint32_t col_tile = tile % col_tiles;
+                const int col_base = static_cast<int>(col_tile * 32u);
+                const int col = col_base + static_cast<int>(lane);
+                const std::int32_t eid = args.scratch_group_eid[g];
+                if (eid < 0 || static_cast<std::uint32_t>(eid) >= expert_count)
+                    continue;
+                const std::uint32_t meta = args.scratch_group_meta[g];
+                const std::uint32_t g_start = meta >> 8u;
+                const int g_cnt = static_cast<int>(meta & 0xFFu);
+                const DeviceNativeQuantisedMatrixDesc &down_desc = experts_table[eid].down;
+
+                if constexpr (DownCB == 19u)
+                {
+                    const std::int8_t *sw_c[kFollowerMaxGroupC]{};
+                    const float *sw_s[kFollowerMaxGroupC]{};
+                    std::int32_t entries[kFollowerMaxGroupC]{};
+#pragma unroll
+                    for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+                    {
+                        if (r < g_cnt)
+                        {
+                            const std::int32_t entry = args.scratch_sorted_entries[g_start + static_cast<std::uint32_t>(r)];
+                            entries[r] = entry;
+                            sw_c[r] = args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F);
+                            sw_s[r] = args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks);
+                        }
+                    }
+
+                    float d_p0[kFollowerMaxGroupC], d_p1[kFollowerMaxGroupC];
+                    {
+                        const int p0 = static_cast<int>(warp);
+                        const int b0_start = p0 * blocks_per_part_dn;
+                        const int b0_end = min(f_blocks, b0_start + blocks_per_part_dn);
+                        followerQ8SingleMultiRowRange(
+                            down_desc, col, sw_c, sw_s, g_cnt, H, b0_start, b0_end, d_p0);
+                    }
+                    {
+                        const int p1 = static_cast<int>(warp) + static_cast<int>(kFollowerWarps);
+                        const int b1_start = p1 * blocks_per_part_dn;
+                        const int b1_end = min(f_blocks, b1_start + blocks_per_part_dn);
+                        followerQ8SingleMultiRowRange(
+                            down_desc, col, sw_c, sw_s, g_cnt, H, b1_start, b1_end, d_p1);
+                    }
+
+#pragma unroll
+                    for (int r = 0; r < static_cast<int>(kFollowerMaxGroupC); ++r)
+                    {
+                        if (r < g_cnt)
+                        {
+                            sh.u.down.partials[warp][lane] = d_p0[r];
+                            sh.u.down.partials[warp + kFollowerWarps][lane] = d_p1[r];
+                            __syncthreads();
+                            if (warp == 0u && col < H)
+                            {
+                                float sum = 0.0f;
+#pragma unroll
+                                for (int p = 0; p < kOrderedKPartitions; ++p)
+                                    sum = moe_accumulate_rn(sum, sh.u.down.partials[p][lane]);
+                                const std::int32_t entry = entries[r];
+                                const float weighted = moe_weight_route_rn(args.scratch_entry_weight[entry], sum);
+                                emit_down_tile(entry, col_base, weighted);
+                            }
+                            __syncthreads();
+                        }
+                    }
+                }
+                else
+                {
+#pragma unroll 1
+                    for (int r = 0; r < g_cnt; ++r)
+                    {
+                        const std::int32_t entry = args.scratch_sorted_entries[g_start + static_cast<std::uint32_t>(r)];
+                        const float rw = args.scratch_entry_weight[entry];
+                        const std::int8_t *sw_codes =
+                            args.scratch_swiglu_q8_codes + static_cast<std::size_t>(entry) * static_cast<std::size_t>(F);
+                        const float *sw_scales =
+                            args.scratch_swiglu_q8_scales + static_cast<std::size_t>(entry) * static_cast<std::size_t>(f_blocks);
+
+                        const float weighted = followerComputeDownTile32<DownCB>(
+                            down_desc, sw_codes, sw_scales, col_base, H, F, rw, true, sh.u.down.partials);
+                        emit_down_tile(entry, col_base, weighted);
+                        __syncthreads();
+                    }
                 }
             }
-            else
+
+            if (!use_fp_ret && sh.header.local_live_count < live_entries)
             {
-                // Case 3B: Placement-Invariant FixedPoint32Adaptive16 MainPrefill Return
-                // Quantizes every follower-owned route to fixed-point int32 (scale 2^12),
-                // pre-folds across all follower routes of row `r`, and writes adaptively
-                // as int16 (2x PCIe bandwidth savings) or lossless int32 into slot `orig0`.
-                const bool use_smem_row = (H <= kSmemPrefillRowMaxHidden);
-                std::int32_t *fallback_base = reinterpret_cast<std::int32_t *>(
-                    const_cast<float *>(args.returned.local_canonical_route_contributions_fp32));
+                // Preserve exact zeroed mapped output for any non-local filtered entry on FP32 return path.
+                for (std::uint32_t e = bid; e < live_entries; e += gdim)
+                {
+                    if (args.scratch_entry_expert[e] < 0)
+                    {
+                        const std::int32_t orig_slot = args.scratch_entry_orig_slot[e];
+                        if (orig_slot >= 0 && static_cast<std::size_t>(orig_slot) < slot_cap)
+                        {
+                            float *dst = mapped_out + static_cast<std::size_t>(orig_slot) * static_cast<std::size_t>(H);
+                            for (int c = static_cast<int>(tid); c < H; c += static_cast<int>(kFollowerThreads))
+                                dst[c] = 0.0f;
+                        }
+                    }
+                }
+            }
+
+            if (use_fp_ret)
+            {
+                // Wait for all full-grid atomic L2 fixed32 folds before coalesced PCIe int16/int32 pack.
+                grid.sync();
+
                 const bool aligned_out =
                     ((reinterpret_cast<std::uintptr_t>(mapped_out) & 15u) == 0u) && ((H & 7) == 0);
-
                 for (std::uint32_t r = bid; r < live_rows; r += gdim)
                 {
                     const std::int32_t begin = args.scratch_entry_offsets[r];
@@ -1142,35 +1568,8 @@ namespace llaminar2::cuda::mapped_follower_moe::detail
                     if (orig0 < 0 || static_cast<std::size_t>(orig0) >= slot_cap)
                         continue;
 
-                    std::int32_t *row_acc = use_smem_row
-                        ? sh.u.down.row_i32
-                        : (fallback_base + static_cast<std::size_t>(r) * static_cast<std::size_t>(H));
-                    for (int c = static_cast<int>(tid); c < H; c += static_cast<int>(kFollowerThreads))
-                        row_acc[c] = 0;
-                    __syncthreads();
-
-                    for (std::int32_t e = begin; e < end; ++e)
-                    {
-                        const std::int32_t eid = args.scratch_entry_expert[e];
-                        if (eid < 0 || static_cast<std::uint32_t>(eid) >= expert_count)
-                            continue;
-                        const float rw = args.scratch_entry_weight[e];
-                        const DeviceNativeQuantisedMatrixDesc &down_desc = experts_table[eid].down;
-                        const std::int8_t *sw_codes =
-                            args.scratch_swiglu_q8_codes + static_cast<std::size_t>(e) * static_cast<std::size_t>(F);
-                        const float *sw_scales =
-                            args.scratch_swiglu_q8_scales + static_cast<std::size_t>(e) * static_cast<std::size_t>(f_blocks);
-
-                        for (int col_base = 0; col_base < H; col_base += 32)
-                        {
-                            const float weighted = followerComputeDownTile32<DownCB>(
-                                down_desc, sw_codes, sw_scales, col_base, H, F, rw, true, sh.u.down.partials);
-                            if (warp == 0u)
-                                row_acc[col_base + static_cast<int>(lane)] += quantizePrefillFixed32(weighted);
-                            __syncthreads();
-                        }
-                    }
-
+                    const std::int32_t *row_acc =
+                        args.scratch_row_fixed32 + static_cast<std::size_t>(r) * static_cast<std::size_t>(H);
                     int local_wide = 0;
                     for (int c = static_cast<int>(tid); c < H; c += static_cast<int>(kFollowerThreads))
                     {

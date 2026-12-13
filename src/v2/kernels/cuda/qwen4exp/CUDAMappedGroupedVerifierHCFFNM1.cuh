@@ -675,14 +675,16 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         __device__ __forceinline__ void m1SingleCtaSuperDispatch(
             const MappedDispatchLaneDescriptor *lanes,
             std::uint32_t lane_count,
-            void *cta_smem) noexcept
+            void *cta_smem,
+            const std::uint32_t *prepacked_hid_done = nullptr) noexcept
         {
             auto &sm = *reinterpret_cast<SuperDispSmem *>(cta_smem);
             const unsigned tid = threadIdx.x;
             const unsigned warp = tid >> 5;
-            const bool parallel_hid = (lane_count <= 4u);
+            const bool hid_prepacked = (prepacked_hid_done != nullptr);
+            const bool parallel_hid = (!hid_prepacked) && (lane_count <= 4u);
 
-            if (tid < lane_count)
+            if (!hid_prepacked && tid < lane_count)
             {
                 const auto &ml = lanes[tid].packet;
                 const bool is_joint = ml.joint_route_target.enabled();
@@ -718,20 +720,27 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
             }
             __syncthreads();
 
-            if (!parallel_hid)
+            if (hid_prepacked)
             {
-                if (tid == 0u)
-                    m1SuperDispSelectSharedRow(lanes, lane_count, sm);
-                __syncthreads();
-                if (sm.hid_mode == 1u)
-                    m1SuperDispPackExactQ8NoShfl(sm, tid, 256u);
-                __syncthreads();
+                protocol::waitDeviceCountAtLeastU32(prepacked_hid_done, 1u);
             }
-
-            if (sm.hid_mode == 2u)
+            else
             {
-                protocol::phaseMappedDispatchHiddenSingleRow(lanes, lane_count, 0u, cta_smem);
-                __syncthreads();
+                if (!parallel_hid)
+                {
+                    if (tid == 0u)
+                        m1SuperDispSelectSharedRow(lanes, lane_count, sm);
+                    __syncthreads();
+                    if (sm.hid_mode == 1u)
+                        m1SuperDispPackExactQ8NoShfl(sm, tid, 256u);
+                    __syncthreads();
+                }
+
+                if (sm.hid_mode == 2u)
+                {
+                    protocol::phaseMappedDispatchHiddenSingleRow(lanes, lane_count, 0u, cta_smem);
+                    __syncthreads();
+                }
             }
 
             m1SuperDispFenceAndRelease(lanes, lane_count);
@@ -2046,6 +2055,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 const int ldg_cta = sh_base + sh_gu_tasks;
                 const int zero_base = ldg_cta + 1;
                 const int zero_end = zero_base + kZeroCtas;
+                const bool use_prepack_hid =
+                    can_overlap_disp && (inv.num_experts >= 8) && (num_ctas > zero_end) &&
+                    protocol::canPrepackExactQ8MappedDispatch(
+                        inv.dispatch_lanes, inv.dispatch_lane_count, 1,
+                        inv.dispatch_has_begin_original, inv.dispatch_uses_shared_physical_hidden);
 
                 if (cta_id < kRtrCtas)
                 {
@@ -2078,7 +2092,8 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         if (can_overlap_disp)
                         {
                             m1_mapped_detail::m1SingleCtaSuperDispatch(
-                                inv.dispatch_lanes, inv.dispatch_lane_count, &sh.hc_norm);
+                                inv.dispatch_lanes, inv.dispatch_lane_count, &sh.hc_norm,
+                                use_prepack_hid ? &p2_ctrl[5] : nullptr);
                         }
                     }
                     else
@@ -2127,6 +2142,12 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             inv.route_partials, inv.routing_indices_out, mapped_bank_sh.local_mask,
                             inv.top_k, inv.hidden, cta_id - zero_base, kZeroCtas);
                     }
+                }
+                else if (use_prepack_hid && cta_id == zero_end)
+                {
+                    protocol::phaseMappedDispatchHiddenPrepackAndFlushRow(
+                        inv.dispatch_lanes, inv.dispatch_lane_count, 0u,
+                        &p2_ctrl[1], &p2_ctrl[5], ~0u, &sh.hc_norm);
                 }
                 else
                 {

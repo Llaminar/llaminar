@@ -1171,6 +1171,81 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
             __threadfence_system();
     }
 
+    /**
+     * @brief Compact and flush route metadata for ONE remote lane `li` on a dedicated CTA.
+     *
+     * Calls the existing pure-leaf `__noinline__` helpers (0B stack/spills) and issues a
+     * system-scope fence when mapped PCIe bytes were written.
+     */
+    static __device__ __forceinline__ bool phaseMappedDispatchMetadataSingleLane(
+        const MappedDispatchLaneDescriptor *lanes,
+        std::uint32_t li,
+        void *cta_smem) noexcept
+    {
+        auto &sm = *reinterpret_cast<DispatchMetaSmem *>(cta_smem);
+        phaseMappedDispatchMetadataCheckHeader(lanes, li, sm);
+        if (sm.header_ok == 0u)
+            return false;
+        phaseMappedDispatchMetadataCompact(lanes, li, sm);
+        phaseMappedDispatchMetadataFlush(lanes, li, sm);
+        if (sm.valid_flag != 0u && threadIdx.x == 0u)
+            __threadfence_system();
+        return sm.valid_flag != 0u;
+    }
+
+    /** @brief Device-scope acquire spin-wait until `*counter >= target` (`__forceinline__`, 0 ABI call overhead). */
+    static __device__ __forceinline__ void waitDeviceCountAtLeastU32(
+        const std::uint32_t *counter,
+        std::uint32_t target) noexcept
+    {
+        if (threadIdx.x == 0u)
+        {
+#if defined(__CUDA_ARCH__)
+            std::uint32_t v = 0u;
+#pragma unroll 1
+            for (;;)
+            {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(counter) : "memory");
+                if (v >= target)
+                    break;
+                __nanosleep(32u);
+            }
+#else
+            while (*counter < target) {}
+#endif
+        }
+        __syncthreads();
+    }
+
+    /** @brief Device-scope release-acquire fetch_add on a uint32_t counter. */
+    __device__ __forceinline__ std::uint32_t atomicAddAcqRelGpuU32(
+        std::uint32_t *counter,
+        std::uint32_t val) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        std::uint32_t prev = 0u;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
+                     : "=r"(prev) : "l"(counter), "r"(val) : "memory");
+        return prev;
+#else
+        const std::uint32_t prev = *counter;
+        *counter = prev + val;
+        return prev;
+#endif
+    }
+
+    /** @brief Device-scope release store on a uint32_t flag. */
+    __device__ __forceinline__ void storeReleaseGpuU32(
+        std::uint32_t *flag,
+        std::uint32_t val) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(flag), "r"(val) : "memory");
+#else
+        *flag = val;
+#endif
+    }
+
     __device__ __forceinline__ void copyHiddenRowCoalesced(
         const float *__restrict__ src_row,
         float *__restrict__ dst_row,
@@ -1489,9 +1564,9 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
 
     /**
      * @brief Check if all remote lanes can overlap `Metadata || SharedPhysicalHidden` in 1 wave
-     *        (true on stages 1..47 of every TieredOverlay layer, eliminating 1 `grid.sync()`/layer!).
+     *        (pure-leaf `__noinline__`, 0B spills).
      */
-    __device__ __forceinline__ bool canOverlapMappedDispatchMetaAndHidden(
+    static __device__ __noinline__ bool canOverlapMappedDispatchMetaAndHidden(
         const MappedDispatchLaneDescriptor *lanes,
         std::uint32_t lane_count,
         int live_rows,
@@ -1599,6 +1674,252 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
         }
     }
 
+    /**
+     * @brief Check if all remote lanes support SMEM ExactQ8 prepack early-wake dispatch
+     *        (pure-leaf `__noinline__`, 0B spills).
+     */
+    static __device__ __noinline__ bool canPrepackExactQ8MappedDispatch(
+        const MappedDispatchLaneDescriptor *lanes,
+        std::uint32_t lane_count,
+        int live_rows,
+        bool has_begin_original,
+        bool uses_shared_physical_hidden) noexcept
+    {
+        if (has_begin_original || !uses_shared_physical_hidden ||
+            lanes == nullptr || lane_count == 0u || lane_count > 16u || live_rows <= 0)
+            return false;
+        if (gridDim.x < lane_count + static_cast<std::uint32_t>(live_rows))
+            return false;
+        const auto &l0 = lanes[0];
+        if (l0.uses_shared_physical_hidden == 0u || l0.publishes_shared_hidden == 0u ||
+            l0.packet.shared_row_target_count != lane_count)
+            return false;
+        for (std::uint32_t li = 0u; li < lane_count; ++li)
+        {
+            if (lanes[li].has_admission_wait != 0u || lanes[li].packet.stage_ordinal == 0u)
+                return false;
+        }
+        const auto &p0 = l0.packet;
+        if (!p0.grant || p0.grant->state != rawU32(MoEOverlayActivationEndpointState::Active))
+            return false;
+        const std::uint32_t width = static_cast<std::uint32_t>(p0.packet.d_model);
+        if (width == 0u || width > 4096u || (width & 31u) != 0u)
+            return false;
+        if (((reinterpret_cast<std::uintptr_t>(p0.hidden_rows_fp32) |
+              reinterpret_cast<std::uintptr_t>(p0.packet.hidden_rows_fp32)) & 15u) != 0u)
+            return false;
+        return moeOverlayUsesExactQ8DispatchWire(
+            p0.prefill_wire_policy, p0.grant->graph_role, p0.physical_rows);
+    }
+
+    /** @brief Pure-leaf SMEM ExactQ8 pre-packer + conditional PCIe burst + optional completion release (`0B` spills). */
+    static __device__ __noinline__ void phaseMappedDispatchHiddenPrepackAndFlushRow(
+        const MappedDispatchLaneDescriptor *lanes,
+        std::uint32_t lane_count,
+        std::uint32_t row,
+        const std::uint32_t *ready_flag_u32,
+        std::uint32_t *done_counter_u32,
+        std::uint32_t release_on_prev,
+        void *cta_smem) noexcept
+    {
+        struct alignas(16) PrepackHiddenSmem
+        {
+            const float *src_row;
+            float *dst_row;
+            unsigned long long *shared_bytes_out;
+            std::uint32_t width;
+            std::uint32_t prepacked;
+            std::uint32_t needed;
+            MoEOverlayCachedSharedMember members[16];
+            alignas(16) float scales[128];
+            alignas(16) uint4 qs_u4[256];
+        };
+        static_assert(sizeof(PrepackHiddenSmem) <= 11264u, "PrepackHiddenSmem must fit inside M=1 & multi-M CTA SMEM");
+        auto &sm = *reinterpret_cast<PrepackHiddenSmem *>(cta_smem);
+        const std::uint32_t tid = threadIdx.x;
+
+        if (tid < lane_count)
+        {
+            const auto &ml = lanes[tid].packet;
+            const bool is_joint = ml.joint_route_target.enabled();
+            sm.members[tid] = {
+                .target_participant_id = ml.target_participant_id,
+                .cohort_target = is_joint ? ml.joint_route_target.cohortTarget() : -1,
+                .is_joint = is_joint ? std::uint8_t{1u} : std::uint8_t{0u},
+            };
+        }
+        if (tid == 0u)
+        {
+            sm.prepacked = 0u;
+            sm.needed = 0u;
+            const auto &launch = lanes[0].packet;
+            if (launch.grant->state == rawU32(MoEOverlayActivationEndpointState::Active))
+            {
+                const std::uint32_t width = static_cast<std::uint32_t>(launch.packet.d_model);
+                const std::size_t row_base = static_cast<std::size_t>(row) * width;
+                const float *src_row = launch.hidden_rows_fp32 + row_base;
+                float *dst_row = launch.packet.hidden_rows_fp32 + row_base;
+                if (width > 0u && width <= 4096u && (width & 31u) == 0u &&
+                    (((reinterpret_cast<std::uintptr_t>(src_row) |
+                       reinterpret_cast<std::uintptr_t>(dst_row)) & 15u) == 0u))
+                {
+                    sm.src_row = src_row;
+                    sm.dst_row = dst_row;
+                    sm.shared_bytes_out =
+                        reinterpret_cast<unsigned long long *>(&launch.grant->published_shared_hidden_bytes);
+                    sm.width = width;
+                    sm.prepacked = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (sm.prepacked != 0u)
+        {
+            const std::uint32_t num_blocks = sm.width >> 5u;
+            if (tid < num_blocks)
+            {
+                auto pack4q = [](float4 t, float inv_s) __attribute__((always_inline)) -> std::uint32_t {
+                    const std::uint32_t b0 = static_cast<std::uint32_t>(
+                        static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(t.x, inv_s))));
+                    const std::uint32_t b1 = static_cast<std::uint32_t>(
+                        static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(t.y, inv_s))));
+                    const std::uint32_t b2 = static_cast<std::uint32_t>(
+                        static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(t.z, inv_s))));
+                    const std::uint32_t b3 = static_cast<std::uint32_t>(
+                        static_cast<std::uint8_t>(static_cast<std::int8_t>(
+                            device_q8_activation_contract::quantizePreparedInverse(t.w, inv_s))));
+                    return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+                };
+                const float4 *bsrc = reinterpret_cast<const float4 *>(sm.src_row) + (tid << 3u);
+                float abs_v = 0.0f;
+#pragma unroll 1
+                for (std::uint32_t v = 0u; v < 8u; ++v)
+                {
+                    const float4 t = __ldg(bsrc + v);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.x);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.y);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.z);
+                    abs_v = device_q8_activation_contract::maximumAbsoluteValue(abs_v, t.w);
+                }
+                const float s = device_q8_activation_contract::scale(abs_v);
+                const float inv_s = device_fp32_contract::reciprocalPositive(s);
+                sm.scales[tid] = s;
+                auto *dst_u32 = reinterpret_cast<std::uint32_t *>(sm.qs_u4) + (tid << 3u);
+#pragma unroll 1
+                for (std::uint32_t v = 0u; v < 8u; ++v)
+                    dst_u32[v] = pack4q(__ldg(bsrc + v), inv_s);
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0u)
+        {
+#if defined(__CUDA_ARCH__)
+            std::uint32_t v = 0u;
+#pragma unroll 1
+            for (;;)
+            {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ready_flag_u32) : "memory");
+                if (v >= 1u)
+                    break;
+                __nanosleep(32u);
+            }
+#else
+            while (*ready_flag_u32 < 1u) {}
+#endif
+        }
+        __syncthreads();
+
+        if (sm.prepacked != 0u)
+        {
+            if (tid == 0u)
+            {
+                const auto &launch = lanes[0].packet;
+                if (launch.grant->state == rawU32(MoEOverlayActivationEndpointState::Active))
+                {
+                    const auto bank = static_cast<std::uint32_t>(launch.placement.ticket->selector & 1u);
+                    const auto *routes = selectBank(launch.placement, bank).route_participants;
+                    if (selectMoEOverlaySharedRowWithCachedMembers(
+                            launch, routes, launch.grant->placement_epoch, static_cast<std::int32_t>(row),
+                            sm.members, lane_count) == MoEOverlaySharedRowDecision::Needed)
+                    {
+                        sm.needed = 1u;
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (sm.needed != 0u)
+            {
+                const std::uint32_t num_blocks = sm.width >> 5u;
+                const std::uint32_t q_vecs = num_blocks << 1u;
+                auto *__restrict__ dst_qs_u4 = reinterpret_cast<uint4 *>(sm.dst_row);
+                auto *__restrict__ dst_scales = reinterpret_cast<float *>(
+                    reinterpret_cast<std::uint8_t *>(sm.dst_row) + sm.width);
+#pragma unroll 1
+                for (std::uint32_t i = tid; i < q_vecs; i += blockDim.x)
+                    dst_qs_u4[i] = sm.qs_u4[i];
+                if (tid < num_blocks)
+                    dst_scales[tid] = sm.scales[tid];
+                __syncthreads();
+                if (tid == 0u)
+                {
+                    atomicAdd(
+                        sm.shared_bytes_out,
+                        static_cast<unsigned long long>(exactQ8DispatchWireBytes(sm.width)));
+                    __threadfence_system();
+                }
+            }
+        }
+
+        if (done_counter_u32 != nullptr)
+        {
+            __syncthreads();
+            if (tid == 0u)
+            {
+                const std::uint32_t prev = atomicAddAcqRelGpuU32(done_counter_u32, 1u);
+                if (prev == release_on_prev)
+                {
+                    __threadfence_system();
+                    for (std::uint32_t i = 0u; i < lane_count; ++i)
+                    {
+                        const auto &pub = lanes[i].publication;
+                        if (pub.signal != nullptr)
+                            stSysRel64(pub.signal, pub.value);
+                    }
+                }
+            }
+        }
+    }
+
+    /** @brief Pure-leaf atomic completion increment + cumulative system fence + timeline release (`0B` spills). */
+    static __device__ __noinline__ void phaseMappedDispatchSignalAndRelease(
+        std::uint32_t *done_counter_u32,
+        std::uint32_t release_on_prev,
+        const MappedDispatchLaneDescriptor *lanes,
+        std::uint32_t lane_count) noexcept
+    {
+        __syncthreads();
+        if (threadIdx.x == 0u)
+        {
+            const std::uint32_t prev = atomicAddAcqRelGpuU32(done_counter_u32, 1u);
+            if (prev == release_on_prev)
+            {
+                __threadfence_system();
+                for (std::uint32_t i = 0u; i < lane_count; ++i)
+                {
+                    const auto &pub = lanes[i].publication;
+                    if (pub.signal != nullptr)
+                        stSysRel64(pub.signal, pub.value);
+                }
+            }
+        }
+    }
+
     /** @brief Release all lane dispatch timelines with system-release stores (prior CTAs already fenced before grid.sync). */
     static __device__ __noinline__ void phaseMappedDispatchReleaseTimelines(
         const MappedDispatchLaneDescriptor *lanes,
@@ -1609,6 +1930,23 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn::protocol
             const auto &pub = lanes[threadIdx.x].publication;
             if (pub.signal != nullptr)
                 stSysRel64(pub.signal, pub.value);
+        }
+    }
+
+    /** @brief Cumulative system fence + timeline release on thread 0 (for decoupled zero-grid-sync dispatch). */
+    static __device__ __noinline__ void phaseMappedDispatchFenceAndReleaseTimelines(
+        const MappedDispatchLaneDescriptor *lanes,
+        std::uint32_t lane_count) noexcept
+    {
+        if (threadIdx.x == 0u)
+        {
+            __threadfence_system();
+            for (std::uint32_t i = 0u; i < lane_count; ++i)
+            {
+                const auto &pub = lanes[i].publication;
+                if (pub.signal != nullptr)
+                    stSysRel64(pub.signal, pub.value);
+            }
         }
     }
 

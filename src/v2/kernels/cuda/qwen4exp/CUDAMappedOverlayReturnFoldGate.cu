@@ -1876,28 +1876,45 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                             const auto &pkt = lane.packet;
                             const std::uint64_t lr = sh.work.live_rows_lane;
                             const std::uint64_t le = sh.work.live_entries_lane;
-                            if (le > 0u && le <= pkt.returned.route_slot_capacity && tid < lr)
+                            if (le > 0u && le <= pkt.returned.route_slot_capacity && lr <= 32u)
                             {
-                                const std::int32_t rw = pkt.returned.row_wide_flags
-                                    ? loadPeerPublished(pkt.returned.row_wide_flags + tid)
-                                    : 1;
-                                if (rw != kMoEOverlayRowWideFlagFoldedIntoPeer)
+                                // Parallel 1-RTT PCIe burst: threads 0..lr-1 read row_wide_flags and
+                                // threads 32..32+lr read entry_offsets simultaneously into dead comp_chunk,
+                                // then reuse orig_chunk (already staged in SMEM by validateReturnBlock when le <= 256).
+                                if (tid < lr)
                                 {
-                                    const std::int32_t sb = loadPeerPublished(pkt.dispatch.entry_offsets + tid);
-                                    const std::int32_t se = loadPeerPublished(pkt.dispatch.entry_offsets + tid + 1u);
-                                    if (se > sb && sb >= 0 && static_cast<std::uint64_t>(se) <= le)
+                                    sh.validate_ret.comp_chunk[tid] = pkt.returned.row_wide_flags
+                                        ? loadPeerPublished(pkt.returned.row_wide_flags + tid)
+                                        : 1;
+                                }
+                                else if (tid >= 32u && (tid - 32u) <= lr)
+                                {
+                                    sh.validate_ret.comp_chunk[tid] =
+                                        loadPeerPublished(pkt.dispatch.entry_offsets + (tid - 32u));
+                                }
+                                __syncthreads();
+                                if (tid < lr)
+                                {
+                                    const std::int32_t rw = sh.validate_ret.comp_chunk[tid];
+                                    if (rw != kMoEOverlayRowWideFlagFoldedIntoPeer)
                                     {
-                                        const std::int32_t orig0 =
-                                            loadPeerPublished(pkt.dispatch.original_route_slots + sb);
-                                        if (orig0 >= 0 &&
-                                            static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
+                                        const std::int32_t sb = sh.validate_ret.comp_chunk[32u + tid];
+                                        const std::int32_t se = sh.validate_ret.comp_chunk[33u + tid];
+                                        if (se > sb && sb >= 0 && static_cast<std::uint64_t>(se) <= le)
                                         {
-                                            const std::uint32_t orig_row = static_cast<std::uint32_t>(orig0) / top_k_u;
-                                            const std::uint32_t orig_k = static_cast<std::uint32_t>(orig0) - orig_row * top_k_u;
-                                            if (orig_row < static_cast<std::uint32_t>(active_rows) && orig_k < top_k_u)
+                                            const std::int32_t orig0 = (le <= 256u)
+                                                ? sh.validate_ret.orig_chunk[1u + static_cast<std::uint32_t>(sb)]
+                                                : loadPeerPublished(pkt.dispatch.original_route_slots + sb);
+                                            if (orig0 >= 0 &&
+                                                static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
                                             {
-                                                inv.slot_remote_tag[orig_row * top_k_u + li] = static_cast<std::uint8_t>(
-                                                    orig_k | (rw != 0 ? 0x80u : 0u));
+                                                const std::uint32_t orig_row = static_cast<std::uint32_t>(orig0) / top_k_u;
+                                                const std::uint32_t orig_k = static_cast<std::uint32_t>(orig0) - orig_row * top_k_u;
+                                                if (orig_row < static_cast<std::uint32_t>(active_rows) && orig_k < top_k_u)
+                                                {
+                                                    inv.slot_remote_tag[orig_row * top_k_u + li] = static_cast<std::uint8_t>(
+                                                        orig_k | (rw != 0 ? 0x80u : 0u));
+                                                }
                                             }
                                         }
                                     }
@@ -1907,45 +1924,71 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         __syncthreads();
                         continue;
                     }
-                    if (tid == 0u)
+                    if (m1_direct_skip_p2)
                     {
-                        const bool valid = returnGrantPublished(lane.packet);
-                        if (inv.lane_valid != nullptr)
-                            inv.lane_valid[li] = valid ? 1 : 0;
-                        if (m1_direct_skip_p2)
+                        if (tid == 0u)
+                        {
+                            const bool valid = returnGrantPublished(lane.packet);
+                            if (inv.lane_valid != nullptr)
+                                inv.lane_valid[li] = valid ? 1 : 0;
+                            sh.work.status_ok = valid ? 1u : 0u;
+                            sh.work.live_rows_lane = valid ? lane.packet.grant->live_rows : 0u;
+                            sh.work.live_entries_lane = valid ? lane.packet.grant->live_entries : 0u;
+                        }
+                        __syncthreads();
+                        const auto &pkt = lane.packet;
+                        const std::uint64_t lr = sh.work.live_rows_lane;
+                        const std::uint64_t le = sh.work.live_entries_lane;
+                        const bool has_m1_ret = (sh.work.status_ok != 0u && lr == 1u &&
+                            le > 0u && le <= pkt.returned.route_slot_capacity);
+                        if (has_m1_ret)
+                        {
+                            // Collapse row_wide_flags[0] + entry_offsets[0..1] into ONE parallel PCIe RTT
+                            // and reuse validateReturnBlock's staged orig_chunk[1 + sb] (zero extra RTT!).
+                            if (tid == 0u)
+                                sh.validate_ret.comp_chunk[0] = pkt.returned.row_wide_flags
+                                    ? loadPeerPublished(pkt.returned.row_wide_flags) : 1;
+                            else if (tid == 1u)
+                                sh.validate_ret.comp_chunk[1] = loadPeerPublished(pkt.dispatch.entry_offsets);
+                            else if (tid == 2u)
+                                sh.validate_ret.comp_chunk[2] = loadPeerPublished(pkt.dispatch.entry_offsets + 1u);
+                        }
+                        __syncthreads();
+                        if (tid == 0u)
                         {
                             std::uint8_t tag = 0xffu;
-                            if (valid)
+                            if (has_m1_ret)
                             {
-                                const auto &pkt = lane.packet;
-                                const std::uint64_t lr = pkt.grant->live_rows;
-                                const std::uint64_t le = pkt.grant->live_entries;
-                                if (lr == 1u && le > 0u && le <= pkt.returned.route_slot_capacity)
+                                const std::int32_t rw = sh.validate_ret.comp_chunk[0];
+                                if (rw != kMoEOverlayRowWideFlagFoldedIntoPeer)
                                 {
-                                    const std::int32_t rw = pkt.returned.row_wide_flags
-                                        ? loadPeerPublished(pkt.returned.row_wide_flags)
-                                        : 1;
-                                    if (rw != kMoEOverlayRowWideFlagFoldedIntoPeer)
+                                    const std::int32_t sb = sh.validate_ret.comp_chunk[1];
+                                    const std::int32_t se = sh.validate_ret.comp_chunk[2];
+                                    if (se > sb && sb >= 0 && static_cast<std::uint64_t>(se) <= le)
                                     {
-                                        const std::int32_t sb = loadPeerPublished(pkt.dispatch.entry_offsets);
-                                        const std::int32_t se = loadPeerPublished(pkt.dispatch.entry_offsets + 1u);
-                                        if (se > sb && sb >= 0 && static_cast<std::uint64_t>(se) <= le)
+                                        const std::int32_t orig0 = (le <= 256u)
+                                            ? sh.validate_ret.orig_chunk[1u + static_cast<std::uint32_t>(sb)]
+                                            : loadPeerPublished(pkt.dispatch.original_route_slots + sb);
+                                        if (orig0 >= 0 &&
+                                            orig0 < static_cast<std::int32_t>(inv.route_consume.top_k) &&
+                                            static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
                                         {
-                                            const std::int32_t orig0 =
-                                                loadPeerPublished(pkt.dispatch.original_route_slots + sb);
-                                            if (orig0 >= 0 &&
-                                                orig0 < static_cast<std::int32_t>(inv.route_consume.top_k) &&
-                                                static_cast<std::size_t>(orig0) < pkt.returned.route_slot_capacity)
-                                            {
-                                                tag = static_cast<std::uint8_t>(
-                                                    static_cast<std::uint32_t>(orig0) | (rw != 0 ? 0x80u : 0u));
-                                            }
+                                            tag = static_cast<std::uint8_t>(
+                                                static_cast<std::uint32_t>(orig0) | (rw != 0 ? 0x80u : 0u));
                                         }
                                     }
                                 }
                             }
                             inv.slot_remote_tag[li] = tag;
                         }
+                        __syncthreads();
+                        continue;
+                    }
+                    if (tid == 0u)
+                    {
+                        const bool valid = returnGrantPublished(lane.packet);
+                        if (inv.lane_valid != nullptr)
+                            inv.lane_valid[li] = valid ? 1 : 0;
                     }
                     __syncthreads();
                 }
@@ -2889,39 +2932,35 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                         if (validation_ok)
                         {
                             const std::uint32_t pcie_routes = sh.fold.pcie_count;
-                            uint2 pk0{}, pk1{};
-                            float4 vf0{}, vf1{};
-                            std::uint8_t pk_kind0 = 0u, pk_kind1 = 0u;
-                            if (pcie_routes >= 1u)
-                            {
-                                const std::uint8_t k0 = sh.fold.pcie_kind[0];
-                                const void *p0 = sh.fold.pcie_ptr[0];
-                                if (k0 == 3u && ((reinterpret_cast<std::uintptr_t>(static_cast<const std::int16_t *>(p0) + col4) & 7u) == 0u))
+                            // Issue up to 5 concurrent PCIe loads (covers 4xMI50 + 1xCUDA peer in 1 RTT burst!)
+                            // packed into a single uint4/stream union (minimal register pressure, 0B spills).
+                            uint4 pbuf[5]{};
+                            std::uint8_t pk_kind[5]{};
+                            auto issue_pcie_prefetch = [&](std::uint32_t idx) __attribute__((always_inline)) {
+                                if (pcie_routes > idx)
                                 {
-                                    pk0 = __ldcv(reinterpret_cast<const uint2 *>(static_cast<const std::int16_t *>(p0) + col4));
-                                    pk_kind0 = 3u;
+                                    const std::uint8_t kk = sh.fold.pcie_kind[idx];
+                                    const void *pp = sh.fold.pcie_ptr[idx];
+                                    if (kk == 3u && ((reinterpret_cast<std::uintptr_t>(static_cast<const std::int16_t *>(pp) + col4) & 7u) == 0u))
+                                    {
+                                        const uint2 pk = __ldcv(reinterpret_cast<const uint2 *>(static_cast<const std::int16_t *>(pp) + col4));
+                                        pbuf[idx].x = pk.x;
+                                        pbuf[idx].y = pk.y;
+                                        pk_kind[idx] = 3u;
+                                    }
+                                    else if (kk == 4u)
+                                    {
+                                        const float4 vf = loadPeerPublishedFloat4(reinterpret_cast<const float4 *>(pp) + vec_col);
+                                        __builtin_memcpy(&pbuf[idx], &vf, sizeof(uint4));
+                                        pk_kind[idx] = 4u;
+                                    }
                                 }
-                                else if (k0 == 4u)
-                                {
-                                    vf0 = loadPeerPublishedFloat4(reinterpret_cast<const float4 *>(p0) + vec_col);
-                                    pk_kind0 = 4u;
-                                }
-                            }
-                            if (pcie_routes >= 2u)
-                            {
-                                const std::uint8_t k1 = sh.fold.pcie_kind[1];
-                                const void *p1 = sh.fold.pcie_ptr[1];
-                                if (k1 == 3u && ((reinterpret_cast<std::uintptr_t>(static_cast<const std::int16_t *>(p1) + col4) & 7u) == 0u))
-                                {
-                                    pk1 = __ldcv(reinterpret_cast<const uint2 *>(static_cast<const std::int16_t *>(p1) + col4));
-                                    pk_kind1 = 3u;
-                                }
-                                else if (k1 == 4u)
-                                {
-                                    vf1 = loadPeerPublishedFloat4(reinterpret_cast<const float4 *>(p1) + vec_col);
-                                    pk_kind1 = 4u;
-                                }
-                            }
+                            };
+                            issue_pcie_prefetch(0u);
+                            issue_pcie_prefetch(1u);
+                            issue_pcie_prefetch(2u);
+                            issue_pcie_prefetch(3u);
+                            issue_pcie_prefetch(4u);
 
                             std::int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                             const std::uint32_t active_routes = sh.fold.active_count;
@@ -2971,56 +3010,40 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
                                     a0 += vi.x; a1 += vi.y; a2 += vi.z; a3 += vi.w;
                                 }
                             }
-                            if (pcie_routes >= 1u)
-                            {
-                                if (pk_kind0 == 3u)
+                            auto fold_pcie_prefetched = [&](std::uint32_t idx) __attribute__((always_inline)) {
+                                if (pcie_routes > idx)
                                 {
-                                    a0 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk0.x & 0xffffu));
-                                    a1 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk0.x >> 16u));
-                                    a2 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk0.y & 0xffffu));
-                                    a3 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk0.y >> 16u));
+                                    if (pk_kind[idx] == 3u)
+                                    {
+                                        a0 += static_cast<std::int32_t>(static_cast<std::int16_t>(pbuf[idx].x & 0xffffu));
+                                        a1 += static_cast<std::int32_t>(static_cast<std::int16_t>(pbuf[idx].x >> 16u));
+                                        a2 += static_cast<std::int32_t>(static_cast<std::int16_t>(pbuf[idx].y & 0xffffu));
+                                        a3 += static_cast<std::int32_t>(static_cast<std::int16_t>(pbuf[idx].y >> 16u));
+                                    }
+                                    else if (pk_kind[idx] == 4u)
+                                    {
+                                        a0 += static_cast<std::int32_t>(pbuf[idx].x);
+                                        a1 += static_cast<std::int32_t>(pbuf[idx].y);
+                                        a2 += static_cast<std::int32_t>(pbuf[idx].z);
+                                        a3 += static_cast<std::int32_t>(pbuf[idx].w);
+                                    }
+                                    else
+                                    {
+                                        const auto *src16 = static_cast<const std::int16_t *>(sh.fold.pcie_ptr[idx]) + col4;
+                                        a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
+                                        a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
+                                        a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
+                                        a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
+                                    }
                                 }
-                                else if (pk_kind0 == 4u)
-                                {
-                                    int4 vi{};
-                                    __builtin_memcpy(&vi, &vf0, sizeof(vi));
-                                    a0 += vi.x; a1 += vi.y; a2 += vi.z; a3 += vi.w;
-                                }
-                                else
-                                {
-                                    const auto *src16 = static_cast<const std::int16_t *>(sh.fold.pcie_ptr[0]) + col4;
-                                    a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
-                                    a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
-                                    a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
-                                    a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
-                                }
-                            }
-                            if (pcie_routes >= 2u)
-                            {
-                                if (pk_kind1 == 3u)
-                                {
-                                    a0 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk1.x & 0xffffu));
-                                    a1 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk1.x >> 16u));
-                                    a2 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk1.y & 0xffffu));
-                                    a3 += static_cast<std::int32_t>(static_cast<std::int16_t>(pk1.y >> 16u));
-                                }
-                                else if (pk_kind1 == 4u)
-                                {
-                                    int4 vi{};
-                                    __builtin_memcpy(&vi, &vf1, sizeof(vi));
-                                    a0 += vi.x; a1 += vi.y; a2 += vi.z; a3 += vi.w;
-                                }
-                                else
-                                {
-                                    const auto *src16 = static_cast<const std::int16_t *>(sh.fold.pcie_ptr[1]) + col4;
-                                    a0 += static_cast<std::int32_t>(loadPeerPublished(src16 + 0u));
-                                    a1 += static_cast<std::int32_t>(loadPeerPublished(src16 + 1u));
-                                    a2 += static_cast<std::int32_t>(loadPeerPublished(src16 + 2u));
-                                    a3 += static_cast<std::int32_t>(loadPeerPublished(src16 + 3u));
-                                }
-                            }
+                            };
+                            fold_pcie_prefetched(0u);
+                            fold_pcie_prefetched(1u);
+                            fold_pcie_prefetched(2u);
+                            fold_pcie_prefetched(3u);
+                            fold_pcie_prefetched(4u);
 #pragma unroll 1
-                            for (std::uint32_t pr = 2u; pr < pcie_routes; ++pr)
+                            for (std::uint32_t pr = 5u; pr < pcie_routes; ++pr)
                             {
                                 const std::uint8_t pk = sh.fold.pcie_kind[pr];
                                 const void *pp = sh.fold.pcie_ptr[pr];
