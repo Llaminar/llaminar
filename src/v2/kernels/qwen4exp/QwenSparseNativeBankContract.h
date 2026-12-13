@@ -77,7 +77,14 @@ public:
         {
         case TensorType::FP32:bytes=1024;break;
         case TensorType::FP16:case TensorType::BF16:bytes=512;alignment=2;break;
-        case TensorType::Q8_1:bytes=8*36;break;
+        case TensorType::Q8_1:
+            bytes=8*36;
+            if(!kv_hadamard::isValidKVHadamardBasisForGeometry(
+                   bank.q81_hadamard_basis,QwenSparseHeadDim,bank.q81_hadamard_rotary_dim))
+                throw std::invalid_argument("Qwen sparse attention: invalid Q8_1 Hadamard basis geometry");
+            if(role==detail::BankRole::Value && bank.q81_hadamard_basis==kv_hadamard::KVHadamardBasis::SplitNoPE64)
+                throw std::invalid_argument("Qwen sparse attention: SplitNoPE64 is valid only for PreRotary key banks");
+            break;
         case TensorType::Q16_1:
             if(bank.q16_block_size!=32&&bank.q16_block_size!=64&&bank.q16_block_size!=128)
                 throw std::invalid_argument("Qwen sparse attention: unsupported native Q16 block size");

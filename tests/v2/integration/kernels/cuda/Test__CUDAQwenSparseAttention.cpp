@@ -5,8 +5,11 @@
  * The common conformance fixture exercises production launch entrypoints; the
  * explicit backend mappings preserve native stream and graph types.
  */
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cuda/attention/CUDAQwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseBoundedSelection.h"
+extern "C" bool cuda_convert_tensor_to_q8_1_hadamard(
+    const void *, llaminar2::TensorType, llaminar2::Q8_1Block *, int, int, int, std::uint8_t, int, cudaStream_t);
 extern "C" bool cudaOps_rope_populate_inv_freq(float *,int,float,int,cudaStream_t);
 extern "C" bool cudaOps_rope_fp32_decode_v3(float *,float *,const float *,int,int,int,int,int,int,cudaStream_t);
 #define QSA_APPLY_ROPE cudaOps_rope_fp32_decode_v3
@@ -2009,5 +2012,218 @@ TEST(CUDAQwenSparseAttention, DISABLED_Track76DecodeZeroQErrBench)
                       << std::setprecision(4) << hw1 << ',' << hwF << ',' << hw2 << '\n';
         }
     }
+}
+
+TEST(CUDAQwenSparseAttention, HadamardQ81KVParityAndOutlierAccuracy)
+{
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+
+    constexpr int n_q_heads = 24;
+    constexpr int n_kv_heads = 2;
+    constexpr int head_dim = 256;
+    constexpr int rotary_dim = 64;
+    constexpr int seq_len = 64;
+    constexpr int bph = head_dim / 32;
+    constexpr int kv_dim = n_kv_heads * head_dim;
+
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    // Deterministic outlier-heavy K/V and Q inputs simulating real LLM channel outliers.
+    std::vector<float> hQ(static_cast<std::size_t>(n_q_heads) * head_dim);
+    std::vector<float> hK(static_cast<std::size_t>(seq_len) * kv_dim);
+    std::vector<float> hV(static_cast<std::size_t>(seq_len) * kv_dim);
+    std::uint64_t rng = 0x123456789abcdef1ull;
+    auto nextFloat = [&]() -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const std::uint32_t u = static_cast<std::uint32_t>((rng * 0x2545f4914f6cdd1dull) >> 40);
+        return (static_cast<float>(u) * (1.0f / 16777216.0f) * 2.0f - 1.0f) * 0.35f;
+    };
+    for (float &x : hQ) x = nextFloat();
+    for (int t = 0; t < seq_len; ++t)
+    {
+        for (int h = 0; h < n_kv_heads; ++h)
+        {
+            float *k_row = hK.data() + static_cast<std::size_t>(t) * kv_dim + h * head_dim;
+            float *v_row = hV.data() + static_cast<std::size_t>(t) * kv_dim + h * head_dim;
+            for (int d = 0; d < head_dim; ++d)
+            {
+                k_row[d] = nextFloat();
+                v_row[d] = nextFloat();
+            }
+            // Inject LLM-style per-block channel outliers (one strong outlier in each 32-dim block
+            // of the NoPE K tail and all V blocks, matching real Qwen/Llama attention outlier structure).
+            for (int blk = 0; blk < 8; ++blk)
+            {
+                const float sign = ((t + blk + h) & 1) ? 1.0f : -1.0f;
+                const float mag = 36.0f + 12.0f * std::sin(static_cast<float>(t * 3 + blk * 7 + h));
+                if (blk >= 2) // NoPE tail [64..255]
+                    k_row[blk * 32 + 5] = sign * mag;
+                v_row[blk * 32 + 11] = -sign * mag;
+            }
+        }
+    }
+
+    // Exact FP64 spatial attention reference (PostRotary, all tokens selected).
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> refOut(static_cast<std::size_t>(n_q_heads) * head_dim, 0.0f);
+    for (int qh = 0; qh < n_q_heads; ++qh)
+    {
+        const int kvh = qh / (n_q_heads / n_kv_heads);
+        std::vector<double> scores(seq_len);
+        double max_s = -1e300;
+        for (int t = 0; t < seq_len; ++t)
+        {
+            double dot = 0.0;
+            for (int d = 0; d < head_dim; ++d)
+                dot += static_cast<double>(hQ[qh * head_dim + d]) *
+                       static_cast<double>(hK[static_cast<std::size_t>(t) * kv_dim + kvh * head_dim + d]);
+            scores[t] = dot * static_cast<double>(scale);
+            max_s = std::max(max_s, scores[t]);
+        }
+        double denom = 0.0;
+        for (int t = 0; t < seq_len; ++t)
+        {
+            scores[t] = std::exp(scores[t] - max_s);
+            denom += scores[t];
+        }
+        for (int d = 0; d < head_dim; ++d)
+        {
+            double acc = 0.0;
+            for (int t = 0; t < seq_len; ++t)
+                acc += scores[t] * static_cast<double>(hV[static_cast<std::size_t>(t) * kv_dim + kvh * head_dim + d]);
+            refOut[qh * head_dim + d] = static_cast<float>(acc / denom);
+        }
+    }
+
+    // 1. Prove GPU cuda_convert_tensor_to_q8_1_hadamard matches CPU quantizeHeadToQ81Host 0-ULP
+    //    for both FullHead (PostRotary) and SplitNoPE64 (PreRotary).
+    Buffer<float> dK_fp32(hK.size()), dV_fp32(hV.size()), dQ(hQ.size()), dOut(refOut.size());
+    dK_fp32.upload(hK.data(), stream);
+    dV_fp32.upload(hV.data(), stream);
+    dQ.upload(hQ.data(), stream);
+
+    const std::size_t total_blocks = static_cast<std::size_t>(seq_len) * n_kv_heads * bph;
+    Buffer<Q8_1Block> dK_q8_raw(total_blocks), dV_q8_raw(total_blocks);
+    Buffer<Q8_1Block> dK_q8_had(total_blocks), dV_q8_had(total_blocks);
+    Buffer<Q8_1Block> dK_q8_split(total_blocks);
+
+    ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+        dK_fp32.data, TensorType::FP32, dK_q8_raw.data, seq_len, kv_dim, head_dim,
+        static_cast<std::uint8_t>(kv_hadamard::KVHadamardBasis::None), 0, stream));
+    ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+        dV_fp32.data, TensorType::FP32, dV_q8_raw.data, seq_len, kv_dim, head_dim,
+        static_cast<std::uint8_t>(kv_hadamard::KVHadamardBasis::None), 0, stream));
+    ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+        dK_fp32.data, TensorType::FP32, dK_q8_had.data, seq_len, kv_dim, head_dim,
+        static_cast<std::uint8_t>(kv_hadamard::KVHadamardBasis::FullHead), 0, stream));
+    ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+        dV_fp32.data, TensorType::FP32, dV_q8_had.data, seq_len, kv_dim, head_dim,
+        static_cast<std::uint8_t>(kv_hadamard::KVHadamardBasis::FullHead), 0, stream));
+    ASSERT_TRUE(cuda_convert_tensor_to_q8_1_hadamard(
+        dK_fp32.data, TensorType::FP32, dK_q8_split.data, seq_len, kv_dim, head_dim,
+        static_cast<std::uint8_t>(kv_hadamard::KVHadamardBasis::SplitNoPE64), rotary_dim, stream));
+    check(cudaStreamSynchronize(stream));
+
+    const auto gpuK_had = dK_q8_had.download(stream);
+    const auto gpuV_had = dV_q8_had.download(stream);
+    const auto gpuK_split = dK_q8_split.download(stream);
+
+    std::vector<float> scratch(head_dim);
+    std::vector<Q8_1Block> cpuBlk(bph);
+    for (int t = 0; t < seq_len; ++t)
+    {
+        for (int h = 0; h < n_kv_heads; ++h)
+        {
+            const std::size_t off = (static_cast<std::size_t>(t) * n_kv_heads + h) * bph;
+            const float *k_src = hK.data() + static_cast<std::size_t>(t) * kv_dim + h * head_dim;
+            const float *v_src = hV.data() + static_cast<std::size_t>(t) * kv_dim + h * head_dim;
+            kv_hadamard::quantizeHeadToQ81Host(k_src, cpuBlk.data(), scratch.data(), head_dim, kv_hadamard::KVHadamardBasis::FullHead, 0);
+            ASSERT_EQ(std::memcmp(gpuK_had.data() + off, cpuBlk.data(), bph * sizeof(Q8_1Block)), 0)
+                << "FullHead K GPU vs CPU Q8_1Block bit mismatch at t=" << t << " h=" << h;
+            kv_hadamard::quantizeHeadToQ81Host(v_src, cpuBlk.data(), scratch.data(), head_dim, kv_hadamard::KVHadamardBasis::FullHead, 0);
+            ASSERT_EQ(std::memcmp(gpuV_had.data() + off, cpuBlk.data(), bph * sizeof(Q8_1Block)), 0)
+                << "FullHead V GPU vs CPU Q8_1Block bit mismatch at t=" << t << " h=" << h;
+            kv_hadamard::quantizeHeadToQ81Host(k_src, cpuBlk.data(), scratch.data(), head_dim, kv_hadamard::KVHadamardBasis::SplitNoPE64, rotary_dim);
+            ASSERT_EQ(std::memcmp(gpuK_split.data() + off, cpuBlk.data(), bph * sizeof(Q8_1Block)), 0)
+                << "SplitNoPE64 K GPU vs CPU Q8_1Block bit mismatch at t=" << t << " h=" << h;
+        }
+    }
+
+    // 2. Run cudaQwenSparseAttention on raw Q8_1 vs Hadamard FullHead Q8_1 vs SplitNoPE64 Q8_1.
+    //    Prove Hadamard Q8_1 achieves >= 3x lower output RMSE against FP64 spatial reference!
+    std::vector<std::int32_t> hSel(QwenSparseSelected, 0);
+    for (int t = 0; t < seq_len; ++t)
+        hSel[static_cast<std::size_t>(t)] = t;
+    std::vector<std::int32_t> hCnt(1, seq_len);
+    const QwenSparseReplay hReplay{seq_len - 1, 1, 0};
+
+    Buffer<std::int32_t> dSel(QwenSparseSelected), dCnt(1);
+    Buffer<QwenSparseReplay> dReplay(1);
+    Buffer<QwenSparseAttentionPartial> dPartials(static_cast<std::size_t>(n_q_heads) * 64);
+    dSel.upload(hSel.data(), stream);
+    dCnt.upload(hCnt.data(), stream);
+    dReplay.upload(&hReplay, stream);
+
+    auto runQsaQ81 = [&](const Q8_1Block *k_ptr, kv_hadamard::KVHadamardBasis k_basis,
+                         const Q8_1Block *v_ptr, kv_hadamard::KVHadamardBasis v_basis,
+                         int k_rotary_dim) -> double {
+        QwenSparseAttention attn{};
+        attn.query = dQ.data;
+        attn.output = dOut.data;
+        attn.gpu_partials = dPartials.data;
+        attn.selected = dSel.data;
+        attn.selected_count = dCnt.data;
+        attn.replay = dReplay.data;
+        attn.row_capacity = 1;
+        attn.token_capacity = seq_len;
+        attn.query_heads = n_q_heads;
+        attn.kv_heads = n_kv_heads;
+        attn.arithmetic = QwenSparseAttentionArithmetic::FixedFP32;
+        attn.kv.keys.codec = TensorType::Q8_1;
+        attn.kv.keys.layout = QwenSparseNativeLayout::TokenMajor;
+        attn.kv.keys.data = k_ptr;
+        attn.kv.keys.head_stride_bytes = static_cast<std::size_t>(bph) * sizeof(Q8_1Block);
+        attn.kv.keys.token_stride_bytes = static_cast<std::size_t>(n_kv_heads) * bph * sizeof(Q8_1Block);
+        attn.kv.keys.q81_hadamard_basis = k_basis;
+        attn.kv.keys.q81_hadamard_rotary_dim = k_rotary_dim;
+        attn.kv.values = attn.kv.keys;
+        attn.kv.values.data = v_ptr;
+        attn.kv.values.q81_hadamard_basis = v_basis;
+        attn.kv.values.q81_hadamard_rotary_dim = 0;
+        cudaQwenSparseAttention(attn, stream);
+        check(cudaStreamSynchronize(stream));
+        const auto got = dOut.download(stream);
+        double sse = 0.0;
+        for (std::size_t i = 0; i < refOut.size(); ++i)
+        {
+            const double diff = static_cast<double>(got[i]) - static_cast<double>(refOut[i]);
+            sse += diff * diff;
+        }
+        return std::sqrt(sse / static_cast<double>(refOut.size()));
+    };
+
+    const double rmse_raw = runQsaQ81(
+        dK_q8_raw.data, kv_hadamard::KVHadamardBasis::None,
+        dV_q8_raw.data, kv_hadamard::KVHadamardBasis::None, 0);
+    const double rmse_full = runQsaQ81(
+        dK_q8_had.data, kv_hadamard::KVHadamardBasis::FullHead,
+        dV_q8_had.data, kv_hadamard::KVHadamardBasis::FullHead, 0);
+    const double rmse_split = runQsaQ81(
+        dK_q8_split.data, kv_hadamard::KVHadamardBasis::SplitNoPE64,
+        dV_q8_had.data, kv_hadamard::KVHadamardBasis::FullHead, rotary_dim);
+
+    EXPECT_LT(rmse_full * 3.0, rmse_raw)
+        << "Expected >=3x QSA Q8_1 RMSE reduction with FullHead Hadamard: raw="
+        << rmse_raw << " full=" << rmse_full;
+    EXPECT_LT(rmse_split * 3.0, rmse_raw)
+        << "Expected >=3x QSA Q8_1 RMSE reduction with SplitNoPE64 Hadamard: raw="
+        << rmse_raw << " split=" << rmse_split;
+
+    check(cudaStreamDestroy(stream));
 }
 } // namespace llaminar2::qwen4exp::CUDAQwenSparseAttention

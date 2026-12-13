@@ -87,6 +87,7 @@ namespace
             alignas(16) float act_scales[kMaxOutBlocks];     // 768 B
             alignas(16) float partials[kMaxKPartitions][16]; // 2048 B
         } wo;                                                // 8960 B
+        float hadamard[256];                                 // 1024 B (<= sizeof(wo), phase-exclusive after fold)
     };
     static_assert(sizeof(CUDARetainedQSAPostShared) <= 12288u,
         "CUDARetainedQSAPostShared must fit 4 CTAs/SM inside default 48 KB SMEM");
@@ -806,10 +807,29 @@ namespace
                 const std::size_t byte_off =
                     static_cast<std::size_t>(old_head) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] =
-                    __float2half_rn(kval);
-                reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] =
-                    __float2half_rn(vval);
+                if (inv.kv_is_q8_1)
+                {
+#pragma unroll 1
+                    for (int is_v = 0; is_v < 2; ++is_v)
+                    {
+                        const float kv_val = is_v ? vval : kval;
+                        const auto basis = is_v ? inv.kv_v_hadamard_basis : inv.kv_k_hadamard_basis;
+                        const int rdim = is_v ? 0 : inv.rotary_dim;
+                        const float rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            kv_val, shared.post.vals, static_cast<int>(tid), 256, basis, rdim);
+                        auto *dst = reinterpret_cast<Q8_1Block *>(
+                            static_cast<unsigned char *>(is_v ? inv.kv_values_data : inv.kv_keys_data) + byte_off);
+                        llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(
+                            rot, dst + (tid >> 5), static_cast<int>(tid & 31u));
+                    }
+                }
+                else
+                {
+                    reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] =
+                        __float2half_rn(kval);
+                    reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] =
+                        __float2half_rn(vval);
+                }
             }
         }
     }
@@ -1021,6 +1041,14 @@ namespace
                 inv.attention, parts, fold_parts, shared, static_cast<int>(head), tid);
 
             float result = folded.x / folded.y;
+            if (inv.attention.kv.values.codec == TensorType::Q8_1 &&
+                inv.attention.kv.values.q81_hadamard_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+            {
+                __syncthreads();
+                result = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                    result, shared.hadamard, static_cast<int>(tid), 256,
+                    inv.attention.kv.values.q81_hadamard_basis, 0);
+            }
             const unsigned elem = head * 256u + tid;
             const float sig = 1.0f / (1.0f + expf(-inv.fa_gate[elem]));
             result = sig * result;
@@ -1279,10 +1307,14 @@ CUDARetainedQSAPostAdmission prepareCUDARetainedQSAPostAttention(
     if (!device.is_cuda())
         throw std::invalid_argument("CUDARetainedQSAPostAttention requires a CUDA device");
     const auto &a = invocation.attention;
+    const bool valid_arith =
+        (a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals ||
+         a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 ||
+         (a.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+          a.kv.keys.codec == TensorType::Q8_1 && a.kv.values.codec == TensorType::Q8_1));
     if (a.row_capacity != 1 || a.query_heads < 1 ||
         static_cast<unsigned>(a.query_heads) > kMaxCUDARetainedQSAQHeads ||
-        (a.arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals &&
-         a.arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) ||
+        !valid_arith ||
         !a.replay || !a.selected_count || !a.gpu_partials || !a.output ||
         !invocation.fa_gate ||
         !validProj(invocation.wo, static_cast<int>(kHidden), a.query_heads * 256, true) ||

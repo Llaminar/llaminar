@@ -375,6 +375,11 @@ namespace llaminar2
             }
         }
 
+        if (params_.kv_cache && params_.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+        {
+            params_.kv_cache->configureQ81KeyCachePolicy(key_cache_policy);
+        }
+
         if (params_.device_id.is_gpu() &&
             params_.kv_cache &&
             debugEnv().attention.debug_effective_kv_snapshot &&
@@ -1902,6 +1907,18 @@ namespace llaminar2
             params_.seq_len <= attention::kMaxGroupedVerifierAttentionRows &&
             effective_kv_len > params_.seq_len;
         bool success = false;
+        attention::AttentionExecutionPolicy effective_execution_policy = params_.execution_policy;
+        if (params_.kv_cache &&
+            ((effective_K && effective_K->native_type() == TensorType::Q8_1) ||
+             (effective_V && effective_V->native_type() == TensorType::Q8_1)))
+        {
+            effective_execution_policy.q81_hadamard = params_.kv_cache->q81HadamardPolicy();
+            if (!effective_K || effective_K->native_type() != TensorType::Q8_1)
+                effective_execution_policy.q81_hadamard.k_basis = kv_hadamard::KVHadamardBasis::None;
+            if (!effective_V || effective_V->native_type() != TensorType::Q8_1)
+                effective_execution_policy.q81_hadamard.v_basis = kv_hadamard::KVHadamardBasis::None;
+        }
+
         if (cpu_grouped_request_cache)
         {
             LOG_TRACE("[AttentionComputeStage] Using grouped CPU request-cache attention"
@@ -1925,7 +1942,7 @@ namespace llaminar2
                 device_idx,
                 params_.head_start,
                 params_.gqa_n_rep,
-                params_.execution_policy,
+                effective_execution_policy,
                 cpu_grouped_kv_logical_views_.data());
             if (!success)
             {
@@ -1973,7 +1990,8 @@ namespace llaminar2
                 params_.mpi_ctx,
                 device_idx,
                 params_.head_start,
-                params_.gqa_n_rep);
+                params_.gqa_n_rep,
+                effective_execution_policy);
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped device request-cache decode attention"
@@ -2007,7 +2025,7 @@ namespace llaminar2
                 params_.head_start,
                 params_.gqa_n_rep,
                 kv_logical_view,
-                params_.execution_policy);
+                effective_execution_policy);
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped decode-equivalent verifier attention"
@@ -2037,7 +2055,7 @@ namespace llaminar2
                 -1, // local_n_heads (n_heads is already local)
                 -1, // local_n_kv_heads (n_kv_heads is already local)
                 params_.gqa_n_rep,
-                params_.execution_policy,
+                effective_execution_policy,
                 kv_logical_view);
         }
 
@@ -2132,7 +2150,8 @@ namespace llaminar2
         if (params_.batch_size == 1 &&
             (precision == ActivationPrecision::FP16 ||
              precision == ActivationPrecision::BF16 ||
-             precision == ActivationPrecision::FP32))
+             precision == ActivationPrecision::FP32 ||
+             (precision == ActivationPrecision::Q8_1 && params_.seq_len == 1 && params_.device_id.is_gpu())))
             return IKVCache::DeviceReadStorageKind::NativeRing;
         return IKVCache::DeviceReadStorageKind::NativeRequestMajor;
     }

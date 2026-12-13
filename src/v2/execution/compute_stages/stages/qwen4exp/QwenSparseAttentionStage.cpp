@@ -179,6 +179,8 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
         },
         [&](const SelectedAttention &a) {
             qwen4exp::validateQwenSparseAttentionArithmetic(a.arithmetic,device().type);
+            if (a.native.cache.k_precision() == ActivationPrecision::Q8_1)
+                a.native.cache.configureQ81KeyCachePolicy(a.native.keyPolicy);
             if(a.executionPhase)require(*a.executionPhase==ForwardExecutionPhase::Prefill || *a.executionPhase==ForwardExecutionPhase::Decode,
                 "QSA selected stage requires a known original execution phase");
             const int decodeRows=qwen4exp::qwenSparseAttentionDecodeRowCapacity(a.retainedMtpCandidateRows);

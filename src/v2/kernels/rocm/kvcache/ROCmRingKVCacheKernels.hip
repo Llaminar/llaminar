@@ -20,6 +20,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_bfloat16.h>
 #include "ROCmTurboQuantKernels.h"
+#include "../../common/KVHadamardQ81Contract.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../tensors/TensorType.h"
 #include <algorithm>
@@ -1347,6 +1348,92 @@ namespace llaminar2
         return hipGetLastError() == hipSuccess;
     }
 
+    template <typename SrcT>
+    __global__ void rocm_convert_to_q8_1_hadamard_kernel(
+        const SrcT *__restrict__ src,
+        Q8_1Block *__restrict__ dst,
+        int total_heads,
+        int head_dim,
+        kv_hadamard::KVHadamardBasis basis,
+        int rotary_dim)
+    {
+        __shared__ float s_head[256];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int bph = head_dim / static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const int blk_in_head = tid >> 5;
+        const int lane = tid & 31;
+        for (int head_idx = static_cast<int>(blockIdx.x);
+             head_idx < total_heads;
+             head_idx += static_cast<int>(gridDim.x))
+        {
+            float x = (tid < head_dim) ? to_float_device(src[static_cast<size_t>(head_idx) * head_dim + tid]) : 0.0f;
+            x = kv_hadamard::applyForwardHadamardBlockCoop(x, s_head, tid, head_dim, basis, rotary_dim);
+            if (tid < head_dim)
+            {
+                Q8_1Block *dst_blk = dst + static_cast<size_t>(head_idx) * bph + blk_in_head;
+                kv_hadamard::quantizeWarp32ToQ81Block(x, dst_blk, lane);
+            }
+        }
+    }
+
+    extern "C" bool hip_convert_tensor_to_q8_1_hadamard(
+        const void *d_src,
+        TensorType src_type,
+        Q8_1Block *d_dst,
+        int rows,
+        int cols,
+        int head_dim,
+        std::uint8_t basis_raw,
+        int rotary_dim,
+        hipStream_t stream)
+    {
+        if (!d_src || !d_dst || rows <= 0 || cols <= 0 || head_dim <= 0)
+            return false;
+        const auto basis = static_cast<kv_hadamard::KVHadamardBasis>(basis_raw);
+        if (src_type == TensorType::Q8_1)
+        {
+            const int blocks_per_row = (cols + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            if (hipMemcpyAsync(d_dst, d_src,
+                               static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row) * sizeof(Q8_1Block),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess)
+                return false;
+            return hipGetLastError() == hipSuccess;
+        }
+        if (!kv_hadamard::isValidKVHadamardBasisForGeometry(basis, head_dim, rotary_dim))
+            return false;
+        if (head_dim > 256 || (head_dim % static_cast<int>(Q8_1Block::BLOCK_SIZE)) != 0 || (cols % head_dim) != 0)
+        {
+            if (basis != kv_hadamard::KVHadamardBasis::None)
+                return false;
+            return hip_convert_tensor_to_q8_1(d_src, src_type, d_dst, rows, cols, stream);
+        }
+        const int heads_per_row = cols / head_dim;
+        const int total_heads = rows * heads_per_row;
+        const unsigned int grid_x = static_cast<unsigned int>(std::min(total_heads, 65535));
+        const unsigned int block_x = static_cast<unsigned int>(std::max(64, head_dim));
+        switch (src_type)
+        {
+        case TensorType::FP32:
+            hipLaunchKernelGGL(rocm_convert_to_q8_1_hadamard_kernel<float>,
+                               dim3(grid_x), dim3(block_x), 0, stream,
+                               static_cast<const float *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        case TensorType::FP16:
+            hipLaunchKernelGGL(rocm_convert_to_q8_1_hadamard_kernel<half>,
+                               dim3(grid_x), dim3(block_x), 0, stream,
+                               static_cast<const half *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        case TensorType::BF16:
+            hipLaunchKernelGGL(rocm_convert_to_q8_1_hadamard_kernel<hip_bfloat16>,
+                               dim3(grid_x), dim3(block_x), 0, stream,
+                               static_cast<const hip_bfloat16 *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        default:
+            return false;
+        }
+        return hipGetLastError() == hipSuccess;
+    }
+
     template <typename DstT>
     bool launch_ring_append_converted(
         DstT *d_K_cache, DstT *d_V_cache,
@@ -2151,6 +2238,146 @@ namespace llaminar2
             d_heads, d_counts, entry_offset, request_count, max_kv_len,
             max_seq_len, logical_kv_dim, n_kv_heads, head_dim,
             rope_theta, position_start, rope_dim, stream);
+    }
+
+    __global__ void rocm_ring_gather_batched_q8_1_hadamard_fp16_kernel(
+        _Float16 *__restrict__ k_output,
+        _Float16 *__restrict__ v_output,
+        const Q8_1Block *const *__restrict__ k_entry_table,
+        const Q8_1Block *const *__restrict__ v_entry_table,
+        const int *__restrict__ heads,
+        const int *__restrict__ counts,
+        int entry_offset,
+        int request_count,
+        int output_stride,
+        int max_seq_len,
+        int n_kv_heads,
+        int head_dim,
+        kv_hadamard::KVHadamardBasis k_basis,
+        kv_hadamard::KVHadamardBasis v_basis,
+        int rotary_dim)
+    {
+        __shared__ float s_head[256];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int kv_head = static_cast<int>(blockIdx.y);
+        const int request = static_cast<int>(blockIdx.z);
+        if (request >= request_count || kv_head >= n_kv_heads)
+            return;
+
+        const int entry = entry_offset + request;
+        const int ring_count = min(max(counts[entry], 0), max_seq_len);
+        const int visible_count = min(ring_count, output_stride);
+        const int skipped_rows = ring_count - visible_count;
+        const int tail = (heads[entry] - ring_count + max_seq_len) % max_seq_len;
+        const int bph = head_dim / static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const int bpr = n_kv_heads * bph;
+        const int logical_kv_dim = n_kv_heads * head_dim;
+        const int blk_in_head = tid >> 5;
+        const int lane = tid & 31;
+
+        for (int output_token = static_cast<int>(blockIdx.x);
+             output_token < output_stride;
+             output_token += static_cast<int>(gridDim.x))
+        {
+            const size_t output_index =
+                (static_cast<size_t>(request) * output_stride + output_token) *
+                    logical_kv_dim +
+                static_cast<size_t>(kv_head) * head_dim + tid;
+            if (output_token >= visible_count)
+            {
+                if (tid < head_dim)
+                {
+                    k_output[output_index] = static_cast<_Float16>(0.0f);
+                    v_output[output_index] = static_cast<_Float16>(0.0f);
+                }
+                continue;
+            }
+            float kv = 0.0f;
+            float vv = 0.0f;
+            if (tid < head_dim)
+            {
+                const int source_token = (tail + skipped_rows + output_token) % max_seq_len;
+                const size_t blk_idx =
+                    static_cast<size_t>(source_token) * bpr +
+                    static_cast<size_t>(kv_head) * bph + blk_in_head;
+                const Q8_1Block &kb = k_entry_table[entry][blk_idx];
+                const Q8_1Block &vb = v_entry_table[entry][blk_idx];
+                kv = __half2float(__ushort_as_half(kb.d)) * static_cast<float>(kb.qs[lane]);
+                vv = __half2float(__ushort_as_half(vb.d)) * static_cast<float>(vb.qs[lane]);
+            }
+            kv = kv_hadamard::applyInverseHadamardBlockCoop(kv, s_head, tid, head_dim, k_basis, rotary_dim);
+            vv = kv_hadamard::applyInverseHadamardBlockCoop(vv, s_head, tid, head_dim, v_basis, 0);
+            if (tid < head_dim)
+            {
+                k_output[output_index] = static_cast<_Float16>(__float2half_rn(kv));
+                v_output[output_index] = static_cast<_Float16>(__float2half_rn(vv));
+            }
+        }
+    }
+
+    extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1_hadamard(
+        _Float16 *d_K_out, _Float16 *d_V_out,
+        const Q8_1Block *const *d_K_entry_table,
+        const Q8_1Block *const *d_V_entry_table,
+        const int *d_heads, const int *d_counts,
+        int entry_offset, int request_count, int max_kv_len,
+        int max_seq_len, int logical_kv_dim,
+        int n_kv_heads, int head_dim,
+        float rope_theta, int position_start, int rope_dim,
+        std::uint8_t k_basis_raw, std::uint8_t v_basis_raw, int hadamard_rotary_dim,
+        hipStream_t stream)
+    {
+        const int effective_rope_dim = rope_dim > 0 ? rope_dim : head_dim;
+        if (!d_K_out || !d_V_out || !d_K_entry_table || !d_V_entry_table ||
+            !d_heads || !d_counts || !stream || entry_offset < 0 ||
+            request_count <= 0 || max_kv_len <= 0 || max_seq_len <= 0 ||
+            logical_kv_dim <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+            head_dim > 256 || (head_dim % static_cast<int>(Q8_1Block::BLOCK_SIZE)) != 0 ||
+            n_kv_heads * head_dim != logical_kv_dim ||
+            effective_rope_dim <= 0 || effective_rope_dim > head_dim ||
+            (effective_rope_dim % 2) != 0)
+        {
+            return hipErrorInvalidValue;
+        }
+        const auto k_basis = static_cast<kv_hadamard::KVHadamardBasis>(k_basis_raw);
+        const auto v_basis = static_cast<kv_hadamard::KVHadamardBasis>(v_basis_raw);
+        if (k_basis == kv_hadamard::KVHadamardBasis::None &&
+            v_basis == kv_hadamard::KVHadamardBasis::None)
+        {
+            return launch_ring_gather_batched_converted_device_state(
+                d_K_out, d_V_out, d_K_entry_table, d_V_entry_table,
+                d_heads, d_counts, entry_offset, request_count, max_kv_len,
+                max_seq_len, logical_kv_dim, n_kv_heads, head_dim,
+                rope_theta, position_start, rope_dim, stream);
+        }
+
+        constexpr unsigned int resident_token_blocks = 32;
+        const dim3 gather_grid(
+            std::min(static_cast<unsigned int>(max_kv_len), resident_token_blocks),
+            static_cast<unsigned int>(n_kv_heads),
+            static_cast<unsigned int>(request_count));
+        const unsigned int block_x = static_cast<unsigned int>(std::max(64, head_dim));
+        hipLaunchKernelGGL(
+            rocm_ring_gather_batched_q8_1_hadamard_fp16_kernel,
+            gather_grid,
+            dim3(block_x),
+            0,
+            stream,
+            d_K_out, d_V_out, d_K_entry_table, d_V_entry_table,
+            d_heads, d_counts, entry_offset, request_count,
+            max_kv_len, max_seq_len, n_kv_heads, head_dim,
+            k_basis, v_basis, hadamard_rotary_dim);
+        hipError_t status = hipGetLastError();
+        if (status != hipSuccess || rope_theta <= 0.0f)
+            return status;
+        const bool rope_ok = hip_rope_apply_batched_fp16_device_state(
+            d_K_out, d_counts, entry_offset, request_count, max_kv_len,
+            max_seq_len, n_kv_heads, head_dim, rope_theta,
+            position_start, effective_rope_dim, stream);
+        if (rope_ok)
+            return hipSuccess;
+        const hipError_t rope_error = hipGetLastError();
+        return rope_error == hipSuccess ? hipErrorInvalidValue : rope_error;
     }
 
     extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1(

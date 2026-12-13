@@ -40,12 +40,15 @@ namespace llaminar2
         int count,
         cudaStream_t stream);
 
-    extern "C" bool cuda_convert_tensor_to_q8_1(
+    extern "C" bool cuda_convert_tensor_to_q8_1_hadamard(
         const void *d_src,
         TensorType src_type,
         Q8_1Block *d_dst,
         int rows,
         int cols,
+        int head_dim,
+        std::uint8_t basis_raw,
+        int rotary_dim,
         cudaStream_t stream);
 
     // =========================================================================
@@ -276,13 +279,20 @@ namespace llaminar2
             // --- Profiling: Q8_1 conversion kernels ---
             const auto conv_start = std::chrono::high_resolution_clock::now();
 
-            const bool k_ok = cuda_convert_tensor_to_q8_1(d_k, K->native_type(), d_k_q8, num_tokens, kv_dim, stream);
-            const bool v_ok = cuda_convert_tensor_to_q8_1(d_v, V->native_type(), d_v_q8, num_tokens, kv_dim, stream);
+            const auto hpol = this->q81HadamardPolicy();
+            const int head_dim = (hpol.head_dim > 0) ? hpol.head_dim : kv_dim;
+            const bool k_ok = cuda_convert_tensor_to_q8_1_hadamard(
+                d_k, K->native_type(), d_k_q8, num_tokens, kv_dim, head_dim,
+                static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream);
+            const bool v_ok = cuda_convert_tensor_to_q8_1_hadamard(
+                d_v, V->native_type(), d_v_q8, num_tokens, kv_dim, head_dim,
+                static_cast<std::uint8_t>(hpol.v_basis), 0, stream);
             if (!k_ok || !v_ok)
             {
                 LOG_ERROR("[ICUDARingKVCache::appendWithStream] GPU Q8_1 conversion failed");
                 return false;
             }
+            this->markQ81DataWritten();
 
             const auto conv_end = std::chrono::high_resolution_clock::now();
 

@@ -141,11 +141,13 @@ namespace llaminar2
         const hip_bfloat16 *const *, const hip_bfloat16 *const *,
         const int *, const int *, int, int, int, int, int, int, int,
         float, int, int, hipStream_t);
-    extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1(
+    extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1_hadamard(
         _Float16 *, _Float16 *,
         const Q8_1Block *const *, const Q8_1Block *const *,
         const int *, const int *, int, int, int, int, int, int, int,
-        float, int, int, hipStream_t);
+        float, int, int,
+        std::uint8_t, std::uint8_t, int,
+        hipStream_t);
 
     // Dynamic head append wrappers (graph-capturable)
     extern "C" void hip_ring_append_dynamic_fp32(
@@ -215,12 +217,15 @@ namespace llaminar2
         int count,
         hipStream_t stream);
 
-    extern "C" bool hip_convert_tensor_to_q8_1(
+    extern "C" bool hip_convert_tensor_to_q8_1_hadamard(
         const void *d_src,
         TensorType src_type,
         Q8_1Block *d_dst,
         int rows,
         int cols,
+        int head_dim,
+        std::uint8_t basis_raw,
+        int rotary_dim,
         hipStream_t stream);
 
     // =========================================================================
@@ -440,25 +445,34 @@ namespace llaminar2
             // --- Profiling: Q8_1 conversion kernels ---
             const auto conv_start = std::chrono::high_resolution_clock::now();
 
-            const bool k_ok = hip_convert_tensor_to_q8_1(
+            const auto hpol = this->q81HadamardPolicy();
+            const int head_dim = (hpol.head_dim > 0) ? hpol.head_dim : kv_dim;
+            const bool k_ok = hip_convert_tensor_to_q8_1_hadamard(
                 d_k,
                 K->native_type(),
                 d_k_q8,
                 num_tokens,
                 kv_dim,
+                head_dim,
+                static_cast<std::uint8_t>(hpol.k_basis),
+                hpol.rotary_dim,
                 stream);
-            const bool v_ok = hip_convert_tensor_to_q8_1(
+            const bool v_ok = hip_convert_tensor_to_q8_1_hadamard(
                 d_v,
                 V->native_type(),
                 d_v_q8,
                 num_tokens,
                 kv_dim,
+                head_dim,
+                static_cast<std::uint8_t>(hpol.v_basis),
+                0,
                 stream);
             if (!k_ok || !v_ok)
             {
                 LOG_ERROR("[IROCmRingKVCache::appendWithStream] GPU Q8_1 conversion failed");
                 return false;
             }
+            this->markQ81DataWritten();
 
             const auto conv_end = std::chrono::high_resolution_clock::now();
 
@@ -1167,16 +1181,22 @@ namespace llaminar2
                 if (!ensureConvScratch(std::max(q8_bytes(k_convert_rows, k_convert_cols),
                                                 q8_bytes(v_convert_rows, v_convert_cols))))
                     return false;
-                if (!hip_convert_tensor_to_q8_1(d_k_src, K->native_type(),
-                                                static_cast<Q8_1Block *>(conv_scratch_k_),
-                                                k_convert_rows, k_convert_cols, stream) ||
-                    !hip_convert_tensor_to_q8_1(d_v_src, V->native_type(),
-                                                static_cast<Q8_1Block *>(conv_scratch_v_),
-                                                v_convert_rows, v_convert_cols, stream))
+                const auto hpol = this->q81HadamardPolicy();
+                if (!hip_convert_tensor_to_q8_1_hadamard(
+                        d_k_src, K->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_k_),
+                        k_convert_rows, k_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream) ||
+                    !hip_convert_tensor_to_q8_1_hadamard(
+                        d_v_src, V->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_v_),
+                        v_convert_rows, v_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.v_basis), 0, stream))
                 {
                     LOG_ERROR("[ROCmRingKVCache] Q8_1 verifier append conversion failed");
                     return false;
                 }
+                this->markQ81DataWritten();
                 typed_k = static_cast<const DataT *>(conv_scratch_k_);
                 typed_v = static_cast<const DataT *>(conv_scratch_v_);
             }
@@ -2184,11 +2204,6 @@ namespace llaminar2
         if (physical_capacity)
             *physical_capacity = 0;
 
-        if constexpr (Precision == ActivationPrecision::Q8_1)
-        {
-            return false;
-        }
-        else
         {
             if (layer < 0 || layer >= n_layers_ || seq_idx < 0 ||
                 seq_idx >= batch_size_ || max_seq_len_ <= 0 ||
@@ -2220,15 +2235,20 @@ namespace llaminar2
                     return TensorType::FP16;
                 if constexpr (Precision == ActivationPrecision::BF16)
                     return TensorType::BF16;
+                if constexpr (Precision == ActivationPrecision::Q8_1)
+                    return TensorType::Q8_1;
                 return TensorType::FP32;
             }();
+            const std::size_t view_cols = (Precision == ActivationPrecision::Q8_1)
+                                              ? static_cast<std::size_t>(kv_storage_dim_)
+                                              : static_cast<std::size_t>(kv_dim_);
             auto &views = device_ring_views_[layer][seq_idx];
             if (!views[0])
             {
                 views[0] = std::make_unique<GpuTensorView>(
                     entry.d_K,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::rocm(device_id_));
             }
@@ -2237,7 +2257,7 @@ namespace llaminar2
                 views[1] = std::make_unique<GpuTensorView>(
                     entry.d_V,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::rocm(device_id_));
             }
@@ -2281,6 +2301,22 @@ namespace llaminar2
             .head_stride_bytes=head_bytes,.codec=codec};
         auto value = key;
         value.data = entry.d_V;
+        if constexpr (Precision == ActivationPrecision::Q8_1)
+        {
+            this->configureQ81KeyCachePolicy(policy);
+            const auto hpol = this->q81HadamardPolicy();
+            const int read_rotary_dim = kv_hadamard::resolveRotaryDim(head_dim_, policy.partial_rotary_factor);
+            if (!kv_hadamard::isCompatibleDirectKeyReadBasis(
+                    hpol.k_basis, policy.transformsOnRead(), head_dim_, read_rotary_dim))
+            {
+                throw std::logic_error(
+                    "ROCmRingKVCache<Q8_1>: incompatible Q8_1 Hadamard key basis for direct QSA read");
+            }
+            key.q81_hadamard_basis = hpol.k_basis;
+            key.q81_hadamard_rotary_dim = hpol.rotary_dim;
+            value.q81_hadamard_basis = hpol.v_basis;
+            value.q81_hadamard_rotary_dim = 0;
+        }
         return {.keys=key,.values=value,.addressing=qwen4exp::QwenSparseKVAddressing::RowParameters,
                 .row_parameters=rows,.key_policy=policy};
     }
@@ -2307,14 +2343,17 @@ namespace llaminar2
         }();
         if (request.kind == DeviceReadStorageKind::NativeRing)
         {
-            if (Precision == ActivationPrecision::Q8_1 || request.request_count != 1)
+            if (request.request_count != 1)
                 return std::nullopt;
             const auto &entry = entries_[request.layer][request.first_sequence];
             if (!entry.d_K || !entry.d_V)
                 return std::nullopt;
+            const size_t ring_cols = (Precision == ActivationPrecision::Q8_1)
+                                         ? static_cast<size_t>(kv_storage_dim_)
+                                         : static_cast<size_t>(kv_dim_);
             return DeviceReadStorage{
                 entry.d_K, entry.d_V, static_cast<size_t>(max_seq_len_),
-                static_cast<size_t>(kv_dim_), native_type, DeviceId::rocm(device_id_)};
+                ring_cols, native_type, DeviceId::rocm(device_id_)};
         }
 
         // Reading metadata must not call ensureConvScratch(): that is the
@@ -2602,13 +2641,18 @@ namespace llaminar2
         }
         else if constexpr (Precision == ActivationPrecision::Q8_1)
         {
-            status = hip_ring_gather_batched_converted_device_state_q8_1(
+            const auto hpol = this->q81HadamardPolicy();
+            status = hip_ring_gather_batched_converted_device_state_q8_1_hadamard(
                 k_output, v_output,
                 const_cast<const Q8_1Block *const *>(d_batched_k_entry_table_),
                 const_cast<const Q8_1Block *const *>(d_batched_v_entry_table_),
                 d_head_params_, d_count_params_, entry_offset, request_count,
                 max_seq_len_, max_seq_len_, kv_dim_, local_n_kv_heads_, head_dim_,
-                read.rope_theta, read.position_start, effective_rope_dim, stream);
+                read.rope_theta, read.position_start, effective_rope_dim,
+                static_cast<std::uint8_t>(hpol.k_basis),
+                static_cast<std::uint8_t>(hpol.v_basis),
+                hpol.rotary_dim,
+                stream);
         }
         if (status != hipSuccess)
         {

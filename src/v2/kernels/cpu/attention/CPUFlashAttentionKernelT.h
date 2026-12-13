@@ -6523,11 +6523,17 @@ namespace llaminar2
                 q8_head_row_bytes,
                 launch_policy_.explicit_kv_tile);
 
+            const auto &hpol = execution_policy.q81_hadamard;
+            const bool rotate_q = (hpol.k_basis != kv_hadamard::KVHadamardBasis::None);
+            const bool rotate_v = (hpol.v_basis != kv_hadamard::KVHadamardBasis::None);
+
             /** Per-worker immutable addresses for one Q8 attention row. */
             struct Q8RowScratch
             {
                 const float *query = nullptr;
                 std::size_t head_base = 0;
+                alignas(64) float rotated_q[512]{};
+                std::vector<float> rotated_q_heap;
             };
 
             const auto prepare_row = [&](int row, Q8RowScratch &scratch)
@@ -6537,10 +6543,25 @@ namespace llaminar2
                 const int kv_h = (gqa_n_rep > 0)
                                      ? (head_start + h) / heads_per_kv
                                      : h / heads_per_kv;
-                scratch.query =
+                const float *raw_q =
                     Q + static_cast<std::size_t>(query_position) *
                             n_heads * head_dim +
                     static_cast<std::size_t>(h) * head_dim;
+                if (rotate_q)
+                {
+                    float *dst_q = scratch.rotated_q;
+                    if (head_dim > 512)
+                    {
+                        scratch.rotated_q_heap.resize(static_cast<std::size_t>(head_dim));
+                        dst_q = scratch.rotated_q_heap.data();
+                    }
+                    kv_hadamard::applyForwardHadamardHost(raw_q, dst_q, head_dim, hpol.k_basis, hpol.rotary_dim);
+                    scratch.query = dst_q;
+                }
+                else
+                {
+                    scratch.query = raw_q;
+                }
                 scratch.head_base = is_head_major
                                         ? static_cast<std::size_t>(kv_h) *
                                               rows_per_head * blocks_per_head
@@ -6686,12 +6707,21 @@ namespace llaminar2
                         head_dim,
                         activeISALevel() == ISALevel::AVX512);
                 }
-                std::memcpy(
+                float *dst_out =
                     output + static_cast<std::size_t>(row / n_heads) *
-                                     n_heads * head_dim +
-                        static_cast<std::size_t>(row % n_heads) * head_dim,
-                    merged,
-                    static_cast<std::size_t>(head_dim) * sizeof(float));
+                                 n_heads * head_dim +
+                    static_cast<std::size_t>(row % n_heads) * head_dim;
+                if (rotate_v)
+                {
+                    kv_hadamard::applyInverseHadamardHost(merged, dst_out, head_dim, hpol.v_basis, 0);
+                }
+                else
+                {
+                    std::memcpy(
+                        dst_out,
+                        merged,
+                        static_cast<std::size_t>(head_dim) * sizeof(float));
+                }
             };
 
             return executePartitionedAttention<Q8RowScratch>(

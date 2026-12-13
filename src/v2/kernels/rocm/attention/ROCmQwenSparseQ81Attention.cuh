@@ -160,6 +160,11 @@ void selectedAttentionQ81RegQSmallROCm(QwenSparseAttention p)
                 const float *qp = p.query + (std::size_t(row) * p.query_heads + (head_begin + h)) * 256;
 #pragma unroll
                 for (int step = 0; step < 8; ++step) qReg[h][step] = qp[lane + step * 32];
+                if (p.kv.keys.q81_hadamard_basis != kv_hadamard::KVHadamardBasis::None)
+                {
+                    kv_hadamard::applyForwardHadamardWarpRegs<8>(
+                        qReg[h], lane, p.kv.keys.q81_hadamard_basis, p.kv.keys.q81_hadamard_rotary_dim);
+                }
             }
             else
             {
@@ -377,14 +382,23 @@ void selectedAttentionQ81SQ4_256T_ROCm(QwenSparseAttention p)
     const int lane = tid & 31;
 
     const float *qRow = p.query + (std::size_t(row) * p.query_heads + head_begin) * 256 + tid;
+    const auto q81_k_basis = p.kv.keys.q81_hadamard_basis;
+    const int q81_k_rotary = p.kv.keys.q81_hadamard_rotary_dim;
 #pragma unroll 1
     for (int h4 = 0; h4 < NumH4; ++h4)
     {
         const int hb = h4 * 4;
-        const float q0 = (hb + 0 < group_heads) ? qRow[std::size_t(hb + 0) * 256] : 0.0f;
-        const float q1 = (hb + 1 < group_heads) ? qRow[std::size_t(hb + 1) * 256] : 0.0f;
-        const float q2 = (hb + 2 < group_heads) ? qRow[std::size_t(hb + 2) * 256] : 0.0f;
-        const float q3 = (hb + 3 < group_heads) ? qRow[std::size_t(hb + 3) * 256] : 0.0f;
+        float q0 = (hb + 0 < group_heads) ? qRow[std::size_t(hb + 0) * 256] : 0.0f;
+        float q1 = (hb + 1 < group_heads) ? qRow[std::size_t(hb + 1) * 256] : 0.0f;
+        float q2 = (hb + 2 < group_heads) ? qRow[std::size_t(hb + 2) * 256] : 0.0f;
+        float q3 = (hb + 3 < group_heads) ? qRow[std::size_t(hb + 3) * 256] : 0.0f;
+        if (q81_k_basis != kv_hadamard::KVHadamardBasis::None)
+        {
+            if (hb + 0 < group_heads) q0 = kv_hadamard::applyForwardHadamardBlockCoop(q0, sLogits[0], tid, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 1 < group_heads) q1 = kv_hadamard::applyForwardHadamardBlockCoop(q1, sLogits[0], tid, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 2 < group_heads) q2 = kv_hadamard::applyForwardHadamardBlockCoop(q2, sLogits[0], tid, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 3 < group_heads) q3 = kv_hadamard::applyForwardHadamardBlockCoop(q3, sLogits[0], tid, 256, q81_k_basis, q81_k_rotary);
+        }
         sQ4[h4][subgroup][lane] = make_float4(q0, q1, q2, q3);
     }
     __syncthreads();

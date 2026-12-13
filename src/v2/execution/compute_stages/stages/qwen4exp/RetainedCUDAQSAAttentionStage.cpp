@@ -179,9 +179,21 @@ namespace
                     static_cast<unsigned>(kva.kv_cache->local_n_kv_heads()) <= native::kMaxCUDARetainedQSAKVHeads &&
                     rp.position_ids_device != nullptr &&
                     kva.kv_cache->isGraphCaptureReady() &&
-                    kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
-                    kva.kv_cache->v_precision() == ActivationPrecision::FP16,
-                "Retained CUDA QSA Pre-Attention requires valid ordinary M1 CUDA FP16 QSA declarations");
+                    ((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+                      kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+                     (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+                      kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)),
+                "Retained CUDA QSA Pre-Attention requires valid ordinary M1 CUDA FP16 or Q8_1 QSA declarations");
+            if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+            {
+                kva.kv_cache->configureQ81KeyCachePolicy({
+                    .encoding = rp.skip_k
+                                    ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                    : attention::AttentionKeyCacheEncoding::PostRotary,
+                    .rope_theta = rp.theta_base,
+                    .partial_rotary_factor = rp.partial_rotary_factor,
+                });
+            }
 
             for (const auto &output : hc_->phaseOutputs())
                 if (output.tensor == qkv.input && output.buffer == *qkv.input_buffer_id && output.byteOffset == 0)
@@ -375,13 +387,21 @@ namespace
             };
 
             const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(outputs_[5]));
+            const attention::AttentionKeyCachePolicy kv_key_policy{
+                .encoding = rp.skip_k
+                                ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                : attention::AttentionKeyCacheEncoding::PostRotary,
+                .rope_theta = rp.theta_base,
+                .partial_rotary_factor = rp.partial_rotary_factor,
+            };
             const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-            require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
+                kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+            const bool is_q8_1_kv = (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+            require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) || is_q8_1_kv) &&
                     kv_view.keys.data && kv_view.values.data &&
                     kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                     kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
-                "Retained CUDA QSA Pre-Attention requires native FP16 ring KV banks");
+                "Retained CUDA QSA Pre-Attention requires native FP16 or Q8_1 ring KV banks");
 
             int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
             int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
@@ -427,6 +447,11 @@ namespace
             inv.kv_values_data = const_cast<void *>(kv_view.values.data);
             inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
             inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+            inv.kv_is_q8_1 = is_q8_1_kv;
+            inv.kv_k_hadamard_basis = kv_view.keys.q81_hadamard_basis;
+            inv.kv_v_hadamard_basis = kv_view.values.q81_hadamard_basis;
+            if (is_q8_1_kv)
+                kva.kv_cache->markQ81DataWritten();
 
             inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(outputs_[4]));
             inv.row_params_out = static_cast<attention::AttentionDeviceParams *>(outPtr(outputs_[5]));
@@ -578,15 +603,22 @@ namespace
               decl_(std::move(decl)),
               attn_sel_(std::get<QwenSparseAttentionStage::SelectedAttention>(decl_.attn_stage.operation))
         {
+            const bool is_q8_1_post =
+                attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+                attn_sel_.native.cache.k_precision() == ActivationPrecision::Q8_1 &&
+                attn_sel_.native.cache.v_precision() == ActivationPrecision::Q8_1;
             require(device().is_cuda() && decl_.attn_stage.rowCapacity == 1 &&
                     (attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals ||
-                     attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) &&
+                     attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 ||
+                     is_q8_1_post) &&
                     attn_sel_.rowParameters && attn_sel_.gpuPartials &&
                     decl_.gate.seq_len == 1 && decl_.gate.feature_dim == attn_sel_.queryHeads * kHeadDim &&
                     decl_.wo.m == 1 && decl_.wo.n == kHidden && decl_.wo.k == attn_sel_.queryHeads * kHeadDim &&
                     decl_.wo.prepared_store && decl_.wo.prepared_ref &&
                     decl_.wo.prepared_ref->device == device(),
-                "Retained CUDA QSA Post-Attention requires valid FP16 tiled M1 QSA declarations");
+                "Retained CUDA QSA Post-Attention requires valid FP16 tiled or Q8_1 M1 QSA declarations");
+            if (is_q8_1_post)
+                attn_sel_.native.cache.configureQ81KeyCachePolicy(attn_sel_.native.keyPolicy);
             if (attn_sel_.native.keyPolicy.transformsOnRead() &&
                 attn_sel_.keyRotarySource == llaminar2::qwen4exp::QwenSparseRotarySource::CanonicalEngineTheta)
                 key_neg_log_theta_ = -std::log(attn_sel_.native.keyPolicy.rope_theta);
@@ -853,7 +885,10 @@ namespace
                 execution.requirePreparedOutput(o.tensor);
 
             auto *cuda_stream = static_cast<cudaStream_t>(execution.nativeStream());
-            llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(admission_->invocation.attention, cuda_stream);
+            if (admission_->invocation.attention.kv.keys.codec == TensorType::Q8_1)
+                llaminar2::qwen4exp::cudaQwenSparseQ81TilesOnly(admission_->invocation.attention, cuda_stream);
+            else
+                llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(admission_->invocation.attention, cuda_stream);
             native::launchCUDARetainedQSAPostAttention(*admission_, execution.nativeStream(), workspace_id_);
 
             for (const auto &o : outputs_)
@@ -1012,8 +1047,10 @@ void lowerRetainedCUDAQSAAttention(ComputeGraph &graph,
         !rp.position_ids_device || rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
         !prep || !prep->rowParameters || rprep_params.rowCapacity != 1 || prep->liveRows.has_value() ||
         !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        kva.kv_cache->k_precision() != ActivationPrecision::FP16 ||
-        kva.kv_cache->v_precision() != ActivationPrecision::FP16 ||
+        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != 1 || kva.batch_size != 1 || kva.request_sequence_lengths_device != nullptr ||
         kva.append_semantics != KVCacheAppendSemantics::Standard ||
         !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
@@ -1134,9 +1171,14 @@ void lowerRetainedCUDAQSAAttention(ComputeGraph &graph,
     const auto *sel = std::get_if<QwenSparseAttentionStage::SelectedAttention>(&ap.operation);
     const auto &gp = gate_stage->getParams();
     const auto &wp = wo_stage->getParams();
+    const bool post_q8_1_ok =
+        sel && sel->arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+        sel->native.cache.k_precision() == ActivationPrecision::Q8_1 &&
+        sel->native.cache.v_precision() == ActivationPrecision::Q8_1;
     if (!sel || ap.rowCapacity != 1 ||
         (sel->arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals &&
-         sel->arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) ||
+         sel->arithmetic != llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 &&
+         !post_q8_1_ok) ||
         !sel->rowParameters || !sel->gpuPartials || sel->gate.has_value() ||
         gp.seq_len != 1 || gp.feature_dim != sel->queryHeads * kHeadDim ||
         gp.input != sel->output.tensor || gp.output != sel->output.tensor || !gp.gate_buffer_id ||

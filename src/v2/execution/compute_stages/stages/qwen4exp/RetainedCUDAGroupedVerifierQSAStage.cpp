@@ -462,24 +462,39 @@ namespace
             };
 
             const auto &kva = decl_.kv_append;
+            const attention::AttentionKeyCachePolicy kv_key_policy{
+                .encoding = decl_.rope.skip_k
+                                ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                : attention::AttentionKeyCacheEncoding::PostRotary,
+                .rope_theta = decl_.rope.theta_base,
+                .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+            };
+            if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
             void *kv_keys_data = nullptr;
             void *kv_values_data = nullptr;
             std::size_t kv_token_stride_bytes = 0;
             std::size_t kv_head_stride_bytes = 0;
+            bool kv_is_q8_1 = false;
+            kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = kv_hadamard::KVHadamardBasis::None;
+            kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = kv_hadamard::KVHadamardBasis::None;
             if (decl_.replay_stage)
             {
                 const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
                 const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                    kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-                require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
+                    kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+                kv_is_q8_1 = (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+                require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) || kv_is_q8_1) &&
                         kv_view.keys.data && kv_view.values.data &&
                         kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                         kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
-                    "RetainedCUDAGroupedVerifierQSAPre requires native FP16 ring KV banks");
+                    "RetainedCUDAGroupedVerifierQSAPre requires native FP16 or Q8_1 ring KV banks");
                 kv_keys_data = const_cast<void *>(kv_view.keys.data);
                 kv_values_data = const_cast<void *>(kv_view.values.data);
                 kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
                 kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+                kv_k_hadamard_basis = kv_view.keys.q81_hadamard_basis;
+                kv_v_hadamard_basis = kv_view.values.q81_hadamard_basis;
             }
             else
             {
@@ -489,15 +504,30 @@ namespace
                     .request_count = 1,
                     .kind = IKVCache::DeviceReadStorageKind::NativeRing,
                 });
-                require(ring_view.has_value() && ring_view->type == TensorType::FP16 &&
+                kv_is_q8_1 = ring_view.has_value() && ring_view->type == TensorType::Q8_1;
+                require(ring_view.has_value() && (ring_view->type == TensorType::FP16 || kv_is_q8_1) &&
                         ring_view->key && ring_view->value &&
                         ring_view->columns == static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kHeadDim,
-                    "RetainedCUDAGroupedVerifierQSAPre dense FA requires native FP16 ring KV storage");
+                    "RetainedCUDAGroupedVerifierQSAPre dense FA requires native FP16 or Q8_1 ring KV storage");
                 kv_keys_data = ring_view->key;
                 kv_values_data = ring_view->value;
-                kv_token_stride_bytes = ring_view->columns * sizeof(std::uint16_t);
-                kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t);
+                if (kv_is_q8_1)
+                {
+                    constexpr std::size_t kQ81HeadBytes = (kHeadDim / Q8_1Block::BLOCK_SIZE) * sizeof(Q8_1Block);
+                    kv_head_stride_bytes = kQ81HeadBytes;
+                    kv_token_stride_bytes = static_cast<std::size_t>(kva.kv_cache->local_n_kv_heads()) * kQ81HeadBytes;
+                    const auto hpol = kva.kv_cache->q81HadamardPolicy();
+                    kv_k_hadamard_basis = hpol.k_basis;
+                    kv_v_hadamard_basis = hpol.v_basis;
+                }
+                else
+                {
+                    kv_token_stride_bytes = ring_view->columns * sizeof(std::uint16_t);
+                    kv_head_stride_bytes = static_cast<std::size_t>(kHeadDim) * sizeof(std::uint16_t);
+                }
             }
+            if (kv_is_q8_1)
+                kva.kv_cache->markQ81DataWritten();
 
             int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
             int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
@@ -622,6 +652,9 @@ namespace
             inv.kv_values_data = kv_values_data;
             inv.kv_token_stride_bytes = kv_token_stride_bytes;
             inv.kv_head_stride_bytes = kv_head_stride_bytes;
+            inv.kv_is_q8_1 = kv_is_q8_1;
+            inv.kv_k_hadamard_basis = kv_k_hadamard_basis;
+            inv.kv_v_hadamard_basis = kv_v_hadamard_basis;
             if (decl_.replay_stage)
             {
                 inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
@@ -764,6 +797,8 @@ namespace
             const std::size_t q_heads = static_cast<std::size_t>(attn_sel_.queryHeads);
             const std::size_t uF = q_heads * kHeadDim;
             const std::size_t parts = (attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) ? 33u : 8u;
+            if (attn_sel_.native.cache.k_precision() == ActivationPrecision::Q8_1)
+                attn_sel_.native.cache.configureQ81KeyCachePolicy(attn_sel_.native.keyPolicy);
 
             inputs_.push_back({decl_.attn_stage.replay.tensor, decl_.attn_stage.replay.buffer,
                 decl_.attn_stage.replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay), {}});
@@ -923,6 +958,9 @@ namespace
             inv.local_q_heads = attn_sel_.queryHeads;
             inv.hidden = decl_.hidden;
             inv.attention_parts = (attn_sel_.arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) ? 33 : 8;
+            inv.v_hadamard_basis = (attn_args_.kv.values.codec == TensorType::Q8_1)
+                                       ? attn_args_.kv.values.q81_hadamard_basis
+                                       : kv_hadamard::KVHadamardBasis::None;
             inv.gpu_partials = attn_args_.gpu_partials;
             inv.selected_count = attn_args_.selected_count;
             inv.observations = attn_args_.observations;
@@ -950,7 +988,10 @@ namespace
             for (const auto &in : inputs_) execution.requirePreparedInput(in.tensor);
             for (const auto &out : outputs_) execution.requirePreparedOutput(out.tensor);
             auto *cuda_stream = static_cast<cudaStream_t>(execution.nativeStream());
-            llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(attn_args_, cuda_stream);
+            if (attn_args_.kv.keys.codec == TensorType::Q8_1)
+                llaminar2::qwen4exp::cudaQwenSparseQ81TilesOnly(attn_args_, cuda_stream);
+            else
+                llaminar2::qwen4exp::cudaQwenSparseFP16TilesOnly(attn_args_, cuda_stream);
             native::launchCUDAGroupedVerifierQSAPost(*admission_, execution.nativeStream(), workspace_id_);
             for (const auto &out : outputs_) execution.publish(out.tensor);
             PerfStatsCollector::addCounter("qfn_cuda_megakernel",
@@ -1305,8 +1346,10 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
         !sp.output_q || !sp.output_q_buffer_id || !sp.output_gate || !sp.output_gate_buffer_id ||
         rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
         !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        kva.kv_cache->k_precision() != ActivationPrecision::FP16 ||
-        kva.kv_cache->v_precision() != ActivationPrecision::FP16 ||
+        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
         (kva.append_semantics != KVCacheAppendSemantics::Standard &&
          kva.append_semantics != KVCacheAppendSemantics::DecodeEquivalentVerifier) ||
@@ -1542,9 +1585,14 @@ bool lowerRetainedCUDAGroupedVerifierQSA(
         const auto *sel = std::get_if<QwenSparseAttentionStage::SelectedAttention>(&ap.operation);
         const auto &gp = gate_stage->getParams();
         const auto &wp = wo_stage->getParams();
+        const bool post_q8_1_ok =
+            sel && sel->arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+            sel->native.cache.k_precision() == ActivationPrecision::Q8_1 &&
+            sel->native.cache.v_precision() == ActivationPrecision::Q8_1;
         if (sel && ap.rowCapacity == M &&
             (sel->arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals ||
-             sel->arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33) &&
+             sel->arithmetic == llaminar2::qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals33 ||
+             post_q8_1_ok) &&
             sel->rowParameters && sel->gpuPartials && !sel->gate.has_value() &&
             gp.seq_len == M && gp.feature_dim == sel->queryHeads * kHeadDim &&
             gp.input == sel->output.tensor && gp.output == sel->output.tensor && gp.gate_buffer_id &&

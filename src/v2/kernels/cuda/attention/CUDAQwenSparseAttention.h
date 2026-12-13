@@ -38,6 +38,8 @@ void cudaQwenSparseSelectPools(const QwenSparseIndexer &params, cudaStream_t str
  * @throws std::invalid_argument For invalid bindings/stream; std::runtime_error on native launch failure.
  */
 void cudaQwenSparseAttention(const QwenSparseAttention &params, cudaStream_t stream);
+/** @brief Enqueue native Q8_1 selected-KV partition tiles only (without reducer) for fused Post-Attention megakernels. */
+void cudaQwenSparseQ81TilesOnly(const QwenSparseAttention &params, cudaStream_t stream);
 /** @brief Enqueue native FP16 tiled selected-KV attention (8-part or 33-part) with FP32 online totals.
  * @param params Native FP16 KV bindings, sealed arithmetic program, and exclusive partial scratch.
  * @param stream Exact non-default CUDA producer/consumer stream.

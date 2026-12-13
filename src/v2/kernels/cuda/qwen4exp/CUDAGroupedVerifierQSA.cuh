@@ -2792,10 +2792,29 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     const std::size_t byte_off =
                         static_cast<std::size_t>(phys) * inv.kv_token_stride_bytes +
                         static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                    auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
-                    auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
-                    k_dst[tid3] = __float2half_rn(kval);
-                    v_dst[tid3] = __float2half_rn(vval);
+                    if (inv.kv_is_q8_1)
+                    {
+#pragma unroll 1
+                        for (int is_v = 0; is_v < 2; ++is_v)
+                        {
+                            const float kv_val = is_v ? vval : kval;
+                            const auto basis = is_v ? inv.kv_v_hadamard_basis : inv.kv_k_hadamard_basis;
+                            const int rdim = is_v ? 0 : rotary_dim;
+                            const float rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                                kv_val, sh.post.vals, static_cast<int>(tid3), 256, basis, rdim);
+                            auto *dst = reinterpret_cast<Q8_1Block *>(
+                                static_cast<unsigned char *>(is_v ? inv.kv_values_data : inv.kv_keys_data) + byte_off);
+                            llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(
+                                rot, dst + (tid3 >> 5), static_cast<int>(tid3 & 31u));
+                        }
+                    }
+                    else
+                    {
+                        auto *k_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off);
+                        auto *v_dst = reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off);
+                        k_dst[tid3] = __float2half_rn(kval);
+                        v_dst[tid3] = __float2half_rn(vval);
+                    }
                 }
             }
         }
@@ -2851,7 +2870,8 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 
         // Single-wave 2-head/CTA fold when total_rh > num_ctas (e.g. M=16: 256 tasks -> 128 CTAs in 1 wave!)
         // + 4x-unrolled __ldg cold-L2 hiding on BOTH 2-head and 1-head paths (no Wo prefetch stall before grid.sync!).
-        if (total_rh > num_ctas && inv.gpu_partials != nullptr)
+        if (total_rh > num_ctas && inv.gpu_partials != nullptr &&
+            inv.v_hadamard_basis == llaminar2::kv_hadamard::KVHadamardBasis::None)
         {
             const int half_cta = static_cast<int>(tid >> 7); // 0 or 1
             const unsigned h_tid = tid & 127u;               // 0..127 (handles dims h_tid and h_tid+128)
@@ -3058,6 +3078,13 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     if (!(isfinite(denom) && denom > 0.0f))
                         __trap();
                     attn_val = num / denom;
+                    if (inv.v_hadamard_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+                    {
+                        __syncthreads();
+                        attn_val = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                            attn_val, sh.post.vals, static_cast<int>(tid), 256,
+                            inv.v_hadamard_basis, 0);
+                    }
                     if (task + num_ctas < total_rh)
                         __syncthreads();
                 }

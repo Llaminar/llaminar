@@ -1113,6 +1113,74 @@ void cudaQwenSparseAttention(const QwenSparseAttention &p, cudaStream_t stream)
     checkLaunch();
 }
 
+void cudaQwenSparseQ81TilesOnly(const QwenSparseAttention &p, cudaStream_t stream)
+{
+    requireStream(stream);
+    if (p.arithmetic != QwenSparseAttentionArithmetic::FixedFP32)
+        throw std::invalid_argument("cudaQwenSparseQ81TilesOnly requires FixedFP32 arithmetic");
+    validateQwenSparseAttention(p);
+    if (!p.gpu_partials || p.kv.keys.codec != TensorType::Q8_1 || p.kv.values.codec != TensorType::Q8_1 ||
+        p.query_heads <= 0)
+        throw std::invalid_argument("cudaQwenSparseQ81TilesOnly requires native Q8_1 KV banks and admitted partials");
+    const bool alignedQ81 =
+        (reinterpret_cast<std::uintptr_t>(p.kv.keys.data) % alignof(Q8_1Block) == 0) &&
+        (p.kv.keys.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+        (p.kv.keys.head_stride_bytes % alignof(Q8_1Block) == 0) &&
+        (reinterpret_cast<std::uintptr_t>(p.kv.values.data) % alignof(Q8_1Block) == 0) &&
+        (p.kv.values.token_stride_bytes % alignof(Q8_1Block) == 0) &&
+        (p.kv.values.head_stride_bytes % alignof(Q8_1Block) == 0);
+    const bool transforms = p.kv.key_policy.transformsOnRead();
+    const bool supportedTransform = !transforms ||
+        (p.kv.key_rotary_dim == 64 &&
+         (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta ||
+          p.kv.key_rotary_source == QwenSparseRotarySource::TablePlanes));
+    if (alignedQ81 && supportedTransform)
+    {
+        const auto launchQ81 = [&]<bool TransformKeys, bool CanonicalTheta>() {
+            if (p.row_capacity == 1 || p.query_heads < 6)
+            {
+                cuda_sparse_detail::selectedAttentionQ81RegQ1<TransformKeys, CanonicalTheta>
+                    <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+            }
+            else if (p.row_capacity <= 8 || p.query_heads < 12)
+            {
+                const int headGroups6 = (p.query_head_start % 6 + p.query_heads + 5) / 6;
+                cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 6>
+                    <<<dim3(p.row_capacity, headGroups6, QwenSparsePartitions), 256, 0, stream>>>(p);
+            }
+            else if (p.row_capacity <= 16)
+            {
+                const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>>();
+                cuda_sparse_detail::selectedAttentionQ81SQ4_256T<TransformKeys, CanonicalTheta, 12>
+                    <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 256, 0, stream>>>(p);
+            }
+            else
+            {
+                const int headGroups12 = (p.query_head_start % 12 + p.query_heads + 11) / 12;
+                ensureMaxSharedCarveout<cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>>();
+                cuda_sparse_detail::selectedAttentionQ81SQ4_128T_G12<TransformKeys, CanonicalTheta>
+                    <<<dim3(p.row_capacity, headGroups12, QwenSparsePartitions), 128, 0, stream>>>(p);
+            }
+        };
+        if (!transforms)
+            launchQ81.template operator()<false, false>();
+        else if (p.kv.key_rotary_source == QwenSparseRotarySource::CanonicalEngineTheta)
+            launchQ81.template operator()<true, true>();
+        else
+            launchQ81.template operator()<true, false>();
+        checkLaunch();
+        return;
+    }
+    if (transforms)
+        cuda_sparse_detail::selectedAttentionPartitions<TensorType::Q8_1, TensorType::Q8_1, true>
+            <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+    else
+        cuda_sparse_detail::selectedAttentionPartitions<TensorType::Q8_1, TensorType::Q8_1, false>
+            <<<dim3(p.row_capacity, p.query_heads, QwenSparsePartitions), 256, 0, stream>>>(p);
+    checkLaunch();
+}
+
 void cudaQwenSparseFP16TilesOnly(const QwenSparseAttention &p, cudaStream_t stream)
 {
     requireStream(stream);

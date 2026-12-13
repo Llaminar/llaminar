@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierCommon.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillCommon.h"
@@ -122,6 +123,9 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         void *kv_values_data = nullptr;
         std::size_t kv_token_stride_bytes = 0;
         std::size_t kv_head_stride_bytes = 0;
+        bool kv_is_q8_1 = false;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr;
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr;
@@ -148,6 +152,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
         int local_q_heads = 0;
         int hidden = 2560;
         int attention_parts = 33;
+        llaminar2::kv_hadamard::KVHadamardBasis v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
 
         const llaminar2::qwen4exp::QwenSparseAttentionPartial *gpu_partials = nullptr;
         const std::int32_t *selected_count = nullptr;

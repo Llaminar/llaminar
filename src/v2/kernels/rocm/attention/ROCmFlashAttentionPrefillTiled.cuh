@@ -299,7 +299,9 @@ namespace llaminar2::rocm::fa2_prefill_detail
         int first_context_partition,
         int live_context_partitions,
         int context_partition_stride,
-        int tid)
+        int tid,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         static_assert((HD == 128 && TILE_Q == 64 && TILE_KV == 32) ||
                       (HD == 64 && TILE_Q == 64 && TILE_KV == 64));
@@ -337,21 +339,60 @@ namespace llaminar2::rocm::fa2_prefill_detail
                     s_merged_l[q_copy_tid] = 0.0f;
                 }
             }
-            const int total_chunks = q_tile_rows * q_chunks_per_row;
-            for (int idx = q_copy_tid; idx < total_chunks; idx += kThreads)
+            if constexpr (KV_KIND == 3)
             {
-                const int r = idx / q_chunks_per_row;
-                const int c = (idx % q_chunks_per_row) * 8;
-                const float *qp = Q_batch +
-                    (static_cast<size_t>(q_block_start + r) * n_heads + head_idx) * HD + c;
-                const UnalignedFloat4 a = *reinterpret_cast<const UnalignedFloat4 *>(qp);
-                const UnalignedFloat4 b = *reinterpret_cast<const UnalignedFloat4 *>(qp + 4);
-                const U32x4 pack{
-                    packHalfPairFromFloat2RN(a[0], a[1]),
-                    packHalfPairFromFloat2RN(a[2], a[3]),
-                    packHalfPairFromFloat2RN(b[0], b[1]),
-                    packHalfPairFromFloat2RN(b[2], b[3])};
-                *(LocalU32x4 *)(s_Q + r * HD + (c ^ ((r & 7) << 3))) = pack;
+                if (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+                {
+                    float *had_smem = reinterpret_cast<float *>(s_K0);
+                    for (int r = 0; r < q_tile_rows; ++r)
+                    {
+                        const float *qp = Q_batch +
+                            (static_cast<size_t>(q_block_start + r) * n_heads + head_idx) * HD;
+                        float val = (tid < HD) ? qp[tid] : 0.0f;
+                        val = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            val, had_smem, tid, HD, k_basis, rotary_dim);
+                        if (tid < HD)
+                            s_Q[r * HD + (tid ^ ((r & 7) << 3))] = __float2half_rn(val);
+                    }
+                }
+                else
+                {
+                    const int total_chunks = q_tile_rows * q_chunks_per_row;
+                    for (int idx = q_copy_tid; idx < total_chunks; idx += kThreads)
+                    {
+                        const int r = idx / q_chunks_per_row;
+                        const int c = (idx % q_chunks_per_row) * 8;
+                        const float *qp = Q_batch +
+                            (static_cast<size_t>(q_block_start + r) * n_heads + head_idx) * HD + c;
+                        const UnalignedFloat4 a = *reinterpret_cast<const UnalignedFloat4 *>(qp);
+                        const UnalignedFloat4 b = *reinterpret_cast<const UnalignedFloat4 *>(qp + 4);
+                        const U32x4 pack{
+                            packHalfPairFromFloat2RN(a[0], a[1]),
+                            packHalfPairFromFloat2RN(a[2], a[3]),
+                            packHalfPairFromFloat2RN(b[0], b[1]),
+                            packHalfPairFromFloat2RN(b[2], b[3])};
+                        *(LocalU32x4 *)(s_Q + r * HD + (c ^ ((r & 7) << 3))) = pack;
+                    }
+                }
+            }
+            else
+            {
+                const int total_chunks = q_tile_rows * q_chunks_per_row;
+                for (int idx = q_copy_tid; idx < total_chunks; idx += kThreads)
+                {
+                    const int r = idx / q_chunks_per_row;
+                    const int c = (idx % q_chunks_per_row) * 8;
+                    const float *qp = Q_batch +
+                        (static_cast<size_t>(q_block_start + r) * n_heads + head_idx) * HD + c;
+                    const UnalignedFloat4 a = *reinterpret_cast<const UnalignedFloat4 *>(qp);
+                    const UnalignedFloat4 b = *reinterpret_cast<const UnalignedFloat4 *>(qp + 4);
+                    const U32x4 pack{
+                        packHalfPairFromFloat2RN(a[0], a[1]),
+                        packHalfPairFromFloat2RN(a[2], a[3]),
+                        packHalfPairFromFloat2RN(b[0], b[1]),
+                        packHalfPairFromFloat2RN(b[2], b[3])};
+                    *(LocalU32x4 *)(s_Q + r * HD + (c ^ ((r & 7) << 3))) = pack;
+                }
             }
         }
         __syncthreads();

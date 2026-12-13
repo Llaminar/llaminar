@@ -843,7 +843,9 @@ namespace rocm_gqa_decode_detail
         const int *__restrict__ direct_post_append_cached_tokens,
         const int *__restrict__ direct_ring_head,
         int direct_ring_capacity,
-        int direct_kv_stride)
+        int direct_kv_stride,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         static_assert(HEAD_DIM == 64 || HEAD_DIM == 128 || HEAD_DIM == 256,
                       "ROCm GQA Flash-Decode requires HEAD_DIM in {64, 128, 256}");
@@ -997,17 +999,33 @@ namespace rocm_gqa_decode_detail
         }
         else if constexpr (KV_TYPE == KVTypeTag::Q8_1)
         {
-            // Exact FP32 Q pre-scaled by scale_log2 (saves 2*GQA_SUB FMULs/iter, zero Q8 error!).
-            for (int idx = tid; idx < GQA_SUB * (HEAD_DIM / 2); idx += 256)
+            if (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
             {
-                const int g = idx / (HEAD_DIM / 2);
-                const int d2 = idx % (HEAD_DIM / 2);
-                const float2 *Q_ptr2 = reinterpret_cast<const float2 *>(
-                    Q + static_cast<size_t>(batch_idx * n_heads + first_head + g) * HEAD_DIM);
-                float2 qv = Q_ptr2[d2];
-                qv.x *= scale_log2;
-                qv.y *= scale_log2;
-                reinterpret_cast<float2 *>(smem.q_f32[g])[d2] = qv;
+                for (int g = 0; g < GQA_SUB; ++g)
+                {
+                    const float *Q_head =
+                        Q + static_cast<size_t>(batch_idx * n_heads + first_head + g) * HEAD_DIM;
+                    float qv = (tid < HEAD_DIM) ? Q_head[tid] : 0.0f;
+                    qv = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                        qv, smem.q_f32[g], tid, HEAD_DIM, k_basis, rotary_dim);
+                    if (tid < HEAD_DIM)
+                        smem.q_f32[g][tid] = qv * scale_log2;
+                }
+            }
+            else
+            {
+                // Exact FP32 Q pre-scaled by scale_log2 (saves 2*GQA_SUB FMULs/iter, zero Q8 error!).
+                for (int idx = tid; idx < GQA_SUB * (HEAD_DIM / 2); idx += 256)
+                {
+                    const int g = idx / (HEAD_DIM / 2);
+                    const int d2 = idx % (HEAD_DIM / 2);
+                    const float2 *Q_ptr2 = reinterpret_cast<const float2 *>(
+                        Q + static_cast<size_t>(batch_idx * n_heads + first_head + g) * HEAD_DIM);
+                    float2 qv = Q_ptr2[d2];
+                    qv.x *= scale_log2;
+                    qv.y *= scale_log2;
+                    reinterpret_cast<float2 *>(smem.q_f32[g])[d2] = qv;
+                }
             }
         }
         else
@@ -1605,7 +1623,8 @@ namespace rocm_gqa_decode_detail
         int forced_splits,
         bool forced_tpb_present,
         int forced_tpb,
-        const int *__restrict__ direct_post_append_cached_tokens)
+        const int *__restrict__ direct_post_append_cached_tokens,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None)
     {
         const int head_idx = static_cast<int>(blockIdx.x);
         const int batch_idx = static_cast<int>(blockIdx.y);
@@ -1677,6 +1696,25 @@ namespace rocm_gqa_decode_detail
         const float global_l = (sub_lsum[0] + sub_lsum[1]) + (sub_lsum[2] + sub_lsum[3]);
         const float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
 
+        if (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+        {
+            float out_val = 0.0f;
+            if (tid < head_dim)
+            {
+                const float *O_split =
+                    O_partial + static_cast<size_t>(base_idx) * head_dim + tid;
+                float acc = 0.0f;
+                for (int s = 0; s < clamped_splits; ++s)
+                    acc = fmaf(split_scales[s], O_split[static_cast<size_t>(s) * head_dim], acc);
+                out_val = acc * inv_l;
+            }
+            out_val = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                out_val, &grp_O[0][0], tid, head_dim, v_basis, 0);
+            if (tid < head_dim)
+                O[static_cast<size_t>(batch_idx * n_heads + head_idx) * head_dim + tid] = out_val;
+            return;
+        }
+
         const int d = tile_idx * 64 + lane;
         const int chunk = (clamped_splits + 3) >> 2;
         const int s_begin = min(grp * chunk, clamped_splits);
@@ -1728,9 +1766,10 @@ namespace rocm_gqa_decode_detail
         bool forced_tpb_present,
         int forced_tpb,
         const int *direct_post_append_cached_tokens,
-        hipStream_t hip_stream)
+        hipStream_t hip_stream,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None)
     {
-        const int output_tiles = head_dim / 64;
+        const int output_tiles = (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None) ? 1 : (head_dim / 64);
         const dim3 grid(n_heads, row_count, output_tiles);
         hipLaunchKernelGGL(
             flash_decoding_gqa_reduce_rocm_kernel,
@@ -1740,7 +1779,8 @@ namespace rocm_gqa_decode_detail
             device_params, row_mode, num_cus,
             forced_splits_present, forced_splits,
             forced_tpb_present, forced_tpb,
-            direct_post_append_cached_tokens);
+            direct_post_append_cached_tokens,
+            v_basis);
     }
 
     /** @brief Dispatch `flash_decoding_gqa_rocm_kernel` across compiled `(HEAD_DIM, GQA_SUB, StreamBypassL2)`. */
@@ -1762,7 +1802,9 @@ namespace rocm_gqa_decode_detail
         const int *direct_post_append_cached_tokens,
         const int *direct_ring_head,
         int direct_ring_capacity,
-        int direct_kv_stride)
+        int direct_kv_stride,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         auto launch = [&](auto gqa_tag)
         {
@@ -1785,7 +1827,8 @@ namespace rocm_gqa_decode_detail
                         forced_tpb_present, forced_tpb,
                         head_start, gqa_n_rep,
                         direct_post_append_cached_tokens, direct_ring_head,
-                        direct_ring_capacity, direct_kv_stride);
+                        direct_ring_capacity, direct_kv_stride,
+                        k_basis, rotary_dim);
                     return;
                 }
             }
@@ -1800,7 +1843,8 @@ namespace rocm_gqa_decode_detail
                 forced_tpb_present, forced_tpb,
                 head_start, gqa_n_rep,
                 direct_post_append_cached_tokens, direct_ring_head,
-                direct_ring_capacity, direct_kv_stride);
+                direct_ring_capacity, direct_kv_stride,
+                k_basis, rotary_dim);
         };
         switch (gqa_sub)
         {
@@ -1846,7 +1890,9 @@ namespace rocm_gqa_decode_detail
         const int *direct_ring_head,
         int direct_ring_capacity,
         int direct_kv_stride,
-        hipStream_t hip_stream)
+        hipStream_t hip_stream,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         if (num_splits <= FD_LEGACY_MAX_SPLITS)
             return false;
@@ -1886,7 +1932,8 @@ namespace rocm_gqa_decode_detail
                 forced_tpb_present, forced_tpb,
                 head_start, gqa_n_rep,
                 direct_post_append_cached_tokens, direct_ring_head,
-                direct_ring_capacity, direct_kv_stride);
+                direct_ring_capacity, direct_kv_stride,
+                k_basis, rotary_dim);
         }
         if (head_dim == 128)
         {
@@ -1899,7 +1946,8 @@ namespace rocm_gqa_decode_detail
                 forced_tpb_present, forced_tpb,
                 head_start, gqa_n_rep,
                 direct_post_append_cached_tokens, direct_ring_head,
-                direct_ring_capacity, direct_kv_stride);
+                direct_ring_capacity, direct_kv_stride,
+                k_basis, rotary_dim);
         }
         return launchGQASubgroupDispatch<KV_TYPE, 64>(
             gqa_sub, stream_bypass_l2, grid, hip_stream,
@@ -1910,7 +1958,8 @@ namespace rocm_gqa_decode_detail
             forced_tpb_present, forced_tpb,
             head_start, gqa_n_rep,
             direct_post_append_cached_tokens, direct_ring_head,
-            direct_ring_capacity, direct_kv_stride);
+            direct_ring_capacity, direct_kv_stride,
+            k_basis, rotary_dim);
     }
 
 #undef LLAMINAR_ROCM_GQA_USE_GFX9_BUF_LOAD

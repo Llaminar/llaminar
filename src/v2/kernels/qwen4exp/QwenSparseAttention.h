@@ -282,6 +282,8 @@ struct QwenSparseNativeBank
     const float *rotations[2]{}; ///< Canonical TQ encoding rotation [256,256] per local KV head, row-major.
     const float *anchor = nullptr; ///< Mandatory AQ8 request-local anchor [local_heads,256].
     QwenSparseNativeLayout layout = QwenSparseNativeLayout::TokenMajor; ///< Explicit native stride interpretation.
+    kv_hadamard::KVHadamardBasis q81_hadamard_basis = kv_hadamard::KVHadamardBasis::None; ///< Typed Q8_1 Hadamard basis stamped by cache authority.
+    int q81_hadamard_rotary_dim = 0; ///< SplitNoPE64 unrotated RoPE prefix width when q81_hadamard_basis == SplitNoPE64.
 };
 
 /** @brief Explicit canonical logical-row mapping source. */

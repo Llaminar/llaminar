@@ -79,7 +79,7 @@ extern "C"
         int head_start, int gqa_n_rep);
 
     // Flash Attention 2 prefill with native Q8_1 KV cache (inline dequant)
-    int hipFlashAttn_prefill_fa2_q8_1(
+    int hipFlashAttn_prefill_fa2_q8_1_hadamard(
         const float *Q, const void *K, const void *V, float *O,
         int batch_size, int seq_len, int kv_len,
         int n_heads, int n_kv_heads, int head_dim,
@@ -87,7 +87,10 @@ extern "C"
         const llaminar2::attention::AttentionDeviceParams *device_params,
         const float *mask,
         void *stream,
-        int head_start, int gqa_n_rep);
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     /** @brief Captured two-node context FA2 transaction over FP32 K/V. */
     int hipFlashAttn_prefill_fa2_context_parallel(
@@ -147,7 +150,7 @@ extern "C"
         int head_start, int gqa_n_rep);
 
     /** @brief Captured two-node context FA2 transaction over Q8_1 K/V. */
-    int hipFlashAttn_prefill_fa2_q8_1_context_parallel(
+    int hipFlashAttn_prefill_fa2_q8_1_context_parallel_hadamard(
         const float *Q, const void *K, const void *V, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int batch_size, int seq_len, int kv_capacity,
@@ -163,7 +166,10 @@ extern "C"
         int reducer_dimension_wavefronts,
         int reducer_block_slots,
         void *stream,
-        int head_start, int gqa_n_rep);
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     // Flash Decoding for single-token decode with split-K parallelism
     int hipFlashAttn_decode_fp32(
@@ -254,7 +260,7 @@ extern "C"
         void *stream,
         int head_start, int gqa_n_rep);
 
-    int hipFlashAttn_decode_q8_1_fused(
+    int hipFlashAttn_decode_q8_1_fused_hadamard(
         const float *Q, const void *K_cache, const void *V_cache, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int batch_size, int kv_len,
@@ -267,7 +273,10 @@ extern "C"
         int direct_kv_stride,
         unsigned *fused_split_done_counters,
         void *stream,
-        int head_start, int gqa_n_rep);
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     int hipFlashAttn_decode_fp32_grouped_verifier_rows(
         const float *Q, const void *K_cache, const void *V_cache, float *O,
@@ -300,7 +309,7 @@ extern "C"
         void *stream,
         int head_start, int gqa_n_rep);
 
-    int hipFlashAttn_decode_q8_1_grouped_verifier_rows(
+    int hipFlashAttn_decode_q8_1_grouped_verifier_rows_hadamard(
         const float *Q, const void *K_cache, const void *V_cache, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int verifier_rows, int max_kv_len,
@@ -308,7 +317,10 @@ extern "C"
         int max_num_splits,
         const llaminar2::attention::AttentionDeviceParams *device_params,
         void *stream,
-        int head_start, int gqa_n_rep);
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     int hipFlashAttn_decode_fp32_grouped_request_rows(
         const float *Q, const void *K_cache, const void *V_cache, float *O,
@@ -341,7 +353,7 @@ extern "C"
         void *stream,
         int head_start, int gqa_n_rep);
 
-    int hipFlashAttn_decode_q8_1_grouped_request_rows(
+    int hipFlashAttn_decode_q8_1_grouped_request_rows_hadamard(
         const float *Q, const void *K_cache, const void *V_cache, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int request_count, int query_rows, int max_kv_len,
@@ -349,7 +361,10 @@ extern "C"
         int max_num_splits,
         const llaminar2::attention::AttentionDeviceParams *device_params,
         void *stream,
-        int head_start, int gqa_n_rep);
+        int head_start, int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     int hipFlashAttn_prepare_device_params_from_count(
         void *device_params,
@@ -2049,7 +2064,8 @@ namespace llaminar2
                         }
                         else
                         {
-                            result = hipFlashAttn_decode_q8_1_fused(
+                            const auto &hpol = execution_policy.q81_hadamard;
+                            result = hipFlashAttn_decode_q8_1_fused_hadamard(
                                 Q_ptr, K->gpu_data_ptr(), V->gpu_data_ptr(), O_ptr,
                                 static_cast<float *>(partial_output_buf_),
                                 static_cast<float *>(partial_m_buf_),
@@ -2060,7 +2076,10 @@ namespace llaminar2
                                 direct_count, direct_head, direct_cap, direct_stride,
                                 split_done_counters,
                                 stream_,
-                                head_start, gqa_n_rep);
+                                head_start, gqa_n_rep,
+                                static_cast<std::uint8_t>(hpol.k_basis),
+                                static_cast<std::uint8_t>(hpol.v_basis),
+                                hpol.rotary_dim);
                         }
                         if (use_direct)
                         {
@@ -2149,8 +2168,9 @@ namespace llaminar2
                         }
                         else
                         {
+                            const auto &hpol = execution_policy.q81_hadamard;
                             result =
-                                hipFlashAttn_prefill_fa2_q8_1_context_parallel(
+                                hipFlashAttn_prefill_fa2_q8_1_context_parallel_hadamard(
                                     Q_ptr,
                                     K->gpu_data_ptr(),
                                     V->gpu_data_ptr(),
@@ -2179,7 +2199,10 @@ namespace llaminar2
                                     prefill_plan.reducer_block_slots,
                                     stream_,
                                     head_start,
-                                    gqa_n_rep);
+                                    gqa_n_rep,
+                                    static_cast<std::uint8_t>(hpol.k_basis),
+                                    static_cast<std::uint8_t>(hpol.v_basis),
+                                    hpol.rotary_dim);
                         }
                     }
                     else if (kv_native_type == TensorType::FP16)
@@ -2204,13 +2227,17 @@ namespace llaminar2
                     }
                     else
                     {
-                        result = hipFlashAttn_prefill_fa2_q8_1(
+                        const auto &hpol = execution_policy.q81_hadamard;
+                        result = hipFlashAttn_prefill_fa2_q8_1_hadamard(
                             Q_ptr, K->gpu_data_ptr(), V->gpu_data_ptr(), O_ptr,
                             batch_size, seq_len, kv_len,
                             n_heads, n_kv_heads, head_dim,
                             causal, window_size, 0,
                             d_attn_params, mask_ptr, stream_,
-                            head_start, gqa_n_rep);
+                            head_start, gqa_n_rep,
+                            static_cast<std::uint8_t>(hpol.k_basis),
+                            static_cast<std::uint8_t>(hpol.v_basis),
+                            hpol.rotary_dim);
                     }
                 }
                 if (result != 0)
@@ -2336,7 +2363,6 @@ namespace llaminar2
         {
             (void)window_size;
             (void)mpi_ctx;
-            (void)execution_policy;
             if (!kv_logical_view.isContiguous())
             {
                 LOG_ERROR("[ROCmFlashAttentionKernelT<FP32>::compute_verifier_rows_decode_equivalent] "
@@ -2569,7 +2595,8 @@ namespace llaminar2
                 }
                 else if (execution_kv_type == TensorType::Q8_1)
                 {
-                    result = hipFlashAttn_decode_q8_1_grouped_verifier_rows(
+                    const auto &hpol = execution_policy.q81_hadamard;
+                    result = hipFlashAttn_decode_q8_1_grouped_verifier_rows_hadamard(
                         q_ptr, k_ptr, v_ptr, output_ptr,
                         static_cast<float *>(partial_output_buf_),
                         static_cast<float *>(partial_m_buf_),
@@ -2577,7 +2604,10 @@ namespace llaminar2
                         verifier_rows, kv_len,
                         n_heads, n_kv_heads, head_dim,
                         max_num_splits, device_params, stream_,
-                        head_start, gqa_n_rep);
+                        head_start, gqa_n_rep,
+                        static_cast<std::uint8_t>(hpol.k_basis),
+                        static_cast<std::uint8_t>(hpol.v_basis),
+                        hpol.rotary_dim);
                 }
                 else
                 {
@@ -2621,7 +2651,8 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             int device_idx,
             int head_start,
-            int gqa_n_rep)
+            int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &execution_policy)
         {
             (void)window_size;
             (void)mpi_ctx;
@@ -2853,7 +2884,8 @@ namespace llaminar2
                 }
                 else if (execution_kv_type == TensorType::Q8_1)
                 {
-                    result = hipFlashAttn_decode_q8_1_grouped_request_rows(
+                    const auto &hpol = execution_policy.q81_hadamard;
+                    result = hipFlashAttn_decode_q8_1_grouped_request_rows_hadamard(
                         q_ptr, k_ptr, v_ptr, output_ptr,
                         static_cast<float *>(partial_output_buf_),
                         static_cast<float *>(partial_m_buf_),
@@ -2861,7 +2893,10 @@ namespace llaminar2
                         request_count, query_rows, max_kv_len,
                         n_heads, n_kv_heads, head_dim,
                         max_num_splits, device_params, stream_,
-                        head_start, gqa_n_rep);
+                        head_start, gqa_n_rep,
+                        static_cast<std::uint8_t>(hpol.k_basis),
+                        static_cast<std::uint8_t>(hpol.v_basis),
+                        hpol.rotary_dim);
                 }
                 else
                 {

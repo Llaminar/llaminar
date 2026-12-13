@@ -311,6 +311,14 @@ void validateQwenSparseAttention(const QwenSparseAttention &p)
     case attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform:
         if (p.kv.keys.codec == TensorType::TQ4 || p.kv.keys.codec == TensorType::TQ8)
             throw std::invalid_argument("Qwen sparse attention: pre-RoPE rotated TurboQuant keys require a spatial-basis codec");
+        if (p.kv.keys.codec == TensorType::Q8_1 &&
+            !kv_hadamard::isCompatibleDirectKeyReadBasis(
+                p.kv.keys.q81_hadamard_basis, true, QwenSparseHeadDim, p.kv.key_rotary_dim))
+            throw std::invalid_argument("Qwen sparse attention: pre-RoPE Q8_1 keys cannot use FullHead Hadamard basis");
+        if (p.kv.keys.codec == TensorType::Q8_1 &&
+            p.kv.keys.q81_hadamard_basis == kv_hadamard::KVHadamardBasis::SplitNoPE64 &&
+            p.kv.keys.q81_hadamard_rotary_dim != p.kv.key_rotary_dim)
+            throw std::invalid_argument("Qwen sparse attention: SplitNoPE64 rotary_dim disagrees with key_rotary_dim");
         if (!std::isfinite(p.kv.key_policy.partial_rotary_factor) || p.kv.key_policy.partial_rotary_factor <= 0.0f ||
             p.kv.key_policy.partial_rotary_factor > 1.0f || p.kv.key_rotary_dim <= 0 || p.kv.key_rotary_dim > 256 || p.kv.key_rotary_dim % 2 ||
             int(256 * p.kv.key_policy.partial_rotary_factor) != p.kv.key_rotary_dim)

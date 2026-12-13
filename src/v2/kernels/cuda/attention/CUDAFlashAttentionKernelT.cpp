@@ -168,7 +168,7 @@ extern "C"
         int gqa_n_rep);
 
     // Flash Decoding with Q8_1 KV cache — fused inline dequant, no workspace
-    int cudaFlashAttn_decode_q8_1(
+    int cudaFlashAttn_decode_q8_1_hadamard(
         const float *Q, const void *K_cache_q8, const void *V_cache_q8, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int batch_size, int kv_len,
@@ -178,7 +178,10 @@ extern "C"
         void *stream,
         int device_idx,
         int head_start,
-        int gqa_n_rep);
+        int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     // Flash Decoding with TQ8 K / TQ4 V — fused rotation + centroid attention
     int cudaFlashAttn_decode_tqkv(
@@ -240,9 +243,15 @@ extern "C"
         const void *src, float *dst,
         int cols_per_row, int max_kv_len,
         const void *device_params, void *stream);
-    int cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
         const void *src, float *dst,
-        int cols, int max_kv_len,
+        int rows, int cols, int head_dim,
+        std::uint8_t basis_raw, int rotary_dim,
+        void *stream);
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
+        const void *src, float *dst,
+        int cols, int head_dim, int max_kv_len,
+        std::uint8_t basis_raw, int rotary_dim,
         const void *device_params, void *stream);
 }
 
@@ -1017,27 +1026,33 @@ namespace llaminar2
 
                     if (K->native_type() == TensorType::Q8_1)
                     {
+                        const auto &hpol = execution_policy.q81_hadamard;
                         int k_ret, v_ret;
                         if (d_attn_params)
                         {
-                            constexpr int MAX_KV_LEN = 4096;
-                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+                            const int max_kv_rows =
+                                dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : std::max(kv_len, 4096);
+                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
                                 K->gpu_data_ptr(), d_k_tmp,
-                                static_cast<int>(logical_cols), MAX_KV_LEN,
+                                static_cast<int>(logical_cols), head_dim, max_kv_rows,
+                                static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim,
                                 d_attn_params, stream_);
-                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
                                 V->gpu_data_ptr(), d_v_tmp,
-                                static_cast<int>(logical_cols), MAX_KV_LEN,
+                                static_cast<int>(logical_cols), head_dim, max_kv_rows,
+                                static_cast<std::uint8_t>(hpol.v_basis), 0,
                                 d_attn_params, stream_);
                         }
                         else
                         {
-                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32(
+                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
                                 K->gpu_data_ptr(), d_k_tmp,
-                                static_cast<int>(rows), static_cast<int>(logical_cols), stream_);
-                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32(
+                                static_cast<int>(rows), static_cast<int>(logical_cols), head_dim,
+                                static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream_);
+                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
                                 V->gpu_data_ptr(), d_v_tmp,
-                                static_cast<int>(rows), static_cast<int>(logical_cols), stream_);
+                                static_cast<int>(rows), static_cast<int>(logical_cols), head_dim,
+                                static_cast<std::uint8_t>(hpol.v_basis), 0, stream_);
                         }
                         if (k_ret != 0 || v_ret != 0)
                         {
@@ -1419,8 +1434,9 @@ namespace llaminar2
 
                 int result;
                 {
+                    const auto &hpol = execution_policy.q81_hadamard;
                     CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::FLASH_ATTN_DECODE, stream_);
-                    result = cudaFlashAttn_decode_q8_1(
+                    result = cudaFlashAttn_decode_q8_1_hadamard(
                         Q_ptr, K_q8_ptr, V_q8_ptr, output_ptr,
                         static_cast<float *>(partial_output_buf_),
                         static_cast<float *>(partial_m_buf_),
@@ -1428,7 +1444,10 @@ namespace llaminar2
                         batch_size, kv_len,
                         n_heads, n_kv_heads, head_dim,
                         num_splits, d_attn_params, stream_, dev,
-                        head_start, gqa_n_rep);
+                        head_start, gqa_n_rep,
+                        static_cast<std::uint8_t>(hpol.k_basis),
+                        static_cast<std::uint8_t>(hpol.v_basis),
+                        hpol.rotary_dim);
                 }
                 if (result != 0)
                 {
@@ -1685,10 +1704,12 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             int device_idx,
             int head_start,
-            int gqa_n_rep)
+            int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &execution_policy)
         {
             (void)window_size;
             (void)mpi_ctx;
+            (void)execution_policy;
 
             const int total_rows = request_count * query_rows;
             if (!Q || !K || !V || !output ||

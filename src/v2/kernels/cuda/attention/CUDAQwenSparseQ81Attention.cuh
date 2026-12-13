@@ -144,6 +144,11 @@ void selectedAttentionQ81RegQ1(const __grid_constant__ QwenSparseAttention p)
         const float *qp = p.query + (std::size_t(row) * p.query_heads + head) * 256;
 #pragma unroll
         for (int step = 0; step < 8; ++step) qReg[step] = __ldg(qp + lane + step * 32);
+        if (p.kv.keys.q81_hadamard_basis != kv_hadamard::KVHadamardBasis::None)
+        {
+            kv_hadamard::applyForwardHadamardWarpRegs<8>(
+                qReg, lane, p.kv.keys.q81_hadamard_basis, p.kv.keys.q81_hadamard_rotary_dim);
+        }
 
         for (int index = subgroup; index < count; index += 8)
         {
@@ -314,14 +319,23 @@ void selectedAttentionQ81SQ4_256T(const __grid_constant__ QwenSparseAttention p)
     const int subgroup = d >> 5;
     const int lane = d & 31;
 
+    const auto q81_k_basis = p.kv.keys.q81_hadamard_basis;
+    const int q81_k_rotary = p.kv.keys.q81_hadamard_rotary_dim;
 #pragma unroll
     for (int h4 = 0; h4 < NumH4; ++h4)
     {
         const int hb = h4 * 4;
-        const float q0 = (hb + 0 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 0)) * 256 + d) : 0.0f;
-        const float q1 = (hb + 1 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 1)) * 256 + d) : 0.0f;
-        const float q2 = (hb + 2 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 2)) * 256 + d) : 0.0f;
-        const float q3 = (hb + 3 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 3)) * 256 + d) : 0.0f;
+        float q0 = (hb + 0 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 0)) * 256 + d) : 0.0f;
+        float q1 = (hb + 1 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 1)) * 256 + d) : 0.0f;
+        float q2 = (hb + 2 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 2)) * 256 + d) : 0.0f;
+        float q3 = (hb + 3 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 3)) * 256 + d) : 0.0f;
+        if (q81_k_basis != kv_hadamard::KVHadamardBasis::None)
+        {
+            if (hb + 0 < group_heads) q0 = kv_hadamard::applyForwardHadamardBlockCoop(q0, sLogits[0], d, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 1 < group_heads) q1 = kv_hadamard::applyForwardHadamardBlockCoop(q1, sLogits[0], d, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 2 < group_heads) q2 = kv_hadamard::applyForwardHadamardBlockCoop(q2, sLogits[0], d, 256, q81_k_basis, q81_k_rotary);
+            if (hb + 3 < group_heads) q3 = kv_hadamard::applyForwardHadamardBlockCoop(q3, sLogits[0], d, 256, q81_k_basis, q81_k_rotary);
+        }
         sQ4[h4][subgroup][lane] = make_float4(q0, q1, q2, q3);
     }
     __syncthreads();
@@ -549,19 +563,53 @@ void selectedAttentionQ81SQ4_128T_G12(const __grid_constant__ QwenSparseAttentio
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-#pragma unroll
-    for (int h4 = 0; h4 < 3; ++h4)
+    const auto q81_k_basis = p.kv.keys.q81_hadamard_basis;
+    const int q81_k_rotary = p.kv.keys.q81_hadamard_rotary_dim;
+    if (q81_k_basis != kv_hadamard::KVHadamardBasis::None)
     {
-        const int hb = h4 * 4;
-#pragma unroll
-        for (int half = 0; half < 2; ++half)
+        for (int h = warp; h < group_heads; h += 4)
         {
-            const int dim = half * 128 + tid;
-            const float q0 = (hb + 0 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 0)) * 256 + dim) : 0.0f;
-            const float q1 = (hb + 1 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 1)) * 256 + dim) : 0.0f;
-            const float q2 = (hb + 2 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 2)) * 256 + dim) : 0.0f;
-            const float q3 = (hb + 3 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 3)) * 256 + dim) : 0.0f;
-            sQ4[h4][half * 4 + warp][lane] = make_float4(q0, q1, q2, q3);
+            const float *qp = p.query + (std::size_t(row) * p.query_heads + (head_begin + h)) * 256;
+            float q_reg[8];
+#pragma unroll
+            for (int step = 0; step < 8; ++step) q_reg[step] = __ldg(qp + lane + step * 32);
+            kv_hadamard::applyForwardHadamardWarpRegs<8>(q_reg, lane, q81_k_basis, q81_k_rotary);
+#pragma unroll
+            for (int step = 0; step < 8; ++step) sLogits[h][lane + step * 32] = q_reg[step];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h4 = 0; h4 < 3; ++h4)
+        {
+            const int hb = h4 * 4;
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                const int dim = half * 128 + tid;
+                const float q0 = (hb + 0 < group_heads) ? sLogits[hb + 0][dim] : 0.0f;
+                const float q1 = (hb + 1 < group_heads) ? sLogits[hb + 1][dim] : 0.0f;
+                const float q2 = (hb + 2 < group_heads) ? sLogits[hb + 2][dim] : 0.0f;
+                const float q3 = (hb + 3 < group_heads) ? sLogits[hb + 3][dim] : 0.0f;
+                sQ4[h4][half * 4 + warp][lane] = make_float4(q0, q1, q2, q3);
+            }
+        }
+    }
+    else
+    {
+#pragma unroll
+        for (int h4 = 0; h4 < 3; ++h4)
+        {
+            const int hb = h4 * 4;
+#pragma unroll
+            for (int half = 0; half < 2; ++half)
+            {
+                const int dim = half * 128 + tid;
+                const float q0 = (hb + 0 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 0)) * 256 + dim) : 0.0f;
+                const float q1 = (hb + 1 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 1)) * 256 + dim) : 0.0f;
+                const float q2 = (hb + 2 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 2)) * 256 + dim) : 0.0f;
+                const float q3 = (hb + 3 < group_heads) ? __ldg(p.query + (std::size_t(row) * p.query_heads + (head_begin + hb + 3)) * 256 + dim) : 0.0f;
+                sQ4[h4][half * 4 + warp][lane] = make_float4(q0, q1, q2, q3);
+            }
         }
     }
     __syncthreads();

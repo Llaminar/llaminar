@@ -1466,6 +1466,9 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitions(QwenSparse
     __shared__ float shared_query[256];
     if constexpr (KeyCodec == TensorType::TQ4 || KeyCodec == TensorType::TQ8)
         shared_query[d] = p.output[(std::size_t(row) * p.query_heads + head) * 256 + d];
+    else if constexpr (KeyCodec == TensorType::Q8_1)
+        shared_query[d] = kv_hadamard::applyForwardHadamardBlockCoop(
+            query[d], reduction, d, 256, p.kv.keys.q81_hadamard_basis, p.kv.keys.q81_hadamard_rotary_dim);
     else shared_query[d] = query[d];
     // When all causal tokens are visible, strictly increasing selection is uniquely the
     // identity list [0..total_count-1]. Hoist identity validation to head 0 once per row/part
@@ -1630,6 +1633,9 @@ __global__ __launch_bounds__(256, 2) void selectedAttentionPartitionsSharedKV(Qw
         const std::size_t q_offset = (std::size_t(row) * p.query_heads + (head_begin + h)) * 256 + d;
         if constexpr (KeyCodec == TensorType::TQ4 || KeyCodec == TensorType::TQ8)
             shared_query[h][d] = p.output[q_offset];
+        else if constexpr (KeyCodec == TensorType::Q8_1)
+            shared_query[h][d] = kv_hadamard::applyForwardHadamardBlockCoop(
+                p.query[q_offset], logits[0], d, 256, p.kv.keys.q81_hadamard_basis, p.kv.keys.q81_hadamard_rotary_dim);
         else
             shared_query[h][d] = p.query[q_offset];
     }
@@ -2030,6 +2036,12 @@ __global__ __launch_bounds__(256, 2) void reduceAttentionPartitions(QwenSparseAt
     else
         folded = foldAttentionPrefix<8,8>(p, parts, scales, denominator, row, head, d, metadata);
     float result = folded.numerator / folded.denominator;
+    if constexpr (ValueCodec == TensorType::Q8_1)
+    {
+        if (p.kv.values.q81_hadamard_basis != kv_hadamard::KVHadamardBasis::None)
+            result = kv_hadamard::applyInverseHadamardBlockCoop(
+                result, rotated_values, d, 256, p.kv.values.q81_hadamard_basis, 0);
+    }
     if constexpr (ValueCodec == TensorType::TQ4 || ValueCodec == TensorType::TQ8)
     {
         rotated_values[d] = result;

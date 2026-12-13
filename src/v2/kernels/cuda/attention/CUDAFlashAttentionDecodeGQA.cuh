@@ -1344,7 +1344,9 @@
         float softmax_scale,
         const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params,
         int head_start,
-        int gqa_n_rep)
+        int gqa_n_rep,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
         static_assert(HEAD_DIM == 256 || HEAD_DIM == 128 || HEAD_DIM == 64);
@@ -1423,17 +1425,44 @@
             return;
         }
 
-        __shared__ alignas(16) uint8_t sm_raw_k[STAGES][TILE_KV][ROW_STRIDE];
-        __shared__ alignas(16) uint8_t sm_raw_v[STAGES][TILE_KV][ROW_STRIDE];
+        union Q81SharedKVOrQ
+        {
+            struct
+            {
+                alignas(16) uint8_t raw_k[STAGES][TILE_KV][ROW_STRIDE];
+                alignas(16) uint8_t raw_v[STAGES][TILE_KV][ROW_STRIDE];
+            } kv;
+            alignas(16) float q_rot[GQA_SUB][HEAD_DIM];
+        };
+        __shared__ Q81SharedKVOrQ sm_buf;
+        auto &sm_raw_k = sm_buf.kv.raw_k;
+        auto &sm_raw_v = sm_buf.kv.raw_v;
         __shared__ alignas(16) float sm_s[ACTIVE_WARPS][S_ROWS][16];
 
         uint32_t q_hi[K_STEPS][4];
         uint32_t q_lo[K_STEPS][4];
         const float *Q_group = Q + (static_cast<size_t>(batch_idx) * n_heads + head_base) * HEAD_DIM;
+        const bool rotate_q = (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None);
+        if (rotate_q)
+        {
+            for (int g = warp; g < GQA_SUB; g += 4)
+            {
+                const float *qh = Q_group + g * HEAD_DIM;
+                float q_reg[BPH];
+                gqaStaticFor<BPH>([&]<int S>() { q_reg[S] = qh[S * 32 + lane]; });
+                llaminar2::kv_hadamard::applyForwardHadamardWarpRegs<BPH>(q_reg, lane, k_basis, rotary_dim);
+                gqaStaticFor<BPH>([&]<int S>() { sm_buf.q_rot[g][S * 32 + lane] = q_reg[S]; });
+            }
+            __syncthreads();
+        }
         if (warp < ACTIVE_WARPS)
         {
-            const float *qr0 = (gid < GQA_SUB) ? (Q_group + gid * HEAD_DIM) : nullptr;
-            const float *qr1 = (kHasHi && (gid + 8 < GQA_SUB)) ? (Q_group + (gid + 8) * HEAD_DIM) : nullptr;
+            const float *qr0 = (gid < GQA_SUB)
+                                   ? (rotate_q ? sm_buf.q_rot[gid] : (Q_group + gid * HEAD_DIM))
+                                   : nullptr;
+            const float *qr1 = (kHasHi && (gid + 8 < GQA_SUB))
+                                   ? (rotate_q ? sm_buf.q_rot[gid + 8] : (Q_group + (gid + 8) * HEAD_DIM))
+                                   : nullptr;
             gqaStaticFor<K_STEPS>([&]<int KS>() {
                 const int k0 = warp * DIMS_PER_WARP + KS * 16 + t4 * 2;
                 if (qr0)
@@ -1465,6 +1494,10 @@
                     q_hi[KS][3] = 0u; q_lo[KS][3] = 0u;
                 }
             });
+        }
+        if (rotate_q)
+        {
+            __syncthreads();
         }
 
         float O_acc[N_TILES][4];
@@ -1824,7 +1857,7 @@
 #else
         (void)Q; (void)K_cache; (void)V_cache; (void)O_partial; (void)m_partial; (void)l_partial;
         (void)kv_len; (void)n_heads; (void)n_kv_heads; (void)num_splits; (void)softmax_scale;
-        (void)device_params; (void)head_start; (void)gqa_n_rep;
+        (void)device_params; (void)head_start; (void)gqa_n_rep; (void)k_basis; (void)rotary_dim;
         __trap();
 #endif
     }
@@ -1847,6 +1880,8 @@
         const llaminar2::attention::AttentionDeviceParams *device_params,
         int head_start,
         int gqa_n_rep,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis,
+        int rotary_dim,
         cudaStream_t cuda_stream)
     {
         const int n_subgroups = n_heads / gqa_sub;
@@ -1856,7 +1891,7 @@
                 <<<phase_grid, 128, 0, cuda_stream>>>(
                     Q, K_cache_q8, V_cache_q8, O_partial, m_partial, l_partial,
                     kv_len, n_heads, n_kv_heads, num_splits, scale,
-                    device_params, head_start, gqa_n_rep);
+                    device_params, head_start, gqa_n_rep, k_basis, rotary_dim);
         };
         switch (gqa_sub)
         {

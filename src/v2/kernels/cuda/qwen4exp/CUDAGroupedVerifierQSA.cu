@@ -1203,10 +1203,29 @@ namespace
                 const std::size_t byte_off =
                     static_cast<std::size_t>(cursor) * inv.kv_token_stride_bytes +
                     static_cast<std::size_t>(kv_h) * inv.kv_head_stride_bytes;
-                reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] =
-                    __float2half_rn(kval);
-                reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] =
-                    __float2half_rn(vval);
+                if (inv.kv_is_q8_1)
+                {
+#pragma unroll 1
+                    for (int is_v = 0; is_v < 2; ++is_v)
+                    {
+                        const float kv_val = is_v ? vval : kval;
+                        const auto basis = is_v ? inv.kv_v_hadamard_basis : inv.kv_k_hadamard_basis;
+                        const int rdim = is_v ? 0 : static_cast<int>(rotary_dim);
+                        const float rot = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                            kv_val, sh.post.vals, static_cast<int>(tid), 256, basis, rdim);
+                        auto *dst = reinterpret_cast<Q8_1Block *>(
+                            static_cast<unsigned char *>(is_v ? inv.kv_values_data : inv.kv_keys_data) + byte_off);
+                        llaminar2::kv_hadamard::quantizeWarp32ToQ81Block(
+                            rot, dst + (tid >> 5), static_cast<int>(tid & 31u));
+                    }
+                }
+                else
+                {
+                    reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_keys_data) + byte_off)[tid] =
+                        __float2half_rn(kval);
+                    reinterpret_cast<__half *>(static_cast<unsigned char *>(inv.kv_values_data) + byte_off)[tid] =
+                        __float2half_rn(vval);
+                }
             }
             else
             {
