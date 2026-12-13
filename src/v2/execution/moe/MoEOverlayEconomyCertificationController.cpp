@@ -11,6 +11,7 @@
  */
 
 #include "MoEOverlayEconomyCertificationController.h"
+#include "MoEOverlayAsyncContentionPolicy.h"
 
 #include "../../utils/FNV1a.h"
 #include "utils/Logger.h"
@@ -826,6 +827,11 @@ namespace llaminar2
             }
             profiles.policy.token_period_ns =
                 std::max<std::uint64_t>(sum_layer_ns, 1'000'000u);
+            if (profiles.policy.publish_fence_ns == 0u)
+            {
+                profiles.policy.publish_fence_ns =
+                    moe_rebalance_policy::kDefaultCertifiedPublishFenceNs;
+            }
         }
         profiles_composed_.fetch_add(1, std::memory_order_relaxed);
         recordCertifiedServiceEconomy(

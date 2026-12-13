@@ -3,6 +3,7 @@
  * @brief Residency authority frozen histogram derivation, authoritative plan export, and rebalance proposals.
  */
 #include "MoEOverlayResidencyAuthorityInternal.h"
+#include "MoEOverlayAsyncContentionPolicy.h"
 
 namespace llaminar2
 {
@@ -439,7 +440,10 @@ namespace llaminar2
                     effective_horizon = lag_tokens < effective_horizon
                         ? (effective_horizon - lag_tokens)
                         : 0;
-                    exposed_cost = interference;
+                    exposed_cost = interference > 0
+                        ? interference
+                        : (transfer /
+                           moe_rebalance_policy::kDefaultUnmeasuredAsyncContentionDivisor);
                     checkedAddWide(
                         &exposed_cost,
                         policy.publish_fence_ns,
@@ -1185,7 +1189,10 @@ namespace llaminar2
                 effective_horizon = lag_tokens < effective_horizon
                     ? (effective_horizon - lag_tokens)
                     : 0;
-                measured_cost = score.inference_interference_ns;
+                measured_cost =
+                    moe_rebalance_policy::effectiveAsyncInterferenceNs(
+                        score.transfer_and_repack_ns,
+                        score.inference_interference_ns);
                 checkedAddWide(
                     &measured_cost,
                     policy.publish_fence_ns,
@@ -1312,7 +1319,10 @@ namespace llaminar2
                 effective_horizon = lag_tokens < effective_horizon
                     ? (effective_horizon - lag_tokens)
                     : 0;
-                measured_cost = interference;
+                measured_cost = interference > 0
+                    ? interference
+                    : (transfer /
+                       moe_rebalance_policy::kDefaultUnmeasuredAsyncContentionDivisor);
                 checkedAddWide(
                     &measured_cost,
                     policy.publish_fence_ns,

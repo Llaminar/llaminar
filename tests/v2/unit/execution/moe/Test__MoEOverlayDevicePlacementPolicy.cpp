@@ -6,6 +6,7 @@
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayDevicePlacementPolicy.h"
+#include "execution/moe/MoEOverlayAsyncContentionPolicy.h"
 #include "execution/moe/MoEOverlayLogicalTargetPolicy.h"
 #include "execution/moe/MoEOverlayCycleSearch.h"
 
@@ -1132,6 +1133,44 @@ namespace llaminar2::test
         }
         EXPECT_TRUE(touched_layer4) << "MCKP must pick highest-value Layer 4";
         EXPECT_TRUE(touched_layer5) << "MCKP must pick second-highest Layer 5";
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track100UnmeasuredAsyncContentionFloorRejectsLowRoiNoiseAndAcceptsHotCycles)
+    {
+        // When calibration runs without synthetic inference (interference == 0),
+        // unmeasured PCIe/HBM2 contention is priced at transfer/12 (~8.3%) + publish_fence_ns.
+        // Transfer = 48'000'000 ns -> floor = 4'000'000 ns; fence = 3'500'000 ns -> exposed = 7'500'000 ns.
+        const auto low_roi =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
+            /*window_service_gain_ns=*/1'000'000u,
+            /*payoff_horizon_tokens=*/256u,
+            /*routed_experts_per_token=*/1u,
+            /*observed_activations=*/64u,
+            /*transfer_and_repack_ns=*/48'000'000u,
+            /*inference_interference_ns=*/0u,
+            /*token_period_ns=*/10'000'000u,
+            /*extra_async_delay_ns=*/0u,
+            /*publish_fence_ns=*/moe_rebalance_policy::kDefaultCertifiedPublishFenceNs);
+        EXPECT_EQ(low_roi.exposed_cost_ns, 7'500'000u);
+        EXPECT_EQ(low_roi.projected_net_benefit_ns, 0u);
+
+        const auto hot_roi =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
+            /*window_service_gain_ns=*/3'000'000u,
+            /*payoff_horizon_tokens=*/256u,
+            /*routed_experts_per_token=*/1u,
+            /*observed_activations=*/64u,
+            /*transfer_and_repack_ns=*/48'000'000u,
+            /*inference_interference_ns=*/0u,
+            /*token_period_ns=*/10'000'000u,
+            /*extra_async_delay_ns=*/0u,
+            /*publish_fence_ns=*/moe_rebalance_policy::kDefaultCertifiedPublishFenceNs);
+        EXPECT_EQ(hot_roi.exposed_cost_ns, 7'500'000u);
+        EXPECT_GT(hot_roi.projected_service_gain_ns, hot_roi.exposed_cost_ns);
+        EXPECT_EQ(
+            hot_roi.projected_net_benefit_ns,
+            hot_roi.projected_service_gain_ns - hot_roi.exposed_cost_ns);
     }
     /** @brief Recorded global demand remains once-only when every selected expert is external to the root. */
     /** @brief A source-proven singleton cohort obeys complete-fragment receipts rather than whole-cache rules. */

@@ -859,7 +859,8 @@
         score.improvement_floor_met = true;
         const std::uint64_t gain =
             score.service_before_ns - score.service_after_ns;
-        const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
+        const auto quote =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
             gain,
             s_hdr.payoff_horizon_tokens,
             s_hdr.routed_experts_per_token,

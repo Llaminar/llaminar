@@ -11,6 +11,7 @@
 #include "MoEOverlayDevicePlacementPolicy.h"
 
 #include "DeviceMoERebalancePolicyShared.h"
+#include "MoEOverlayAsyncContentionPolicy.h"
 #include "MoEOverlayCycleSearch.h"
 
 #include <algorithm>
@@ -552,7 +553,8 @@ namespace llaminar2
                 observed_activations = saturatingAdd(
                     observed_activations, count);
             }
-            const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
+            const auto quote =
+                moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
                 gain,
                 economy.payoff_horizon_tokens,
                 economy.routed_experts_per_token,

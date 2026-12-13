@@ -11,6 +11,7 @@
 #pragma once
 
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "execution/moe/MoEOverlayAsyncContentionPolicy.h"
 #include "execution/moe/DeviceMoERuntimeABI.h"
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayCycleSearch.h"
@@ -1839,7 +1840,8 @@ namespace llaminar2::moe_overlay_controller_device
             cached_routed_experts_per_token != 0u
                 ? cached_routed_experts_per_token
                 : binding.layout->routed_experts_per_token;
-        const auto quote = moe_rebalance_policy::evaluateAsyncPayoff(
+        const auto quote =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
             gain,
             payoff_horizon_tokens,
             routed_experts_per_token,
