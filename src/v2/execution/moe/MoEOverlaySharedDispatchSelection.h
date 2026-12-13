@@ -160,6 +160,9 @@ namespace llaminar2 {
      * @param routes Acquired original placement bank, not an independent owner table.
      * @param epoch SAME acquired placement epoch; the outer grant validates selector/generation.
      * @param row Original physical row owned by one copy CTA.
+     * Keep the GPU route loop on the launch operands directly: a callback over a
+     * materialized row view increases live registers in inlined verifier callers.
+     * Apply the same geometry and slot validation as selectMoEOverlayOriginalDispatchRow.
      * @return Needed exactly once if any consumer selects an original route slot.
      */
     LLAMINAR_SHARED_ROW_HD inline MoEOverlaySharedRowDecision
@@ -167,39 +170,66 @@ namespace llaminar2 {
                               const std::int32_t *routes, std::uint64_t epoch,
                               std::int32_t row) noexcept
     {
-        if ((launch.shared_row_controls == nullptr) != (launch.shared_row_target_count == 0u))
+        if (!routes || !launch.route_expert_ids_fp32 || !launch.route_weights || row < 0 ||
+            ((launch.shared_row_controls == nullptr) != (launch.shared_row_target_count == 0u)) ||
+            epoch == 0 || launch.physical_rows <= 0 || launch.packet.top_k <= 0 ||
+            !launch.placement.expert_count || launch.model_layer_index < 0)
             return MoEOverlaySharedRowDecision::Invalid;
-        const MoEOverlayOriginalDispatchRouteRows rows{launch.route_expert_ids_fp32, launch.route_weights,
-            launch.active_row_count_device, launch.physical_rows, launch.packet.top_k,
-            launch.placement.expert_count, launch.model_layer_index};
-        return selectMoEOverlayOriginalDispatchRow(rows, routes, epoch, row,
-            [&](std::int32_t expert, std::int32_t word) {
-                if (launch.shared_row_target_count == 0u)
-                {
-                    std::int32_t selected = -1;
-                    if (!launch.joint_route_target.validFor(rows.expert_count, launch.target_participant_id, rows.model_layer) ||
-                        !launch.joint_route_target.resolve(expert, word, &selected))
-                        return MoEOverlaySharedRowDecision::Invalid;
-                    return selected == launch.target_participant_id
-                        ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded;
-                }
-                bool needed = false;
-                const auto target = MoEOverlayRouteTarget::fromWord(word);
+        const auto active =
+            launch.active_row_count_device ? *launch.active_row_count_device : launch.physical_rows;
+        if (active < 0 || active > launch.physical_rows)
+            return MoEOverlaySharedRowDecision::Invalid;
+        if (row >= active)
+            return MoEOverlaySharedRowDecision::Unneeded;
+        bool needed = false;
+        for (int slot = 0; slot < launch.packet.top_k; ++slot)
+        {
+            const auto coordinate = static_cast<std::size_t>(row) * launch.packet.top_k + slot;
+            const float value = launch.route_expert_ids_fp32[coordinate],
+                        weight = launch.route_weights[coordinate];
+            if (!(value >= 0.0f && value < launch.placement.expert_count) ||
+                !(weight >= -0x1.fffffep+127F && weight <= 0x1.fffffep+127F))
+                return MoEOverlaySharedRowDecision::Invalid;
+            const auto expert = static_cast<std::int32_t>(value);
+            if (static_cast<float>(expert) != value)
+                return MoEOverlaySharedRowDecision::Invalid;
+            if (MoEOverlayRouteTarget::fromWord(routes[expert]).isCohort() &&
+                moeOverlayJointRouteWeightIsZero(weight))
+                continue;
+            if (launch.shared_row_target_count == 0u)
+            {
+                std::int32_t selected = -1;
+                if (!launch.joint_route_target.validFor(launch.placement.expert_count,
+                                                        launch.target_participant_id,
+                                                        launch.model_layer_index) ||
+                    !launch.joint_route_target.resolve(expert, routes[expert], &selected))
+                    return MoEOverlaySharedRowDecision::Invalid;
+                needed = needed || selected == launch.target_participant_id;
+            }
+            if (launch.shared_row_target_count != 0u)
+            {
+                const auto target = MoEOverlayRouteTarget::fromWord(routes[expert]);
                 for (std::uint32_t member = 0; member < launch.shared_row_target_count; ++member)
                 {
                     const auto &channel = launch.shared_row_controls[member].channel;
-                    const bool joint = channel.return_role !=
+                    const bool joint =
+                        channel.return_role !=
                         static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
                     if (!moeOverlayActivationReturnRoleValid(channel.return_role) ||
                         (joint && channel.cohort_target >= -1) ||
-                        (!joint && channel.cohort_target != -1) ||
-                        (joint && target.isWhole() && word == channel.target_participant_id))
+                        (!joint && channel.cohort_target != -1))
                         return MoEOverlaySharedRowDecision::Invalid;
-                    needed = needed || (target.isWhole() && word == channel.target_participant_id) ||
-                        (joint && word == channel.cohort_target);
+                    if (joint && target.isWhole() &&
+                        routes[expert] == channel.target_participant_id)
+                        return MoEOverlaySharedRowDecision::Invalid;
+                    needed =
+                        needed ||
+                        (target.isWhole() && routes[expert] == channel.target_participant_id) ||
+                        (joint && routes[expert] == channel.cohort_target);
                 }
-                return needed ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded;
-            });
+            }
+        }
+        return needed ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded;
     }
     /** @brief Write one useful element after complete-prefix validation and row selection. */
     LLAMINAR_SHARED_ROW_HD inline void
