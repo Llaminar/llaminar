@@ -118,12 +118,21 @@ hipError_t prepareROCmRetainedPrefillGDN(
         !fitsU32(static_cast<std::size_t>(invocation.w_z.n), uH))
         return hipErrorInvalidValue;
 
+    const bool is_q8_all =
+        (invocation.w_qkv.quantised.codebook_id == 19u &&
+         invocation.w_z.quantised.codebook_id == 19u &&
+         invocation.ssm_out.quantised.codebook_id == 19u);
+    const auto isFastSmallMat = [is_q8_all](const PrefillProjectionOperand &op) noexcept {
+        return op.encoding != WeightEncoding::NativeQuantised ||
+               (is_q8_all && op.quantised.codebook_id == 19u);
+    };
     const bool common_fast_ok =
         (invocation.hidden % 64) == 0 &&
-        (invocation.injection.encoding == WeightEncoding::Absent ||
+        (invocation.skip_hc_prefix ||
+         invocation.injection.encoding == WeightEncoding::Absent ||
          invocation.injection.encoding == WeightEncoding::FP32) &&
-        invocation.w_a.encoding != WeightEncoding::NativeQuantised &&
-        invocation.w_b.encoding != WeightEncoding::NativeQuantised;
+        isFastSmallMat(invocation.w_a) &&
+        isFastSmallMat(invocation.w_b);
     const PrefillGDNCodebookMode cb_mode = selectPrefillGDNCodebookMode(
         invocation.hc_down.quantised.codebook_id,
         invocation.hc_up.quantised.codebook_id,

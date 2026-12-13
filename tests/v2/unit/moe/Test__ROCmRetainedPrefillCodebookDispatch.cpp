@@ -198,6 +198,15 @@ TEST(ROCmRetainedPrefillCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompa
     EXPECT_TRUE(isPrefillHCFFNCompatShard(
         selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true)));
     EXPECT_TRUE(isPrefillHCFFNCompatShard(
+        selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/8)));
+    // Specialized inline Q8_0 (19) and IQ4_NL (4) HC injection dispatch without GeneralCompat
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/19),
+        PrefillHCFFNCodebookShard::ShardQ45b);
+    EXPECT_EQ(
+        selectPrefillHCFFNCodebookShard(4, 4, 19, 19, 19, bit64(4), bit64(4), /*hc_injection_quantised=*/true, false, 19, /*hc_injection_cb=*/4),
+        PrefillHCFFNCodebookShard::ShardIQd);
+    EXPECT_TRUE(isPrefillHCFFNCompatShard(
         selectPrefillHCFFNCodebookShard(19, 19, 19, 19, 19, bit64(19), bit64(19), false, /*router_quantised=*/true, /*router_cb=*/8)));
 
     // GDN unseen combinations resolve cleanly to GeneralCompat

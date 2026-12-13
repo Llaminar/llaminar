@@ -633,12 +633,16 @@ private:
                 H, decl_.shared.intermediate, false, sh_d))
             return false;
         bool inj_q = false;
+        int inj_cb = -1;
         if (decl_.injection && decl_.injection->prepared_store && decl_.injection->prepared_ref)
         {
             prefill_hc_ffn::MatrixOperand inj{};
             if (exportPrefillHCFFNMatrixOperand(
                     decl_.injection->prepared_store->gemmKernel(*decl_.injection->prepared_ref), 4, 4 * H, true, inj))
+            {
                 inj_q = (inj.encoding == prefill_hc_ffn::WeightEncoding::NativeQuantised);
+                if (inj_q) inj_cb = inj.quantised.codebook_id;
+            }
         }
         std::uint64_t gu_mask = 0u, dn_mask = 0u;
         for (const auto &desc : decl_.binding->descriptors)
@@ -666,7 +670,8 @@ private:
             dn_mask,
             inj_q,
             router_q8,
-            19);
+            19,
+            inj_cb);
         return shard == prefill_hc_ffn::PrefillHCFFNCodebookShard::ShardIQd &&
                (hc_dn.quantised.codebook_id == 4 || hc_up.quantised.codebook_id == 4);
     }

@@ -191,6 +191,25 @@
             int sIdx[32];                            // 128 B
             int wi;                                  // 4 B
         } moe32; // 16,528 B <= 21,504 B (CTA-cooperative TM=32 hot-expert Gate/Up path!)
+        struct
+        {
+            union
+            {
+                struct
+                {
+                    struct MoE32Iq2sSABlock
+                    {
+                        alignas(16) int4 a[32][2];
+                        alignas(16) int4 pad; // 65*16B = 1,040B = 16B mod 128B -> bank-conflict-free!
+                    };
+                    MoE32Iq2sSABlock sA[8];          // 8,320 B (shared across all 4 CTA waves!)
+                    alignas(16) float sScale[8][32]; // 1,024 B (IQ2_S is symmetric -> 9,344 B total)
+                } comp;                              // 9,344 B
+                alignas(16) float sExch[4][8][64];   // 8,192 B (4x8 rows -> <= 9,344 B!)
+            };
+            int sIdx[32];                            // 128 B @ 9,344..9,472
+            int wi;                                  //   4 B @ 9,472..9,476 (< 13,312 B -> 100% disjoint from moe_iq2s.sGrid!)
+        } moe32_iq2s; // 9,488 B << 13,312 B (IQ2_S Hot32 path preserving resident 8 KB sGrid @ 13,312..21,504 B!)
 #endif
         struct
         {
@@ -2182,14 +2201,85 @@
         }
     }
 
-    template <bool GeneralCodebooks>
+    __device__ __forceinline__ float phase1bInjectQuantInline(
+        const DeviceNativeQuantisedMatrixDesc &q,
+        const int8_t *__restrict__ norm_q8,
+        const float *__restrict__ norm_scales,
+        int row, int col, int bpr, int stride_b, int lane)
+    {
+        float sum = 0.0f;
+        const auto *wp = q.payload;
+        const auto *ws = static_cast<const std::uint16_t *>(q.scales);
+        if (q.codebook_id == 19u)
+        {
+            #pragma unroll 1
+            for (int b = lane; b < bpr; b += 32)
+            {
+                const std::size_t alin = static_cast<std::size_t>(row) * stride_b + b;
+                const int4 *ap = reinterpret_cast<const int4 *>(norm_q8 + alin * 32u);
+                const std::size_t wlin = static_cast<std::size_t>(b) * 4u + static_cast<std::size_t>(col);
+                const int4 *wptr = reinterpret_cast<const int4 *>(wp + wlin * 32u);
+                std::int32_t dot = 0;
+                {
+                    const int4 a0 = ap[0], w0 = wptr[0];
+                    dot = rocm_integer_contract::signedDot4(a0.x, w0.x, dot);
+                    dot = rocm_integer_contract::signedDot4(a0.y, w0.y, dot);
+                    dot = rocm_integer_contract::signedDot4(a0.z, w0.z, dot);
+                    dot = rocm_integer_contract::signedDot4(a0.w, w0.w, dot);
+                }
+                {
+                    const int4 a1 = ap[1], w1 = wptr[1];
+                    dot = rocm_integer_contract::signedDot4(a1.x, w1.x, dot);
+                    dot = rocm_integer_contract::signedDot4(a1.y, w1.y, dot);
+                    dot = rocm_integer_contract::signedDot4(a1.z, w1.z, dot);
+                    dot = rocm_integer_contract::signedDot4(a1.w, w1.w, dot);
+                }
+                const float wsc = __half2float(__ushort_as_half(ws[wlin]));
+                sum = device_fp32_contract::add(
+                    sum, device_native_quantised_contract::singleScaleBlock(dot, wsc, norm_scales[alin]));
+            }
+        }
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+        else if (q.codebook_id == 4u)
+        {
+            #pragma unroll 1
+            for (int b = lane; b < bpr; b += 32)
+            {
+                const std::size_t alin = static_cast<std::size_t>(row) * stride_b + b;
+                const int4 *ap = reinterpret_cast<const int4 *>(norm_q8 + alin * 32u);
+                const std::size_t wlin = static_cast<std::size_t>(b) * 4u + static_cast<std::size_t>(col);
+                const uint4 wp0 = *reinterpret_cast<const uint4 *>(wp + wlin * 16u);
+                const std::uint32_t rw[4] = {wp0.x, wp0.y, wp0.z, wp0.w};
+                const int4 a0 = ap[0], a1 = ap[1];
+                const std::int32_t ax[4] = {a0.x, a0.y, a0.z, a0.w};
+                const std::int32_t bx[4] = {a1.x, a1.y, a1.z, a1.w};
+                std::int32_t dot = 0;
+                #pragma unroll
+                for (int g = 0; g < 4; ++g)
+                {
+                    std::uint32_t lo = 0u, hi = 0u;
+                    prefill_fast_dense::decodeIQ4NLWord(rw[g], lo, hi);
+                    dot = rocm_integer_contract::signedDot4(ax[g], static_cast<std::int32_t>(lo), dot);
+                    dot = rocm_integer_contract::signedDot4(bx[g], static_cast<std::int32_t>(hi), dot);
+                }
+                const float wsc = __half2float(__ushort_as_half(ws[wlin]));
+                sum = device_fp32_contract::add(
+                    sum, device_native_quantised_contract::singleScaleBlock(dot, wsc, norm_scales[alin]));
+            }
+        }
+#endif
+        return sum;
+    }
+
+    template <bool GeneralCodebooks, bool EnableQuantInj = false>
     __device__ __forceinline__ void phase1bInjectExport(
         const PrefillHCFFNInvocation &inv,
         PrefillDecoder &decoder,
         const float *__restrict__ inj_partials,
         const int8_t *__restrict__ norm_q8,
         const float *__restrict__ norm_scales,
-        int live_rows)
+        int live_rows,
+        int norm_bpr_stride = 0)
     {
         if (!inv.hc_injection_out || inv.hc_injection.encoding == WeightEncoding::Absent)
             return;
@@ -2214,6 +2304,7 @@
         // General FP16/BF16/NativeQuantised injection
         const int K4 = inv.hidden * 4;
         const int bpr = K4 >> 5;
+        const int stride_b = (norm_bpr_stride > 0) ? norm_bpr_stride : bpr;
         const int sg = tid >> 5;
         const int lane = tid & 31;
         const int total_elems = live_rows * 4;
@@ -2246,6 +2337,18 @@
                 for (int k = lane; k < K4; k += 32)
                     sum = fmaf(arow[k], __bfloat162float(wrow[k]), sum);
             }
+            else if constexpr (EnableQuantInj)
+            {
+                if (inv.hc_injection.encoding == WeightEncoding::NativeQuantised &&
+                    (inv.hc_injection.quantised.codebook_id == 19u
+#if defined(LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC) && LLAMINAR_PREFILL_HCFFN_ENABLE_IQ4NL_HC
+                     || inv.hc_injection.quantised.codebook_id == 4u
+#endif
+                     ))
+                {
+                    sum = phase1bInjectQuantInline(inv.hc_injection.quantised, norm_q8, norm_scales, row, col, bpr, stride_b, lane);
+                }
+            }
 #ifdef LLAMINAR_PREFILL_HCFFN_ENABLE_UNIVERSAL
             else if constexpr (GeneralCodebooks)
             {
@@ -2253,7 +2356,7 @@
                 {
                     for (int b = lane; b < bpr; b += 32)
                     {
-                        const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
+                        const std::size_t alin = static_cast<std::size_t>(row) * stride_b + b;
                         const int4 *ap = reinterpret_cast<const int4 *>(norm_q8 + alin * 32u);
                         const auto blk = prefill_universal::decodeUniversalWeightBlock(
                             decoder, inv.hc_injection.quantised, static_cast<std::uint32_t>(b),

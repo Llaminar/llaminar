@@ -502,7 +502,9 @@
              || hcd_cb == 4
 #endif
              ) &&
-            (inv.hc_injection.encoding == WeightEncoding::Absent || inv.hc_injection.encoding == WeightEncoding::FP32));
+            (inv.hc_injection.encoding == WeightEncoding::Absent ||
+             inv.hc_injection.encoding == WeightEncoding::FP32 ||
+             inv.hc_injection.encoding == WeightEncoding::NativeQuantised));
         const unsigned norm_pad_blocks = pad_norm_q8 ? 2u : 0u;
         phase1HCWriteNormQ8Inj<ShortChunk, (!GeneralCodebooks)>(
             inv, smem, live_rows,
@@ -517,9 +519,10 @@
             PrefillDecoder decoder(inv.iq_tables);
             auto *norm_q8 = reinterpret_cast<int8_t *>(sp(kOffNormQ8));
             auto *norm_scales = reinterpret_cast<float *>(sp(kOffNormScales));
-            phase1bInjectExport<GeneralCodebooks>(
-                inv, decoder, inj_partials, norm_q8, norm_scales, live_rows);
             const int norm_bpr_stride = ((inv.hidden * 4) >> 5) + static_cast<int>(norm_pad_blocks);
+            constexpr bool kEnableQuantInj = (!GeneralCodebooks) && (GateUpCB == 19 || GateUpCB == 4);
+            phase1bInjectExport<GeneralCodebooks, kEnableQuantInj>(
+                inv, decoder, inj_partials, norm_q8, norm_scales, live_rows, norm_bpr_stride);
             phaseDenseGemm<GeneralCodebooks, ShortChunk>(
                 smem, decoder, norm_q8, norm_scales, inv.hc_down.quantised,
                 reinterpret_cast<float *>(sp(kOffDownPartials)),

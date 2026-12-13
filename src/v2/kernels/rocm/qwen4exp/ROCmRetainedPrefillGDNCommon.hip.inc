@@ -1885,7 +1885,7 @@ namespace
     // =========================================================================
     // Floating (FP16/BF16/FP32) or Quantised Small Projection (alpha / beta)
     // =========================================================================
-    template <bool GeneralCodebooks>
+    template <bool GeneralCodebooks, bool EnableQ8SmallMat = false>
     __device__ __forceinline__ void phaseSmallProjection(
         PrefillGDNShared &smem,
         GDNDecoder &decoder,
@@ -1955,6 +1955,35 @@ namespace
                     sum = fmaf(av.y, wv.y, sum);
                     sum = fmaf(av.z, wv.z, sum);
                     sum = fmaf(av.w, wv.w, sum);
+                }
+            }
+            else if constexpr (EnableQ8SmallMat)
+            {
+                if (op.encoding == WeightEncoding::NativeQuantised &&
+                    op.quantised.codebook_id == 19u)
+                {
+                    const auto *wp = op.quantised.payload;
+                    const auto *ws = static_cast<const std::uint16_t *>(op.quantised.scales);
+                    for (int b = lane; b < bpr; b += 32)
+                    {
+                        const std::size_t alin = static_cast<std::size_t>(row) * bpr + b;
+                        const int4 *ap = reinterpret_cast<const int4 *>(A_q8 + alin * 32u);
+                        const std::size_t wlin = static_cast<std::size_t>(b) * static_cast<std::size_t>(op.n) + static_cast<std::size_t>(col);
+                        const int4 *wptr = reinterpret_cast<const int4 *>(wp + wlin * 32u);
+                        const int4 a0 = ap[0], a1 = ap[1];
+                        const int4 w0 = wptr[0], w1 = wptr[1];
+                        std::int32_t dot_lo = rocm_integer_contract::signedDot4(a0.x, w0.x, 0);
+                        dot_lo = rocm_integer_contract::signedDot4(a0.y, w0.y, dot_lo);
+                        dot_lo = rocm_integer_contract::signedDot4(a0.z, w0.z, dot_lo);
+                        dot_lo = rocm_integer_contract::signedDot4(a0.w, w0.w, dot_lo);
+                        std::int32_t dot_hi = rocm_integer_contract::signedDot4(a1.x, w1.x, 0);
+                        dot_hi = rocm_integer_contract::signedDot4(a1.y, w1.y, dot_hi);
+                        dot_hi = rocm_integer_contract::signedDot4(a1.z, w1.z, dot_hi);
+                        dot_hi = rocm_integer_contract::signedDot4(a1.w, w1.w, dot_hi);
+                        const float wsc = __half2float(__ushort_as_half(ws[wlin]));
+                        sum = device_fp32_contract::add(
+                            sum, device_native_quantised_contract::singleScaleBlock(dot_lo + dot_hi, wsc, A_sc[alin]));
+                    }
                 }
             }
 #if defined(LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL) && LLAMINAR_PREFILL_GDN_ENABLE_UNIVERSAL
@@ -5185,7 +5214,8 @@ namespace
                 {
                     const auto &op = (sp_i == 0) ? inv.w_a : inv.w_b;
                     float *dst = (sp_i == 0) ? inv.a_out : inv.b_out;
-                    phaseSmallProjection<GeneralCodebooks>(smem, decoder, inv.mixed_out, mixed_q8, mixed_scales,
+                    phaseSmallProjection<GeneralCodebooks, (Mode == detail::GDNKernelMode::Q8Only)>(
+                        smem, decoder, inv.mixed_out, mixed_q8, mixed_scales,
                         op, dst, live_rows, inv.hidden, 0, static_cast<int>(gridDim.x));
                 }
             }

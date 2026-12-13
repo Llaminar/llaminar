@@ -123,7 +123,7 @@ namespace
             {
                 auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
                 auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.local_row_capacity) * 16u;
-                phase1HCWriteNormQ8Inj<QsaContract, ShortChunk, true>(
+                phase1HCWriteNormQ8Inj<QsaContract, ShortChunk, true, false>(
                     inv, smem, local_live, global_live, slice.row_start,
                     reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
                     reinterpret_cast<float *>(sp(kOffNormScales)),
@@ -131,11 +131,17 @@ namespace
             }
             prefillGridSync<0u>(inv.scratch);
 
-            // Phase 1b: Injection reduction (zero extra barrier!)
-            phase1bReduceInjectFP32(inv, reinterpret_cast<const float *>(sp(kOffInjPartials)), local_live);
+            // Phase 1b: Injection reduction / inline Q8_0 (zero extra barrier, zero BF16/FP16 code bloat!)
+            const int k_blocks = (inv.hidden * 4) >> 5;
+            const int norm_bpr_stride = k_blocks + static_cast<int>(norm_pad_blocks);
+            phase1bReduceInjectFast<QsaContract, false, false>(
+                inv, smem,
+                reinterpret_cast<const float *>(sp(kOffInjPartials)),
+                reinterpret_cast<const int8_t *>(sp(kOffNormQ8)),
+                reinterpret_cast<const float *>(sp(kOffNormScales)),
+                local_live, norm_bpr_stride);
 
             // Phase 2: HC Down [R, 4H] with Split-K & K-reduction matched to global_live / global_row_capacity!
-            const int k_blocks = (inv.hidden * 4) >> 5;
             int down_sk = QsaContract
                 ? ((ShortChunk || global_live <= 128) ? 12 : 6)
                 : 6;
@@ -155,7 +161,6 @@ namespace
                 }
                 else
                 {
-                    const int norm_bpr_stride = k_blocks + static_cast<int>(norm_pad_blocks);
                     phaseQ8Down32x64SeqK<false>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
                         down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live, norm_bpr_stride);
                 }
@@ -177,7 +182,7 @@ namespace
             {
                 const auto *inv_rms_buf = reinterpret_cast<const float *>(sp(kOffInjPartials)) +
                     static_cast<std::size_t>(inv.local_row_capacity) * 16u;
-                phase3HCUp4ReadToMixed<false>(
+                phase3HCUp4ReadToMixed<false, !ShortChunk>(
                     inv, smem, local_live,
                     reinterpret_cast<const int8_t *>(sp(kOffDownP)),
                     reinterpret_cast<const float *>(sp(kOffDownPs)),
@@ -308,16 +313,42 @@ hipError_t prepareROCmRetainedPrefillSPHC(
 
         const bool qsa_contract = (sealed.site_kind == SPHCSiteKind::QSA);
         const bool short_chunk = (sealed.row_capacity <= 128);
+        const bool inj_float16 =
+            (sealed.hc_injection_out != nullptr &&
+             (sealed.hc_injection.encoding == WeightEncoding::FP16 ||
+              sealed.hc_injection.encoding == WeightEncoding::BF16));
+        const bool inj_q8_ok =
+            (sealed.hc_injection.encoding == WeightEncoding::Absent ||
+             sealed.hc_injection.encoding == WeightEncoding::FP32 ||
+             sealed.hc_injection.encoding == WeightEncoding::FP16 ||
+             sealed.hc_injection.encoding == WeightEncoding::BF16 ||
+             (sealed.hc_injection.encoding == WeightEncoding::NativeQuantised &&
+              sealed.hc_injection.quantised.codebook_id == 19));
+        const bool inj_iq4nl_ok =
+            (sealed.hc_injection.encoding == WeightEncoding::Absent ||
+             sealed.hc_injection.encoding == WeightEncoding::FP32 ||
+             (sealed.hc_injection.encoding == WeightEncoding::NativeQuantised &&
+              sealed.hc_injection.quantised.codebook_id == 4));
         const bool q8_fast =
             (H <= 3072) &&
             (sealed.hc_down.quantised.codebook_id == 19) &&
             (sealed.hc_up.quantised.codebook_id == 19) &&
-            (sealed.hc_injection.encoding == WeightEncoding::Absent ||
-             sealed.hc_injection.encoding == WeightEncoding::FP32);
+            inj_q8_ok &&
+            (!inj_float16 || sealed.hc_normalized_out != nullptr);
+        const bool iq4nl_fast =
+            !qsa_contract && sealed.iq4nl_hc_fast &&
+            (H <= 3072) && ((H & 63) == 0) &&
+            (sealed.hc_down.quantised.codebook_id == 4) &&
+            (sealed.hc_up.quantised.codebook_id == 4) &&
+            inj_iq4nl_ok;
 
         if (q8_fast)
         {
-            if (qsa_contract)
+            if (inj_float16)
+            {
+                fn = detail::getSPHCQ8FloatInjKernelFn(qsa_contract, short_chunk);
+            }
+            else if (qsa_contract)
             {
                 fn = short_chunk
                     ? reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8Kernel<true, true>)
@@ -329,6 +360,10 @@ hipError_t prepareROCmRetainedPrefillSPHC(
                     ? reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8Kernel<false, true>)
                     : reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8Kernel<false, false>);
             }
+        }
+        else if (iq4nl_fast)
+        {
+            fn = detail::getSPHCIQ4NLKernelFn(short_chunk);
         }
         else
         {

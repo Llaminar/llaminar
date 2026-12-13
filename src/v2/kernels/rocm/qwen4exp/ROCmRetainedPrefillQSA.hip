@@ -131,7 +131,8 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     bound.scratch_off[kPreOffDownRs]       = static_cast<std::uint32_t>(L.down_rs_off);
     bound.scratch_off[kPreOffIdxPartials]  = static_cast<std::uint32_t>(L.idx_partials_off);
 
-    const bool inj_fast_ok = (bound.injection.encoding == WeightEncoding::Absent ||
+    const bool inj_fast_ok = (bound.skip_hc_prefix ||
+                              bound.injection.encoding == WeightEncoding::Absent ||
                               bound.injection.encoding == WeightEncoding::FP32);
     const bool key_fast_ok = (bound.qsa_key.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_key));
     const bool query_fast_ok = (bound.qsa_query.encoding != WeightEncoding::NativeQuantised || isQ8Fast(bound.qsa_query));

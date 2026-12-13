@@ -440,8 +440,8 @@ namespace
             const bool use_fused_p3 = (up_cb == 19 || iq4_up_fast) && ((inv.hidden & 63) == 0);
             const bool need_norm_fp32 = !use_fused_p3 ||
                 (inv.hc_injection_out != nullptr &&
-                 inv.hc_injection.encoding != WeightEncoding::Absent &&
-                 inv.hc_injection.encoding != WeightEncoding::FP32);
+                 (inv.hc_injection.encoding == WeightEncoding::FP16 ||
+                  inv.hc_injection.encoding == WeightEncoding::BF16));
 
             // Phase 1
             {
@@ -554,10 +554,228 @@ namespace
 
         phase4PeerPushAllGather(inv, smem.peer, inv.local_mixed_out, global_live);
     }
+    /** @brief Fast 3-CTA/CU IQ4_NL persistent cooperative SP-HC megakernel (zero universal overhead, 0-ULP, 0B spills). */
+    template <bool ShortChunk>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(kThreads, 3)
+#else
+    __global__ __launch_bounds__(kThreads, 2)
+#endif
+    void rocmRetainedPrefillSPHCIQ4NLKernel(PrefillSPHCInvocation inv)
+    {
+        __shared__ PrefillSPHCShared smem;
+        const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
+        const int global_live = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
+        if (global_live <= 0)
+            return;
+
+        if (phase0PeerPushReduceScatter(inv, smem.peer, global_live))
+            return;
+
+        const auto slice = computeQwen4ExpSPRowSlice(global_live, inv.rank, inv.participants);
+        const int local_live = __builtin_amdgcn_readfirstlane(slice.row_count);
+        if (local_live > 0)
+        {
+            auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
+                return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
+            };
+            const unsigned norm_pad_blocks = ShortChunk ? 0u : 2u;
+
+            // Phase 1: Optional HC write + BranchRMSNorm + SingleQ8(norm) + FP32 Injection partials
+            {
+                auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
+                auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.local_row_capacity) * 16u;
+                phase1HCWriteNormQ8Inj<false, ShortChunk, true>(
+                    inv, smem, local_live, global_live, slice.row_start,
+                    reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
+                    reinterpret_cast<float *>(sp(kOffNormScales)),
+                    inj_partials, inv_rms_buf, true, norm_pad_blocks * 32u);
+            }
+            prefillGridSync<0u>(inv.scratch);
+
+            // Phase 1b: Injection reduction / inline IQ4_NL (zero extra barrier!)
+            const int k_blocks = (inv.hidden * 4) >> 5;
+            const int norm_bpr_stride = k_blocks + static_cast<int>(norm_pad_blocks);
+            phase1bReduceInjectFast<false, true>(
+                inv, smem,
+                reinterpret_cast<const float *>(sp(kOffInjPartials)),
+                reinterpret_cast<const int8_t *>(sp(kOffNormQ8)),
+                reinterpret_cast<const float *>(sp(kOffNormScales)),
+                local_live, norm_bpr_stride);
+
+            // Phase 2: Fast IQ4_NL HC Down [R, 4H]
+            int down_sk = 6;
+            if (down_sk > k_blocks) down_sk = (k_blocks > 0) ? k_blocks : 1;
+            {
+                auto *norm_q8 = reinterpret_cast<const int8_t *>(sp(kOffNormQ8));
+                auto *norm_scales = reinterpret_cast<const float *>(sp(kOffNormScales));
+                auto *down_partials = reinterpret_cast<float *>(sp(kOffDownPartials));
+                if constexpr (ShortChunk)
+                {
+                    phaseIQ4NLDown32x32K2(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                        down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live);
+                }
+                else
+                {
+                    phaseQ8Down32x64SeqK<true>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                        down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live, norm_bpr_stride);
+                }
+            }
+            prefillGridSync<1u>(inv.scratch);
+
+            // Phase 2b: Split-K Reduce + /4-SiLU + Two-Term Q8 Publication
+            phase2bDownReducePublish<false>(
+                inv,
+                reinterpret_cast<const float *>(sp(kOffDownPartials)),
+                local_live, down_sk,
+                reinterpret_cast<int8_t *>(sp(kOffDownP)),
+                reinterpret_cast<float *>(sp(kOffDownPs)),
+                reinterpret_cast<int8_t *>(sp(kOffDownR)),
+                reinterpret_cast<float *>(sp(kOffDownRs)));
+            prefillGridSync<2u>(inv.scratch);
+
+            // Phase 3: Fused 32x32 4-Branch IQ4_NL HC_Up + ResidualRead -> local_mixed_out (0B spills at 3-CTA/CU!)
+            {
+                const auto *inv_rms_buf = reinterpret_cast<const float *>(sp(kOffInjPartials)) +
+                    static_cast<std::size_t>(inv.local_row_capacity) * 16u;
+                phase3HCUp4ReadToMixed<true>(
+                    inv, smem, local_live,
+                    reinterpret_cast<const int8_t *>(sp(kOffDownP)),
+                    reinterpret_cast<const float *>(sp(kOffDownPs)),
+                    reinterpret_cast<const int8_t *>(sp(kOffDownR)),
+                    reinterpret_cast<const float *>(sp(kOffDownRs)),
+                    inv_rms_buf);
+            }
+        }
+
+        phase4PeerPushAllGather(inv, smem.peer, inv.local_mixed_out, global_live);
+    }
+
+    /**
+     * @brief Dedicated 3-CTA/CU Q8_0 SP-HC kernel for BF16/FP16 hc_injection (all 5 low-bit Unsloth QFN
+     *        models: UD-IQ1_M, UD-IQ1_S, UD-IQ2_XS, UD-Q2_0, UD-Q2_K_XL). Keeps SPHCQ8Kernel ultra-lean
+     *        while giving all 96L of BF16-injection models 3-CTA/CU occupancy + L2-hot 4-col-fused 1-read!
+     */
+    template <bool QsaContract, bool ShortChunk>
+#if defined(__GFX9__)
+    __global__ __launch_bounds__(kThreads, 3)
+#else
+    __global__ __launch_bounds__(kThreads, 2)
+#endif
+    void rocmRetainedPrefillSPHCQ8FloatInjKernel(PrefillSPHCInvocation inv)
+    {
+        __shared__ PrefillSPHCShared smem;
+        const int raw_live = inv.live_rows ? __builtin_amdgcn_readfirstlane(*inv.live_rows) : inv.row_capacity;
+        const int global_live = __builtin_amdgcn_readfirstlane(max(0, min(inv.row_capacity, raw_live)));
+        if (global_live <= 0)
+            return;
+
+        if (phase0PeerPushReduceScatter(inv, smem.peer, global_live))
+            return;
+
+        const auto slice = computeQwen4ExpSPRowSlice(global_live, inv.rank, inv.participants);
+        const int local_live = __builtin_amdgcn_readfirstlane(slice.row_count);
+        if (local_live > 0)
+        {
+            auto sp = [&](int idx) __attribute__((always_inline)) -> std::uint8_t * {
+                return static_cast<std::uint8_t *>(inv.scratch) + inv.scratch_off[idx];
+            };
+            const unsigned norm_pad_blocks = ShortChunk ? 0u : 2u;
+
+            {
+                auto *inj_partials = reinterpret_cast<float *>(sp(kOffInjPartials));
+                auto *inv_rms_buf = inj_partials + static_cast<std::size_t>(inv.local_row_capacity) * 16u;
+                phase1HCWriteNormQ8Inj<QsaContract, ShortChunk, true, true>(
+                    inv, smem, local_live, global_live, slice.row_start,
+                    reinterpret_cast<int8_t *>(sp(kOffNormQ8)),
+                    reinterpret_cast<float *>(sp(kOffNormScales)),
+                    inj_partials, inv_rms_buf, false, norm_pad_blocks * 32u);
+            }
+            prefillGridSync<0u>(inv.scratch);
+
+            const int k_blocks = (inv.hidden * 4) >> 5;
+            const int norm_bpr_stride = k_blocks + static_cast<int>(norm_pad_blocks);
+            phase1bReduceInjectFast<QsaContract, false, true>(
+                inv, smem,
+                reinterpret_cast<const float *>(sp(kOffInjPartials)),
+                reinterpret_cast<const int8_t *>(sp(kOffNormQ8)),
+                reinterpret_cast<const float *>(sp(kOffNormScales)),
+                local_live, norm_bpr_stride);
+
+            int down_sk = QsaContract
+                ? ((ShortChunk || global_live <= 128) ? 12 : 6)
+                : 6;
+            if (down_sk > k_blocks) down_sk = (k_blocks > 0) ? k_blocks : 1;
+            {
+                auto *norm_q8 = reinterpret_cast<const int8_t *>(sp(kOffNormQ8));
+                auto *norm_scales = reinterpret_cast<const float *>(sp(kOffNormScales));
+                auto *down_partials = reinterpret_cast<float *>(sp(kOffDownPartials));
+                if constexpr (ShortChunk)
+                {
+                    if constexpr (QsaContract)
+                        phaseQ8Down32x64K2(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                            down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live);
+                    else
+                        phaseQ8Down32x32K4(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                            down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live);
+                }
+                else
+                {
+                    phaseQ8Down32x64SeqK<false>(smem, norm_q8, norm_scales, inv.hc_down.quantised,
+                        down_partials, local_live, inv.low_rank, inv.hidden * 4, down_sk, local_live, norm_bpr_stride);
+                }
+            }
+            prefillGridSync<1u>(inv.scratch);
+
+            phase2bDownReducePublish<QsaContract>(
+                inv,
+                reinterpret_cast<const float *>(sp(kOffDownPartials)),
+                local_live, down_sk,
+                reinterpret_cast<int8_t *>(sp(kOffDownP)),
+                reinterpret_cast<float *>(sp(kOffDownPs)),
+                reinterpret_cast<int8_t *>(sp(kOffDownR)),
+                reinterpret_cast<float *>(sp(kOffDownRs)));
+            prefillGridSync<2u>(inv.scratch);
+
+            {
+                const auto *inv_rms_buf = reinterpret_cast<const float *>(sp(kOffInjPartials)) +
+                    static_cast<std::size_t>(inv.local_row_capacity) * 16u;
+                phase3HCUp4ReadToMixed<false, !ShortChunk>(
+                    inv, smem, local_live,
+                    reinterpret_cast<const int8_t *>(sp(kOffDownP)),
+                    reinterpret_cast<const float *>(sp(kOffDownPs)),
+                    reinterpret_cast<const int8_t *>(sp(kOffDownR)),
+                    reinterpret_cast<const float *>(sp(kOffDownRs)),
+                    inv_rms_buf);
+            }
+        }
+
+        phase4PeerPushAllGather(inv, smem.peer, inv.local_mixed_out, global_live);
+    }
 } // namespace
 
 namespace detail
 {
+    const void *getSPHCIQ4NLKernelFn(bool short_chunk) noexcept
+    {
+        return short_chunk
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillSPHCIQ4NLKernel<true>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillSPHCIQ4NLKernel<false>);
+    }
+
+    const void *getSPHCQ8FloatInjKernelFn(bool qsa_contract, bool short_chunk) noexcept
+    {
+        if (qsa_contract)
+        {
+            return short_chunk
+                ? reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8FloatInjKernel<true, true>)
+                : reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8FloatInjKernel<true, false>);
+        }
+        return short_chunk
+            ? reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8FloatInjKernel<false, true>)
+            : reinterpret_cast<const void *>(rocmRetainedPrefillSPHCQ8FloatInjKernel<false, false>);
+    }
+
     const void *getSPHCGenKernelFn(bool qsa_contract, bool short_chunk) noexcept
     {
         if (qsa_contract)

@@ -174,9 +174,13 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         std::uint64_t routed_down_mask,
         bool hc_injection_quantised = false,
         bool router_quantised = false,
-        int router_cb = 19) noexcept
+        int router_cb = 19,
+        int hc_injection_cb = -1) noexcept
     {
-        if (hc_injection_quantised || (router_quantised && router_cb != 19))
+        const bool inj_fast_ok = !hc_injection_quantised ||
+            (hc_injection_cb == 19 && routed_gate_up_mask == (std::uint64_t{1} << 19)) ||
+            (hc_injection_cb == 4 && routed_gate_up_mask == (std::uint64_t{1} << 4));
+        if (!inj_fast_ok || (router_quantised && router_cb != 19))
             return PrefillHCFFNCodebookShard::GeneralCompat;
 
         const bool hc_q8 = (hc_down_cb == 19 && hc_up_cb == 19);

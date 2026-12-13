@@ -252,11 +252,14 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
         sealed.shared_down.quantised.codebook_id,
         gu_mask,
         dn_mask,
-        sealed.hc_injection.encoding == WeightEncoding::NativeQuantised,
+        (!sealed.skip_hc_prefix && sealed.hc_injection.encoding == WeightEncoding::NativeQuantised),
         sealed.router_weights.encoding == WeightEncoding::NativeQuantised,
         sealed.router_weights.encoding == WeightEncoding::NativeQuantised
             ? sealed.router_weights.quantised.codebook_id
-            : 19);
+            : 19,
+        sealed.hc_injection.encoding == WeightEncoding::NativeQuantised
+            ? sealed.hc_injection.quantised.codebook_id
+            : -1);
 
     const void *fn = nullptr;
     switch (shard)
