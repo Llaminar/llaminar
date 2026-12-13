@@ -516,5 +516,74 @@ namespace llaminar2::test
             }
         }
 
+        /** Track 98: 3-owner cycle rotation matches full route scorer and escapes 2-swap co-routing local minimum. */
+        TEST(PreparedTransactionSwapSearch, Rotation3MatchesFullRouteScorerAndEscapesLocalMinimum)
+        {
+            // 3 participants (P0, P1, P2), 3 transactions (T0, T1, T2), 6 experts:
+            // Anchors (fixed): e3 on P0=(0,3,2), e4 on P1=(2,0,3), e5 on P2=(3,2,0).
+            // Movable: e0 on P0=(0,0,2), e1 on P1=(2,0,0), e2 on P2=(0,2,0).
+            // Before: P0=(0,3,4), P1=(4,0,3), P2=(3,4,0) -> sum max = 4+4+4 = 12 (120ns).
+            // Every pairwise 2-swap yields sum max >= 120ns (strict 2-swap local minimum!),
+            // whereas the 3-owner cycle (e0->P2, e2->P1, e1->P0) gives P0=(2,3,2), P1=(2,2,3),
+            // P2=(3,2,2) -> sum max = 3+3+3 = 9 (90ns, -25%!) and matches the full route scorer.
+            constexpr uint32_t experts = 6u, participants = 3u;
+            const std::vector<int32_t> r0{1, 1, 4, 4, 5, 5, 5};          // T0: e1=2, e4=2, e5=3
+            const std::vector<int32_t> r1{2, 2, 3, 3, 3, 5, 5};          // T1: e2=2, e3=3, e5=2
+            const std::vector<int32_t> r2{0, 0, 3, 3, 4, 4, 4};          // T2: e0=2, e3=2, e4=3
+            const std::array<PreparedTransactionCost, 3> txs{
+                PreparedTransactionCost({r0.data(), r0.size(), static_cast<uint32_t>(r0.size()), 1u, 1u}, experts),
+                PreparedTransactionCost({r1.data(), r1.size(), static_cast<uint32_t>(r1.size()), 1u, 1u}, experts),
+                PreparedTransactionCost({r2.data(), r2.size(), static_cast<uint32_t>(r2.size()), 1u, 1u}, experts),
+            };
+            const std::vector<int32_t> owners{0, 1, 2, 0, 1, 2};
+            const std::array<uint64_t, participants> prices{10u, 10u, 10u};
+            const std::array<PreparedTransactionSwapSearch, 3> searches{
+                PreparedTransactionSwapSearch(txs[0], owners, prices),
+                PreparedTransactionSwapSearch(txs[1], owners, prices),
+                PreparedTransactionSwapSearch(txs[2], owners, prices),
+            };
+            std::vector<ServiceCostPair> scratch(participants);
+
+            // Prove NO pairwise 2-swap among {e0, e1, e2} improves total makespan (all >= 120ns).
+            for (uint32_t a = 0; a < 3u; ++a)
+                for (uint32_t b = a + 1u; b < 3u; ++b)
+                {
+                    uint64_t total_after = 0u;
+                    for (std::size_t t = 0; t < 3u; ++t)
+                    {
+                        const auto sw = searches[t].scoreSwap(a, b);
+                        ASSERT_TRUE(sw.complete());
+                        total_after += sw.cost.after_ns;
+                    }
+                    EXPECT_GE(total_after, 120u);
+                }
+
+            // Prove 3-owner rotation (e0->P2, e2->P1, e1->P0) drops 120ns -> 90ns and matches full scorer!
+            auto after = owners;
+            after[0] = owners[2];
+            after[2] = owners[1];
+            after[1] = owners[0];
+            uint64_t rot_before = 0u, rot_after = 0u;
+            for (std::size_t t = 0; t < 3u; ++t)
+            {
+                const auto rot = searches[t].scoreRotation3(0u, 2u, 1u);
+                ASSERT_TRUE(rot.complete());
+                const auto full = txs[t].score(
+                    {owners.data(), after.data(), prices.data(), experts, participants},
+                    scratch.data(), participants);
+                ASSERT_TRUE(full.complete());
+                EXPECT_EQ(rot.cost.before_ns, full.cost.before_ns);
+                EXPECT_EQ(rot.cost.after_ns, full.cost.after_ns);
+                rot_before += rot.cost.before_ns;
+                rot_after += rot.cost.after_ns;
+            }
+            EXPECT_EQ(rot_before, 120u);
+            EXPECT_EQ(rot_after, 90u);
+
+            // Reject duplicate owners or out-of-range experts cleanly.
+            EXPECT_EQ(searches[0].scoreRotation3(0u, 3u, 1u).status, TransactionCostStatus::InvalidOwner);
+            EXPECT_EQ(searches[0].scoreRotation3(0u, 2u, 99u).status, TransactionCostStatus::InvalidExpert);
+        }
+
     }
 }

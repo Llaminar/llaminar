@@ -230,6 +230,74 @@ namespace llaminar2::moe_overlay_economy
         /** @return Selected-tier source minimum for the unchanged imbalance gate. */
         [[nodiscard]] std::uint64_t minimumBefore() const noexcept { return before_minimum_; }
 
+        /** @return Selected-tier source maximum before any move. */
+        [[nodiscard]] std::uint64_t maximumBefore() const noexcept { return before_maximum_; }
+
+        /** @return Exact observed activations for one expert in this transaction. */
+        [[nodiscard]] std::uint64_t expertActivations(std::uint32_t expert) const noexcept
+        {
+            return expert < experts_.size() ? experts_[expert].activations : 0u;
+        }
+
+        /** @return Exact source work on @p participant in this transaction. */
+        [[nodiscard]] std::uint64_t participantBefore(std::uint32_t participant) const noexcept
+        {
+            return participant < participants_.size() ? participants_[participant].before : 0u;
+        }
+
+        /** @return Certified per-activation service price (ns) on @p participant. */
+        [[nodiscard]] std::uint64_t participantPrice(std::uint32_t participant) const noexcept
+        {
+            return participant < participants_.size() ? participants_[participant].price : 0u;
+        }
+
+        /**
+         * @brief Price a 3-owner cycle rotation without mutating the search.
+         * @param first Expert moving from owner(first) -> owner(second).
+         * @param second Expert moving from owner(second) -> owner(third).
+         * @param third Expert moving from owner(third) -> owner(first).
+         * @return Exact selected-tier before/after maxima or a typed fatal status.
+         *
+         * Preserves per-participant slot capacity identically while escaping
+         * 3-owner local minima where no pairwise swap improves makespan.
+         */
+        [[nodiscard]] TransactionCostResult scoreRotation3(
+            std::uint32_t first, std::uint32_t second, std::uint32_t third) const noexcept
+        {
+            if (first >= experts_.size() || second >= experts_.size() || third >= experts_.size())
+                return {TransactionCostStatus::InvalidExpert, {}};
+            const auto &a = experts_[first];
+            const auto &b = experts_[second];
+            const auto &c = experts_[third];
+            if (a.owner == b.owner || b.owner == c.owner || c.owner == a.owner)
+                return {TransactionCostStatus::InvalidOwner, {}};
+            if (a.activations == b.activations && b.activations == c.activations)
+                return {TransactionCostStatus::Complete, {before_maximum_, before_maximum_}};
+
+            const auto &source_a = participants_[a.owner];
+            const auto &source_b = participants_[b.owner];
+            const auto &source_c = participants_[c.owner];
+            const auto after_a = source_a.before - a.activations * source_a.price +
+                static_cast<unsigned __int128>(c.activations) * source_a.price;
+            const auto after_b = source_b.before - b.activations * source_b.price +
+                static_cast<unsigned __int128>(a.activations) * source_b.price;
+            const auto after_c = source_c.before - c.activations * source_c.price +
+                static_cast<unsigned __int128>(b.activations) * source_c.price;
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (after_a > maximum || after_b > maximum || after_c > maximum)
+                return {TransactionCostStatus::Overflow, {}};
+
+            std::uint64_t after_maximum = 0;
+            for (std::size_t participant = 0; participant < participants_.size(); ++participant)
+                if (participants_[participant].selected)
+                    after_maximum = std::max(after_maximum,
+                        participant == a.owner ? static_cast<std::uint64_t>(after_a) :
+                        participant == b.owner ? static_cast<std::uint64_t>(after_b) :
+                        participant == c.owner ? static_cast<std::uint64_t>(after_c) :
+                                                 participants_[participant].before);
+            return {TransactionCostStatus::Complete, {before_maximum_, after_maximum}};
+        }
+
         /**
          * @brief Price exchanging two expert owners without mutating the search.
          * @param first First logical expert ID.

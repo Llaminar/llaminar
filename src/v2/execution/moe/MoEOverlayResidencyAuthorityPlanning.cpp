@@ -702,7 +702,8 @@ namespace llaminar2
             joint ? &previous->originalOwnerMap() : nullptr,
             planning_evidence,
             participant_search_policy,
-            participant_service_objective);
+            participant_service_objective,
+            &observed_evidence);
         participant_rebalance_checks_.fetch_add(
             participant_plan.evidence.size(),
             std::memory_order_relaxed);

@@ -43,7 +43,7 @@ namespace llaminar2::moe_rebalance_policy
      *
      * Preserves explicit positive measured interference verbatim; when calibration
      * ran with `synthetic_inference = false` (`inference_interference_ns == 0`),
-     * applies the conservative unmeasured bus-contention floor `transfer / 25`.
+     * applies the conservative unmeasured bus-contention floor `transfer / 12`.
      */
     LLAMINAR_MOE_CONTENTION_HD constexpr uint64_t effectiveAsyncInterferenceNs(
         uint64_t transfer_and_repack_ns,

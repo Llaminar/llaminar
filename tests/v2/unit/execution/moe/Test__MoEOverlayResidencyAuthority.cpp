@@ -3388,11 +3388,13 @@ namespace llaminar2::test
         EXPECT_EQ(observed->transaction_demand->routes(0, 1).expert_ids[1], 2);
         ASSERT_NE(next->transaction_demand, nullptr);
         EXPECT_EQ(next->transaction_demand->routes(0, 1).expert_ids[1], 5);
-        // Candidate counts are predictions, not fake observed transactions.
-        // The root's audit binds them without putting them on the wire.
+        // Candidate counts are Q16-scaled predictions (Track 101), not fake observed
+        // transactions. The root's audit binds them without putting them on the wire.
+        // Observed Gen0 = {2, 1, 1, 0, 0, 0}, Gen1 = {0, 0, 0, 1, 1, 2} with (h=3, c=1):
+        // Q16 floor EMA = {98304, 49152, 49152, 16384, 16384, 32768}.
         auto expected_forecast = *next;
         expected_forecast.transaction_demand.reset();
-        expected_forecast.expert_counts = {2, 1, 1, 0, 0, 1};
+        expected_forecast.expert_counts = {98304u, 49152u, 49152u, 16384u, 16384u, 32768u};
         std::copy(expected_forecast.expert_counts.begin(), expected_forecast.expert_counts.end(),
                   expected_forecast.source_expert_counts.begin());
         EXPECT_EQ(second.economy.forecast_fingerprint,
@@ -3470,6 +3472,8 @@ namespace llaminar2::test
         EXPECT_EQ(second.histogram_window, empty);
         auto expected_forecast = *first;
         expected_forecast.generation = empty->generation;
+        for (auto &c : expected_forecast.source_expert_counts) c = (c * 65536u) / 2u;
+        for (auto &c : expected_forecast.expert_counts) c = (c * 65536u) / 2u;
         EXPECT_EQ(second.economy.forecast_fingerprint,
                   fingerprintDecodeExpertHistogramWindow(expected_forecast));
         bool observed_second_generation = false;
@@ -5913,6 +5917,177 @@ namespace llaminar2::test
             }
             EXPECT_THROW((void)MoEOverlayResidencyAuthority(fixture.config()), std::invalid_argument);
         }
+    }
+
+    /** @brief Track 101: Q16 floor EMA kills ghosts/blind spots and CUSUM resets cleanly on regime shift. */
+    TEST(Test__MoEOverlayResidencyAuthority, Q16ForecastEliminatesGhostsBlindSpotsAndResetsOnRegimeShift)
+    {
+        auto histogram = histogramWithCounts({0, 0, 0, 0, 0, 0});
+        MoEOverlayResidencyAuthority authority({
+            .initial_plan = threeTierPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced,
+                                          RoutedExpertOwnerOrder::Ordinal),
+            .model_metadata = modelMetadata(),
+            .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+            .histogram = histogram.get(),
+            .phase_service_profile = threeTierServiceProfile(),
+            .migration_cost_profile = threeParticipantMigrationProfile(1, 0),
+            .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                .historical_window_weight = 3,
+                .current_window_weight = 1,
+                .payoff_horizon_tokens = 256,
+                .minimum_net_benefit_ns = 0,
+                .minimum_residency_generations = 0},
+        });
+
+        // Seed Gen 0 with expert 0 having 2 hits, expert 1 having 1 hit, expert 2 having 0 hits.
+        const auto seed = observedBatches({0, 1, 0, 3}, 0);
+        const auto t0 = authority.proposeFromFrozenHistogramWindow(seed);
+        ASSERT_TRUE(t0.valid());
+
+        // Feed 20 consecutive windows where expert 0 & 1 are SILENT and expert 2 gets 1 hit/window.
+        // Under old half-up smoothCount(3,1), expert 0 remained stuck at 2 forever and expert 2 stayed 0 forever!
+        // Under Track 101 Q16 floor EMA, expert 0 decays strictly toward 0 while expert 2 climbs to ~65,533.
+        uint64_t expected_e0 = 2u * 65536u;
+        uint64_t expected_e1 = 1u * 65536u;
+        uint64_t expected_e2 = 0u;
+        uint64_t expected_e3 = 1u * 65536u;
+        uint64_t expected_tokens = seed->token_count;
+        uint64_t last_fp = 0u;
+        for (uint64_t gen = 1u; gen <= 20u; ++gen)
+        {
+            const auto win = observedRouteBatches({{2, 3}}, 2, ExpertHistogramSource::DecodeToken, gen);
+            const auto tx = authority.proposeFromFrozenHistogramWindow(win);
+            ASSERT_TRUE(tx.valid());
+            expected_e0 = (expected_e0 * 3u) / 4u;
+            expected_e1 = (expected_e1 * 3u) / 4u;
+            expected_e2 = (expected_e2 * 3u + 65536u) / 4u;
+            expected_e3 = (expected_e3 * 3u + 65536u) / 4u;
+            expected_tokens = (expected_tokens * 3u + win->token_count + 2u) / 4u;
+            last_fp = tx.economy.forecast_fingerprint;
+        }
+        EXPECT_LT(expected_e0, 500u) << "idle ghost must decay exponentially toward zero";
+        EXPECT_GT(expected_e2, 65000u) << "1-hit/window expert must climb out of dead zone";
+        EXPECT_GT(expected_e2, expected_e0) << "active 1-hit stream must strictly outrank stale 2-hit ghost";
+
+        auto expected_win = *observedRouteBatches({{2, 3}}, 2, ExpertHistogramSource::DecodeToken, 20u);
+        expected_win.transaction_demand.reset();
+        expected_win.token_count = expected_tokens;
+        expected_win.source_token_counts[0] = expected_tokens;
+        expected_win.expert_counts = {expected_e0, expected_e1, expected_e2, expected_e3, 0u, 0u};
+        std::copy(expected_win.expert_counts.begin(), expected_win.expert_counts.end(),
+                  expected_win.source_expert_counts.begin());
+        EXPECT_EQ(last_fp, fingerprintDecodeExpertHistogramWindow(expected_win));
+
+        // Now trigger a full regime shift with >= 64 activations concentrated on {4, 5}:
+        // CUSUM distance = 1.0 (65536) - delta (42726) = 22810 >= gamma (8192) -> immediate exact reset!
+        std::vector<std::vector<int>> shift_batches(32, std::vector<int>{4, 5});
+        const auto shift_win = observedRouteBatches(shift_batches, 2, ExpertHistogramSource::DecodeToken, 21u);
+        const auto shift_tx = authority.proposeFromFrozenHistogramWindow(shift_win);
+        ASSERT_TRUE(shift_tx.valid());
+        auto expected_reset = *shift_win;
+        expected_reset.transaction_demand.reset();
+        expected_reset.expert_counts = {0u, 0u, 0u, 0u, 32u * 65536u, 32u * 65536u};
+        std::copy(expected_reset.expert_counts.begin(), expected_reset.expert_counts.end(),
+                  expected_reset.source_expert_counts.begin());
+        EXPECT_EQ(shift_tx.economy.forecast_fingerprint,
+                  fingerprintDecodeExpertHistogramWindow(expected_reset))
+            << "CUSUM regime shift must immediately reset Q16 forecast to the new distribution";
+    }
+
+    /** @brief Track 98: Full residency authority escapes a 3-participant co-routing 2-swap local minimum via 3-owner rotation. */
+    TEST(Test__MoEOverlayResidencyAuthority, Rotation3EscapesThreeParticipantLocalMinimum)
+    {
+        // 1 tier with 3 apportioned participants (0, 1, 2), 6 experts:
+        // Ordinal initial ownership: P0={0, 1}, P1={2, 3}, P2={4, 5}.
+        // Anchors: e1 on P0=(0,3,2), e3 on P1=(2,0,3), e5 on P2=(3,2,0).
+        // Movable: e0 on P0=(0,0,2), e2 on P1=(2,0,0), e4 on P2=(0,2,0).
+        // Before: P0=(0,3,4), P1=(4,0,3), P2=(3,4,0) -> sum max = 12 (every 2-swap >= 12!).
+        // 3-owner rotation (e0->P2, e4->P1, e2->P0): P0=(2,3,2), P1=(2,2,3), P2=(3,2,2) -> sum max = 9 (-25%)!
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.topology = RoutedExpertPlacementTopology::SingleDomain;
+        plan.continuation_domain = "rocm_domain";
+        plan.shared_expert_domain = "rocm_domain";
+        plan.residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan.owner_order = RoutedExpertOwnerOrder::Ordinal;
+        RoutedExpertDomain rocm_domain;
+        rocm_domain.name = "rocm_domain";
+        rocm_domain.scope = ExecutionDomainScope::RANK_LOCAL;
+        rocm_domain.backend = CollectiveBackendType::RCCL;
+        rocm_domain.participants = {
+            GlobalDeviceAddress::rocm(0, 0),
+            GlobalDeviceAddress::rocm(1, 0),
+            GlobalDeviceAddress::rocm(2, 0),
+        };
+        rocm_domain.owner_rank = 0;
+        rocm_domain.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        plan.domains = {std::move(rocm_domain)};
+        plan.routed_tiers = {tier("only_tier", "rocm_domain", 0, 0, true)};
+
+        DecodeExpertHistogramConfig hcfg;
+        hcfg.num_layers = 1;
+        hcfg.num_experts = 6;
+        hcfg.top_k = 1;
+        hcfg.window_size = 16;
+        hcfg.sockets = {DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2)};
+        hcfg.ownership = MoELayeredExpertOwnership::uniform(1, 3, {0, 0, 1, 1, 2, 2});
+        DecodeExpertHistogram histogram(hcfg);
+
+        auto service = std::make_shared<MoERoutedTierServiceProfile>();
+        service->identity = "rot3-service-v1";
+        service->production_topology = ExpertHistogramProductionTopology::uniform(
+            1, kAllExpertHistogramProductionSources);
+        service->costs.push_back(MoERoutedTierLayerPhaseServiceCost{
+            .tier_index = 0,
+            .layer = 0,
+            .nanoseconds_per_activation = {1000u, 1000u, 1000u},
+        });
+        std::vector<MoERoutedParticipantLayerPhaseServiceCost> pcosts;
+        for (int p = 0; p < 3; ++p)
+        {
+            pcosts.push_back(MoERoutedParticipantLayerPhaseServiceCost{
+                .participant_id = p,
+                .layer = 0,
+                .nanoseconds_per_activation = {1000u, 1000u, 1000u},
+            });
+        }
+        service->setParticipantCosts(std::move(pcosts));
+
+        MoEOverlayResidencyAuthority authority({
+            .initial_plan = plan,
+            .model_metadata = modelMetadata(),
+            .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+            .histogram = &histogram,
+            .phase_service_profile = service,
+            .migration_cost_profile = threeParticipantMigrationProfile(100, 0),
+            .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                .historical_window_weight = 3,
+                .current_window_weight = 1,
+                .payoff_horizon_tokens = 256,
+                .minimum_net_benefit_ns = 1,
+                .minimum_residency_generations = 0},
+            .participant_rebalance_policy = MoEOverlayParticipantRebalancePolicy{
+                .enabled = true,
+                .imbalance_threshold_per_mille = 1001,
+                .minimum_improvement_per_mille = 100,
+                .maximum_swaps_per_layer = 2,
+                .minimum_window_activations = 1},
+        });
+
+        // Build exact 3-transaction trace (T0, T1, T2) inside one PrefillChunk histogram window:
+        // T0: e2=2, e3=2, e5=3 | T1: e4=2, e1=3, e5=2 | T2: e0=2, e1=2, e3=3.
+        const auto win = observedRouteBatches(
+            {{2, 2, 3, 3, 5, 5, 5},
+             {4, 4, 1, 1, 1, 5, 5},
+             {0, 0, 1, 1, 3, 3, 3}},
+            1, ExpertHistogramSource::PrefillChunk, 1u);
+        ASSERT_TRUE(win->valid());
+
+        const auto tx = authority.proposeFromFrozenHistogramWindow(win);
+        ASSERT_TRUE(tx.valid());
+        ASSERT_FALSE(tx.empty()) << "Track 98 3-owner rotation must escape the 2-swap local minimum";
+        EXPECT_EQ(tx.migrations.size(), 3u);
+        EXPECT_GT(tx.economy.projected_service_gain_ns, 0u);
     }
 
 } // namespace llaminar2::test

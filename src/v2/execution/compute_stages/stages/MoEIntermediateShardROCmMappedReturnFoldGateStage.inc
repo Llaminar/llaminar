@@ -284,7 +284,11 @@ public:
                     .packet = packet,
                     .acquire = acquire,
                 };
-                if (!entry.valid())
+                // ROCmMappedOverlayReturnFoldGateKernel consumes both single-row decode
+                // and multi-row prefill buckets (e.g. prefill_bucket_512 on ROCm-trunk
+                // topologies) via the same packet+acquire descriptor struct; validate the
+                // underlying packet and acquire binding rather than enforcing physical_rows == 1.
+                if (!entry.packet.valid() || !entry.acquire.valid())
                     throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage remote lane entry invalid");
                 if (lane.retained_stage_count > 0u &&
                     tx.stageOrdinal() + 1u == lane.retained_stage_count)
