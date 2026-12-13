@@ -54,13 +54,52 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     const std::uint32_t sm_base = cu * 2u;
                     auto ld5pb = [&](int b, uint4 &pv, std::uint32_t &qv, std::uint16_t &sv, std::uint16_t &mv) __attribute__((always_inline)) {
                         const std::uint32_t bu = static_cast<std::uint32_t>(b);
-                        pv = NT ? fast_cb::loadBufSlc4(r_p, p_base + bu * 51200u)
-                                : fast_cb::loadBufL1D4(r_p, p_base + bu * 51200u);
-                        qv = NT ? fast_cb::loadBufSlc32(r_p, p_base + bu * 51200u + 16u)
-                                : fast_cb::loadBufL1D32(r_p, p_base + bu * 51200u + 16u);
+                        const std::uint32_t poff = p_base + bu * 51200u;
+                        pv = NT ? fast_cb::loadBufSlc4(r_p, poff)
+                                : fast_cb::loadBufL1D4(r_p, poff);
+                        qv = NT ? fast_cb::loadBufSlc32(r_p, poff + 16u)
+                                : fast_cb::loadBufL1D32(r_p, poff + 16u);
                         sv = fast_cb::loadBufL1D16(r_s, sm_base + bu * 5120u);
                         mv = fast_cb::loadBufL1D16(r_m, sm_base + bu * 5120u);
                     };
+                    if (__builtin_expect(r_count == 1, 1))
+                    {
+                        const std::uint32_t sr0 = static_cast<std::uint32_t>(src_rows[0]);
+                        const auto *s_q8_0 = s_q8_g + sr0 * 160u;
+                        const auto *s_mt_0 = s_mt_g + sr0 * 40u;
+                        float a = 0.0f;
+                        auto cs5pb1 = [&](int b, const uint4 &pv, std::uint32_t qv, std::uint16_t sv, std::uint16_t mv) __attribute__((always_inline)) {
+                            const U8 xq = *reinterpret_cast<SmemU8>(s_q8_0 + static_cast<std::uint32_t>(b) * 32u);
+                            const U2 xm = *reinterpret_cast<SmemU2>(s_mt_0 + static_cast<std::uint32_t>(b) * 8u);
+                            const float s_lo = __half2float(__ushort_as_half(sv));
+                            const float s_mn = __half2float(__ushort_as_half(mv));
+                            int dv = prefixSignedDot4SV(xq[0], (pv.x & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 0) & 0xFu), 0);
+                            dv = prefixSignedDot4SV(xq[1], (pv.y & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 4) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[2], (pv.z & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 8) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[3], (pv.w & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 12) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[4], ((pv.x >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 16) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[5], ((pv.y >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 20) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[6], ((pv.z >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 24) & 0xFu), dv);
+                            dv = prefixSignedDot4SV(xq[7], ((pv.w >> 4u) & 0x0F0F0F0Fu) | fast_cb::q5HighBitsFast((qv >> 28) & 0xFu), dv);
+                            const float mtx = __uint_as_float(xm[0]);
+                            const float mty = __uint_as_float(xm[1]);
+                            a = device_fp32_contract::add(
+                                a, device_native_quantised_contract::accumulate(
+                                       device_native_quantised_contract::singleScaleBlock(dv, s_lo, mtx),
+                                       device_native_quantised_contract::singleScaleCorrection(static_cast<int>(mty), s_mn, mtx)));
+                        };
+                        uint4 p0{}, p1{}, p2{};
+                        std::uint32_t q0 = 0u, q1 = 0u, q2 = 0u;
+                        std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u, m0 = 0u, m1 = 0u, m2 = 0u;
+                        ld5pb(0, p0, q0, s0, m0); ld5pb(1, p1, q1, s1, m1); ld5pb(2, p2, q2, s2, m2);
+                        cs5pb1(0, p0, q0, s0, m0); ld5pb(3, p0, q0, s0, m0);
+                        cs5pb1(1, p1, q1, s1, m1); ld5pb(4, p1, q1, s1, m1);
+                        cs5pb1(2, p2, q2, s2, m2);
+                        cs5pb1(3, p0, q0, s0, m0);
+                        cs5pb1(4, p1, q1, s1, m1);
+                        store_fn(0, col, a);
+                        return true;
+                    }
                     auto cs5pb = [&](int b, const uint4 &pv, std::uint32_t qv, std::uint16_t sv, std::uint16_t mv) __attribute__((always_inline)) {
                         const float s_lo = __half2float(__ushort_as_half(sv));
                         const float s_mn = __half2float(__ushort_as_half(mv));
@@ -99,18 +138,23 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                             }
                         }
                     };
-                    uint4 p0{}, p1{};
-                    std::uint32_t q0 = 0u, q1 = 0u;
-                    std::uint16_t s0 = 0u, s1 = 0u, m0 = 0u, m1 = 0u;
+                    uint4 p0{}, p1{}, p2{};
+                    std::uint32_t q0 = 0u, q1 = 0u, q2 = 0u;
+                    std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u, m0 = 0u, m1 = 0u, m2 = 0u;
                     ld5pb(0, p0, q0, s0, m0);
                     ld5pb(1, p1, q1, s1, m1);
+                    ld5pb(2, p2, q2, s2, m2);
 #pragma unroll 1
                     for (int b = 0; b < 5; ++b)
                     {
                         cs5pb(b, p0, q0, s0, m0);
+                        const int bn = (b + 3 < 5) ? (b + 3) : 4;
+                        ld5pb(bn, p0, q0, s0, m0);
+                        const uint4 tp = p0; const std::uint32_t tq = q0;
+                        const std::uint16_t ts = s0, tm = m0;
                         p0 = p1; q0 = q1; s0 = s1; m0 = m1;
-                        if (b + 2 < 5)
-                            ld5pb(b + 2, p1, q1, s1, m1);
+                        p1 = p2; q1 = q2; s1 = s2; m1 = m2;
+                        p2 = tp; q2 = tq; s2 = ts; m2 = tm;
                     }
                 }
                 else
@@ -218,11 +262,17 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     ld5sb(0, p0, q0, s0);
                     ld5sb(1, p1, q1, s1);
                     ld5sb(2, p2, q2, s2);
-                    cs5sb(0, p0, q0, s0); ld5sb(3, p0, q0, s0);
-                    cs5sb(1, p1, q1, s1); ld5sb(4, p1, q1, s1);
-                    cs5sb(2, p2, q2, s2);
-                    cs5sb(3, p0, q0, s0);
-                    cs5sb(4, p1, q1, s1);
+#pragma unroll 1
+                    for (int b = 0; b < 5; ++b)
+                    {
+                        cs5sb(b, p0, q0, s0);
+                        const int bn = (b + 3 < 5) ? (b + 3) : 4;
+                        ld5sb(bn, p0, q0, s0);
+                        const uint4 tp = p0; const std::uint32_t tq = q0, ts = s0;
+                        p0 = p1; q0 = q1; s0 = s1;
+                        p1 = p2; q1 = q2; s1 = s2;
+                        p2 = tp; q2 = tq; s2 = ts;
+                    }
                 }
 #pragma unroll
                 for (int r = 0; r < RMax; ++r)
@@ -421,38 +471,64 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     pv = NT ? fast_cb::loadBufSlc4(r_p, lin * 16u) : fast_cb::loadBufL1D4(r_p, lin * 16u);
                     sv = fast_cb::loadBufL1D16(r_s, lin * 2u);
                 };
-                float acc[RMax]{};
-                uint4 pA{};
-                std::uint16_t sA = 0u;
-                ld4n(0, pA, sA);
-#pragma unroll 1
-                for (int b = 0; b < 5; ++b)
+                std::uint32_t c03020100 = 0x03020100u;
+                asm("" : "+v"(c03020100));
+                auto decIQ4 = [&](std::uint32_t w, std::uint32_t &olo, std::uint32_t &ohi) __attribute__((always_inline)) {
+                    constexpr std::uint32_t kL0 = 0xbfad9881u, kL1 = 0xf6eaddcfu;
+                    constexpr std::uint32_t kL2 = 0x26190d01u, kL3 = 0x71594535u;
+                    const std::uint32_t li = w & 0x07070707u;
+                    const std::uint32_t lp0 = __builtin_amdgcn_perm(kL1, kL0, li);
+                    const std::uint32_t lp1 = __builtin_amdgcn_perm(kL3, kL2, li);
+                    std::uint32_t lsel;
+                    __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(lsel) : "s"(0x04040404u), "v"(w >> 1u), "v"(c03020100));
+                    olo = __builtin_amdgcn_perm(lp1, lp0, lsel);
+                    const std::uint32_t hw = w >> 4u;
+                    const std::uint32_t hi = hw & 0x07070707u;
+                    const std::uint32_t hp0 = __builtin_amdgcn_perm(kL1, kL0, hi);
+                    const std::uint32_t hp1 = __builtin_amdgcn_perm(kL3, kL2, hi);
+                    std::uint32_t hsel;
+                    __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(hsel) : "s"(0x04040404u), "v"(hw >> 1u), "v"(c03020100));
+                    ohi = __builtin_amdgcn_perm(hp1, hp0, hsel);
+                };
+                if (__builtin_expect(r_count == 1, 1))
                 {
-                    const float s_lo = __half2float(__ushort_as_half(sA));
-                    std::uint32_t c03020100 = 0x03020100u;
-                    asm("" : "+v"(c03020100));
-                    auto decIQ4 = [&](std::uint32_t w, std::uint32_t &olo, std::uint32_t &ohi) __attribute__((always_inline)) {
-                        constexpr std::uint32_t kL0 = 0xbfad9881u, kL1 = 0xf6eaddcfu;
-                        constexpr std::uint32_t kL2 = 0x26190d01u, kL3 = 0x71594535u;
-                        const std::uint32_t li = w & 0x07070707u;
-                        const std::uint32_t lp0 = __builtin_amdgcn_perm(kL1, kL0, li);
-                        const std::uint32_t lp1 = __builtin_amdgcn_perm(kL3, kL2, li);
-                        std::uint32_t lsel;
-                        __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(lsel) : "s"(0x04040404u), "v"(w >> 1u), "v"(c03020100));
-                        olo = __builtin_amdgcn_perm(lp1, lp0, lsel);
-                        const std::uint32_t hw = w >> 4u;
-                        const std::uint32_t hi = hw & 0x07070707u;
-                        const std::uint32_t hp0 = __builtin_amdgcn_perm(kL1, kL0, hi);
-                        const std::uint32_t hp1 = __builtin_amdgcn_perm(kL3, kL2, hi);
-                        std::uint32_t hsel;
-                        __asm__("v_bfi_b32 %0, %1, %2, %3" : "=v"(hsel) : "s"(0x04040404u), "v"(hw >> 1u), "v"(c03020100));
-                        ohi = __builtin_amdgcn_perm(hp1, hp0, hsel);
+                    const std::uint32_t sr0 = static_cast<std::uint32_t>(src_rows[0]);
+                    const auto *s_q8_0 = s_q8_g + sr0 * 160u;
+                    const auto *s_mt_0 = s_mt_g + sr0 * 40u;
+                    float a = 0.0f;
+                    auto cs4n1 = [&](int b, const uint4 &pv, std::uint16_t sv) __attribute__((always_inline)) {
+                        const U8 xq = *reinterpret_cast<SmemU8>(s_q8_0 + static_cast<std::uint32_t>(b) * 32u);
+                        const U2 xm = *reinterpret_cast<SmemU2>(s_mt_0 + static_cast<std::uint32_t>(b) * 8u);
+                        const float s_lo = __half2float(__ushort_as_half(sv));
+                        std::uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u, u4 = 0u, u5 = 0u, u6 = 0u, u7 = 0u;
+                        decIQ4(pv.x, u0, u4); decIQ4(pv.y, u1, u5); decIQ4(pv.z, u2, u6); decIQ4(pv.w, u3, u7);
+                        int dv = prefixSignedDot4SV(xq[0], u0, 0);
+                        dv = prefixSignedDot4SV(xq[1], u1, dv);
+                        dv = prefixSignedDot4SV(xq[2], u2, dv);
+                        dv = prefixSignedDot4SV(xq[3], u3, dv);
+                        dv = prefixSignedDot4SV(xq[4], u4, dv);
+                        dv = prefixSignedDot4SV(xq[5], u5, dv);
+                        dv = prefixSignedDot4SV(xq[6], u6, dv);
+                        dv = prefixSignedDot4SV(xq[7], u7, dv);
+                        a = device_fp32_contract::add(
+                            a, device_native_quantised_contract::singleScaleBlock(dv, s_lo, __uint_as_float(xm[0])));
                     };
+                    uint4 p0{}, p1{}, p2{};
+                    std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+                    ld4n(0, p0, s0); ld4n(1, p1, s1); ld4n(2, p2, s2);
+                    cs4n1(0, p0, s0); ld4n(3, p0, s0);
+                    cs4n1(1, p1, s1); ld4n(4, p1, s1);
+                    cs4n1(2, p2, s2);
+                    cs4n1(3, p0, s0);
+                    cs4n1(4, p1, s1);
+                    store_fn(0, col, a);
+                    return true;
+                }
+                float acc[RMax]{};
+                auto cs4n = [&](int b, const uint4 &pv, std::uint16_t sv) __attribute__((always_inline)) {
+                    const float s_lo = __half2float(__ushort_as_half(sv));
                     std::uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u, u4 = 0u, u5 = 0u, u6 = 0u, u7 = 0u;
-                    decIQ4(pA.x, u0, u4); decIQ4(pA.y, u1, u5); decIQ4(pA.z, u2, u6); decIQ4(pA.w, u3, u7);
-                    // Prefetch next block after pA/sA die -> overlaps entire r=0..RMax-1 dot loop with -8 VGPRs!
-                    if (b < 4)
-                        ld4n(b + 1, pA, sA);
+                    decIQ4(pv.x, u0, u4); decIQ4(pv.y, u1, u5); decIQ4(pv.z, u2, u6); decIQ4(pv.w, u3, u7);
                     const std::uint32_t qbo = static_cast<std::uint32_t>(b) * 32u;
                     const std::uint32_t mbo = static_cast<std::uint32_t>(b) * 8u;
 #pragma unroll
@@ -475,6 +551,18 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                 acc[r], device_native_quantised_contract::singleScaleBlock(dv, s_lo, __uint_as_float(xm[0])));
                         }
                     }
+                };
+                uint4 p0{}, p1{}, p2{};
+                std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u;
+                ld4n(0, p0, s0); ld4n(1, p1, s1); ld4n(2, p2, s2);
+#pragma unroll 1
+                for (int b = 0; b < 5; ++b)
+                {
+                    cs4n(b, p0, s0);
+                    const int bn = (b + 3 < 5) ? (b + 3) : 4;
+                    ld4n(bn, p0, s0);
+                    const uint4 tp = p0; const std::uint16_t ts = s0;
+                    p0 = p1; s0 = s1; p1 = p2; s1 = s2; p2 = tp; s2 = ts;
                 }
 #pragma unroll
                 for (int r = 0; r < RMax; ++r)
@@ -504,13 +592,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     };
                     float acc[RMax]{};
                     const std::uint32_t sc_sh = up.code_shift & 7u;
-                    uint4 ql{};
-                    uint2 qh{};
-                    std::uint32_t sw = 0u;
-                    ld6(0, ql, qh, sw);
-#pragma unroll 1
-                    for (int b = 0; b < 5; ++b)
-                    {
+                    auto cs6 = [&](int b, const uint4 &ql, const uint2 &qh, std::uint32_t sw) __attribute__((always_inline)) {
                         const float cur_d = (((static_cast<std::uint32_t>(b) + up.sb_phase) >> 3u) == idx0) ? d0 : d1;
                         const std::uint16_t cw = static_cast<std::uint16_t>((sw >> sc_sh) & 0xFFFFu);
                         const float s_lo = device_fp32_contract::multiply(cur_d, static_cast<float>(::llaminar2::native_quantised_q6_scale::low(cw)));
@@ -523,9 +605,6 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         const std::uint32_t w5 = static_cast<std::uint32_t>(fast_cb::decodeQ6Word(ql.y >> 4u, (qh.y >> 8u) & 0xFFu));
                         const std::uint32_t w6 = static_cast<std::uint32_t>(fast_cb::decodeQ6Word(ql.z >> 4u, (qh.y >> 16u) & 0xFFu));
                         const std::uint32_t w7 = static_cast<std::uint32_t>(fast_cb::decodeQ6Word(ql.w >> 4u, (qh.y >> 24u) & 0xFFu));
-                        // Prefetch next block after ql/qh/sw die -> overlaps entire r=0..RMax-1 dot loop with -7 VGPRs!
-                        if (b < 4)
-                            ld6(b + 1, ql, qh, sw);
                         const std::uint32_t qbo = static_cast<std::uint32_t>(b) * 32u;
                         const std::uint32_t mbo = static_cast<std::uint32_t>(b) * 8u;
 #pragma unroll
@@ -548,7 +627,16 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                                     acc[r], device_native_quantised_contract::dualScaleBlock(dlo, dhi, s_lo, s_hi, __uint_as_float(xm[0])));
                             }
                         }
-                    }
+                    };
+                    uint4 ql0{}, ql1{};
+                    uint2 qh0{}, qh1{};
+                    std::uint32_t sw0 = 0u, sw1 = 0u;
+                    ld6(0, ql0, qh0, sw0);
+                    ld6(1, ql1, qh1, sw1); cs6(0, ql0, qh0, sw0);
+                    ld6(2, ql0, qh0, sw0); cs6(1, ql1, qh1, sw1);
+                    ld6(3, ql1, qh1, sw1); cs6(2, ql0, qh0, sw0);
+                    ld6(4, ql0, qh0, sw0); cs6(3, ql1, qh1, sw1);
+                    cs6(4, ql0, qh0, sw0);
 #pragma unroll
                     for (int r = 0; r < RMax; ++r)
                         if (r < r_count) store_fn(r, col, acc[r]);
