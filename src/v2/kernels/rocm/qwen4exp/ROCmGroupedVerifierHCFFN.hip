@@ -21,14 +21,14 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn
 {
 namespace detail
 {
-    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardIQ4NL(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
-    const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept;
+    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardQ45a(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardQ45b(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardQ6(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardIQa(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardIQb(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardIQ4NL(int hc_cb, int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
+    const void *getHCFFNVerifierKernelShardIQc(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept;
     const void *getHCFFNVerifierM1Q8KernelFast() noexcept;
     const void *getHCFFNVerifierM1TP4FP16RouterQ8KernelFast() noexcept;
     const void *getHCFFNVerifierM1TP4FP32RouterQ8KernelFast() noexcept;
@@ -150,36 +150,63 @@ namespace
             (inv.routed_down_k_partitions >= (inv.routed_intermediate >> 5)) &&
             (inv.shared_down.k_partitions >= (inv.shared_intermediate >> 5));
 
+        const bool inj_compact16_ok =
+            (inv.hc.injection.encoding == WeightEncoding::Absent) ||
+            (inv.hc.injection.encoding == WeightEncoding::FP32 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 10240) ||
+            (inv.hc.injection.encoding == WeightEncoding::NativeQuantised &&
+             inv.hc.injection.quantised.codebook_id == 19 &&
+             inv.hc.injection.n == 4 && inv.hc.injection.k == 10240 &&
+             inv.hc.injection.k_partitions == 16);
+        const bool compact16 =
+            (arch_major == 9 && warp_size == 64 && cu_count == 60) &&
+            (inv.row_capacity >= 9 && inv.row_capacity <= 16) &&
+            (inv.hc.hidden == 2560 && inv.hc.low_rank == 320 && inv.hc.hc_down.k_partitions == 16) &&
+            (inv.hc.optional_read_logits_omittable || inv.hc.read_logits_out == nullptr) &&
+            inj_compact16_ok &&
+            (inv.num_experts == 512 && inv.top_k == 10) &&
+            (inv.router_weights.encoding == WeightEncoding::FP16 &&
+             inv.router_weights.n == 512 && inv.router_weights.k == 2560) &&
+            (inv.shared_gate_inp != nullptr) &&
+            (inv.routed_intermediate == 160 && inv.shared_intermediate == 160) &&
+            (inv.routed_gate_k_partitions == 16 && inv.routed_up_k_partitions == 16) &&
+            (inv.shared_gate.k_partitions == 16 && inv.shared_up.k_partitions == 16) &&
+            (inv.routed_down_k_partitions >= 5 && inv.shared_down.k_partitions >= 5) &&
+            (sh_g == 19 || (sh_g == 8 &&
+                            ((inv.shared_gate.quantised.metadata_layout & 0x80u) != 0u) &&
+                            ((inv.shared_up.quantised.metadata_layout & 0x80u) != 0u)));
+        const int compact_tier = compact8 ? 1 : (compact16 ? 2 : 0);
+
         if (inj_ok && lds_fits && (hcd == 19 || hcd == 4) && hcd == hcu && sh_g == sh_u && r_gu >= 0 && r_dn >= 0)
         {
             if (hcd == 4)
             {
-                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
             }
             else
             {
-                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ40(sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
-                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45a(sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
-                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ45b(sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
-                if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardQ6(sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
-                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQ4NL(hcd, sh_g, sh_d, r_gu, r_dn, compact_tier))
                     return fn;
-                if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQa(sh_g, sh_d, r_gu, r_dn, compact_tier))
                 {
                     needs_iq = true;
                     return fn;
                 }
-                if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQb(sh_g, sh_d, r_gu, r_dn, compact_tier))
                 {
                     needs_iq = true;
                     return fn;
                 }
-                if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn, compact8))
+                if (const void *fn = detail::getHCFFNVerifierKernelShardIQc(sh_g, sh_d, r_gu, r_dn, compact_tier))
                 {
                     needs_iq = true;
                     return fn;

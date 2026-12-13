@@ -124,6 +124,25 @@ namespace llaminar2
 #endif
         }
 
+        /**
+         * @brief Issue a non-temporal remote PCIe BAR inbox store on `gfx906`.
+         *
+         * Peer inboxes live in remote `hipDeviceMallocUncached` BAR apertures; emitting
+         * `global_store_* slc` avoids polluting local L2 lines with remote peer traffic
+         * while preserving exact `vmBarrier()` + system-scope release flag ordering.
+         */
+        template <typename T>
+        __device__ __forceinline__ void storeUncachedRemote(void *ptr, T val) noexcept
+        {
+#if defined(__gfx906__) && defined(__clang__)
+            auto *gptr = reinterpret_cast<T __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(ptr));
+            __builtin_nontemporal_store(val, gptr);
+#else
+            storeGlobal<T>(ptr, val);
+#endif
+        }
+
         /** @brief Preserve all four original bits with a scalar tail for unaligned operands. */
         __device__ __forceinline__ Vector loadVector(const float *p)
         {
@@ -1887,9 +1906,9 @@ namespace llaminar2
             {
                 // Phase 1: RS push (4 KB contiguous burst per peer) -> vmBarrier -> peer RS flag release.
                 const std::size_t rs_base = (rs_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first;
-                storeGlobal<Vector>(p1_inbox + rs_base + sh1 + e0, s1);
-                storeGlobal<Vector>(p2_inbox + rs_base + sh2 + e0, s2);
-                storeGlobal<Vector>(p3_inbox + rs_base + sh3 + e0, s3);
+                storeUncachedRemote<Vector>(p1_inbox + rs_base + sh1 + e0, s1);
+                storeUncachedRemote<Vector>(p2_inbox + rs_base + sh2 + e0, s2);
+                storeUncachedRemote<Vector>(p3_inbox + rs_base + sh3 + e0, s3);
                 vmBarrier();
                 if (tid < 4u && static_cast<int>(tid) != r)
                     releaseGlobalEpoch(my_release_flag + fidx0, rs_ep);
@@ -1916,9 +1935,9 @@ namespace llaminar2
                     __fadd_rn(__fadd_rn(__fadd_rn(v0[2], v1[2]), v2[2]), v3[2]),
                     __fadd_rn(__fadd_rn(__fadd_rn(v0[3], v1[3]), v2[3]), v3[3])};
                 const std::size_t ag_base = (ag_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first + own_sh;
-                storeGlobal<Vector>(p1_inbox + ag_base + e0, red);
-                storeGlobal<Vector>(p2_inbox + ag_base + e0, red);
-                storeGlobal<Vector>(p3_inbox + ag_base + e0, red);
+                storeUncachedRemote<Vector>(p1_inbox + ag_base + e0, red);
+                storeUncachedRemote<Vector>(p2_inbox + ag_base + e0, red);
+                storeUncachedRemote<Vector>(p3_inbox + ag_base + e0, red);
                 vmBarrier();
                 if (tid < 4u)
                     releaseGlobalEpoch(my_release_flag + fidx0, ag_ep);

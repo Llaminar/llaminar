@@ -28,9 +28,8 @@
  */
 #pragma once
 
-#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN1024Common.hip.inc"
+#include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNCompact16.hip.inc"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Dense.cuh"
-#include "kernels/rocm/common/ROCmKernargField.h"
 
 namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 {

@@ -17,11 +17,11 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         return reinterpret_cast<const void *>(groupedVerifierHCFFNM1Kernel<0>);
     }
 
-    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, bool compact8) noexcept
+    const void *getHCFFNVerifierKernelShardQ40(int sh_gu, int sh_dn, int r_gu, int r_dn, int compact_tier) noexcept
     {
         if (sh_gu == 19 && sh_dn == 19 && r_gu == 0 && r_dn == 0)
         {
-            if (compact8)
+            if (compact_tier == 1)
                 return reinterpret_cast<const void *>(groupedVerifierHCFFNCompact8Kernel<19, 19, 19, 0, 0>);
             return reinterpret_cast<const void *>(groupedVerifierHCFFNKernel<19, 19, 19, 0, 0>);
         }
