@@ -95,7 +95,23 @@ namespace
                 const auto *x = a.input + static_cast<std::size_t>(col / a.rank) * a.groupWidth;
                 const auto base = static_cast<std::size_t>(col) * a.groupWidth;
                 float acc = 0.0f;
-                for (auto k = lane; k < static_cast<unsigned>(a.groupWidth); k += 32u)
+                if (a.format == WeightFormat::BF16 && a.groupWidth == 4096)
+                {
+                    // Expose independent weight loads without reassociating the lane's FMA chain.
+                    const auto *w = static_cast<const std::uint16_t *>(a.weight) + base;
+                    for (unsigned k = lane; k < 4096; k += 128)
+                    {
+                        const float w0 = math::bf16ToFloat(w[k]);
+                        const float w1 = math::bf16ToFloat(w[k + 32]);
+                        const float w2 = math::bf16ToFloat(w[k + 64]);
+                        const float w3 = math::bf16ToFloat(w[k + 96]);
+                        acc = fmaf(w0, x[k], acc);
+                        acc = fmaf(w1, x[k + 32], acc);
+                        acc = fmaf(w2, x[k + 64], acc);
+                        acc = fmaf(w3, x[k + 96], acc);
+                    }
+                }
+                else for (auto k = lane; k < static_cast<unsigned>(a.groupWidth); k += 32u)
                 {
                     if (a.format == WeightFormat::Q8_0)
                     {

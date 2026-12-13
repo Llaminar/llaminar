@@ -34,7 +34,9 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
     const auto device = llaminar2::DeviceId::cuda(ordinal);
     ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
     ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
-    constexpr int groups = 4, rank = 64, width = 96, k = groups * rank, n = 137, hc = 4;
+    const auto replayWidth = [&](int width) {
+    SCOPED_TRACE(width);
+    constexpr int groups = 4, rank = 64, k = groups * rank, n = 137, hc = 4;
     constexpr std::size_t packBytes = k + (k / 32) * sizeof(float), guard = 16;
     const RowExtent row{1, nullptr};
     DeviceBuffer<float> input(groups * width), low(k + 2), projection(n + 2), trunk(hc * n + 2), post(hc), comb(hc * hc);
@@ -217,6 +219,17 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         }
     };
 
+    if (width == 4096)
+    {
+        using Encoding = backend::FloatingDecodeProjection::Encoding;
+        std::vector<std::uint16_t> native(b16.count);
+        for (std::size_t i = 0; i < native.size(); ++i)
+            native[i] = static_cast<std::uint16_t>(qat::bitsOf(bF[i]) >> 16);
+        upload(b16, native);
+        ASSERT_NO_FATAL_FAILURE(run(WeightFormat::BF16, aBF16.data,
+            backend::FloatingDecodeProjection{Encoding::BF16, b16.data, n, k}));
+        return;
+    }
     for (const auto &format : llaminar2::test::quantizedVerifierFormats())
     {
         SCOPED_TRACE(format.label);
@@ -237,4 +250,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeOutputProjectionAndHCReplay)
         upload(b16, native);
         ASSERT_NO_FATAL_FAILURE(run(WeightFormat::BF16, aBF16.data, backend::FloatingDecodeProjection{weight, b16.data, n, k}));
     }
+    };
+    ASSERT_NO_FATAL_FAILURE(replayWidth(96));
+    ASSERT_NO_FATAL_FAILURE(replayWidth(4096));
 }
