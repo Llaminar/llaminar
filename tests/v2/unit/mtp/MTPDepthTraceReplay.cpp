@@ -456,9 +456,6 @@ Json host(const Json &j,bool candidate_mode)
         decisions.back().update(observedInputs(v));
         decisions.back()["newly_emitted_tokens"]=v.token_witness;
         decisions.back()["published_state_tokens"]=publication.publishedStateTokens();
-        // Borrow the actual mode-exclusive measured owner, never last_decision_.
-        if(const auto *confirmation=controller.proposalConfirmation())
-            decisions.back()["promotion_streak"]=confirmation->completed_windows;
         decisions.back()["utility_probes"]=controller.stats().utility_probes;
         decisions.back()["utility_keeps"]=controller.stats().utility_keeps;
         decisions.back()["utility_returns"]=controller.stats().utility_returns;

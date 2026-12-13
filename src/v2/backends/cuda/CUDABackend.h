@@ -222,6 +222,15 @@ namespace llaminar2
             int partial_capacity,
             int device_id,
             void *stream) override;
+        bool enqueuePackShardTop2ConfidenceFromPartialsDevice(
+            void *pairs_output_device,
+            const void *partial_vals_device,
+            const void *partial_idxs_device,
+            int scan_count,
+            int vocab_offset,
+            bool indices_are_local,
+            int device_id,
+            void *stream) override;
         bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
             const void *gathered_pairs_device,
             int participants,
@@ -233,7 +242,8 @@ namespace llaminar2
             int device_id,
             void *stream,
             void *generation_control_device = nullptr,
-            int draft_slot = 0) override;
+            int draft_slot = 0,
+            int pair_stride = 2) override;
         bool enqueueFinalizeShardArgmaxRowsDevice(
             const void *gathered_pairs_device,
             int rows,

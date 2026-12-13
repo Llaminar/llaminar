@@ -12,17 +12,13 @@
 #pragma once
 
 #include "../config/RuntimeConfig.h"
-#include "MTPDepthCostProfile.h"
 #include "MTPDynamicPolicy2.h"
 #include "MTPPublicationWitness.h"
-#include "MTPReversibleProposalGate.h"
-#include "MTPSurvivalDepthSelector.h"
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
-#include <variant>
 
 namespace llaminar2
 {
@@ -207,16 +203,6 @@ namespace llaminar2
         const MTPDepthPolicyConfig &resolvedConfig() const noexcept { return config_; }
         /** @return Actual admitted host verification law for exact replay. */
         MTPVerifyMode verifyMode() const noexcept { return verify_mode_; }
-        /** @return Actual host-owned reversible comparison, never a GPU mirror. */
-        const MTPReversibleProposalState &utilityState() const noexcept { return utility_state_; }
-        /** @return Borrowed actual measured confirmation, or null for legacy mode.
-         * The pointer is an observation of the sole mode-exclusive host owner;
-         * configure/reset may replace that owner, so callers must not retain it.
-         */
-        const MTPProposalConfirmation *proposalConfirmation() const noexcept
-        { return std::get_if<MTPProposalConfirmation>(&proposal_history_); }
-        /** @return Immutable measured profile selected from the admitted context. */
-        MTPDepthCostProfile costProfile() const noexcept { return cost_profile_; }
         /** @return Last evaluated or deferred transition, for diagnostics. */
         const MTPDepthDecision &lastDecision() const { return last_decision_; }
 
@@ -290,32 +276,17 @@ namespace llaminar2
         bool depthZeroProbeReady() const;
 
         MTPDepthPolicyConfig config_;
-        /** Immutable cost authority; no table storage or live timing state. */
-        MTPDepthCostProfile cost_profile_;
-        /** Sole actual host comparison; current depth and R remain existing owners. */
-        MTPReversibleProposalState utility_state_;
         /** @brief Active verifier mode used to select generated policy rows. */
         MTPVerifyMode verify_mode_ = MTPVerifyMode::Greedy;
         int current_depth_ = 1;
         int steps_since_change_ = 0;
-        /** @brief Legacy history is inactive while measured confirmation owns this storage. */
-        struct LegacyProposalHistory
-        {
-            int promotion_streak = 0;
-            int generated_best_bad_streak = 0;
-        };
-        /**
-         * @brief Mode-exclusive CPU history, selected at configure/reset.
-         *
-         * Measured mode owns a persistent confirmation target independent of
-         * last_decision_, which is overwritten on every partial observation.
-         * The unmeasured mode retains its original two legacy history values.
-         */
-        std::variant<LegacyProposalHistory,MTPProposalConfirmation> proposal_history_{LegacyProposalHistory{}};
+        int promotion_streak_ = 0;
+        int generated_best_bad_streak_ = 0;
         MTPDepthWindow window_;
         MTPDepthDecision last_decision_;
         MTPDepthControllerStats stats_;
         std::vector<uint8_t> rejected_depths_;
+        int mtp2_entry_idx_ = -1;
         mtp2::MTPDynamicPolicy2Entry mtp2_policy_{};
         std::array<int32_t, mtp2::kPrefixHistogramWords> mtp2_prefix_hist_{};
         std::array<uint16_t, mtp2::kMaxDraftDepth> mtp2_draft_conf_q15_{};

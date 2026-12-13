@@ -17,7 +17,6 @@
  */
 #include "execution/mtp/MTPPrefixTreeContract.h"
 #include "execution/mtp/MTPPrefixTreeSelector.h"
-#include "execution/mtp/MTPSurvivalScoreInterval.h"
 #include <gtest/gtest.h>
 #include <cmath>
 #include <cstdint>
@@ -331,8 +330,9 @@ TEST(MTPPrefixTreeOptimizations, Section5ARenyi2CeilingAndTVRateCertificate)
 
 TEST(MTPPrefixTreeOptimizations, Section5BSubtreePruningDPReducesToChainIntervalAndSeparatesTrees)
 {
-    // 1. Reduce identically to MTPSurvivalScoreInterval on recorded TRAIN Python window:
-    //    d=5, R=4, A=8, Z=0, F=1 -> k=1 gives [4,4] accepted (V=[8,8]), k=4 gives [7,7] (V=[11,11]).
+    // 1. Exact closed-form chain truncation bounds on recorded TRAIN Python window:
+    //    d=5, R=4, A=8, Z=0, F=1 -> prefixes are {1,1,1,5} so pruned sums are 3+k = {4,5,6,7}.
+    const uint32_t expected_exact[4] = {4u, 5u, 6u, 7u};
     for (uint8_t k : {uint8_t{1}, uint8_t{2}, uint8_t{3}, uint8_t{4}})
     {
         MTPSubtreeEndpointPair pairs[6];
@@ -340,12 +340,8 @@ TEST(MTPPrefixTreeOptimizations, Section5BSubtreePruningDPReducesToChainInterval
             pairs[h] = {h, h < k ? h : k};
         const auto dp = evaluateSubtreePruningCompressedDP(4u, 8u, 0u, 1u, 5u, pairs, 6u);
         ASSERT_TRUE(dp.feasible);
-        const MTPPrefixWindowEvidence ev{
-            MTPPrefixEvidenceScope::NonStoppedUnclippedVerifiedState, 5u, 4u, 8u, 0u, 1u};
-        const auto ref = evaluateMTPPrefixSurvivalScore(ev, k, 54652u, 33853u);
-        ASSERT_TRUE(ref.valid());
-        EXPECT_EQ(4u + dp.min_pruned_accepted, ref.progress.lower);
-        EXPECT_EQ(4u + dp.max_pruned_accepted, ref.progress.upper);
+        EXPECT_EQ(dp.min_pruned_accepted, expected_exact[k - 1]);
+        EXPECT_EQ(dp.max_pruned_accepted, expected_exact[k - 1]);
     }
 
     // 2. Asymmetric tree example from Section 5B: T={a,b,aa,bb}, T'={a,aa}.

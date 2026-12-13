@@ -495,6 +495,26 @@ namespace llaminar2::mtp2
         }
 
         /**
+         * @brief Halve all 16 bin counts in place (`c >>= 1`, `PRIV = 0`).
+         *
+         * Provides exponential forgetting (~8-transaction effective window when
+         * invoked every 4 transactions) so Regime A adapts rapidly across prompt
+         * regime shifts without losing counterfactual smoothness.
+         */
+        LLAMINAR_MTP2_HD static void decayHalf(int32_t *words8) noexcept
+        {
+            if (!words8)
+                return;
+            for (uint32_t w = 0u; w < kPrefixHistogramWords; ++w)
+            {
+                const uint32_t packed = static_cast<uint32_t>(words8[w]);
+                const uint32_t lo = (packed & 0xFFFFu) >> 1u;
+                const uint32_t hi = ((packed >> 16u) & 0xFFFFu) >> 1u;
+                words8[w] = static_cast<int32_t>(lo | (hi << 16u));
+            }
+        }
+
+        /**
          * @brief Exact Track 105 counterfactual depth selector over the 32B
          *        prefix histogram and hardware cost ledger (`PRIV = 0`).
          *
@@ -531,6 +551,99 @@ namespace llaminar2::mtp2
             return best_d;
         }
     };
+
+    /**
+     * @brief Track 105 unified Regime A counterfactual + Kaplan-Meier depth selector (`PRIV = 0`).
+     *
+     * Used on execution engines without mid-transaction device conditionals
+     * (e.g., ROCm `HostScheduledCapturedTransactions` and `TieredOverlay`
+     * exact-row branch families). Evaluates EVERY depth `k in [min_depth, max_depth]`:
+     *   - For `k <= current_depth`: exact counterfactual progress from the 32B
+     *     prefix histogram `sum_L hist[L] * (1 + min(L, k)) / N`.
+     *   - For `k > current_depth`: Kaplan-Meier geometric tail extrapolation from
+     *     observed full-accept mass `f = sum_{L >= current} hist[L] / N`.
+     * Divides by exact hardware transaction time `cost_fn(k)` (us) to maximize
+     * verified renewal rate `E[L_k] / T(k)` with hysteresis and bounded upward probes.
+     */
+    template <typename CostFn>
+    LLAMINAR_MTP2_HD uint32_t selectNextDepthFromHistogram32B(
+        const int32_t *hist_words8,
+        uint32_t current_depth,
+        uint32_t min_depth,
+        uint32_t max_depth,
+        CostFn &&cost_fn,
+        float hysteresis_ratio = 1.015f) noexcept
+    {
+        if (!hist_words8 || min_depth == 0u || max_depth < min_depth || max_depth > kMaxDraftDepth)
+            return current_depth;
+        const uint32_t total_runs = MTPPrefixHistogram32B::totalRuns(hist_words8);
+        if (total_runs == 0u)
+            return current_depth;
+
+        const float inv_n = 1.0f / static_cast<float>(total_runs);
+        uint32_t full_count = 0u;
+        for (uint32_t l = current_depth; l < kPrefixHistogramBins; ++l)
+            full_count += static_cast<uint32_t>(MTPPrefixHistogram32B::countAt(hist_words8, l));
+        const float full_mass = static_cast<float>(full_count) * inv_n;
+
+        float p_tail = 0.0f;
+        if (full_mass > 1e-6f && current_depth > 0u)
+        {
+            const float raw_p = ::expf(::logf(full_mass) / static_cast<float>(current_depth));
+            p_tail = raw_p > 0.96f ? 0.96f : (raw_p < 0.0f ? 0.0f : raw_p);
+        }
+
+        const float base_progress_curr =
+            static_cast<float>(MTPPrefixHistogram32B::counterfactualProgress(hist_words8, current_depth)) * inv_n;
+        const float curr_cost = cost_fn(current_depth);
+        const float curr_rate = (curr_cost > 0.0f) ? (base_progress_curr / curr_cost) : 0.0f;
+
+        uint32_t best_k = current_depth;
+        float best_rate = curr_rate;
+        for (uint32_t k = min_depth; k <= max_depth; ++k)
+        {
+            float expected_progress = 0.0f;
+            if (k <= current_depth)
+            {
+                expected_progress =
+                    static_cast<float>(MTPPrefixHistogram32B::counterfactualProgress(hist_words8, k)) * inv_n;
+            }
+            else
+            {
+                float tail = 0.0f;
+                float p_pow = p_tail;
+                for (uint32_t step = current_depth; step < k; ++step)
+                {
+                    tail += p_pow;
+                    p_pow *= p_tail;
+                }
+                expected_progress = base_progress_curr + full_mass * tail;
+            }
+            const float cost_us = cost_fn(k);
+            if (!(cost_us > 0.0f))
+                continue;
+            const float rate = expected_progress / cost_us;
+            if (rate > best_rate)
+            {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+
+        if (best_k == current_depth || !(best_rate > curr_rate * hysteresis_ratio))
+            return current_depth;
+        if (best_k > current_depth)
+        {
+            // Bound upward exploration per window so the tail is empirically verified;
+            // allow crossing the d=7->8 cliff directly when beneficial.
+            const uint32_t cap = (current_depth == 7u && best_k >= 8u)
+                ? (current_depth + 4u)
+                : (current_depth + 3u);
+            return best_k < cap ? best_k : cap;
+        }
+        // Downward moves are 100% exact counterfactuals (zero extrapolation).
+        return best_k;
+    }
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     /**

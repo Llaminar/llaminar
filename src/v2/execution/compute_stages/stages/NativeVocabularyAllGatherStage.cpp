@@ -101,9 +101,12 @@ namespace llaminar2
         execution.requirePreparedInput(params_.local_logits);
         execution.requirePreparedOutput(params_.full_logits);
         auto *output = static_cast<float *>(params_.full_logits->gpu_data_ptr());
-        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs ||
+            params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads)
         {
-            const NativeCollectiveRows pair_rows(params_.rows, 2u);
+            const std::size_t slot_floats =
+                (params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads) ? 4u : 2u;
+            const NativeCollectiveRows pair_rows(params_.rows, slot_floats);
             const std::size_t gather_off = shardArgmaxGatherOffsetFloats(params_.rows.capacity());
             const std::size_t send_bytes = pair_rows.bankElements() * sizeof(float);
             const std::size_t recv_bytes = send_bytes * members_.size();
@@ -124,6 +127,7 @@ namespace llaminar2
             PerfStatsCollector::addCounter("collective", "native_shard_argmax_allgather_graph_nodes", 1.0, "capture",
                 params_.device_id.toString(), {{"rows_capacity", std::to_string(params_.rows.capacity())},
                     {"participants", std::to_string(members_.size())},
+                    {"slot_floats", std::to_string(slot_floats)},
                     {"live_rows", params_.rows.countOwner() ? "device" : "fixed"}});
             return true;
         }
@@ -252,9 +256,12 @@ namespace llaminar2
 
     std::size_t NativeVocabularyAllGatherStage::estimatedMemoryBytes() const
     {
-        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs ||
+            params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads)
         {
-            const NativeCollectiveRows pair_rows(params_.rows, 2u);
+            const std::size_t slot_floats =
+                (params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads) ? 4u : 2u;
+            const NativeCollectiveRows pair_rows(params_.rows, slot_floats);
             return pair_rows.bankElements() * sizeof(float) * (members_.size() + 1u);
         }
         return rows_.bankElements() * sizeof(float) * (members_.size() + 1);
@@ -275,7 +282,8 @@ namespace llaminar2
     StageBufferContract NativeVocabularyAllGatherStage::bufferContract() const
     {
         auto builder = StageBufferContract::build().addInput(params_.input_id);
-        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+        if (params_.payload_mode == PayloadMode::ShardArgmaxPairs ||
+            params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads)
             builder.addInput(params_.output_id);
         return builder.addOutput(params_.output_id);
     }
@@ -285,7 +293,8 @@ namespace llaminar2
         StageDumpInfo result;
         result.addScalarInt("participant", params_.participant)
               .addScalarInt("rows_capacity", params_.rows.capacity())
-              .addScalarBool("shard_argmax_pairs", params_.payload_mode == PayloadMode::ShardArgmaxPairs);
+              .addScalarBool("shard_argmax_pairs", params_.payload_mode == PayloadMode::ShardArgmaxPairs)
+              .addScalarBool("shard_argmax_top2_quads", params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads);
         result.addInput("local_logits", params_.local_logits, params_.local_logits->rows(), params_.local_logits->cols());
         result.addOutput("full_logits", params_.full_logits, params_.full_logits->rows(), params_.full_logits->cols());
         return result;
@@ -296,6 +305,7 @@ namespace llaminar2
         if (m <= 0)
             throw std::invalid_argument("Native vocabulary workspace preview needs positive operation rows");
         if (params_.payload_mode == PayloadMode::ShardArgmaxPairs ||
+            params_.payload_mode == PayloadMode::ShardArgmaxTop2Quads ||
             params_.placement_mode == PlacementMode::DirectPeerPush)
             return {};
         // Serial decode may publish the shared bank before the larger retained

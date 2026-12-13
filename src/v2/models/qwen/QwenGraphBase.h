@@ -860,6 +860,7 @@ namespace llaminar2
             DeviceId device = DeviceId::cpu();
             std::string stage_name;
             bool compact_shard_argmax = false;
+            bool compact_shard_argmax_top2 = false;
         };
 
         /**

@@ -968,7 +968,9 @@ namespace llaminar2
             params.input_id = request.input_id;
             params.output_id = request.output_id;
             params.payload_mode = request.compact_shard_argmax
-                ? NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs
+                ? (request.compact_shard_argmax_top2
+                       ? NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxTop2Quads
+                       : NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs)
                 : NativeVocabularyAllGatherStage::PayloadMode::FullVocabulary;
             params.stage_name = request.stage_name;
             graph.addNode(request.stage_name, std::make_unique<NativeVocabularyAllGatherStage>(params), request.device);

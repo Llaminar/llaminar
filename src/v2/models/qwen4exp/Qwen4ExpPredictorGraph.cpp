@@ -267,6 +267,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             .argmax_partial_indices_device = input.argmax_partial_indices_device,
             .argmax_partial_capacity = input.argmax_partial_capacity,
             .pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED,
+            .pack_shard_top2_confidence = device.is_cuda(),
         };
     }
     const int serial_lm_width = serialEquivalentLMHeadPartitionWidth(
@@ -339,6 +340,7 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             phase_a.rocm_fused_allgather_offset_floats = gather_offset_floats;
         }
 #endif
+        phase_a.pack_shard_top2_confidence = false;
         const auto screen_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
             graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
             head_ready, phase_a, config_.lm_head_shadow_screen_policy,
@@ -402,7 +404,8 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
               .collective = collective, .local_logits = output.logits, .full_logits = output.gathered_logits,
               .rows = rows.tokens(), .input_id = BufferId::MTP_LOGITS, .output_id = BufferId::MTP_LOGITS_GATHERED,
               .device = device, .stage_name = context.prefix + "lm_head_allgather",
-              .compact_shard_argmax = use_compact_shard_argmax});
+              .compact_shard_argmax = use_compact_shard_argmax,
+              .compact_shard_argmax_top2 = use_fused_lm_head_argmax && device.is_cuda()});
     sealInferenceTransactionGraph(graph, terminal);
     Qwen4ExpPredictorBuilder::declareNativeCaptureWave(graph, context, invocation, terminal);
 #ifdef HAVE_CUDA

@@ -636,6 +636,30 @@ namespace llaminar2
             // owns exactly one fresh measured request before collector reset.
             publishMTPDepthTransactionRecord(record, static_cast<int>(mtp_stats_.verifier_runs),
                 runner_->primaryDeviceId().toString(), "benchmark_single_request", "cpu_host");
+            if (!budget_limited && !publication.modelStopped())
+            {
+                const auto &q15 = mtp_depth_controller_->lastDraftConfidencesQ15();
+                std::string q_csv;
+                const int played = std::min<int>(
+                    effective_depth, static_cast<int>(q15.size()));
+                for (int h = 0; h < played; ++h)
+                {
+                    if (h) q_csv.push_back(',');
+                    q_csv += std::to_string(q15[static_cast<size_t>(h)]);
+                }
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "depth_transaction_trace.cpu_mtp2_conf",
+                    1.0,
+                    "decode",
+                    runner_->primaryDeviceId().toString(),
+                    {{"diagnostic", "untimed_depth_transaction_trace_v3"},
+                     {"authority", "cpu_host"},
+                     {"transaction_count", std::to_string(mtp_stats_.verifier_runs)},
+                     {"played_depth", std::to_string(played)},
+                     {"accepted_prefix", std::to_string(accepted_speculative_prefix)},
+                     {"draft_conf_q15", std::move(q_csv)}});
+            }
         }
         if (decision.evaluated)
         {

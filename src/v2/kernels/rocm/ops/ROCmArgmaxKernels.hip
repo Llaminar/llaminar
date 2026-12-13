@@ -1189,7 +1189,111 @@ __global__ void rocm_argmax_finalize_f32_shard_local_to_pairs_kernel(
 }
 
 /**
- * @brief Reduce `participants` gathered `(value, global_token)` pairs for 1 draft row and
+ * @brief Pack shard runner-up confidence into `pairs_output[2]` directly from the L2-resident
+ *        Track 70 Q4_0 shadow upper-bound vector `d_ub[0..local_vocab-1]` (`top1_val - max(0, ub[top1] - max_{j!=top1} ub[j])`).
+ */
+__global__ void rocm_pack_shard_top2_from_ub_kernel(
+    float *__restrict__ pairs_output,
+    const float *__restrict__ d_ub,
+    int local_vocab,
+    int vocab_offset)
+{
+    __shared__ float s_warp[16];
+    const int tid = static_cast<int>(threadIdx.x);
+    const float top1_val = pairs_output[0];
+    const int top1_global_idx = __float_as_int(pairs_output[1]);
+    if (top1_val <= -1e30f || local_vocab <= 1 || d_ub == nullptr)
+    {
+        if (tid == 0)
+        {
+            pairs_output[2] = -FLT_MAX;
+            pairs_output[3] = 0.0f;
+        }
+        return;
+    }
+    const int top1_local = top1_global_idx - vocab_offset;
+    float local_second = -FLT_MAX;
+    const int vec_n = local_vocab >> 2;
+    const float4 *ub4 = reinterpret_cast<const float4 *>(d_ub);
+    for (int i = tid; i < vec_n; i += static_cast<int>(blockDim.x))
+    {
+        const float4 v = ub4[i];
+        const int base = i << 2;
+        if (base + 0 != top1_local && v.x > local_second) local_second = v.x;
+        if (base + 1 != top1_local && v.y > local_second) local_second = v.y;
+        if (base + 2 != top1_local && v.z > local_second) local_second = v.z;
+        if (base + 3 != top1_local && v.w > local_second) local_second = v.w;
+    }
+    for (int c = (vec_n << 2) + tid; c < local_vocab; c += static_cast<int>(blockDim.x))
+    {
+        if (c != top1_local)
+        {
+            const float v = d_ub[c];
+            if (v > local_second) local_second = v;
+        }
+    }
+    for (int offset = warpSize >> 1; offset > 0; offset >>= 1)
+    {
+        const float other = __shfl_down(local_second, offset);
+        if (other > local_second) local_second = other;
+    }
+    const int warp_id = tid / warpSize;
+    const int lane_id = tid & (warpSize - 1);
+    if (lane_id == 0)
+        s_warp[warp_id] = local_second;
+    __syncthreads();
+    if (tid == 0)
+    {
+        const int nwarps = static_cast<int>(blockDim.x) / warpSize;
+        float ub_second = -FLT_MAX;
+        for (int w = 0; w < nwarps; ++w)
+            if (s_warp[w] > ub_second) ub_second = s_warp[w];
+        const float ub_top1 =
+            (top1_local >= 0 && top1_local < local_vocab) ? d_ub[top1_local] : ub_second;
+        const float ub_margin = (ub_top1 > ub_second) ? (ub_top1 - ub_second) : 0.0f;
+        pairs_output[2] = (ub_second > -1e30f) ? (top1_val - ub_margin) : -FLT_MAX;
+        pairs_output[3] = 0.0f;
+    }
+}
+
+/**
+ * @brief Pack this shard's exact runner-up logit (`pairs_output[2]`) from already-produced
+ *        partial `(val, idx)` arrays into the 16-byte `(top1_val, top1_idx, top2_val, 0)` quad.
+ */
+__global__ void rocm_pack_shard_top2_confidence_from_partials_kernel(
+    float *__restrict__ pairs_output,
+    const float *__restrict__ partial_vals,
+    const int *__restrict__ partial_idxs,
+    int scan_count,
+    int vocab_offset,
+    int indices_are_local)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0)
+        return;
+    const float top1_val = pairs_output[0];
+    const int top1_global_idx = __float_as_int(pairs_output[1]);
+    float second_val = -FLT_MAX;
+    if (top1_val > -1e30f && scan_count > 0 && partial_vals != nullptr && partial_idxs != nullptr)
+    {
+        for (int i = 0; i < scan_count; ++i)
+        {
+            const int idx = partial_idxs[i];
+            if (idx == INT_MAX || idx < 0)
+                continue;
+            const int global_i = indices_are_local ? (vocab_offset + idx) : idx;
+            if (global_i == top1_global_idx)
+                continue;
+            const float v = partial_vals[i];
+            if (v > second_val && v <= top1_val)
+                second_val = v;
+        }
+    }
+    pairs_output[2] = second_val;
+    pairs_output[3] = 0.0f;
+}
+
+/**
+ * @brief Reduce `participants` gathered `(value, global_token[, shard_second, pad])` slots for 1 draft row and
  *        publish directly into the chained MTP sidecar draft/condition/position slots.
  */
 __global__ void rocm_finalize_shard_argmax_publish_mtp_chain_kernel(
@@ -1201,26 +1305,36 @@ __global__ void rocm_finalize_shard_argmax_publish_mtp_chain_kernel(
     int *__restrict__ chain_position_id,
     int chain_position_increment,
     int *__restrict__ generation_control,
-    int draft_slot)
+    int draft_slot,
+    int pair_stride)
 {
     if (threadIdx.x != 0 || blockIdx.x != 0)
         return;
     float best_val = -FLT_MAX;
     float second_val = -FLT_MAX;
     int best_idx = INT_MAX;
+    const size_t stride = static_cast<size_t>(pair_stride >= 2 ? pair_stride : 2);
     for (int p = 0; p < participants; ++p)
     {
-        const float val = gathered_pairs[static_cast<size_t>(p) * 2u + 0u];
-        const int idx = __float_as_int(gathered_pairs[static_cast<size_t>(p) * 2u + 1u]);
+        const size_t base = static_cast<size_t>(p) * stride;
+        const float val = gathered_pairs[base + 0u];
+        const int idx = __float_as_int(gathered_pairs[base + 1u]);
         if (rocm_argmax_better(val, idx, best_val, best_idx))
         {
-            second_val = best_val;
+            if (best_val > second_val)
+                second_val = best_val;
             best_val = val;
             best_idx = idx;
         }
         else if (val > second_val)
         {
             second_val = val;
+        }
+        if (stride >= 4u)
+        {
+            const float shard_second = gathered_pairs[base + 2u];
+            if (shard_second > second_val)
+                second_val = shard_second;
         }
     }
     out_value[0] = best_val;
@@ -1367,6 +1481,45 @@ bool rocmOps_argmax_f32_rows_shard_local_to_pairs(
     return true;
 }
 
+bool rocmOps_pack_shard_top2_confidence_from_partials(
+    float *pairs_output,
+    const float *partial_vals,
+    const int *partial_idxs,
+    int scan_count,
+    int vocab_offset,
+    int indices_are_local,
+    int device_idx,
+    void *stream)
+{
+    if (!pairs_output || !stream)
+        return false;
+    llaminar2::HipDeviceGuard::setDevice(device_idx);
+    if (partial_idxs == nullptr && partial_vals != nullptr &&
+        scan_count > 0 && indices_are_local != 0)
+    {
+        hipLaunchKernelGGL(
+            rocm_pack_shard_top2_from_ub_kernel,
+            dim3(1), dim3(512), 0, static_cast<hipStream_t>(stream),
+            pairs_output, partial_vals, scan_count, vocab_offset);
+    }
+    else
+    {
+        hipLaunchKernelGGL(
+            rocm_pack_shard_top2_confidence_from_partials_kernel,
+            dim3(1), dim3(1), 0, static_cast<hipStream_t>(stream),
+            pairs_output, partial_vals, partial_idxs,
+            scan_count, vocab_offset, indices_are_local);
+    }
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess)
+    {
+        fprintf(stderr, "ROCm pack shard top2 confidence launch failed: %s\n",
+                hipGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
 bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
     const float *gathered_pairs,
     int participants,
@@ -1377,12 +1530,13 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
     int chain_position_increment,
     int *generation_control,
     int draft_slot,
+    int pair_stride,
     int device_idx,
     void *stream)
 {
     if (!gathered_pairs || participants < 2 || !out_value || !out_index ||
         !chain_condition_token || !chain_position_id ||
-        chain_position_increment <= 0 || !stream)
+        chain_position_increment <= 0 || pair_stride < 2 || !stream)
     {
         return false;
     }
@@ -1392,7 +1546,7 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
         dim3(1), dim3(1), 0, static_cast<hipStream_t>(stream),
         gathered_pairs, participants, out_value, out_index,
         chain_condition_token, chain_position_id, chain_position_increment,
-        generation_control, draft_slot);
+        generation_control, draft_slot, pair_stride);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess)
     {
@@ -1417,7 +1571,7 @@ bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
     return rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
         gathered_pairs, participants, out_value, out_index,
         chain_condition_token, chain_position_id, chain_position_increment,
-        nullptr, 0, device_idx, stream);
+        nullptr, 0, 2, device_idx, stream);
 }
 
 bool rocmOps_finalize_shard_argmax_rows(

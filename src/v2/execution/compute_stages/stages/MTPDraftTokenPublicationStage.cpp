@@ -192,7 +192,8 @@ namespace llaminar2
                     params_.device_id.gpu_ordinal(),
                     stream,
                     params_.generation_control_device,
-                    params_.destination_slot))
+                    params_.destination_slot,
+                    params_.shard_argmax_pair_stride))
             {
                 LOG_ERROR("[MTPDraftTokenPublicationStage] Compact shard-argmax MTP publication failed");
                 return false;
@@ -277,6 +278,7 @@ namespace llaminar2
         info.addScalarInt("prior_draft_count", params_.prior_draft_count);
         info.addScalarBool("apply_penalties", params_.apply_penalties);
         info.addScalarInt("shard_argmax_participants", params_.shard_argmax_participants);
+        info.addScalarInt("shard_argmax_pair_stride", params_.shard_argmax_pair_stride);
         return info;
     }
 
@@ -349,6 +351,8 @@ namespace llaminar2
                    other.argmax_partial_capacity &&
                params_.shard_argmax_participants ==
                    other.shard_argmax_participants &&
+               params_.shard_argmax_pair_stride ==
+                   other.shard_argmax_pair_stride &&
                params_.generation_control_device ==
                    other.generation_control_device &&
                params_.diagnostic_condition_token_device ==

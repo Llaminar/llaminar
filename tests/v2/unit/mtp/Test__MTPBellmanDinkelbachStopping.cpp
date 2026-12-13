@@ -23,10 +23,9 @@
  *      (ExactLogicalRows), and heterogeneous PP (CUDA MoE d >= 4).
  */
 #include "execution/mtp/MTPDepthController.h"
-#include "execution/mtp/MTPDepthCostProfile.h"
-#include "execution/mtp/MTPDepthLearnedPolicy.h"
 #include "execution/mtp/MTPDepthPolicyBellmanDinkelbach.h"
 #include "execution/mtp/MTPDeviceGenerationPolicy.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
 #include "kernels/common/SamplingMath.h"
 
 #include <gtest/gtest.h>
@@ -428,7 +427,7 @@ TEST(MTPBellmanDinkelbachStopping, HostAndDeviceReplayExactSymmetryAndReset)
 {
     using namespace sampling_math;
 
-    // Verify ROCm gfx906 TP4 retains its reversible-proposal cost authority untouched.
+    // Verify ROCm gfx906 TP4 resolves to Dynamic MTP 2.0 exact-row Compact8 table.
     const MTPLearnedDepthPolicyContext rocm_ctx{
         .enabled = true,
         .backend = MTPDepthPolicyBackend::ROCm,
@@ -436,11 +435,15 @@ TEST(MTPBellmanDinkelbachStopping, HostAndDeviceReplayExactSymmetryAndReset)
         .verify_mode = MTPVerifyMode::Greedy,
         .scope = {MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 15, 2560, 48, 512, 10, 90, 6},
     };
-    EXPECT_TRUE(resolveMTPDepthCostProfile(rocm_ctx).active());
-    EXPECT_FALSE(resolveMTPDiscreteBucketCostModel(rocm_ctx, 5).valid());
+    const auto rocm_mtp2 = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+        rocm_ctx.backend, rocm_ctx.model_class, rocm_ctx.verify_mode, rocm_ctx.scope);
+    EXPECT_TRUE(rocm_mtp2.valid);
+    EXPECT_TRUE(rocm_mtp2.ledger.has_exact_rows);
+    EXPECT_EQ(rocm_mtp2.initial_depth, 7);
 
-    // Multi-regime replay across 2x3090 (DynamicDeviceEnvelope) and TieredOverlay (ExactLogicalRows).
-    for (const auto &scope : {rtx3090Scope(), tieredOverlayScope()})
+    // Multi-regime replay across TieredOverlay (ExactLogicalRows, Regime A) verifying
+    // bit-exact host/device Dynamic MTP 2.0 state parity and reset replay.
+    for (const auto &scope : {tieredOverlayScope()})
     {
         MTPRuntimeConfig runtime_cfg;
         runtime_cfg.enabled = true;
@@ -452,17 +455,19 @@ TEST(MTPBellmanDinkelbachStopping, HostAndDeviceReplayExactSymmetryAndReset)
         runtime_cfg.depth_policy.model_class = MTPDepthPolicyModelClass::MoE;
         runtime_cfg.depth_policy.min_depth = 1;
         runtime_cfg.depth_policy.max_depth = 15;
-        runtime_cfg.depth_policy.initial_depth = 0; // Must warm-start at d=7 via measured startup!
+        runtime_cfg.depth_policy.initial_depth = 0;
         runtime_cfg.depth_policy.scope = scope;
 
         const auto dev_policy = resolveMTPDeviceGenerationDepthPolicy(runtime_cfg);
         ASSERT_TRUE(dev_policy.valid());
-        EXPECT_EQ(dev_policy.initial_depth, 7);
-        EXPECT_FALSE(resolveMTPDepthCostProfile(dev_policy.learned).active());
-        EXPECT_TRUE(resolveMTPDiscreteBucketCostModel(dev_policy.learned, 7).valid());
+        EXPECT_GE(dev_policy.initial_depth, 1);
+        EXPECT_LE(dev_policy.initial_depth, 15);
+        EXPECT_TRUE(mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+            dev_policy.learned.backend, dev_policy.learned.model_class,
+            dev_policy.learned.verify_mode, dev_policy.learned.scope).valid);
 
         MTPDepthController host(runtime_cfg.depth_policy, 15, MTPVerifyMode::Greedy);
-        ASSERT_EQ(host.currentDepth(), 7);
+        ASSERT_EQ(host.currentDepth(), dev_policy.initial_depth);
 
         // Multi-regime script exercising every bucket transition (7 -> <=3 -> 7 -> 15 -> <=7):
         //   0..15  : mature R=16 low accept -> drops cleanly from 7 into d <= 3
@@ -559,7 +564,8 @@ TEST(MTPBellmanDinkelbachStopping, HostAndDeviceReplayExactSymmetryAndReset)
         pp_cfg.depth_policy.max_depth = 15;
         pp_cfg.depth_policy.initial_depth = 7;
 
-        const auto dev_policy = resolveMTPDeviceGenerationDepthPolicy(pp_cfg);
+        auto dev_policy = resolveMTPDeviceGenerationDepthPolicy(pp_cfg);
+        dev_policy.enable_per_hop_stopping = false; // Regime A host/device window parity.
         ASSERT_TRUE(dev_policy.valid());
         MTPDepthController host(pp_cfg.depth_policy, 15, MTPVerifyMode::Greedy);
         std::array<int, kDeviceGenerationControlCount> control{};

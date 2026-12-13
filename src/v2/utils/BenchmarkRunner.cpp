@@ -523,6 +523,8 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
             "mtp.depth_transaction_trace.initial",
             "mtp.depth_transaction_trace.record",
             "mtp.depth_transaction_trace.final",
+            "mtp.depth_transaction_trace.mtp2_pav",
+            "mtp.depth_transaction_trace.cpu_mtp2_conf",
             "mtp.output_tokens",
             "mtp.grouped_outcome_host_state_publications",
             "tp_allreduce_bom",
@@ -709,7 +711,9 @@ nlohmann::json observeFixedNativePipelineTerminal(const IOrchestrationRunner& ru
                 record.name.starts_with("depth_transaction_trace.") &&
                 record.name != "depth_transaction_trace.initial" &&
                 record.name != "depth_transaction_trace.record" &&
-                record.name != "depth_transaction_trace.final")
+                record.name != "depth_transaction_trace.final" &&
+                record.name != "depth_transaction_trace.mtp2_pav" &&
+                record.name != "depth_transaction_trace.cpu_mtp2_conf")
                 continue;
             records_json.push_back(perfStatRecordToJson(record));
         }

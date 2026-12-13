@@ -956,7 +956,12 @@ cuda_commit_device_generation_and_derive_speculative_publication_metadata_kernel
             ? out_all_drafts_accepted_flags + request_index
             : nullptr,
         out_stopped_flags ? out_stopped_flags + request_index : nullptr,
-        depth_transaction_trace);
+        depth_transaction_trace,
+        depth_transaction_trace
+            ? &reinterpret_cast<llaminar2::sampling_math::MTPDiagnosticRecordStorage *>(
+                   depth_transaction_trace)
+                   ->trace_with_mtp2.mtp2_calibration
+            : nullptr);
 
     if (committed && out_ok && out_ok[request_index] != 0 &&
         has_complete_verifier_identity_binding &&

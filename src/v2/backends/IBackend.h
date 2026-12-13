@@ -1248,7 +1248,28 @@ namespace llaminar2
         }
 
         /**
-         * @brief Finalize `participants` gathered `(value, global_id)` pairs into MTP chain draft slots.
+         * @brief Pack this shard's runner-up logit (`pairs_output[2]`) from already-produced
+         *        partial `(val, idx)` buffers into the 16-byte `(top1_val, top1_idx, top2_val, 0)`
+         *        draft shard-argmax quad prior to cross-TP AllGather.
+         */
+        virtual bool enqueuePackShardTop2ConfidenceFromPartialsDevice(
+            void *pairs_output_device,
+            const void *partial_vals_device,
+            const void *partial_idxs_device,
+            int scan_count,
+            int vocab_offset,
+            bool indices_are_local,
+            int device_id,
+            void *stream)
+        {
+            (void)pairs_output_device; (void)partial_vals_device; (void)partial_idxs_device;
+            (void)scan_count; (void)vocab_offset; (void)indices_are_local;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Finalize `participants` gathered `(value, global_id[, second_val, pad])` slots into MTP chain draft slots.
          */
         virtual bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
             const void *gathered_pairs_device,
@@ -1261,13 +1282,14 @@ namespace llaminar2
             int device_id,
             void *stream,
             void *generation_control_device = nullptr,
-            int draft_slot = 0)
+            int draft_slot = 0,
+            int pair_stride = 2)
         {
             (void)gathered_pairs_device; (void)participants; (void)out_value_device;
             (void)out_index_device; (void)chain_condition_token_device;
             (void)chain_position_id_device; (void)chain_position_increment;
             (void)device_id; (void)stream;
-            (void)generation_control_device; (void)draft_slot;
+            (void)generation_control_device; (void)draft_slot; (void)pair_stride;
             return false;
         }
 

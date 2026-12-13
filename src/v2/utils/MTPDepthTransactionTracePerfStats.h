@@ -101,4 +101,44 @@ inline void publishMTPDepthTransactionFinal(std::span<const int, sampling_math::
         tags.emplace("control_word_" + std::to_string(word), std::to_string(control[word]));
     PerfStatsCollector::addCounter("mtp", "depth_transaction_trace.final", 1.0, "decode", device, std::move(tags));
 }
+
+/** @brief Export exact Track 107 PAV bin trials/accepts + per-hop q-bin histograms. */
+inline void publishMTP2CalibrationTail(
+    const sampling_math::MTP2CalibrationTail &tail,
+    const std::string &device,
+    const std::string &identity,
+    const char *authority)
+{
+    if (tail.magic != sampling_math::kMTP2CalibrationTailMagic)
+        return;
+    auto join_u16 = [](const uint16_t *arr, int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i)
+        {
+            if (i) s.push_back(',');
+            s += std::to_string(arr[i]);
+        }
+        return s;
+    };
+    std::string hop_hist;
+    for (int h = 0; h < 14; ++h)
+    {
+        if (h) hop_hist.push_back(';');
+        for (int b = 0; b < 16; ++b)
+        {
+            if (b) hop_hist.push_back(',');
+            hop_hist += std::to_string(tail.hop_bin_counts[h][b]);
+        }
+    }
+    PerfStatsCollector::Tags tags{
+        {"diagnostic", "untimed_depth_transaction_trace_v3"},
+        {"authority", authority},
+        {"observation_identity", identity},
+        {"tx_count", std::to_string(tail.tx_count)},
+        {"pav_trials", join_u16(tail.pav_trials, 16)},
+        {"pav_accepts", join_u16(tail.pav_accepts, 16)},
+        {"hop_bin_counts", std::move(hop_hist)},
+    };
+    PerfStatsCollector::addCounter("mtp", "depth_transaction_trace.mtp2_pav", 1.0, "decode", device, std::move(tags));
+}
 } // namespace llaminar2

@@ -250,32 +250,7 @@ enum class DeviceGenerationTerminalError
     // Validate each event independently, never sum keeps/returns against probes
     // from this response: its probe may have begun in a previous response.
     for (int i = kDeviceGenerationControlDepthUtilityPhase; i <= kDeviceGenerationControlDepthUtilityReturns; ++i)
-        if (row[i] < 0) return Error::InvalidDepthStatistics;
-    for (int i = kDeviceGenerationControlDepthUtilityProbes; i <= kDeviceGenerationControlDepthUtilityReturns; ++i)
-        if (row[i] > transactions) return Error::InvalidDepthStatistics;
-    const bool utility_active = policy.mode == DeviceGenerationPolicyMode::Dynamic &&
-        resolveMTPDepthCostProfile(policy.learned).active();
-    if (!utility_active)
-    {
-        // Ordinary/ForwardOnly/Fixed/Observe and unmeasured domains own no
-        // reversible-probe state. None may expose a stale or fabricated event.
-        for (int i = kDeviceGenerationControlDepthUtilityPhase; i <= kDeviceGenerationControlDepthUtilityReturns; ++i)
-            if (row[i] != 0) return Error::InvalidDepthStatistics;
-    }
-    else
-    {
-        const int runs = row[kDeviceGenerationControlDepthWindowVerifierRuns];
-        const int depth = row[kDeviceGenerationControlCurrentDraftDepth];
-        // One shared authority validates both confirmation words and the
-        // independent trial/Y bank; a deferred target may differ from current.
-        if (!valid_device_generation_measured_confirmation(row.data(),depth,
-                policy.minimum_depth,policy.maximum_depth,
-                policy.promote_consecutive_windows,policy.minimum_samples) ||
-            (row[kDeviceGenerationControlDepthUtilityPhase] ==
-                static_cast<int>(MTPReversibleProposalPhase::ProbePending) &&
-                runs >= policy.minimum_samples))
-            return Error::InvalidDepthStatistics;
-    }
+        if (row[i] != 0) return Error::InvalidDepthStatistics;
 
     const int learned_matches = row[kDeviceGenerationControlLearnedDepthMatchedWindows];
     if (learned_matches < 0 ||

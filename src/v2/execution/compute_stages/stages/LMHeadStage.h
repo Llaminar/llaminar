@@ -87,6 +87,8 @@ namespace llaminar2
             PeerPushBinding rocm_peer_push_binding{};        ///< Admitted immutable P==4 PeerPush binding for fused pair AllGather.
             int rocm_fused_allgather_offset_floats = 0;      ///< FP32 offset in pairs_output receiving the 4 gathered (val, id) pairs.
 #endif
+            /** Dynamic MTP 2.0: pack shard runner-up logit into pairs_output[2] (16-byte quad). */
+            bool pack_shard_top2_confidence = false;
         };
 
         /**

@@ -2682,6 +2682,26 @@ namespace llaminar2
                         token = draft_sampler.sample_from_distribution(distribution);
                     }
                 }
+                if (!runner_->primaryDeviceId().is_gpu() && mtp_logits != nullptr && vocab > 1)
+                {
+                    float top1_val = -std::numeric_limits<float>::infinity();
+                    float top2_val = -std::numeric_limits<float>::infinity();
+                    for (int vi = 0; vi < vocab; ++vi)
+                    {
+                        const float z = mtp_logits[vi];
+                        if (z > top1_val)
+                        {
+                            top2_val = top1_val;
+                            top1_val = z;
+                        }
+                        else if (z > top2_val)
+                        {
+                            top2_val = z;
+                        }
+                    }
+                    last_host_draft_confidence_q =
+                        mtp2::mtpConfidenceFromLogitMargin(top1_val, top2_val);
+                }
                 PerfStatsCollector::addCounter("mtp", "mtp_token_stochastic_samples", 1.0, "decode");
                 return token;
             }
@@ -2901,11 +2921,13 @@ namespace llaminar2
             use_greedy_device_draft_slots &&
             verifier_accepts_device_first_token &&
             runner_->primaryDeviceId().is_gpu();
-        const bool cpu_mtp2_per_hop_stopping =
+        const bool cpu_mtp2_capture_confidence =
             !runner_->primaryDeviceId().is_gpu() &&
-            mtp_depth_controller_ != nullptr &&
+            mtp_depth_controller_ != nullptr;
+        const bool cpu_mtp2_per_hop_stopping =
+            cpu_mtp2_capture_confidence &&
             mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic;
-        if (cpu_mtp2_per_hop_stopping)
+        if (cpu_mtp2_capture_confidence)
             mtp_depth_controller_->beginDraftTransaction();
         for (int draft_idx = 0; draft_idx < speculative_draft_count; ++draft_idx)
         {
@@ -3323,11 +3345,12 @@ namespace llaminar2
 
             ++mtp_stats_.draft_steps;
             PerfStatsCollector::addCounter("mtp", "draft_steps", 1.0, "decode");
-            if (cpu_mtp2_per_hop_stopping &&
-                !mtp_depth_controller_->afterDraftHop(
-                    draft_idx, last_host_draft_confidence_q))
+            if (cpu_mtp2_capture_confidence)
             {
-                break;
+                const bool should_continue = mtp_depth_controller_->afterDraftHop(
+                    draft_idx, last_host_draft_confidence_q);
+                if (cpu_mtp2_per_hop_stopping && !should_continue)
+                    break;
             }
         }
         const int executed_host_speculative_draft_count =

@@ -2790,6 +2790,15 @@ namespace llaminar2
         int partial_capacity,
         int device_idx,
         void *stream);
+    extern "C" bool cudaOps_pack_shard_top2_confidence_from_partials(
+        float *pairs_output,
+        const float *partial_vals,
+        const int *partial_idxs,
+        int scan_count,
+        int vocab_offset,
+        int indices_are_local,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
         const float *gathered_pairs,
         int participants,
@@ -2800,6 +2809,7 @@ namespace llaminar2
         int chain_position_increment,
         int *generation_control,
         int draft_slot,
+        int pair_stride,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(
@@ -3106,6 +3116,27 @@ namespace llaminar2
             partial_capacity, device_id, stream);
     }
 
+    bool CUDABackend::enqueuePackShardTop2ConfidenceFromPartialsDevice(
+        void *pairs_output_device,
+        const void *partial_vals_device,
+        const void *partial_idxs_device,
+        int scan_count,
+        int vocab_offset,
+        bool indices_are_local,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !pairs_output_device || !stream)
+            return false;
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        return cudaOps_pack_shard_top2_confidence_from_partials(
+            static_cast<float *>(pairs_output_device),
+            static_cast<const float *>(partial_vals_device),
+            static_cast<const int *>(partial_idxs_device),
+            scan_count, vocab_offset, indices_are_local ? 1 : 0,
+            device_id, stream);
+    }
+
     bool CUDABackend::enqueueFinalizeShardArgmaxPublishMTPChainDevice(
         const void *gathered_pairs_device,
         int participants,
@@ -3117,12 +3148,13 @@ namespace llaminar2
         int device_id,
         void *stream,
         void *generation_control_device,
-        int draft_slot)
+        int draft_slot,
+        int pair_stride)
     {
         if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
             participants < 2 || !out_value_device || !out_index_device ||
             !chain_condition_token_device || !chain_position_id_device ||
-            chain_position_increment <= 0 || !stream)
+            chain_position_increment <= 0 || pair_stride < 2 || !stream)
         {
             return false;
         }
@@ -3139,6 +3171,7 @@ namespace llaminar2
             chain_position_increment,
             static_cast<int *>(generation_control_device),
             draft_slot,
+            pair_stride,
             device_id, stream);
     }
 

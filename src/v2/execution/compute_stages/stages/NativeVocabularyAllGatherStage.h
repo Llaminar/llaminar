@@ -29,8 +29,9 @@ namespace llaminar2
         /** @brief Wire payload specialization over the admitted vocabulary pair. */
         enum class PayloadMode : std::uint8_t
         {
-            FullVocabulary,   ///< Transport full `[live_rows, local_vocabulary]` FP32 logits and assemble row-major.
-            ShardArgmaxPairs, ///< Transport only `[live_rows, 2]` `(val, global_id)` pairs into disjoint rank-major slice.
+            FullVocabulary,      ///< Transport full `[live_rows, local_vocabulary]` FP32 logits and assemble row-major.
+            ShardArgmaxPairs,    ///< Transport only `[live_rows, 2]` `(val, global_id)` pairs into disjoint rank-major slice.
+            ShardArgmaxTop2Quads,///< Transport `[live_rows, 4]` `(top1_val, top1_global_id, top2_val, 0)` quads for Dynamic MTP 2.0.
         };
 
         /** @brief Row-major full-vocabulary placement strategy (Track 25B direct PeerPush vs rank-major transpose). */

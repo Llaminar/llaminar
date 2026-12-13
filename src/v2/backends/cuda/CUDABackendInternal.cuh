@@ -138,6 +138,15 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int partial_capacity,
         int device_idx,
         void *stream);
+    extern "C" bool cudaOps_pack_shard_top2_confidence_from_partials(
+        float *pairs_output,
+        const float *partial_vals,
+        const int *partial_idxs,
+        int scan_count,
+        int vocab_offset,
+        int indices_are_local,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
         const float *gathered_pairs,
         int participants,
@@ -148,6 +157,7 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int chain_position_increment,
         int *generation_control,
         int draft_slot,
+        int pair_stride,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(

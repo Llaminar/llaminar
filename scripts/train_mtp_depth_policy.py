@@ -1354,30 +1354,42 @@ def solve_bellman_dinkelbach_thresholds(
 
     start_d = 1 if force_first_draft else 0
     curves: list[list[tuple[float, float, float]]] = [[] for _ in range(16)]
+    x_cap = (4.0 / best_fixed_rate) if best_fixed_rate > 0.0 else 1e9
     for d in range(14, start_d - 1, -1):
         step_cost = ledger.step_cost_us(d)
-        if step_cost <= 0.0:
-            raise ValueError(f"non-positive step cost at depth {d}: {step_cost}")
+        base_g = hop_mean(hop_laws[d])
+        base_t = step_cost
         events: list[tuple[float, float]] = []
         for w, p in hop_laws[d]:
             if p <= 0.0:
                 continue
             prev_g = 0.0
-            for cut, g_line, _ in curves[d + 1]:
+            for idx_piece, (cut, g_line, t_line) in enumerate(curves[d + 1]):
                 dg = g_line - prev_g
-                if dg > 0.0:
-                    events.append((cut / p, w * p * dg))
+                if idx_piece == 0 and cut <= 0.0:
+                    # Strictly-dominated depth (e.g., Compact8 M=8 fast path where T(d+1) < T(d)):
+                    # piece 0 is active for all S >= 0, contributing w*p*g_line to progress and w*t_line to time.
+                    base_g += w * p * g_line
+                    base_t += w * t_line
+                elif dg > 0.0:
+                    x_ev = cut / p
+                    if x_ev <= x_cap:
+                        events.append((x_ev, w * p * dg))
                 prev_g = g_line
         events.sort(key=lambda pair: pair[0])
         merged: list[list[float]] = []
         for x, dg in events:
-            if merged and abs(merged[-1][0] - x) <= 1e-12 * max(1.0, x):
-                merged[-1][1] += dg
+            if merged and abs(merged[-1][0] - x) <= 5e-4 * max(1.0, x):
+                w_tot = merged[-1][1] + dg
+                merged[-1][0] = (merged[-1][0] * merged[-1][1] + x * dg) / w_tot
+                merged[-1][1] = w_tot
             else:
                 merged.append([x, dg])
-        g = hop_mean(hop_laws[d])
-        t = step_cost
+        g = base_g
+        t = base_t
         out: list[tuple[float, float, float]] = []
+        if t <= 0.0 and g > 0.0:
+            out.append((0.0, g, t))
         for x, dg in merged:
             if not out and g > 0.0 and g * x > t:
                 out.append((t / g, g, t))
@@ -1386,7 +1398,7 @@ def solve_bellman_dinkelbach_thresholds(
             if out:
                 out.append((x, g, t))
         if not out and g > 0.0:
-            out.append((t / g, g, t))
+            out.append((max(0.0, t / g), g, t))
         curves[d] = out
 
     def active_piece(curve: list[tuple[float, float, float]], s: float, lam: float) -> tuple[float, float]:
@@ -1474,8 +1486,10 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     for idx, entry in enumerate(fitted_entries):
         b_enum = {"rocm": "ROCm", "cuda": "CUDA", "cpu": "CPU", "any": "Any"}[entry["backend"].lower()]
         m_enum = {"greedy": "Greedy", "stochastic": "SpeculativeSampling"}[entry["verify_mode"].lower()]
-        conds = [f"backend == MTPDepthPolicyBackend::{b_enum}",
-                 f"verify_mode == MTPVerifyMode::{m_enum}"]
+        conds = []
+        if b_enum != "Any":
+            conds.append(f"backend == MTPDepthPolicyBackend::{b_enum}")
+        conds.append(f"verify_mode == MTPVerifyMode::{m_enum}")
         if entry.get("width_policy"):
             w_enum = WIDTH_POLICIES[entry["width_policy"]]
             conds.append(f"width_policy == MTPVerifierPhysicalWidthPolicy::{w_enum}")
@@ -1489,16 +1503,23 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     lines.append("    {")
     lines.append("        if (entry_idx < 0) return confidence_q;")
     lines.append("        const float q = confidence_q < 0.0f ? 0.0f : (confidence_q > 1.0f ? 1.0f : confidence_q);")
+    # Deduplicate identical PAV curves across topologies (Factorized Physics: P(accept|q) depends on (model, law),
+    # keeping device switch tables compact with PRIV=0 and 0 spills on gfx906/gfx1100/sm_86).
+    pav_groups: dict[tuple[float, ...], list[int]] = {}
+    for idx, entry in enumerate(fitted_entries):
+        key = tuple(round(float(x), 6) for x in entry["pav"])
+        pav_groups.setdefault(key, []).append(idx)
     lines.append("        switch (entry_idx)")
     lines.append("        {")
-    for idx, entry in enumerate(fitted_entries):
-        pav: list[float] = entry["pav"]
-        n = len(pav)
-        lines.append(f"        case {idx}: {{")
+    for key, idxs in pav_groups.items():
+        n = len(key)
+        for i in idxs:
+            lines.append(f"        case {i}:")
+        lines.append("        {")
         lines.append(f"            uint32_t bin = static_cast<uint32_t>(q * {float(n):.1f}f);")
         lines.append(f"            if (bin >= {n}u) bin = {n - 1}u;")
-        cases = " ".join(f"case {i}u: return {pav[i]:.6f}f;" for i in range(n - 1))
-        lines.append(f"            switch (bin) {{ {cases} default: return {pav[-1]:.6f}f; }}")
+        cases = " ".join(f"case {i}u: return {key[i]:.6f}f;" for i in range(n - 1))
+        lines.append(f"            switch (bin) {{ {cases} default: return {key[-1]:.6f}f; }}")
         lines.append("        }")
     lines.append("        default: return confidence_q;")
     lines.append("        }")
@@ -1506,12 +1527,17 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     lines.append("")
     lines.append("    LLAMINAR_MTP2_HD constexpr float lookupGeneratedMTP2Cut(int entry_idx, uint32_t issued_drafts) noexcept")
     lines.append("    {")
+    cut_groups: dict[tuple[float, ...], list[int]] = {}
+    for idx, entry in enumerate(fitted_entries):
+        key = tuple(round(float(x), 6) for x in entry["cuts_us"])
+        cut_groups.setdefault(key, []).append(idx)
     lines.append("        switch (entry_idx)")
     lines.append("        {")
-    for idx, entry in enumerate(fitted_entries):
-        cuts: list[float] = entry["cuts_us"]
-        cases = " ".join(f"case {d}u: return {cuts[d]:.6f}f;" for d in range(15))
-        lines.append(f"        case {idx}: switch (issued_drafts) {{ {cases} default: return 1e30f; }}")
+    for key, idxs in cut_groups.items():
+        for i in idxs:
+            lines.append(f"        case {i}:")
+        cases = " ".join(f"case {d}u: return {key[d]:.6f}f;" for d in range(15))
+        lines.append(f"            switch (issued_drafts) {{ {cases} default: return 1e30f; }}")
     lines.append("        default: return 0.0f;")
     lines.append("        }")
     lines.append("    }")
@@ -1528,9 +1554,10 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
             lines.append(f"        case {idx}: switch (depth) {{ {cases} default: return {led.exact_rows_us[15]:.6f}f; }}")
         else:
             lines.append(
-                f"        case {idx}: return static_cast<float>(depth) * {led.draft_hop_us:.6f}f + "
+                f"        case {idx}: return "
                 f"(depth == 0u ? {led.verifier_m1_us:.6f}f : (depth <= 3u ? {led.verifier_m4_us:.6f}f : "
-                f"(depth <= 7u ? {led.verifier_m8_us:.6f}f : {led.verifier_m16_us:.6f}f)));"
+                f"(depth <= 7u ? {led.verifier_m8_us:.6f}f : {led.verifier_m16_us:.6f}f))) + "
+                f"static_cast<float>(depth) * {led.draft_hop_us:.6f}f;"
             )
     lines.append("        default: return 0.0f;")
     lines.append("        }")
@@ -1625,6 +1652,45 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def fit_pav_from_sufficient_stats(
+    pav_trials: list[int],
+    pav_accepts: list[int],
+    hop_bin_counts: list[list[int]],
+    prior_strength: float = 1.0,
+) -> tuple[list[float], list[list[float]], dict]:
+    """Fit Track 107 PAV calibration directly from `MTP2CalibrationTail` sufficient stats."""
+    bin_count = len(pav_trials)
+    if bin_count < 1 or bin_count > 16 or len(pav_accepts) != bin_count:
+        raise ValueError("pav_trials/pav_accepts length mismatch or out of [1, 16]")
+    raw_means = []
+    weights = []
+    for b in range(bin_count):
+        prior_p = (b + 0.5) / bin_count
+        w = float(pav_trials[b]) + prior_strength
+        a = float(pav_accepts[b]) + prior_strength * prior_p
+        raw_means.append(a / w)
+        weights.append(w)
+    fitted = fit_pav_monotone(raw_means, weights)
+    hop_hists: list[list[float]] = []
+    for h in range(15):
+        src_row = hop_bin_counts[h] if h < len(hop_bin_counts) else hop_bin_counts[-1]
+        total = float(sum(src_row))
+        if total > 0.0:
+            hop_hists.append([float(x) / total for x in src_row])
+        else:
+            hop_hists.append([1.0 / bin_count] * bin_count)
+    stats = {
+        "bin_count": bin_count,
+        "verified_trials": int(sum(pav_trials)),
+        "verified_accepts": int(sum(pav_accepts)),
+        "bin_trials": [int(x) for x in pav_trials],
+        "bin_accepts": [int(x) for x in pav_accepts],
+        "fitted_pav": fitted,
+        "source": "mtp2_calibration_tail",
+    }
+    return fitted, hop_hists, stats
+
+
 def run_factorized_v2_trainer(spec_path: Path, output_path: Path, summary_path: Path) -> int:
     """Run Track 107 Factorized Trainer from a frozen JSON specification."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -1637,10 +1703,17 @@ def run_factorized_v2_trainer(spec_path: Path, output_path: Path, summary_path: 
             exact_row_residual_threshold=float(item.get("exact_row_residual_threshold", 0.01)),
         )
         bin_count = int(item.get("bin_count", 16))
-        pav, hop_hists, pav_stats = fit_fixed_d15_pav_calibration(
-            item["train_fixed_d15_transactions"], bin_count=bin_count,
-            prior_strength=float(item.get("prior_strength", 1.0)),
-        )
+        if "train_mtp2_pav_tail" in item:
+            tail = item["train_mtp2_pav_tail"]
+            pav, hop_hists, pav_stats = fit_pav_from_sufficient_stats(
+                tail["pav_trials"], tail["pav_accepts"], tail["hop_bin_counts"],
+                prior_strength=float(item.get("prior_strength", 1.0)),
+            )
+        else:
+            pav, hop_hists, pav_stats = fit_fixed_d15_pav_calibration(
+                item["train_fixed_d15_transactions"], bin_count=bin_count,
+                prior_strength=float(item.get("prior_strength", 1.0)),
+            )
         solved = solve_bellman_dinkelbach_thresholds(
             ledger, pav, hop_hists,
             force_first_draft=bool(item.get("force_first_draft", True)),

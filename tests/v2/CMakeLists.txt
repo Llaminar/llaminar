@@ -17290,11 +17290,8 @@ add_v2_test(V2_Integration_PrefixRestoredChainDiagnostics
     MPI_PROCS 1 NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixRestoredChainDiagnostics)
 
-# Reversible proposal arithmetic stays device-free and has no core/GPU dependency.
+# Publication witness and prefix-tree optimization tests remain device-free.
 add_executable(v2_test_mtp_reversible_proposal_gate
-    unit/mtp/Test__MTPReversibleProposalGate.cpp
-    unit/mtp/Test__MTPSurvivalScoreInterval.cpp
-    unit/mtp/Test__MTPSurvivalDepthSelector.cpp
     unit/mtp/Test__MTPPublicationWitness.cpp
     unit/mtp/Test__MTPPrefixTreeOptimizations.cpp)
 target_include_directories(v2_test_mtp_reversible_proposal_gate PRIVATE
@@ -17306,17 +17303,8 @@ add_v2_test(V2_Unit_MTPReversibleProposalGate
     LABELS "V2;Unit;DeviceFree;MTP;Utility"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPReversibleProposalGate
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPReversibleProposalGate)
 
-# Same-exposure integer bounds and bounded proposals are device-free; runtime
-# capture tests separately prove their use by the real resident controller.
-foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPublicationWitness MTPPrefixTreeOptimizations)
+foreach(_survival_suite MTPPublicationWitness MTPPrefixTreeOptimizations)
     add_v2_test(V2_Integration_${_survival_suite}
         COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
             --gtest_filter=${_survival_suite}.*
@@ -17419,20 +17407,6 @@ add_v2_test(V2_Integration_MTPDepthTraceReplayResidentTerminalProjection
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MTPDepthTraceReplayResidentTerminalProjection)
-add_v2_test(V2_Integration_MTPSurvivalProposalConfirmation
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPSurvivalDepthSelector.Confirmation*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Confirmation;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPSurvivalHostConfirmation
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.SurvivalConfirmation*
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;Confirmation;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_MTPSurvivalProposalConfirmation V2_Integration_MTPSurvivalHostConfirmation)
 add_v2_test(V2_Integration_MTPDepthTransactionTraceBenchmarkContracts
     COMMAND $<TARGET_FILE:v2_test_benchmark_runner_cpu>
         --gtest_filter=Test__BenchmarkRunnerCPU.DepthTransactionTraceRejectsNonFiniteOrBatchedRequestsBeforeExecution:Test__BenchmarkRunnerCPU.DepthTransactionTraceRequiresEnabledMTPCollectionBeforeExecution:Test__BenchmarkRunnerCPU.DepthTransactionTraceKeepsExactMeasuredRecordsAndDropsStaleNeighbors:Test__BenchmarkRunnerCPU.DepthTransactionTraceDirectDecodeRequiresActualRemainingBudget
@@ -17474,36 +17448,6 @@ add_v2_test(V2_Unit_MTPDepthController
     LABELS "V2;Unit;MTP;DepthPolicy"
     MPI_PROCS 1
 )
-add_v2_test(V2_Integration_MTPUtilityProbeHostAndAdmission
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.MeasuredTransactionCostsRequireCompleteScopeAndLaw:Test__MTPDepthController.SurvivalActualHostReturnCacheAndReset:Test__MTPDepthController.UtilityTerminalContract*
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPUtilityProbeHostAndAdmission)
-
-# Append beside existing device-free MTP proposal/replay gates; preserve other registrations.
-add_v2_test(V2_Integration_MTPUtilityVerifiedProgressGate
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.VerifiedProgress*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPSurvivalHostController
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.Survival*:Test__MTPDepthController.UtilityTerminalContractAllowsPriorResponseProbeReturn:Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_MTPUtilityVerifiedProgressGate V2_Integration_MTPSurvivalHostController)
-
-add_v2_test(V2_Integration_MTPRelearnedStartup
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.GeneratedPolicyInitialDepthUsesRelearnedROCmMoEStochasticWinner:Test__MTPDepthController.RelearnedROCmStochasticPolicyPromotesAndHoldsWithoutCappingCapacity:Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds
-    LABELS "V2;Integration;ProductionTestPreflight;MTP;DepthPolicy;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPRelearnedStartup)
 
 # Complete measured scopes select before predicates and preserve every unmeasured domain.
 add_v2_test(V2_Integration_MTPScopedDepthDomain
@@ -43394,59 +43338,8 @@ foreach(_observe_window_backend CUDA ROCm)
             MPI_PROCS 1 NO_MODELS TIMEOUT 60)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
             V2_Integration_MTPObserveEligibleWindow_${_observe_window_backend})
-
-        # Captured utility probes exercise the real append/carry and authenticated
-        # continuation owners. Both native compilers must preserve the full row.
-        foreach(_utility_case IN ITEMS
-            "Rewards|CapturedSurvivalTrialsUseVerifiedProgressAndActualCarry"
-            "Continuation|CapturedSurvivalContinuationPreservesVerifiedReference"
-            "Inactive|CapturedUtilityInactiveDomainsLeaveAllGateWordsZero")
-            string(REPLACE "|" ";" _utility_fields "${_utility_case}")
-            list(GET _utility_fields 0 _utility_suffix)
-            list(GET _utility_fields 1 _utility_filter)
-            add_v2_test(V2_Integration_MTPUtilityProbe${_utility_suffix}_${_observe_window_backend}
-                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
-                    --gtest_filter=Backends/LearnedMTPDepthPolicy.${_utility_filter}/${_observe_window_backend}
-                LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;${_observe_window_backend};MTP;Utility;DeviceResident;GraphCapture;ByteExact;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-                V2_Integration_MTPUtilityProbe${_utility_suffix}_${_observe_window_backend})
-        endforeach()
     endif()
 endforeach()
-
-# Explicit captured all-depth proposals, rejected-target filtering and eligibility.
-foreach(_survival_backend CUDA ROCm)
-    if(TARGET v2_integration_gpu_sampling_kernels AND
-       ((_survival_backend STREQUAL "CUDA" AND HAVE_CUDA) OR
-        (_survival_backend STREQUAL "ROCm" AND HAVE_ROCM)))
-        foreach(_survival_case IN ITEMS
-            "Confirmation|CapturedConfirmation*"
-            "Unresolved|CapturedSurvivalUnresolvedUpwardProposalIsTrialed"
-            "Cache|CapturedSurvivalRejectedNearestDoesNotMonopolizeCandidates"
-            "Eligibility|CapturedSurvivalStopsAndClippingExcludeEvidence")
-            string(REPLACE "|" ";" _survival_fields "${_survival_case}")
-            list(GET _survival_fields 0 _survival_suffix)
-            list(GET _survival_fields 1 _survival_filter)
-            add_v2_test(V2_Integration_MTPSurvival${_survival_suffix}Native_${_survival_backend}
-                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
-                    --gtest_filter=Backends/LearnedMTPDepthPolicy.${_survival_filter}/${_survival_backend}
-                LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;${_survival_backend};MTP;Utility;VerifiedProgress;DeviceResident;GraphCapture;ByteExact;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-                V2_Integration_MTPSurvival${_survival_suffix}Native_${_survival_backend})
-        endforeach()
-    endif()
-endforeach()
-
-# Every scored depth change is a trial, including supported upward proposals.
-add_v2_test(V2_Integration_MTPUtilityAllMovesAreTrials
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.VerifiedProgressBothDirectionsAndOriginsAreRealTrials:MTPReversibleProposalGate.PendingSuppressesParentUntilActualMinimumAndConsumesOnlyOneAction:MTPReversibleProposalGate.InclusiveDepthBoundsAndActualEmissionExtentsRemainSupported
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPUtilityAllMovesAreTrials)
 
 # A replayed poisoned bank must fail before mutating a valid learner word.
 add_v2_test(V2_Integration_MTPDepthWindowCorruptionRejection

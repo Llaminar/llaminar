@@ -6,7 +6,6 @@
 #include <gtest/gtest.h>
 
 #include "execution/mtp/MTPDepthController.h"
-#include "execution/mtp/MTPDepthCostProfile.h"
 #include "execution/mtp/MTPDynamicPolicy2.h"
 #include "kernels/common/SamplingMath.h"
 
@@ -26,11 +25,18 @@ namespace llaminar2::test
         // Track 104 Theorem: for any monotone survival curve 1 = S_0 >= S_1 >= ... >= S_8 >= 0,
         // E(7) >= 1 + 7*S_8 >= 8*S_8, so E(8)/E(7) <= 9/8. Whenever C_8/C_7 > 9/8,
         // depth 8 is strictly dominated by depth 7.
-        for (const auto kind : {MTPDepthCostProfileKind::Greedy, MTPDepthCostProfileKind::Stochastic})
+        MTPDepthPolicyScope rocm_scope{};
+        rocm_scope.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::ExactLogicalRows;
+        rocm_scope.tp_width = 4;
+        rocm_scope.pp_stages = 1;
+        for (const auto mode : {MTPVerifyMode::Greedy, MTPVerifyMode::SpeculativeSampling})
         {
-            const MTPDepthCostProfile profile{kind};
-            const double c7 = static_cast<double>(profile.costAt(7u));
-            const double c8 = static_cast<double>(profile.costAt(8u));
+            const auto entry = resolveGeneratedMTPDynamicPolicy2Entry(
+                MTPDepthPolicyBackend::ROCm, MTPDepthPolicyModelClass::MoE, mode, rocm_scope);
+            ASSERT_TRUE(entry.valid);
+            ASSERT_TRUE(entry.ledger.has_exact_rows);
+            const double c7 = static_cast<double>(entry.ledger.transactionTimeUs(7u));
+            const double c8 = static_cast<double>(entry.ledger.transactionTimeUs(8u));
             ASSERT_GT(c8 / c7, 9.0 / 8.0);
 
             // Sweep extremal monotone survival curves (step cliffs & geometric decays).
@@ -380,5 +386,72 @@ namespace llaminar2::test
              .prior_tickets = &ticket}));
         EXPECT_EQ(dev_ctrl[kDeviceGenerationControlMtp2LambdaBits], saved_lambda);
         EXPECT_EQ(dev_ctrl[kDeviceGenerationControlMtp2PrefixHist0], saved_hist0);
+    }
+
+    /**
+     * @test Regime A (ROCm ExactLogicalRows) 32B-histogram counterfactual + Kaplan-Meier
+     *       depth selector adapts cleanly downward on low acceptance and upward on full accepts,
+     *       and MTP2CalibrationTail enforces strict Track 107 suffix censoring inside 3912 B.
+     */
+    TEST(MTPDynamicPolicy2, RegimeACounterfactualSelectorAndCalibrationTailStrictCensoring)
+    {
+        static_assert(sizeof(MTPDiagnosticRecordStorage) == 3912u);
+        static_assert(sizeof(MTP2CalibrationTail) == 296u);
+        static_assert(sizeof(MTPDepthTransactionTraceWithMTP2) == 3912u);
+
+        // 1. Regime A ROCm 4xMI50 TP=4 exact-row ledger: low acceptance at d=7 -> drops cleanly.
+        const auto rocm_idx = selectGeneratedMTPDynamicPolicy2Index(
+            MTPDepthPolicyBackend::ROCm,
+            MTPDepthPolicyModelClass::Any,
+            MTPVerifyMode::Greedy,
+            MTPVerifierPhysicalWidthPolicy::ExactLogicalRows,
+            /*tp_width=*/4, /*pp_stages=*/1);
+        ASSERT_EQ(rocm_idx, 0);
+        std::array<int32_t, kPrefixHistogramWords> hist{};
+        for (int i = 0; i < 8; ++i)
+            MTPPrefixHistogram32B::record(hist.data(), 1u); // only 1 accepted out of 7!
+        const uint32_t down_d = selectNextDepthFromHistogram32B(
+            hist.data(), /*current_depth=*/7u, /*min_depth=*/1u, /*max_depth=*/15u,
+            [rocm_idx](uint32_t d) noexcept { return lookupGeneratedMTP2TransactionCostUs(rocm_idx, d); });
+        EXPECT_LE(down_d, 2u);
+
+        // High full-accept rate at d=7 -> promotes cleanly past d=7->8 cliff.
+        MTPPrefixHistogram32B::clear(hist.data());
+        for (int i = 0; i < 8; ++i)
+            MTPPrefixHistogram32B::record(hist.data(), 7u);
+        const uint32_t up_d = selectNextDepthFromHistogram32B(
+            hist.data(), /*current_depth=*/7u, /*min_depth=*/1u, /*max_depth=*/15u,
+            [rocm_idx](uint32_t d) noexcept { return lookupGeneratedMTP2TransactionCostUs(rocm_idx, d); });
+        EXPECT_GT(up_d, 7u);
+
+        // Decay halves counts cleanly without underflow.
+        MTPPrefixHistogram32B::decayHalf(hist.data());
+        EXPECT_EQ(MTPPrefixHistogram32B::countAt(hist.data(), 7u), 4u);
+
+        // 2. MTP2CalibrationTail strict censoring: played=15, accepted=3 -> ONLY hops 0..3 verified!
+        std::array<int, kDeviceGenerationControlCount> ctrl{};
+        for (int h = 0; h < 15; ++h)
+        {
+            const uint32_t q15 = (h < 3) ? 30000u : (h == 3 ? 10000u : 32000u);
+            const int w = kDeviceGenerationControlMtp2DraftConfQ0 + (h >> 1);
+            const uint32_t shift = (h & 1) ? 16u : 0u;
+            ctrl[w] = static_cast<int>(
+                (static_cast<uint32_t>(ctrl[w]) & ~(0xFFFFu << shift)) | (q15 << shift));
+        }
+        MTP2CalibrationTail tail{};
+        clear_mtp2_calibration_tail(&tail);
+        record_mtp2_calibration_tail(ctrl.data(), /*played_depth=*/15, /*accepted_prefix=*/3, &tail);
+        EXPECT_EQ(tail.magic, kMTP2CalibrationTailMagic);
+        EXPECT_EQ(tail.tx_count, 1u);
+        // Verified trials: hops 0,1,2 in bin 14 (30000>>11=14, accepted), hop 3 in bin 4 (10000>>11=4, rejected).
+        // Unverified suffix hops 4..14 (32000>>11=15) MUST NOT be counted in pav_trials!
+        EXPECT_EQ(tail.pav_trials[14], 3u);
+        EXPECT_EQ(tail.pav_accepts[14], 3u);
+        EXPECT_EQ(tail.pav_trials[4], 1u);
+        EXPECT_EQ(tail.pav_accepts[4], 0u);
+        EXPECT_EQ(tail.pav_trials[15], 0u); // Strictly censored!
+        // Unconditional hop_bin_counts STILL records hop 4..14 in bin 15!
+        EXPECT_EQ(tail.hop_bin_counts[4][15], 1u);
+        EXPECT_EQ(tail.hop_bin_counts[13][15], 2u); // hops 13 and 14 pooled into row 13
     }
 } // namespace llaminar2::test

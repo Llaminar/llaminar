@@ -9,6 +9,7 @@
 #pragma once
 #include "../mtp/MTPVerifierPhysicalWidthPolicy.h"
 #include "MTPDepthDefaults.h"
+#include "MTPDepthPolicyTypes.h"
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define LLAMINAR_MTP_SCOPE_HD __host__ __device__
 #else
@@ -61,5 +62,37 @@ namespace llaminar2
         }
         return "invalid";
     }
+
+    /** @brief Immutable policy identity carried in host admission and device-resident control. */
+    struct MTPLearnedDepthPolicyContext
+    {
+        bool enabled = false;
+        MTPDepthPolicyBackend backend = MTPDepthPolicyBackend::Any;
+        MTPDepthPolicyModelClass model_class = MTPDepthPolicyModelClass::Any;
+        MTPVerifyMode verify_mode = MTPVerifyMode::Greedy;
+        MTPDepthPolicyScope scope;
+
+        /** @return Complete immutable policy identity. */
+        bool operator==(const MTPLearnedDepthPolicyContext &) const = default;
+
+        /** @return Whether every key is a supported value, even when disabled. */
+        LLAMINAR_MTP_SCOPE_HD bool valid() const
+        {
+            return (backend == MTPDepthPolicyBackend::Any ||
+                    backend == MTPDepthPolicyBackend::CPU ||
+                    backend == MTPDepthPolicyBackend::CUDA ||
+                    backend == MTPDepthPolicyBackend::ROCm) &&
+                   (model_class == MTPDepthPolicyModelClass::Any ||
+                    model_class == MTPDepthPolicyModelClass::Dense ||
+                    model_class == MTPDepthPolicyModelClass::MoE) &&
+                   scope.valid() &&
+                   (!scope.specified() ||
+                    ((backend == MTPDepthPolicyBackend::CUDA || backend == MTPDepthPolicyBackend::ROCm) &&
+                     (model_class == MTPDepthPolicyModelClass::Dense || model_class == MTPDepthPolicyModelClass::MoE) &&
+                     ((model_class == MTPDepthPolicyModelClass::MoE) == (scope.expert_count > 0)))) &&
+                   (verify_mode == MTPVerifyMode::Greedy ||
+                    verify_mode == MTPVerifyMode::SpeculativeSampling);
+        }
+    };
 }
 #undef LLAMINAR_MTP_SCOPE_HD

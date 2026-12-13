@@ -3186,6 +3186,9 @@ namespace llaminar2
         sampling_math::MTPDiagnosticRecordStorage observation;
         if (!bytes || !backend->deviceToHostOnStream(&observation.depth_transaction_trace,
                 mtp_depth_transaction_trace_dev_, bytes, state_.device_id.gpu_ordinal(), result_stream) ||
+            !backend->deviceToHostOnStream(&observation.trace_with_mtp2.mtp2_calibration,
+                &mtp_diagnostic_record_storage_dev_->trace_with_mtp2.mtp2_calibration,
+                sizeof(sampling_math::MTP2CalibrationTail), state_.device_id.gpu_ordinal(), result_stream) ||
             !backend->recordEvent(device_generation_terminal_host_ready_event_.get(), state_.device_id.gpu_ordinal(), result_stream) ||
             !backend->waitForEvent(device_generation_terminal_host_ready_event_.get(), state_.device_id.gpu_ordinal()))
             return false;
@@ -3212,11 +3215,17 @@ namespace llaminar2
         int last_emitted = 0;
         bool model_stopped = false;
         if ((prior_leading != 0 && prior_leading != 1) || published < 0) return false;
+        const bool per_hop_stop =
+            trace.initial_control[sampling_math::kDeviceGenerationControlMtp2PerHopStopEnabled] != 0;
+        const int min_d = trace.initial_control[sampling_math::kDeviceGenerationControlMinimumDraftDepth];
+        const int max_d = trace.initial_control[sampling_math::kDeviceGenerationControlMaximumDraftDepth];
         for (int index = 0; index < records; ++index)
         {
             sampling_math::MTPDepthTransactionTraceValues v;
             if (!sampling_math::unpackMTPDepthTransactionTraceRecord(trace.records[index], &v) ||
-                v.host_observation || v.pre_depth != prior_depth || v.token_witness <= prior_response ||
+                v.host_observation ||
+                !(per_hop_stop ? (v.pre_depth >= min_d && v.pre_depth <= max_d) : (v.pre_depth == prior_depth)) ||
+                v.token_witness <= prior_response ||
                 v.token_witness > response_limit ||
                 v.evaluated_windows < prior_windows || v.evaluated_windows > prior_windows + 1)
                 return false;
@@ -3243,6 +3252,9 @@ namespace llaminar2
             last_emitted != control[sampling_math::kDeviceGenerationControlLastTransactionEmittedTokenCount])
             return false;
         publishMTPDepthTransactionFinal(control, state_.device_id.toString(), identity, "native_resident", lookup_mode);
+        publishMTP2CalibrationTail(
+            observation.trace_with_mtp2.mtp2_calibration,
+            state_.device_id.toString(), identity, "native_resident");
         return true;
     }
 

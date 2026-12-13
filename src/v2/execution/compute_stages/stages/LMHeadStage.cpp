@@ -293,6 +293,7 @@ namespace llaminar2
             mix(static_cast<uint64_t>(fused.rocm_peer_push_binding.layout.flag_stride));
         }
 #endif
+        mix(static_cast<uint64_t>(fused.pack_shard_top2_confidence ? 1u : 0u));
         if (fused_completion_state_ && fused_completion_state_->shadow_ready)
         {
             mix(reinterpret_cast<std::uintptr_t>(fused_completion_state_->shadow_view.shadow_q4_qs));
@@ -519,6 +520,31 @@ namespace llaminar2
             if (!stream)
                 return false;
 
+            const auto pack_top2_if_requested = [&](int scan_count, bool indices_are_local) -> bool {
+                if (!fused.pack_shard_top2_confidence)
+                    return true;
+                IBackend *backend = getBackendFor(params_.device_id);
+                if (!backend || !pairs_output->gpu_data_ptr())
+                {
+                    LOG_ERROR("[LMHeadStage] Missing GPU backend or pairs_output for shard top-2 confidence pack");
+                    return false;
+                }
+                if (!backend->enqueuePackShardTop2ConfidenceFromPartialsDevice(
+                        pairs_output->gpu_data_ptr(),
+                        fused.argmax_partial_values_device,
+                        fused.argmax_partial_indices_device,
+                        scan_count,
+                        fused.vocab_offset,
+                        indices_are_local,
+                        params_.device_id.gpu_ordinal(),
+                        stream))
+                {
+                    LOG_ERROR("[LMHeadStage] Shard top-2 confidence pack launch failed");
+                    return false;
+                }
+                return true;
+            };
+
             if (fused.shadow_phase != ShadowScreenPhase::Disabled)
             {
                 auto *provider = dynamic_cast<ILMHeadShadowProvider *>(lm_gemm);
@@ -694,6 +720,44 @@ namespace llaminar2
                     }
                 }
 
+                const bool draft_seed8_exact_partials =
+                    (fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined ||
+                     fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed);
+                const bool shadow_ub_valid =
+                    (fused.shadow_phase == ShadowScreenPhase::CompactAndRefine ||
+                     fused.shadow_phase == ShadowScreenPhase::SingleStageFull) &&
+                    shadow_ws.d_ub != nullptr;
+                if (fused.pack_shard_top2_confidence)
+                {
+                    if (draft_seed8_exact_partials)
+                    {
+                        if (!pack_top2_if_requested(std::min(8, fused.argmax_partial_capacity), /*indices_are_local=*/true))
+                            return false;
+                    }
+                    else if (shadow_ub_valid)
+                    {
+                        IBackend *backend = getBackendFor(params_.device_id);
+                        if (!backend || !pairs_output->gpu_data_ptr() ||
+                            !backend->enqueuePackShardTop2ConfidenceFromPartialsDevice(
+                                pairs_output->gpu_data_ptr(),
+                                shadow_ws.d_ub,
+                                /*partial_idxs_device=*/nullptr,
+                                params_.vocab_size,
+                                fused.vocab_offset,
+                                /*indices_are_local=*/true,
+                                params_.device_id.gpu_ordinal(),
+                                stream))
+                        {
+                            LOG_ERROR("[LMHeadStage] Shadow-UB shard top-2 confidence pack launch failed");
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        if (!pack_top2_if_requested(0, /*indices_are_local=*/true))
+                            return false;
+                    }
+                }
                 gpuExecution().publish(pairs_output);
                 if (logits->gpu_data_ptr())
                     gpuExecution().publish(logits);
@@ -758,6 +822,8 @@ namespace llaminar2
                         bound_workspace_);
                     if (status == rocm::ROCmQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched)
                     {
+                        if (!pack_top2_if_requested(0, /*indices_are_local=*/false))
+                            return false;
                         gpuExecution().publish(pairs_output);
                         if (logits->gpu_data_ptr())
                             gpuExecution().publish(logits);
@@ -820,6 +886,12 @@ namespace llaminar2
                         bound_workspace_);
                     if (status == cuda::CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus::FusedLaunched)
                     {
+                        const int cuda_fused_scan =
+                            (cuda_gemm->nativeCodebookId() == 8u)
+                                ? std::min((params_.vocab_size + 127) / 128, fused.argmax_partial_capacity)
+                                : 0;
+                        if (!pack_top2_if_requested(cuda_fused_scan, /*indices_are_local=*/false))
+                            return false;
                         gpuExecution().publish(pairs_output);
                         if (logits->gpu_data_ptr())
                             gpuExecution().publish(logits);
@@ -888,6 +960,11 @@ namespace llaminar2
                 LOG_ERROR("[LMHeadStage] General shard-local argmax launch failed");
                 return false;
             }
+            const int general_num_partials = std::min(
+                std::max(1, (params_.vocab_size + 255) / 256),
+                fused.argmax_partial_capacity);
+            if (!pack_top2_if_requested(general_num_partials, /*indices_are_local=*/false))
+                return false;
             gpuExecution().publish(pairs_output);
             PerfStatsCollector::addCounter(
                 "lm_head",
