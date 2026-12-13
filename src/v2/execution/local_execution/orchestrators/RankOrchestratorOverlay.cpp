@@ -2132,6 +2132,38 @@ namespace llaminar2
             return admission_index == admissions.size();
         };
 
+        // Local CUDA TP participants own separate archive destinations and
+        // streams. Join their host submissions before exposing the request
+        // result; each archive's ready event still orders its consumers.
+        if (mode_ == ParallelismMode::TP && pp_stage_runners_.empty() &&
+            device_runners_.size() > 1 &&
+            std::ranges::all_of(device_runners_, [](const auto &runner) {
+                return runner && runner->primaryDeviceId().is_cuda();
+            }))
+        {
+            if (last_device_prefix_hits_.size() != device_runners_.size() ||
+                !tp_worker_pool_ || tp_worker_pool_->numWorkers() != device_runners_.size())
+            {
+                LOG_ERROR("[RankOrchestrator] Prefix harvest lacks matching TP workers and admissions");
+                return false;
+            }
+            tp_worker_pool_->dispatch([this, &tokens, prompt_token_count](size_t index) {
+                return device_runners_[index]->harvestPrefix(
+                    last_device_prefix_hits_[index], tokens, prompt_token_count);
+            });
+            const int timeout = effectiveTPWorkerJoinTimeoutMs();
+            const auto results = tp_worker_pool_->collectAll(timeout);
+            if (std::ranges::any_of(results, [](const auto &result) { return !result.completed; }))
+                abortAfterTPWorkerTimeout("harvestPrefix", timeout,
+                    tp_worker_pool_->completedCount(), tp_worker_pool_->numWorkers());
+            for (const auto &result : results)
+            {
+                if (result.exception)
+                    std::rethrow_exception(result.exception);
+            }
+            return std::ranges::all_of(results, [](const auto &result) { return result.success; });
+        }
+
         const bool admissions_complete =
             harvest_runners(device_runners_, last_device_prefix_hits_) &&
             harvest_runners(pp_stage_runners_, last_pp_prefix_hits_);
