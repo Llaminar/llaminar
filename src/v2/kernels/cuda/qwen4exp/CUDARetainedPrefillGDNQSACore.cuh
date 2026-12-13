@@ -566,7 +566,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                             const float sa01 = sh.s_sa[cur][r0_base + 8];
                             const float sa10 = sh.s_sa[cur][r0_base + 64];
                             const float sa11 = sh.s_sa[cur][r0_base + 72];
-                            float r00_f = 0.0f, r01_f = 0.0f, r10_f = 0.0f, r11_f = 0.0f;
+                            float sar00 = 0.0f, sar01 = 0.0f, sar10 = 0.0f, sar11 = 0.0f;
                             if constexpr (CB == 5u || CB == 7u)
                             {
                                 auto row_sum_f = [](uint32_t a_lo, uint32_t a_hi) __attribute__((always_inline)) -> float {
@@ -576,18 +576,15 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                     s += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(s), 2));
                                     return __int2float_rn(s);
                                 };
-                                r00_f = row_sum_f(af0[0], af0[2]);
-                                r01_f = row_sum_f(af0[1], af0[3]);
-                                r10_f = row_sum_f(af1[0], af1[2]);
-                                r11_f = row_sum_f(af1[1], af1[3]);
+                                sar00 = __fmul_rn(sa00, row_sum_f(af0[0], af0[2]));
+                                sar01 = __fmul_rn(sa01, row_sum_f(af0[1], af0[3]));
+                                sar10 = __fmul_rn(sa10, row_sum_f(af1[0], af1[2]));
+                                sar11 = __fmul_rn(sa11, row_sum_f(af1[1], af1[3]));
                             }
 
                             uint32_t b_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_b[cur][b_col_base][swz_b]));
-                            uint32_t ws_ptr0 = 0u;
-                            if constexpr (CB == 8u)
-                                ws_ptr0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.s_ws0[cur][c_base]));
-                            uint32_t bf_cur[2], bf_nxt[2];
-                            if constexpr (CB == 19u)
+                            uint32_t bf_cur[2];
+                            if constexpr (CB == 19u || CB == 7u)
                             {
                                 asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                                     : "=r"(bf_cur[0]), "=r"(bf_cur[1])
@@ -599,22 +596,13 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
 #pragma unroll
                             for (int nf = 0; nf < 8; ++nf)
                             {
-                                if constexpr (CB == 8u || CB == 7u)
+                                if constexpr (CB == 8u)
                                 {
                                     asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                                         : "=r"(bf_cur[0]), "=r"(bf_cur[1])
                                         : "r"(b_ptr0 + static_cast<uint32_t>(nf * 256)));
                                 }
-                                else if constexpr (CB == 19u)
-                                {
-                                    if (nf + 1 < 8)
-                                    {
-                                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
-                                            : "=r"(bf_nxt[0]), "=r"(bf_nxt[1])
-                                            : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
-                                    }
-                                }
-                                else
+                                else if constexpr (CB == 5u)
                                 {
                                     const uint32_t *sp = reinterpret_cast<const uint32_t *>(bp_stg + (b_col0_sbp + nf * 8) * kPB);
                                     const uint32_t qg = sp[grp];
@@ -623,87 +611,84 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 }
                                 if constexpr (CB == 19u)
                                 {
-                                    // Issue af0 + af1 MMAs back-to-back BEFORE FP32 dequant (hides tensor-core latency, 0-ULP!).
+                                    // Issue af0 + af1 MMAs back-to-back, immediately overwrite dead bf_cur with nf+1 ldmatrix
+                                    // so the next ldmatrix overlaps the entire scale-load + I2F + FMUL + FFMA block (-2 regs!).
                                     int32_t d0[4] = {0, 0, 0, 0};
                                     int32_t d1[4] = {0, 0, 0, 0};
                                     mma_m16n8k32_s8(d0, af0, bf_cur);
                                     mma_m16n8k32_s8(d1, af1, bf_cur);
+                                    if (nf + 1 < 8)
+                                    {
+                                        asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                            : "=r"(bf_cur[0]), "=r"(bf_cur[1])
+                                            : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                    }
                                     const int c0 = c_base + nf * 8;
                                     auto *s_sc16 = reinterpret_cast<const uint16_t (*)[128]>(sh.s_ws0);
                                     const uint32_t sp0 = *reinterpret_cast<const uint32_t *>(&s_sc16[cur][c0]);
                                     const float2 ws = __half22float2(*reinterpret_cast<const __half2 *>(&sp0));
-                                    acc[0][nf][0] = __fadd_rn(acc[0][nf][0], device_native_quantised_contract::singleScaleBlock(d0[0], ws.x, sa00));
-                                    acc[0][nf][1] = __fadd_rn(acc[0][nf][1], device_native_quantised_contract::singleScaleBlock(d0[1], ws.y, sa00));
-                                    acc[0][nf][2] = __fadd_rn(acc[0][nf][2], device_native_quantised_contract::singleScaleBlock(d0[2], ws.x, sa01));
-                                    acc[0][nf][3] = __fadd_rn(acc[0][nf][3], device_native_quantised_contract::singleScaleBlock(d0[3], ws.y, sa01));
-                                    acc[1][nf][0] = __fadd_rn(acc[1][nf][0], device_native_quantised_contract::singleScaleBlock(d1[0], ws.x, sa10));
-                                    acc[1][nf][1] = __fadd_rn(acc[1][nf][1], device_native_quantised_contract::singleScaleBlock(d1[1], ws.y, sa10));
-                                    acc[1][nf][2] = __fadd_rn(acc[1][nf][2], device_native_quantised_contract::singleScaleBlock(d1[2], ws.x, sa11));
-                                    acc[1][nf][3] = __fadd_rn(acc[1][nf][3], device_native_quantised_contract::singleScaleBlock(d1[3], ws.y, sa11));
+                                    acc[0][nf][0] = fmaf(__int2float_rn(d0[0]), __fmul_rn(ws.x, sa00), acc[0][nf][0]);
+                                    acc[0][nf][1] = fmaf(__int2float_rn(d0[1]), __fmul_rn(ws.y, sa00), acc[0][nf][1]);
+                                    acc[0][nf][2] = fmaf(__int2float_rn(d0[2]), __fmul_rn(ws.x, sa01), acc[0][nf][2]);
+                                    acc[0][nf][3] = fmaf(__int2float_rn(d0[3]), __fmul_rn(ws.y, sa01), acc[0][nf][3]);
+                                    acc[1][nf][0] = fmaf(__int2float_rn(d1[0]), __fmul_rn(ws.x, sa10), acc[1][nf][0]);
+                                    acc[1][nf][1] = fmaf(__int2float_rn(d1[1]), __fmul_rn(ws.y, sa10), acc[1][nf][1]);
+                                    acc[1][nf][2] = fmaf(__int2float_rn(d1[2]), __fmul_rn(ws.x, sa11), acc[1][nf][2]);
+                                    acc[1][nf][3] = fmaf(__int2float_rn(d1[3]), __fmul_rn(ws.y, sa11), acc[1][nf][3]);
                                 }
                                 else if constexpr (CB == 8u)
                                 {
-                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c_base + nf * 8]);
-                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c_base + nf * 8]);
+                                    // Pre-decoded ws0/ws1 + 3-op nested FMA (40% fewer FP32 ops than dualScaleBlock, 0 extra scale regs).
+                                    const int c0 = c_base + nf * 8;
+                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c0]);
+                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c0]);
                                     int32_t dlo[4] = {0, 0, 0, 0}, dhi[4] = {0, 0, 0, 0};
                                     imma128_detail::mma_m16n8k16_s8(dlo, af0[0], af0[1], bf_cur[0]);
                                     imma128_detail::mma_m16n8k16_s8(dhi, af0[2], af0[3], bf_cur[1]);
-                                    acc[0][nf][0] = __fadd_rn(acc[0][nf][0], device_native_quantised_contract::dualScaleBlock(dlo[0], dhi[0], ws0.x, ws1.x, sa00));
-                                    acc[0][nf][1] = __fadd_rn(acc[0][nf][1], device_native_quantised_contract::dualScaleBlock(dlo[1], dhi[1], ws0.y, ws1.y, sa00));
-                                    acc[0][nf][2] = __fadd_rn(acc[0][nf][2], device_native_quantised_contract::dualScaleBlock(dlo[2], dhi[2], ws0.x, ws1.x, sa01));
-                                    acc[0][nf][3] = __fadd_rn(acc[0][nf][3], device_native_quantised_contract::dualScaleBlock(dlo[3], dhi[3], ws0.y, ws1.y, sa01));
+                                    acc[0][nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa00, acc[0][nf][0]);
+                                    acc[0][nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa00, acc[0][nf][1]);
+                                    acc[0][nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa01, acc[0][nf][2]);
+                                    acc[0][nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa01, acc[0][nf][3]);
                                     dlo[0] = dlo[1] = dlo[2] = dlo[3] = 0;
                                     dhi[0] = dhi[1] = dhi[2] = dhi[3] = 0;
                                     imma128_detail::mma_m16n8k16_s8(dlo, af1[0], af1[1], bf_cur[0]);
                                     imma128_detail::mma_m16n8k16_s8(dhi, af1[2], af1[3], bf_cur[1]);
-                                    acc[1][nf][0] = __fadd_rn(acc[1][nf][0], device_native_quantised_contract::dualScaleBlock(dlo[0], dhi[0], ws0.x, ws1.x, sa10));
-                                    acc[1][nf][1] = __fadd_rn(acc[1][nf][1], device_native_quantised_contract::dualScaleBlock(dlo[1], dhi[1], ws0.y, ws1.y, sa10));
-                                    acc[1][nf][2] = __fadd_rn(acc[1][nf][2], device_native_quantised_contract::dualScaleBlock(dlo[2], dhi[2], ws0.x, ws1.x, sa11));
-                                    acc[1][nf][3] = __fadd_rn(acc[1][nf][3], device_native_quantised_contract::dualScaleBlock(dlo[3], dhi[3], ws0.y, ws1.y, sa11));
+                                    acc[1][nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa10, acc[1][nf][0]);
+                                    acc[1][nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa10, acc[1][nf][1]);
+                                    acc[1][nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa11, acc[1][nf][2]);
+                                    acc[1][nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa11, acc[1][nf][3]);
                                     if ((nf & 1) == 1)
-                                        asm volatile("" : "+r"(b_ptr0), "+r"(ws_ptr0) : "f"(acc[1][nf - 1][3]));
+                                        asm volatile("" : "+r"(b_ptr0) : "f"(acc[1][nf - 1][3]));
                                 }
                                 else
                                 {
-                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c_base + nf * 8]);
-                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c_base + nf * 8]);
                                     int32_t d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
                                     mma_m16n8k32_s8(d0, af0, bf_cur);
                                     mma_m16n8k32_s8(d1, af1, bf_cur);
-                                    acc[0][nf][0] = __fadd_rn(acc[0][nf][0], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d0[0], ws0.x, sa00),
-                                        __fmul_rn(__fmul_rn(sa00, ws1.x), r00_f)));
-                                    acc[0][nf][1] = __fadd_rn(acc[0][nf][1], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d0[1], ws0.y, sa00),
-                                        __fmul_rn(__fmul_rn(sa00, ws1.y), r00_f)));
-                                    acc[0][nf][2] = __fadd_rn(acc[0][nf][2], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d0[2], ws0.x, sa01),
-                                        __fmul_rn(__fmul_rn(sa01, ws1.x), r01_f)));
-                                    acc[0][nf][3] = __fadd_rn(acc[0][nf][3], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d0[3], ws0.y, sa01),
-                                        __fmul_rn(__fmul_rn(sa01, ws1.y), r01_f)));
-                                    acc[1][nf][0] = __fadd_rn(acc[1][nf][0], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d1[0], ws0.x, sa10),
-                                        __fmul_rn(__fmul_rn(sa10, ws1.x), r10_f)));
-                                    acc[1][nf][1] = __fadd_rn(acc[1][nf][1], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d1[1], ws0.y, sa10),
-                                        __fmul_rn(__fmul_rn(sa10, ws1.y), r10_f)));
-                                    acc[1][nf][2] = __fadd_rn(acc[1][nf][2], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d1[2], ws0.x, sa11),
-                                        __fmul_rn(__fmul_rn(sa11, ws1.x), r11_f)));
-                                    acc[1][nf][3] = __fadd_rn(acc[1][nf][3], device_native_quantised_contract::accumulate(
-                                        device_native_quantised_contract::singleScaleBlock(d1[3], ws0.y, sa11),
-                                        __fmul_rn(__fmul_rn(sa11, ws1.y), r11_f)));
+                                    if constexpr (CB == 7u)
+                                    {
+                                        if (nf + 1 < 8)
+                                        {
+                                            asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
+                                                : "=r"(bf_cur[0]), "=r"(bf_cur[1])
+                                                : "r"(b_ptr0 + static_cast<uint32_t>((nf + 1) * 256)));
+                                        }
+                                    }
+                                    const float2 ws0 = *reinterpret_cast<const float2 *>(&sh.s_ws0[cur][c_base + nf * 8]);
+                                    const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][c_base + nf * 8]);
+                                    acc[0][nf][0] = fmaf(__int2float_rn(d0[0]), __fmul_rn(ws0.x, sa00), fmaf(ws1.x, sar00, acc[0][nf][0]));
+                                    acc[0][nf][1] = fmaf(__int2float_rn(d0[1]), __fmul_rn(ws0.y, sa00), fmaf(ws1.y, sar00, acc[0][nf][1]));
+                                    acc[0][nf][2] = fmaf(__int2float_rn(d0[2]), __fmul_rn(ws0.x, sa01), fmaf(ws1.x, sar01, acc[0][nf][2]));
+                                    acc[0][nf][3] = fmaf(__int2float_rn(d0[3]), __fmul_rn(ws0.y, sa01), fmaf(ws1.y, sar01, acc[0][nf][3]));
+                                    acc[1][nf][0] = fmaf(__int2float_rn(d1[0]), __fmul_rn(ws0.x, sa10), fmaf(ws1.x, sar10, acc[1][nf][0]));
+                                    acc[1][nf][1] = fmaf(__int2float_rn(d1[1]), __fmul_rn(ws0.y, sa10), fmaf(ws1.y, sar10, acc[1][nf][1]));
+                                    acc[1][nf][2] = fmaf(__int2float_rn(d1[2]), __fmul_rn(ws0.x, sa11), fmaf(ws1.x, sar11, acc[1][nf][2]));
+                                    acc[1][nf][3] = fmaf(__int2float_rn(d1[3]), __fmul_rn(ws0.y, sa11), fmaf(ws1.y, sar11, acc[1][nf][3]));
                                     if constexpr (CB == 7u)
                                     {
                                         if ((nf & 1) == 1)
                                             asm volatile("" : "+r"(b_ptr0) : "f"(acc[1][nf - 1][3]));
                                     }
-                                }
-                                if constexpr (CB == 19u)
-                                {
-                                    bf_cur[0] = bf_nxt[0];
-                                    bf_cur[1] = bf_nxt[1];
                                 }
                             }
                         }
@@ -1235,7 +1220,7 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                 const int r0 = wm * 16 + lc;
                                 const float sa0 = sh.s_sa[cur][r0][kk];
                                 const float sa1 = sh.s_sa[cur][r0 + 8][kk];
-                                float r0_f = 0.0f, r1_f = 0.0f;
+                                float sar0 = 0.0f, sar1 = 0.0f;
                                 if constexpr (CB == 5u || CB == 7u)
                                 {
                                     int32_t s0 = __dp4a(static_cast<int>(af[0]), 0x01010101,
@@ -1246,8 +1231,8 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                         __dp4a(static_cast<int>(af[3]), 0x01010101, 0));
                                     s1 += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(s1), 1));
                                     s1 += static_cast<int32_t>(ptxShflBfly32(static_cast<uint32_t>(s1), 2));
-                                    r0_f = __int2float_rn(s0);
-                                    r1_f = __int2float_rn(s1);
+                                    sar0 = __fmul_rn(sa0, __int2float_rn(s0));
+                                    sar1 = __fmul_rn(sa1, __int2float_rn(s1));
                                 }
 
                                 const uint32_t b_ptr0 = static_cast<uint32_t>(
@@ -1289,10 +1274,10 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                         const float2 ws = __half22float2(*reinterpret_cast<const __half2 *>(&sp0));
                                         int32_t dot[4] = {0, 0, 0, 0};
                                         mma_m16n8k32_s8(dot, af, bf_cur);
-                                        acc[nf][0] = __fadd_rn(acc[nf][0], device_native_quantised_contract::singleScaleBlock(dot[0], ws.x, sa0));
-                                        acc[nf][1] = __fadd_rn(acc[nf][1], device_native_quantised_contract::singleScaleBlock(dot[1], ws.y, sa0));
-                                        acc[nf][2] = __fadd_rn(acc[nf][2], device_native_quantised_contract::singleScaleBlock(dot[2], ws.x, sa1));
-                                        acc[nf][3] = __fadd_rn(acc[nf][3], device_native_quantised_contract::singleScaleBlock(dot[3], ws.y, sa1));
+                                        acc[nf][0] = fmaf(__int2float_rn(dot[0]), __fmul_rn(ws.x, sa0), acc[nf][0]);
+                                        acc[nf][1] = fmaf(__int2float_rn(dot[1]), __fmul_rn(ws.y, sa0), acc[nf][1]);
+                                        acc[nf][2] = fmaf(__int2float_rn(dot[2]), __fmul_rn(ws.x, sa1), acc[nf][2]);
+                                        acc[nf][3] = fmaf(__int2float_rn(dot[3]), __fmul_rn(ws.y, sa1), acc[nf][3]);
                                     }
                                     else if constexpr (CB == 8u)
                                     {
@@ -1302,10 +1287,10 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                         int32_t dhi[4] = {0, 0, 0, 0};
                                         imma128_detail::mma_m16n8k16_s8(dlo, af[0], af[1], bf_cur[0]);
                                         imma128_detail::mma_m16n8k16_s8(dhi, af[2], af[3], bf_cur[1]);
-                                        acc[nf][0] = __fadd_rn(acc[nf][0], device_native_quantised_contract::dualScaleBlock(dlo[0], dhi[0], ws0.x, ws1.x, sa0));
-                                        acc[nf][1] = __fadd_rn(acc[nf][1], device_native_quantised_contract::dualScaleBlock(dlo[1], dhi[1], ws0.y, ws1.y, sa0));
-                                        acc[nf][2] = __fadd_rn(acc[nf][2], device_native_quantised_contract::dualScaleBlock(dlo[2], dhi[2], ws0.x, ws1.x, sa1));
-                                        acc[nf][3] = __fadd_rn(acc[nf][3], device_native_quantised_contract::dualScaleBlock(dlo[3], dhi[3], ws0.y, ws1.y, sa1));
+                                        acc[nf][0] = fmaf(fmaf(__int2float_rn(dlo[0]), ws0.x, __fmul_rn(__int2float_rn(dhi[0]), ws1.x)), sa0, acc[nf][0]);
+                                        acc[nf][1] = fmaf(fmaf(__int2float_rn(dlo[1]), ws0.y, __fmul_rn(__int2float_rn(dhi[1]), ws1.y)), sa0, acc[nf][1]);
+                                        acc[nf][2] = fmaf(fmaf(__int2float_rn(dlo[2]), ws0.x, __fmul_rn(__int2float_rn(dhi[2]), ws1.x)), sa1, acc[nf][2]);
+                                        acc[nf][3] = fmaf(fmaf(__int2float_rn(dlo[3]), ws0.y, __fmul_rn(__int2float_rn(dhi[3]), ws1.y)), sa1, acc[nf][3]);
                                     }
                                     else
                                     {
@@ -1313,18 +1298,10 @@ namespace llaminar2::cuda::retained_prefill_gdn_qsa
                                         const float2 ws1 = *reinterpret_cast<const float2 *>(&sh.s_ws1[cur][kk][c0]);
                                         int32_t dot[4] = {0, 0, 0, 0};
                                         mma_m16n8k32_s8(dot, af, bf_cur);
-                                        acc[nf][0] = __fadd_rn(acc[nf][0], device_native_quantised_contract::accumulate(
-                                            device_native_quantised_contract::singleScaleBlock(dot[0], ws0.x, sa0),
-                                            __fmul_rn(__fmul_rn(sa0, ws1.x), r0_f)));
-                                        acc[nf][1] = __fadd_rn(acc[nf][1], device_native_quantised_contract::accumulate(
-                                            device_native_quantised_contract::singleScaleBlock(dot[1], ws0.y, sa0),
-                                            __fmul_rn(__fmul_rn(sa0, ws1.y), r0_f)));
-                                        acc[nf][2] = __fadd_rn(acc[nf][2], device_native_quantised_contract::accumulate(
-                                            device_native_quantised_contract::singleScaleBlock(dot[2], ws0.x, sa1),
-                                            __fmul_rn(__fmul_rn(sa1, ws1.x), r1_f)));
-                                        acc[nf][3] = __fadd_rn(acc[nf][3], device_native_quantised_contract::accumulate(
-                                            device_native_quantised_contract::singleScaleBlock(dot[3], ws0.y, sa1),
-                                            __fmul_rn(__fmul_rn(sa1, ws1.y), r1_f)));
+                                        acc[nf][0] = fmaf(__int2float_rn(dot[0]), __fmul_rn(ws0.x, sa0), fmaf(ws1.x, sar0, acc[nf][0]));
+                                        acc[nf][1] = fmaf(__int2float_rn(dot[1]), __fmul_rn(ws0.y, sa0), fmaf(ws1.y, sar0, acc[nf][1]));
+                                        acc[nf][2] = fmaf(__int2float_rn(dot[2]), __fmul_rn(ws0.x, sa1), fmaf(ws1.x, sar1, acc[nf][2]));
+                                        acc[nf][3] = fmaf(__int2float_rn(dot[3]), __fmul_rn(ws0.y, sa1), fmaf(ws1.y, sar1, acc[nf][3]));
                                     }
                                     if constexpr (CB == 19u || CB == 8u || CB == 7u)
                                     {

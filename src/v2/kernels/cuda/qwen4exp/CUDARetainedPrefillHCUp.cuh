@@ -213,9 +213,9 @@ namespace llaminar2::cuda::retained_prefill
                     cp_async_commit();
                 }
 
-                // Hoist B matrix fragments & FP16->FP32 scales ONCE per K-block across all 2/4 row chunks!
+                // Hoist B matrix fragments ONCE per K-block across all 2/4 row chunks; read FP16 scales from SMEM
+                // per nf (-8 live regs across do_chunk -> strict 0B spills across all GDN/QSA/HCFFN modes, 0-ULP!).
                 uint32_t bf_all[4][2];
-                float2 ws_all[4];
                 {
                     int l_tid;
                     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(l_tid));
@@ -224,7 +224,6 @@ namespace llaminar2::cuda::retained_prefill
                     const int br_w = warp & 3;
                     const int col_ld_off = lane & 7;
                     const int bhalf_ld = (lane >> 3) & 1;
-                    const int c0 = (lane & 3) * 2;
 #pragma unroll
                     for (int nf = 0; nf < 4; ++nf)
                     {
@@ -232,8 +231,6 @@ namespace llaminar2::cuda::retained_prefill
                         asm volatile("ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%0,%1}, [%2];"
                             : "=r"(bf_all[nf][0]), "=r"(bf_all[nf][1])
                             : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_b[cur][bc][((bc & 1) ^ bhalf_ld) * 4]))));
-                        const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_sb[cur][br_w * 32 + nf * 8 + c0]);
-                        ws_all[nf] = __half22float2(*reinterpret_cast<const __half2 *>(&spair));
                     }
                 }
 
@@ -243,6 +240,8 @@ namespace llaminar2::cuda::retained_prefill
                     const int warp = l_tid >> 5;
                     const int lane = l_tid & 31;
                     const int wm = warp >> 2;
+                    const int br_w = warp & 3;
+                    const int c0 = (lane & 3) * 2;
                     const int row_ld0 = wm * 16 + (lane & 15);
                     const int swz_a = ((row_ld0 & 1) ^ (lane >> 4)) * 4;
                     const int r0 = wm * 16 + (lane >> 2);
@@ -260,6 +259,8 @@ namespace llaminar2::cuda::retained_prefill
 #pragma unroll
                     for (int nf = 0; nf < 4; ++nf)
                     {
+                        const uint32_t spair = *reinterpret_cast<const uint32_t *>(&s_sb[cur][br_w * 32 + nf * 8 + c0]);
+                        const float2 ws = __half22float2(*reinterpret_cast<const __half2 *>(&spair));
                         int32_t dp[4] = {0, 0, 0, 0};
                         int32_t dr[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(dp, ap, bf_all[nf]);
@@ -267,29 +268,29 @@ namespace llaminar2::cuda::retained_prefill
                         if constexpr (CB == 4u)
                         {
                             // Exact 0-ULP separate primary/residual fold matching dispatchTwoTermImmaGemmAll19<4>!
-                            sm[nf][0]   = __fadd_rn(sm[nf][0],   device_native_quantised_contract::singleScaleBlock(dp[0], ws_all[nf].x, sp0));
-                            sm[nf][1]   = __fadd_rn(sm[nf][1],   device_native_quantised_contract::singleScaleBlock(dp[1], ws_all[nf].y, sp0));
-                            sm[nf][2]   = __fadd_rn(sm[nf][2],   device_native_quantised_contract::singleScaleBlock(dp[2], ws_all[nf].x, sp1));
-                            sm[nf][3]   = __fadd_rn(sm[nf][3],   device_native_quantised_contract::singleScaleBlock(dp[3], ws_all[nf].y, sp1));
-                            sm_r[nf][0] = __fadd_rn(sm_r[nf][0], device_native_quantised_contract::singleScaleBlock(dr[0], ws_all[nf].x, sr0));
-                            sm_r[nf][1] = __fadd_rn(sm_r[nf][1], device_native_quantised_contract::singleScaleBlock(dr[1], ws_all[nf].y, sr0));
-                            sm_r[nf][2] = __fadd_rn(sm_r[nf][2], device_native_quantised_contract::singleScaleBlock(dr[2], ws_all[nf].x, sr1));
-                            sm_r[nf][3] = __fadd_rn(sm_r[nf][3], device_native_quantised_contract::singleScaleBlock(dr[3], ws_all[nf].y, sr1));
+                            sm[nf][0]   = __fadd_rn(sm[nf][0],   device_native_quantised_contract::singleScaleBlock(dp[0], ws.x, sp0));
+                            sm[nf][1]   = __fadd_rn(sm[nf][1],   device_native_quantised_contract::singleScaleBlock(dp[1], ws.y, sp0));
+                            sm[nf][2]   = __fadd_rn(sm[nf][2],   device_native_quantised_contract::singleScaleBlock(dp[2], ws.x, sp1));
+                            sm[nf][3]   = __fadd_rn(sm[nf][3],   device_native_quantised_contract::singleScaleBlock(dp[3], ws.y, sp1));
+                            sm_r[nf][0] = __fadd_rn(sm_r[nf][0], device_native_quantised_contract::singleScaleBlock(dr[0], ws.x, sr0));
+                            sm_r[nf][1] = __fadd_rn(sm_r[nf][1], device_native_quantised_contract::singleScaleBlock(dr[1], ws.y, sr0));
+                            sm_r[nf][2] = __fadd_rn(sm_r[nf][2], device_native_quantised_contract::singleScaleBlock(dr[2], ws.x, sr1));
+                            sm_r[nf][3] = __fadd_rn(sm_r[nf][3], device_native_quantised_contract::singleScaleBlock(dr[3], ws.y, sr1));
                         }
                         else
                         {
                             sm[nf][0] = __fadd_rn(sm[nf][0], __fadd_rn(
-                                device_native_quantised_contract::singleScaleBlock(dp[0], ws_all[nf].x, sp0),
-                                device_native_quantised_contract::singleScaleBlock(dr[0], ws_all[nf].x, sr0)));
+                                device_native_quantised_contract::singleScaleBlock(dp[0], ws.x, sp0),
+                                device_native_quantised_contract::singleScaleBlock(dr[0], ws.x, sr0)));
                             sm[nf][1] = __fadd_rn(sm[nf][1], __fadd_rn(
-                                device_native_quantised_contract::singleScaleBlock(dp[1], ws_all[nf].y, sp0),
-                                device_native_quantised_contract::singleScaleBlock(dr[1], ws_all[nf].y, sr0)));
+                                device_native_quantised_contract::singleScaleBlock(dp[1], ws.y, sp0),
+                                device_native_quantised_contract::singleScaleBlock(dr[1], ws.y, sr0)));
                             sm[nf][2] = __fadd_rn(sm[nf][2], __fadd_rn(
-                                device_native_quantised_contract::singleScaleBlock(dp[2], ws_all[nf].x, sp1),
-                                device_native_quantised_contract::singleScaleBlock(dr[2], ws_all[nf].x, sr1)));
+                                device_native_quantised_contract::singleScaleBlock(dp[2], ws.x, sp1),
+                                device_native_quantised_contract::singleScaleBlock(dr[2], ws.x, sr1)));
                             sm[nf][3] = __fadd_rn(sm[nf][3], __fadd_rn(
-                                device_native_quantised_contract::singleScaleBlock(dp[3], ws_all[nf].y, sp1),
-                                device_native_quantised_contract::singleScaleBlock(dr[3], ws_all[nf].y, sr1)));
+                                device_native_quantised_contract::singleScaleBlock(dp[3], ws.y, sp1),
+                                device_native_quantised_contract::singleScaleBlock(dr[3], ws.y, sr1)));
                         }
                     }
                 };
