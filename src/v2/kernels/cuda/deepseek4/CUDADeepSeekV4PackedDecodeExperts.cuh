@@ -69,22 +69,105 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // the original 256-partition tree and each partition's K order.
         for (auto col = blockIdx.x; col < static_cast<unsigned>(a.gate.n); col += gridDim.x)
         {
-            expert::original_floating::gateUp(hidden, a.gate, a.up, static_cast<int>(col),
-                a.format, scratch.gate, scratch.up, true);
-            if (threadIdx.x == 0)
-                a.gateScratch[col] = device_swiglu_contract::swigluValue(
-                    scratch.gate[0], scratch.up[0], a.operandLimit);
+            if (a.format == DeviceMoEWeightFormat::BF16 && a.gate.k == 4096)
+            {
+                // Stage the next BF16 weights in registers while the current
+                // terms retire in the original per-lane FP32 FMA order.
+                const unsigned t = threadIdx.x;
+                const auto base = static_cast<std::size_t>(col) * a.gate.k;
+                float g = 0.f, u = 0.f;
+                const auto *gg = static_cast<const uint16_t *>(a.gate.data) + base;
+                const auto *uu = static_cast<const uint16_t *>(a.up.data) + base;
+                const auto load = [](const uint16_t *p) {
+                    uint16_t w;
+                    asm volatile("ld.global.u16 %0, [%1];" : "=h"(w) : "l"(p));
+                    return w;
+                };
+                const auto expand = [](uint16_t w) { return __uint_as_float(unsigned(w) << 16); };
+                auto gw = load(gg + t), uw = load(uu + t);
+#pragma unroll 1
+                for (unsigned k = t; k < t + 15u * 256u; k += 256u) {
+                    auto gn = load(gg + k + 256u), un = load(uu + k + 256u);
+                    const float x = hidden[k];
+                    g = fmaf(x, expand(gw), g);
+                    u = fmaf(x, expand(uw), u);
+                    gw = gn; uw = un;
+                }
+                const float tail = hidden[t + 15u * 256u];
+                g = fmaf(tail, expand(gw), g);
+                u = fmaf(tail, expand(uw), u);
+                scratch.gate[t] = g;
+                scratch.up[t] = u;
+                __syncthreads();
+                // Warp zero performs precisely the original 128, 64, 32 tree
+                // for its lane, then descends the original 16..1 tree by shuffle.
+                if (t < 32u) {
+                    const auto fold = [t](const float *x) {
+                        const auto add = [](float left, float right) { return device_fp32_contract::add(left, right); };
+                        const float a0 = add(add(x[t], x[t+128]), add(x[t+64], x[t+192]));
+                        const float a1 = add(add(x[t+32], x[t+160]), add(x[t+96], x[t+224]));
+                        float v = add(a0, a1);
+#pragma unroll
+                        for (int offset = 16; offset > 0; offset /= 2)
+                            v = add(v, __shfl_down_sync(0xffffffffu, v, offset));
+                        return v;
+                    };
+                    const float gv = fold(scratch.gate), uv = fold(scratch.up);
+                    if (t == 0) a.gateScratch[col] = device_swiglu_contract::swigluValue(gv, uv, a.operandLimit);
+                }
+            }
+            else
+            {
+                expert::original_floating::gateUp(hidden, a.gate, a.up, static_cast<int>(col),
+                    a.format, scratch.gate, scratch.up, true);
+                if (threadIdx.x == 0)
+                    a.gateScratch[col] = device_swiglu_contract::swigluValue(
+                        scratch.gate[0], scratch.up[0], a.operandLimit);
+            }
             // No next column may overwrite the ordered tree before publication.
             __syncthreads();
         }
         grid.sync();
         for (auto col = start; col < static_cast<unsigned>(a.down.n); col += stride)
         {
-            const auto v = projectWarp<false>(a.down, {}, static_cast<int>(col), a.format,
-                [&](int k) { return a.gateScratch[k]; });
-            if (owner)
-                // The original floating grouped call has one weight of 1.
-                a.output[col] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v.first));
+            if (a.format == DeviceMoEWeightFormat::BF16 && a.down.k == 1024)
+            {
+                const int lane = threadIdx.x % 32u;
+                const auto *weights = static_cast<const uint16_t *>(a.down.data) + col * 1024u + lane;
+                const auto load = [](const uint16_t *p) {
+                    uint16_t w;
+                    asm volatile("ld.global.u16 %0, [%1];" : "=h"(w) : "l"(p));
+                    return w;
+                };
+                float sums[8]{};
+                uint16_t words[8];
+#pragma unroll
+                for (int p = 0; p < 8; ++p) words[p] = load(weights + 32 * p);
+#pragma unroll 1
+                for (int base = 0; base < 768; base += 256) {
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        const auto next = load(weights + base + 256 + 32 * p);
+                        sums[p] = fmaf(a.gateScratch[base + lane + 32 * p], __uint_as_float(unsigned(words[p]) << 16), sums[p]);
+                        words[p] = next;
+                    }
+                }
+#pragma unroll
+                for (int p = 0; p < 8; ++p)
+                    sums[p] = fmaf(a.gateScratch[768 + lane + 32 * p], __uint_as_float(unsigned(words[p]) << 16), sums[p]);
+                const auto reduced = warp::reduce(sums);
+                if (owner)
+                    // The original floating grouped call has one weight of 1.
+                    a.output[col] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, reduced));
+            }
+            else
+            {
+                const auto v = projectWarp<false>(a.down, {}, static_cast<int>(col), a.format,
+                    [&](int k) { return a.gateScratch[k]; });
+                if (owner)
+                    // The original floating grouped call has one weight of 1.
+                    a.output[col] = device_fp32_contract::add(0.0f, device_fp32_contract::multiply(1.0f, v.first));
+            }
         }
         grid.sync();
     }
