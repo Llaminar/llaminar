@@ -368,9 +368,9 @@ TEST(PooledImmutableLocalHot, TerminalLiveWireArithmeticAndControlExtentAreExact
     EXPECT_FALSE(h::accumulateCompletedWireCounter(bytes,UINT64_MAX));EXPECT_EQ(bytes,actual);
     for(int requests=1;requests<=8;++requests)
         EXPECT_EQ(h::terminalObservationBytes(requests,sampling_math::kDeviceGenerationControlCount),
-            std::size_t(requests)*108u*sizeof(int)+128u);
-    EXPECT_THROW(h::terminalObservationBytes(0,108),std::invalid_argument);
-    EXPECT_THROW(h::terminalObservationBytes(1,109),std::invalid_argument);
+            std::size_t(requests)*132u*sizeof(int)+128u);
+    EXPECT_THROW(h::terminalObservationBytes(0,132),std::invalid_argument);
+    EXPECT_THROW(h::terminalObservationBytes(1,133),std::invalid_argument);
     h::TerminalObservation wire;wire.values[10]=24;wire.values[12]=88;wire.values[13]=96;
     EXPECT_TRUE(h::validTerminalWireDelta(wire,h::TerminalReceiveRole::Coordinator,16));
     EXPECT_FALSE(h::validTerminalWireDelta(wire,h::TerminalReceiveRole::Reader,16));
@@ -378,7 +378,7 @@ TEST(PooledImmutableLocalHot, TerminalLiveWireArithmeticAndControlExtentAreExact
     wire={};wire.values[11]=48;wire.values[12]=96;wire.values[14]=40;
     EXPECT_TRUE(h::validTerminalWireDelta(wire,h::TerminalReceiveRole::Reader,16));
     ++wire.values[11];EXPECT_FALSE(h::validTerminalWireDelta(wire,h::TerminalReceiveRole::Reader,16));
-    static_assert(sampling_math::kDeviceGenerationControlCount==108);
+    static_assert(sampling_math::kDeviceGenerationControlCount==132);
 }
 /** @test The actual storage-owned observer survives replacement consumers and never republishes cumulative work. */
 TEST(PooledImmutableLocalHot, TerminalStorageLifetimeRejectsStaleAndDuplicateWork)

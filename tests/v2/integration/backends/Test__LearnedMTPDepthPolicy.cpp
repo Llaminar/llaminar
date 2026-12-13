@@ -431,7 +431,7 @@ namespace
         constexpr int journal_words = sizeof(MTPDiagnosticRecordStorage) / sizeof(int);
         constexpr int storage_count = journal_offset + journal_words;
         static_assert(sizeof(MTPDiagnosticRecordStorage) == 3912);
-        static_assert(kDeviceGenerationControlCount == 108);
+        static_assert(kDeviceGenerationControlCount == 132);
         static_assert(journal_offset % 2 == 0); // Preserve the bank's native eight-byte alignment.
         static_assert(outcomes * token_capacity < response_capacity);
         static_assert(maximum_depth <= DeviceGenerationPolicy::kMaximumSupportedDraftDepth);
@@ -504,12 +504,16 @@ namespace
                     ASSERT_EQ(policy.cooldown_steps, 8);
                     ASSERT_EQ(policy.promote_consecutive_windows, 3);
                     const bool measured = complete_scope && learned_backend == MTPDepthPolicyBackend::ROCm;
-                    ASSERT_EQ(hasMTPMeasuredScope(policy.learned), measured)
+                    ASSERT_EQ(policy.learned.scope.specified(), complete_scope)
                         << "Install the complete trained ROCm domain before this native gate";
-                    if (measured && verify == MTPVerifyMode::Greedy && initial_depth == 0)
-                        EXPECT_EQ(policy.initial_depth, 5); // Frozen training-only greedy startup.
-                    if (measured && verify == MTPVerifyMode::SpeculativeSampling && initial_depth == 0)
-                        EXPECT_EQ(policy.initial_depth, 5); // Independently fixed stochastic startup in the exact red diagnostic.
+                    if (measured && initial_depth == 0)
+                    {
+                        const auto entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+                            policy.learned.backend, policy.learned.model_class,
+                            policy.learned.verify_mode, policy.learned.scope);
+                        ASSERT_TRUE(entry.valid);
+                        EXPECT_EQ(policy.initial_depth, entry.initial_depth);
+                    }
 
                     std::array<int, storage_count> input{};
                     auto expected = input;
