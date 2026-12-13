@@ -1806,6 +1806,8 @@ namespace llaminar2
             const std::size_t first = std::size_t(bid) * kBlockElems;
             const std::size_t live_elements = std::size_t(live) * columns;
             if (first >= live_elements) return;
+            const unsigned rem_sub =
+                (sub0 + 4u <= layout.blocks) ? 4u : static_cast<unsigned>(layout.blocks - sub0);
 
             __shared__ PeerPushEpochState s_ep;
             __shared__ int shared_aborted;
@@ -1817,9 +1819,10 @@ namespace llaminar2
             {
                 std::size_t off = fidx0;
                 if (tid < 4u)
-                    off = (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride;
+                    off = (std::size_t(r) * layout.blocks + (sub0 + ((tid < rem_sub) ? tid : 0u))) * layout.flag_stride;
                 else if (tid < 8u)
-                    off = (std::size_t(r) * layout.blocks + (sub0 + (tid - 4u))) * layout.flag_stride + 7u;
+                    off = (std::size_t(r) * layout.blocks +
+                           (sub0 + (((tid - 4u) < rem_sub) ? (tid - 4u) : 0u))) * layout.flag_stride + 7u;
                 else if (tid == 8u)
                     off = own_blk0_line + 1u;
                 else
@@ -1894,7 +1897,7 @@ namespace llaminar2
                     tr_aborted = waitPeerEpochSystem(own.flags + index, enter_ep, binding.abort);
                 }
                 if (blockJoinAbort(tr_aborted, P, shared_aborted)) return;
-                if (tid < 4u)
+                if (tid < rem_sub)
                     storeGlobalVolatile(
                         own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride + 7u,
                         s_ep.cur_other);
@@ -1951,7 +1954,7 @@ namespace llaminar2
                     ag_aborted = waitPeerEpochSystem(own.flags + index, ag_ep, binding.abort);
                 }
                 if (blockJoinAbort(ag_aborted, P, shared_aborted)) return;
-                if (tid >= 1u && tid < 4u)
+                if (tid >= 1u && tid < rem_sub)
                     storeGlobalVolatile(
                         own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride, ag_ep);
 
@@ -1963,9 +1966,81 @@ namespace llaminar2
                 storeGlobal<Vector>(output + first + sh2 + e0, r2);
                 storeGlobal<Vector>(output + first + sh3 + e0, r3);
             }
+            else if (__builtin_expect((live_elements & 3u) == 0u, 1))
+            {
+                // Vectorized tail superblock (`live_elements` multiple of 4, e.g. dynamic decode widths
+                // `M = 6, 7, 9..15` at `H = 2560`, or aligned partial `live_rows`).
+                const std::size_t rs_base = (rs_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first;
+                const float *in_blk = input + first;
+                if (first + sh1 + e0 < live_elements)
+                    storeUncachedRemote<Vector>(p1_inbox + rs_base + sh1 + e0, loadGlobal<Vector>(in_blk + sh1 + e0));
+                if (first + sh2 + e0 < live_elements)
+                    storeUncachedRemote<Vector>(p2_inbox + rs_base + sh2 + e0, loadGlobal<Vector>(in_blk + sh2 + e0));
+                if (first + sh3 + e0 < live_elements)
+                    storeUncachedRemote<Vector>(p3_inbox + rs_base + sh3 + e0, loadGlobal<Vector>(in_blk + sh3 + e0));
+                vmBarrier();
+                if (tid < 4u && static_cast<int>(tid) != r)
+                    releaseGlobalEpoch(my_release_flag + fidx0, rs_ep);
+
+                const bool own_active = (first + own_sh + e0 < live_elements);
+                Vector own_v{};
+                if (own_active)
+                    own_v = loadGlobal<Vector>(in_blk + own_sh + e0);
+                bool rs_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    rs_aborted = waitPeerEpochSystem(own.flags + index, rs_ep, binding.abort);
+                }
+                if (blockJoinAbort(rs_aborted, P, shared_aborted)) return;
+
+                if (own_active)
+                {
+                    const float *own_rs = own.inbox + (rs_ep & 1u) * std::size_t(P) * bank + first + own_sh;
+                    const Vector v0 = (r == 0) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(0) * bank + e0));
+                    const Vector v1 = (r == 1) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(1) * bank + e0));
+                    const Vector v2 = (r == 2) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(2) * bank + e0));
+                    const Vector v3 = (r == 3) ? own_v : loadUncachedInbox(reinterpret_cast<const Vector *>(own_rs + std::size_t(3) * bank + e0));
+                    const Vector red{
+                        __fadd_rn(__fadd_rn(__fadd_rn(v0[0], v1[0]), v2[0]), v3[0]),
+                        __fadd_rn(__fadd_rn(__fadd_rn(v0[1], v1[1]), v2[1]), v3[1]),
+                        __fadd_rn(__fadd_rn(__fadd_rn(v0[2], v1[2]), v2[2]), v3[2]),
+                        __fadd_rn(__fadd_rn(__fadd_rn(v0[3], v1[3]), v2[3]), v3[3])};
+                    const std::size_t ag_base = (ag_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first + own_sh;
+                    storeUncachedRemote<Vector>(p1_inbox + ag_base + e0, red);
+                    storeUncachedRemote<Vector>(p2_inbox + ag_base + e0, red);
+                    storeUncachedRemote<Vector>(p3_inbox + ag_base + e0, red);
+                    storeGlobal<Vector>(output + first + own_sh + e0, red);
+                }
+                vmBarrier();
+                if (tid < 4u)
+                    releaseGlobalEpoch(my_release_flag + fidx0, ag_ep);
+
+                bool ag_aborted = false;
+                if (tid < 4u && static_cast<int>(tid) != r)
+                {
+                    const auto index = (std::size_t(tid) * layout.blocks + sub0) * layout.flag_stride;
+                    ag_aborted = waitPeerEpochSystem(own.flags + index, ag_ep, binding.abort);
+                }
+                if (blockJoinAbort(ag_aborted, P, shared_aborted)) return;
+                if (tid >= 1u && tid < rem_sub)
+                    storeGlobalVolatile(
+                        own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride, ag_ep);
+
+                const float *own_ag = own.inbox + (ag_ep & 1u) * std::size_t(P) * bank + first;
+                if (first + sh1 + e0 < live_elements)
+                    storeGlobal<Vector>(output + first + sh1 + e0,
+                        loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p1) * bank + sh1 + e0)));
+                if (first + sh2 + e0 < live_elements)
+                    storeGlobal<Vector>(output + first + sh2 + e0,
+                        loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p2) * bank + sh2 + e0)));
+                if (first + sh3 + e0 < live_elements)
+                    storeGlobal<Vector>(output + first + sh3 + e0,
+                        loadUncachedInbox(reinterpret_cast<const Vector *>(own_ag + std::size_t(p3) * bank + sh3 + e0)));
+            }
             else
             {
-                // COLD PATH: dynamic partial live_rows (< rows) inside a captured graph.
+                // COLD PATH: unaligned odd-column partial live_elements inside a captured graph.
                 const std::size_t rs_base = (rs_ep & 1u) * std::size_t(P) * bank + std::size_t(r) * bank + first;
                 if (first < live_elements)
                 {
@@ -2028,7 +2103,7 @@ namespace llaminar2
                     ag_aborted = waitPeerEpochSystem(own.flags + index, ag_ep, binding.abort);
                 }
                 if (blockJoinAbort(ag_aborted, P, shared_aborted)) return;
-                if (tid >= 1u && tid < 4u)
+                if (tid >= 1u && tid < rem_sub)
                     storeGlobalVolatile(
                         own.flags + (std::size_t(r) * layout.blocks + (sub0 + tid)) * layout.flag_stride, ag_ep);
 
@@ -5200,19 +5275,20 @@ namespace llaminar2
         if (a > UINTPTR_MAX - elements * sizeof(float) || b > UINTPTR_MAX - elements * sizeof(float) ||
             (a != b && a < b + elements * sizeof(float) && b < a + elements * sizeof(float))) return false;
         const std::size_t blocks = PeerPushLayout::blocksFor(elements);
-        // For P == 4 and aligned 4-block decode multiples in [64 KB, 256 KB] (M = 8, 12, 16, 24 at H = 2560),
-        // 4-Wave (256T) Mode 1 RS+AG emits 4 KB contiguous peer write bursts and cuts remote PCIe flag atomics 4x
-        // without touching prefill buckets (e.g. M = 128).
-        constexpr std::size_t kFP32RSAGP4FourWaveMinElements = 16384u;
+        // For P == 4 decode ranges in [60 KB, 256 KB] (all exact-row MTP widths M = 6..16 at H = 2560),
+        // 4-Wave (256T) Mode 1 RS+AG emits 4 KB contiguous peer write bursts (with vectorized float4 tail
+        // handling for non-4-block multiples) and cuts remote PCIe flag atomics 4x without touching
+        // prefill buckets (e.g. M = 128) or tiny 1-shot payloads (< 60 KB).
+        constexpr std::size_t kFP32RSAGP4FourWaveMinElements = 15360u;
         constexpr std::size_t kFP32RSAGP4FourWaveMaxElements = 65536u;
         constexpr std::size_t kFP32RSAGP4DualMinElements = 20480u;
         constexpr std::size_t kFP32RSAGP4MinElements = 15360u;
         if (binding.layout.participants == 4 && elements >= kFP32RSAGP4FourWaveMinElements &&
             elements <= kFP32RSAGP4FourWaveMaxElements &&
-            (elements % (4u * PeerPushLayout::elements_per_block)) == 0u &&
             ((a & 15u) == 0u) && ((b & 15u) == 0u))
         {
-            hipLaunchKernelGGL(peerPushFourWaveRSAGP4FP32Kernel, dim3(blocks / 4u),
+            const std::size_t four_wave_blocks = (blocks + 3u) / 4u;
+            hipLaunchKernelGGL(peerPushFourWaveRSAGP4FP32Kernel, dim3(four_wave_blocks),
                 dim3(PeerPushLayout::threads), 0, static_cast<hipStream_t>(stream),
                 binding, input, output, live_rows, rows, columns, payload_bytes, metadata_bytes);
             return hipGetLastError() == hipSuccess;

@@ -138,23 +138,15 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                             }
                         }
                     };
-                    uint4 p0{}, p1{}, p2{};
-                    std::uint32_t q0 = 0u, q1 = 0u, q2 = 0u;
-                    std::uint16_t s0 = 0u, s1 = 0u, s2 = 0u, m0 = 0u, m1 = 0u, m2 = 0u;
+                    uint4 p0{}, p1{};
+                    std::uint32_t q0 = 0u, q1 = 0u;
+                    std::uint16_t s0 = 0u, s1 = 0u, m0 = 0u, m1 = 0u;
                     ld5pb(0, p0, q0, s0, m0);
-                    ld5pb(1, p1, q1, s1, m1);
-                    ld5pb(2, p2, q2, s2, m2);
-#pragma unroll 1
-                    for (int b = 0; b < 5; ++b)
-                    {
-                        cs5pb(b, p0, q0, s0, m0);
-                        if (b < 2) ld5pb(b + 3, p0, q0, s0, m0);
-                        const uint4 tp = p0; const std::uint32_t tq = q0;
-                        const std::uint16_t ts = s0, tm = m0;
-                        p0 = p1; q0 = q1; s0 = s1; m0 = m1;
-                        p1 = p2; q1 = q2; s1 = s2; m1 = m2;
-                        p2 = tp; q2 = tq; s2 = ts; m2 = tm;
-                    }
+                    ld5pb(1, p1, q1, s1, m1); cs5pb(0, p0, q0, s0, m0);
+                    ld5pb(2, p0, q0, s0, m0); cs5pb(1, p1, q1, s1, m1);
+                    ld5pb(3, p1, q1, s1, m1); cs5pb(2, p0, q0, s0, m0);
+                    ld5pb(4, p0, q0, s0, m0); cs5pb(3, p1, q1, s1, m1);
+                    cs5pb(4, p0, q0, s0, m0);
                 }
                 else
                 {
@@ -732,6 +724,119 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         }
 #else
         (void)up; (void)col; (void)N; (void)bpr; (void)r_count; (void)src_rows; (void)x_q8; (void)x_meta; (void)store_fn; (void)lds_q2_lut;
+#endif
+        return false;
+    }
+
+    /**
+     * @brief Fused 2-column (`col0`, `col1 = col0 + 64`) GFX9 zero-LDS Scalar-K$ Direct-Down
+     *        fast path for `Q2_0 (26)` (`N == 2560, bpr == 5, r_count == 1`).
+     *
+     * Loads `routed_q8`/`routed_meta` from scalar K$ once per block for both columns, doubles
+     * memory-level parallelism on `8 B/blk` `Q2_0` payloads, and halves P6 tile-claim atomics
+     * and expert-descriptor setup overhead while preserving exact 0-ULP arithmetic order.
+     */
+    template <int FixedCB, bool NT, int RMax, typename StoreFn>
+    __device__ __forceinline__ bool tryDirectDownScalarK2560_2Col(
+        const fast_cb::UniformMatrixPlanes &up,
+        int col0,
+        int col1,
+        int r_count,
+        const int (&src_rows)[RMax],
+        const std::int8_t *x_q8,
+        const float2 *x_meta,
+        StoreFn &&store_fn,
+        const std::uint32_t *lds_q2_lut = nullptr) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        if constexpr (FixedCB == 26)
+        {
+            if (__builtin_expect(lds_q2_lut != nullptr && r_count == 1 && col0 < 2560 && col1 < 2560, 1))
+            {
+                using U8 = std::uint32_t __attribute__((ext_vector_type(8)));
+                using U2 = std::uint32_t __attribute__((ext_vector_type(2)));
+                using SmemU8 = const U8 __attribute__((address_space(4))) *;
+                using SmemU2 = const U2 __attribute__((address_space(4))) *;
+                const auto *s_q8_g = toPrefixSmemPtr(x_q8);
+                const auto *s_mt_g = toPrefixSmemPtr(x_meta);
+                const std::uint32_t c0 = static_cast<std::uint32_t>(col0);
+                const std::uint32_t c1 = static_cast<std::uint32_t>(col1);
+                const auto r_p = fast_cb::makeSlcBufferRsrc(up.payload);
+                const auto r_s = fast_cb::makeSlcBufferRsrc(up.scales);
+                auto ld2p = [&](int b, uint2 &pa, std::uint16_t &sa, uint2 &pb, std::uint16_t &sb) __attribute__((always_inline)) {
+                    const std::uint32_t base = static_cast<std::uint32_t>(b) * 2560u;
+                    pa = NT ? fast_cb::loadBufSlc2(r_p, (base + c0) * 8u)
+                            : fast_cb::loadG2<false>(up.payload + static_cast<std::size_t>(base + c0) * 8u);
+                    pb = NT ? fast_cb::loadBufSlc2(r_p, (base + c1) * 8u)
+                            : fast_cb::loadG2<false>(up.payload + static_cast<std::size_t>(base + c1) * 8u);
+                    sa = fast_cb::loadBufL1D16(r_s, (base + c0) * 2u);
+                    sb = fast_cb::loadBufL1D16(r_s, (base + c1) * 2u);
+                };
+                const std::uint32_t sr0 = static_cast<std::uint32_t>(src_rows[0]);
+                const auto *s_q8_0 = s_q8_g + sr0 * 160u;
+                const auto *s_mt_0 = s_mt_g + sr0 * 40u;
+                float a0 = 0.0f, a1 = 0.0f;
+                auto cs2p1 = [&](int b, const uint2 &pa, std::uint16_t sa, const uint2 &pb, std::uint16_t sb) __attribute__((always_inline)) {
+                    const U8 xq = *reinterpret_cast<SmemU8>(s_q8_0 + static_cast<std::uint32_t>(b) * 32u);
+                    const U2 xm = *reinterpret_cast<SmemU2>(s_mt_0 + static_cast<std::uint32_t>(b) * 8u);
+                    const float mtx = __uint_as_float(xm[0]);
+                    const float slo0 = __half2float(__ushort_as_half(sa));
+                    const float slo1 = __half2float(__ushort_as_half(sb));
+                    const std::uint32_t u0 = lds_q2_lut[pa.x & 0xFFu];
+                    const std::uint32_t u1 = lds_q2_lut[(pa.x >> 8u) & 0xFFu];
+                    const std::uint32_t u2 = lds_q2_lut[(pa.x >> 16u) & 0xFFu];
+                    const std::uint32_t u3 = lds_q2_lut[(pa.x >> 24u) & 0xFFu];
+                    const std::uint32_t u4 = lds_q2_lut[pa.y & 0xFFu];
+                    const std::uint32_t u5 = lds_q2_lut[(pa.y >> 8u) & 0xFFu];
+                    const std::uint32_t u6 = lds_q2_lut[(pa.y >> 16u) & 0xFFu];
+                    const std::uint32_t u7 = lds_q2_lut[(pa.y >> 24u) & 0xFFu];
+                    int d0 = prefixSignedDot4SV(xq[0], u0, 0);
+                    d0 = prefixSignedDot4SV(xq[1], u1, d0);
+                    d0 = prefixSignedDot4SV(xq[2], u2, d0);
+                    d0 = prefixSignedDot4SV(xq[3], u3, d0);
+                    d0 = prefixSignedDot4SV(xq[4], u4, d0);
+                    d0 = prefixSignedDot4SV(xq[5], u5, d0);
+                    d0 = prefixSignedDot4SV(xq[6], u6, d0);
+                    d0 = prefixSignedDot4SV(xq[7], u7, d0);
+                    const std::uint32_t v0 = lds_q2_lut[pb.x & 0xFFu];
+                    const std::uint32_t v1 = lds_q2_lut[(pb.x >> 8u) & 0xFFu];
+                    const std::uint32_t v2 = lds_q2_lut[(pb.x >> 16u) & 0xFFu];
+                    const std::uint32_t v3 = lds_q2_lut[(pb.x >> 24u) & 0xFFu];
+                    const std::uint32_t v4 = lds_q2_lut[pb.y & 0xFFu];
+                    const std::uint32_t v5 = lds_q2_lut[(pb.y >> 8u) & 0xFFu];
+                    const std::uint32_t v6 = lds_q2_lut[(pb.y >> 16u) & 0xFFu];
+                    const std::uint32_t v7 = lds_q2_lut[(pb.y >> 24u) & 0xFFu];
+                    int d1 = prefixSignedDot4SV(xq[0], v0, 0);
+                    d1 = prefixSignedDot4SV(xq[1], v1, d1);
+                    d1 = prefixSignedDot4SV(xq[2], v2, d1);
+                    d1 = prefixSignedDot4SV(xq[3], v3, d1);
+                    d1 = prefixSignedDot4SV(xq[4], v4, d1);
+                    d1 = prefixSignedDot4SV(xq[5], v5, d1);
+                    d1 = prefixSignedDot4SV(xq[6], v6, d1);
+                    d1 = prefixSignedDot4SV(xq[7], v7, d1);
+                    a0 = device_fp32_contract::add(
+                        a0, device_native_quantised_contract::singleScaleBlock(d0, slo0, mtx));
+                    a1 = device_fp32_contract::add(
+                        a1, device_native_quantised_contract::singleScaleBlock(d1, slo1, mtx));
+                };
+                uint2 p0a{}, p0b{}, p1a{}, p1b{}, p2a{}, p2b{};
+                std::uint16_t s0a = 0u, s0b = 0u, s1a = 0u, s1b = 0u, s2a = 0u, s2b = 0u;
+                ld2p(0, p0a, s0a, p0b, s0b);
+                ld2p(1, p1a, s1a, p1b, s1b);
+                ld2p(2, p2a, s2a, p2b, s2b);
+                cs2p1(0, p0a, s0a, p0b, s0b); ld2p(3, p0a, s0a, p0b, s0b);
+                cs2p1(1, p1a, s1a, p1b, s1b); ld2p(4, p1a, s1a, p1b, s1b);
+                cs2p1(2, p2a, s2a, p2b, s2b);
+                cs2p1(3, p0a, s0a, p0b, s0b);
+                cs2p1(4, p1a, s1a, p1b, s1b);
+                store_fn(0, col0, a0);
+                store_fn(0, col1, a1);
+                return true;
+            }
+        }
+#else
+        (void)up; (void)col0; (void)col1; (void)r_count; (void)src_rows;
+        (void)x_q8; (void)x_meta; (void)store_fn; (void)lds_q2_lut;
 #endif
         return false;
     }
