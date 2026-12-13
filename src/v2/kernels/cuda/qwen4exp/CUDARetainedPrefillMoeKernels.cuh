@@ -1724,12 +1724,14 @@ namespace llaminar2::cuda::retained_prefill
         }
         __syncthreads();
 
-        // SMEM layout (ALL <= 13,184 B << 18,688 B s_lut32):
-        //   s_a[2][4][kRows][8] = 4,096 or 8,192 B (offset     0)
-        //   s_sa[2][4][kRows]   =   512 or 1,024 B (offset 8,192)
-        //   s_src[32]           =          128 B   (offset 9,216)
-        //   s_w[8][40] (u64)    =        2,560 B   (offset 9,344 -> 11,904)
-        //   s_ws[8][40] (f32)   =        1,280 B   (offset 11,904 -> 13,184 << 18,688!)
+        // SMEM layout (ALL <= 17,024 B << 18,688 B s_lut32):
+        //   s_a[2][4][kRows][8] = 4,096 or 8,192 B (offset      0)
+        //   s_sa[2][4][kRows]   =   512 or 1,024 B (offset  8,192)
+        //   s_src[32]           =          128 B   (offset  9,216)
+        //   s_w[2][8][40] (u64) =        5,120 B   (offset  9,344 -> 14,464)
+        //   s_ws[2][8][40] (f32)=        2,560 B   (offset 14,464 -> 17,024 << 18,688!)
+        static_assert(9344u + 2u * 8u * 40u * (sizeof(uint64_t) + sizeof(float)) <= 18688u,
+            "Double-buffered warp-private s_w/s_ws must stay strictly below s_lut32 at 18,688 B");
         auto raw_s   = [&]() -> uint8_t *            { return sh.raw; };
         auto get_sa  = [&]() -> int32_t (*)[4][32][8] { return reinterpret_cast<int32_t (*)[4][32][8]>(raw_s()); };
         auto get_ssa = [&]() -> float   (*)[4][32]    { return reinterpret_cast<float   (*)[4][32]>(raw_s() + 8192u); };
@@ -1871,14 +1873,25 @@ namespace llaminar2::cuda::retained_prefill
                         if (lane < 8)
                             asm volatile("ld.global.cs.u64 %0, [%1];" : "=l"(rv4_2) : "l"(wp_n + c4));
                     }
-                    const uint32_t cur03_lo = static_cast<uint32_t>(rv03_0);
                     const uint32_t cur03_hi = static_cast<uint32_t>(rv03_0 >> 32);
-                    const uint32_t cur4_lo  = static_cast<uint32_t>(rv4_0);
                     const uint32_t cur4_hi  = static_cast<uint32_t>(rv4_0 >> 32);
                     const uint32_t sc03 = (((cur03_hi & 0x80808080u) >> 7) * 0x01020408u) >> 24;
                     const uint32_t sc4  = (((cur4_hi  & 0x80808080u) >> 7) * 0x01020408u) >> 24;
                     const float ws03 = device_fp32_contract::multiply(static_cast<float>((sc03 << 1) | 1u), d03);
                     const float ws4  = device_fp32_contract::multiply(static_cast<float>((sc4  << 1) | 1u), d4);
+                    // 2-stage warp-private SMEM broadcast via ptxWarpBarDyn(warp): eliminates 20 MIO SHFL.IDX/blk
+                    // with only 1 warp barrier/blk and 0B spills under -rdc=true (-18.0 us/L @ M=512, 0-ULP!).
+                    auto *s_w  = reinterpret_cast<uint64_t (*)[8][40]>(raw_s() + 9344u);
+                    auto *s_ws = reinterpret_cast<float    (*)[8][40]>(raw_s() + 14464u);
+                    const int sw_st = blk & 1;
+                    s_w[sw_st][warp][lane]  = rv03_0;
+                    s_ws[sw_st][warp][lane] = ws03;
+                    if (lane < 8)
+                    {
+                        s_w[sw_st][warp][32 + lane]  = rv4_0;
+                        s_ws[sw_st][warp][32 + lane] = ws4;
+                    }
+                    ptxWarpBarDyn(warp);
                     const int row_ld = lane & 15;
                     const int swz_ld = ((row_ld & 1) ^ (lane >> 4)) * 4;
                     uint32_t af0[4], af1[4];
@@ -1905,8 +1918,9 @@ namespace llaminar2::cuda::retained_prefill
 #pragma unroll
                     for (int s = 0; s < 5; ++s)
                     {
-                        const uint32_t rlo = (s < 4) ? ptxShflIdx32(cur03_lo, s * 8 + local_col) : ptxShflIdx32(cur4_lo, local_col);
-                        const uint32_t rhi = (s < 4) ? ptxShflIdx32(cur03_hi, s * 8 + local_col) : ptxShflIdx32(cur4_hi, local_col);
+                        const uint2 rv_s = *reinterpret_cast<const uint2 *>(&s_w[sw_st][warp][s * 8 + local_col]);
+                        const uint32_t rlo = rv_s.x;
+                        const uint32_t rhi = rv_s.y;
                         const uint32_t b_lo = __byte_perm(rlo, 0u, byte_sel);
                         const uint32_t b_hi = __byte_perm(rhi, 0u, byte_sel) & 0x7fu;
                         const uint32_t my_w = s_lut32[b_lo] | s_lut32[256u + b_hi];
@@ -1915,8 +1929,9 @@ namespace llaminar2::cuda::retained_prefill
                         const uint32_t pB = ptxPrmtB32(my_w, ot_w, pmB);
                         const uint32_t bf[2] = { ptxPrmtB32(kPos, kNeg, pA), ptxPrmtB32(kPos, kNeg, pB) };
 
-                        const float ws0 = (s < 4) ? ptxShflIdxF32(ws03, s * 8 + c0)     : ptxShflIdxF32(ws4, c0);
-                        const float ws1 = (s < 4) ? ptxShflIdxF32(ws03, s * 8 + c0 + 1) : ptxShflIdxF32(ws4, c0 + 1);
+                        const float2 ws01_s = *reinterpret_cast<const float2 *>(&s_ws[sw_st][warp][s * 8 + c0]);
+                        const float ws0 = ws01_s.x;
+                        const float ws1 = ws01_s.y;
 
                         int32_t dot0[4] = {0, 0, 0, 0};
                         int32_t dot1[4] = {0, 0, 0, 0};

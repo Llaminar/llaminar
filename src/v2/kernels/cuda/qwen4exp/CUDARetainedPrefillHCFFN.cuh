@@ -1273,14 +1273,6 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             auto *counters       = reinterpret_cast<std::uint32_t *>(sptr(15));
             auto *gu_tile_off    = counters + 8u;
             auto *dn_tile_off    = gu_tile_off + (inv.num_experts + 1);
-            const std::uint32_t gu_grp = kCompat ? ((live_rows >= 32) ? 4u : 1u) : 1u;
-            const std::uint32_t dn_grp = kCompat
-                ? ((live_rows >= 32) ? 8u : 1u)
-                : (kShardHasLargeQuantMoe
-                    ? ((live_rows >= 32) ? 4u : 1u)
-                    : (kShardHasQ20Down
-                        ? ((live_rows >= 16) ? 2u : 1u)
-                        : ((live_rows >= 32) ? 2u : 1u)));
             const std::uint32_t gu_tn = kShardUseBN160
                 ? static_cast<std::uint32_t>((inv.routed_intermediate + 159) / 160)
                 : (kShardHasLargeQuantMoe
@@ -1291,6 +1283,14 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 : (kShardHasLargeQuantMoe
                     ? static_cast<std::uint32_t>((inv.hidden + 127) / 128)
                     : static_cast<std::uint32_t>((inv.hidden + 255) / 256));
+            const std::uint32_t gu_grp = kCompat ? ((live_rows >= 32) ? 4u : 1u) : 1u;
+            const std::uint32_t dn_grp = kCompat
+                ? ((live_rows >= 32) ? 8u : 1u)
+                : (kShardHasLargeQuantMoe
+                    ? ((live_rows >= 32) ? 4u : 1u)
+                    : (kShardHasQ20Down
+                        ? ((live_rows >= 16) ? (((dn_tn % 5u) == 0u) ? 5u : 2u) : 1u)
+                        : ((live_rows >= 32) ? 2u : 1u)));
 
             auto *warp_tot = reinterpret_cast<std::uint32_t *>(sh.imma.smem_a);
             auto scan_u32 = [&](std::uint32_t val, int ch, std::uint32_t &chunk_total) -> std::uint32_t {
@@ -1349,7 +1349,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             constexpr bool kShardUseW32 = kShardUseW32IQ || kShardUseW32LQ;
             const std::uint32_t w32_dp4a_max =
                 (!kCompat && Shard == PrefillHCFFNCodebookShard::ShardIQ2 && IQ2SubMode == 0) ? 4u :
-                ((!kCompat && Shard == PrefillHCFFNCodebookShard::ShardIQc && live_rows <= 128 &&
+                ((!kCompat && Shard == PrefillHCFFNCodebookShard::ShardIQc &&
                   inv.routed_gate_up_all_coded && ((inv.routed_intermediate & 31) == 0)) ? 4u :
                 ((!kCompat && (kShardHasLargeQuantMoe || iqd_use_lq_gu()) &&
                   ((inv.routed_intermediate & 31) == 0)) ? 4u : 0u));
@@ -2221,10 +2221,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                     inv.routed_intermediate > 640);
                                 const bool use_bm64_dn_l = use_bm64_lq_dn();
                                 const int dn_tn128_l = (inv.hidden + 127) / 128;
+                                const int dn_tn256_l = (inv.hidden + 255) / 256;
                                 const int dn_grp = (use_bm64_dn_l || hot_dn)
                                     ? ((live_rows >= 32) ? ((dn_tn128_l % 5 == 0) ? 5 : 4) : 1)
                                     : (kShardHasQ20Down
-                                        ? ((live_rows >= 16) ? 2 : 1)
+                                        ? ((live_rows >= 16) ? (((dn_tn256_l % 5) == 0) ? 5 : 2) : 1)
                                         : ((live_rows >= 32) ? 2 : 1));
                                 const int local_tile_start = static_cast<int>(flat_tile - dn_tile_off[ae]) * dn_grp;
                                 const auto *rt_experts = inv.runtime_layer

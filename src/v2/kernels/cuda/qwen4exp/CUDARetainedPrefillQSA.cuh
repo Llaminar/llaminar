@@ -783,9 +783,9 @@ namespace llaminar2::cuda::retained_prefill_qsa
             // Keep exact same `post_sk` factor (0-ULP K-reduction order!), writing ks=0 directly to wo_out!
             if (s_post_ctx[3] != 0 && !inv.terminal_row_only)
             {
-                if constexpr (kWoCb == 8u)
+                if constexpr (kWoCb == 8u || kWoCb == 7u || kWoCb == 5u)
                 {
-                    retained_prefill_gdn_qsa::persistentV2Imma128x128BK32<8u, retained_prefill::PrefillEpilogueKind::SplitKStore, retained_prefill::imma128_detail::kSkInPlace>(
+                    retained_prefill_gdn_qsa::persistentV2Imma128x128BK32<kWoCb, retained_prefill::PrefillEpilogueKind::SplitKStore, retained_prefill::imma128_detail::kSkInPlace>(
                         sh.v2_imma128,
                         reinterpret_cast<const int8_t *>(post_sptr(0)),
                         reinterpret_cast<const float *>(post_sptr(1)),

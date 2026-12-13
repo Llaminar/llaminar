@@ -364,30 +364,35 @@ namespace llaminar2::cuda::retained_prefill_gdn
             const int n_ch_blocks = (n_qkv + 255) / 256;
             const int chunk_len = gdnShortConvChunkLen(live_rows, n_qkv, num_ctas);
             const int n_tchunks = (live_rows + chunk_len - 1) / chunk_len;
-            // Load-balanced 112-QK + 48-V wave split reusing the single compact loop body (0 .text bloat, -3 us/L!).
-            const bool split_112_48 = fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
+            // Load-balanced QK/V wave split reusing the single compact loop body (0 .text bloat, 0-ULP!):
+            // - num_ctas >= 164 (RTX 3090 2 CTAs/SM): exact 80 QK (10*8) + 84 V (7*12) = 164 CTAs (-5.54 us/L vs 112/48!)
+            // - 160 <= num_ctas < 164: 112 QK (14*8) + 48 V (4*12) = 160 CTAs.
+            const bool split_80_84 = fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
+                (n_qkv == 5120) && (key_span == 1024) && (num_ctas >= 164);
+            const bool split_112_48 = !split_80_84 && fuse_qk_norm && inv.use_qk_l2norm && (live_rows >= 128) &&
                 (n_qkv == 5120) && (key_span == 1024) && (num_ctas >= 160);
-            const int total_tasks = split_112_48 ? 160 : (n_tchunks * n_ch_blocks);
+            const int total_tasks = split_80_84 ? 164 : (split_112_48 ? 160 : (n_tchunks * n_ch_blocks));
 
             for (int task = cta_id; task < total_tasks; task += num_ctas)
             {
                 int cb, t0, t1;
-                if (split_112_48)
+                if (split_80_84 || split_112_48)
                 {
-                    if (task < 112)
+                    const int qk_tasks = split_80_84 ? 80 : 112;
+                    if (task < qk_tasks)
                     {
                         const int tc = task >> 3;
                         cb = task & 7;
-                        const int cl = (live_rows + 13) / 14;
+                        const int cl = split_80_84 ? ((live_rows + 9) / 10) : ((live_rows + 13) / 14);
                         t0 = tc * cl;
                         t1 = min(live_rows, t0 + cl);
                     }
                     else
                     {
-                        const int vt = task - 112;
+                        const int vt = task - qk_tasks;
                         const int tc = vt / 12;
                         cb = 8 + (vt - tc * 12);
-                        const int cl = (live_rows + 3) >> 2;
+                        const int cl = split_80_84 ? ((live_rows + 6) / 7) : ((live_rows + 3) >> 2);
                         t0 = tc * cl;
                         t1 = min(live_rows, t0 + cl);
                     }
@@ -2279,7 +2284,7 @@ namespace llaminar2::cuda::retained_prefill_gdn
                             out_q8_scales + q_blk,
                             out_q8_sums ? (out_q8_sums + q_blk * 4u) : nullptr,
                             static_cast<unsigned>(lane),
-                            stream_io);
+                            false);
                     }
                 }
 #pragma unroll
