@@ -47,7 +47,8 @@ DeepSeekV4DSparkCUDAGeneration::DeepSeekV4DSparkCUDAGeneration(
     : arena_(originalArena(original)), sidecar_(std::move(sidecar)),
       contextLimit_(cold.weights().manifest().contextLimit()), draftLimit_(cold.weights().manifest().contextLimit()),
       blockRows_(cold.weights().manifest().blockSize()), width_(0), targetSupport_(0),
-      device_(original.config().default_device), graph_(original), cache_(cache), targetWeights_(&targetWeights)
+      device_(original.config().default_device), graph_(original), cache_(cache), targetWeights_(&targetWeights),
+      verifier_(std::make_shared<const DeepSeekV4VerifierWorkspace>(cold.verifierWorkspace()))
 {
     // The original target owns the joined prefill before any draft leaf is built.
     original.sealCUDAPairedPrefill(sidecar_);
@@ -59,7 +60,19 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
 {
     // Compose the fixed draft graph over the original target and prepared sidecar.
     auto draft = DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_);
-    (void)draft; (void)executor; (void)context; (void)worker; (void)stream; (void)backend;
+    // Build the exact target family from the admitted verifier workspace and capture it.
+    auto verifier = graph_.makeCUDAExactVerifier(arena_, verifier_);
+    verifier->sealCUDAPrefillHCTape(sidecar_);
+    auto family = verifier->buildCUDAExactVerifierFamily(cache_, stream);
+    std::vector<std::unique_ptr<IGPUGraphCapture>> children;
+    for (auto &leaf : family)
+    {
+        auto native = worker.createGraphCapture(stream);
+        if (!native || !executor.captureRetainedGraphFragment(leaf, &context, native.get(), "dspark cuda exact target"))
+            throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not capture an exact target leaf");
+        children.push_back(std::move(native));
+    }
+    (void)draft; (void)children; (void)executor; (void)context; (void)worker; (void)stream; (void)backend;
 }
 
 void DeepSeekV4DSparkCUDAGeneration::appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family)
