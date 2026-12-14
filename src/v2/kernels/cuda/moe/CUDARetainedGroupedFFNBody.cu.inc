@@ -58,9 +58,10 @@
     /**
      * @brief Cooperative 16-column x 10-half-warp K-split Down tile matching exact serial order.
      *
-     * Launches `2560 / 16 = 160` CTAs per live row (saturating all 82 SMs even at `live == 1`!)
-     * while evaluating up to 10 K-partitions concurrently via fast `VerifierWideGrid` decoders and
-     * folding in exact ascending `moe_accumulate_rn` order with zero register spills.
+     * Launches `2560 / 16 = 160` CTAs per live row (saturating all 82 SMs even at `live == 1`)
+     * while evaluating up to 10 K-partitions concurrently via the exact canonical `DecodeK32`
+     * (direct routed) / `PartitionPartial` (split-K) decoders and folding in exact ascending
+     * `moe_accumulate_rn` order with zero register spills across all 19 codebooks.
      *
      * @tparam Codebook Prepared physical Down decoder.
      * @tparam Width Exact local source width.
@@ -77,6 +78,7 @@
             (Role == llaminar2::cuda::moe::RetainedGroupedFFNRole::Routed) && (kBlocks <= kPartitions);
         constexpr int kBlocksPerPart = kDirect ? 1 : ((kBlocks + kPartitions - 1) / kPartitions);
         constexpr int kActiveParts = kDirect ? kBlocks : ((kBlocks + kBlocksPerPart - 1) / kBlocksPerPart);
+        constexpr auto kOrder = kDirect ? NativeMoEDotOrder::DecodeK32 : NativeMoEDotOrder::PartitionPartial;
 
         const unsigned half_warp = threadIdx.x >> 4; // 0..9
         const unsigned half_lane = threadIdx.x & 15u;
@@ -89,7 +91,7 @@
             const int b_start = p * kBlocksPerPart;
             const int b_end = min(kBlocks, b_start + kBlocksPerPart);
             part_vals[p][half_lane] =
-                native_quantised_dot_admitted_range<Codebook, NativeMoEDotOrder::VerifierWideGrid, 0, 1>(
+                native_quantised_dot_admitted_range<Codebook, kOrder, 0, 1>(
                     row.weights.down, column, row.down_codes, row.down_scales,
                     kQFNDecodeGateUpK, b_start, b_end);
         }

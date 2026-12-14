@@ -12,6 +12,7 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "execution/local_execution/graph/StageVerifier.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cpu/CPURingKVCache.h"
 #include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
@@ -241,16 +242,37 @@ TEST(QwenSparseAttentionStage, EveryCPUCodecAndLayoutUsesNativeRingAuthority)
                 Int(selected,BufferId::QFN_QSA_SELECTED),Int(count,BufferId::QFN_QSA_SELECTED_COUNT),Float(output,BufferId::ATTN_OUTPUT),
                 {},{},{},Int(observations,BufferId::QFN_QSA_OBSERVATIONS)}});
         EXPECT_TRUE(stage.execute(&context));
+        std::array<std::array<float,256>,2> expectedHadamardValues{};
+        const bool q81Hadamard = view.values.codec==TensorType::Q8_1 &&
+            view.values.q81_hadamard_basis!=kv_hadamard::KVHadamardBasis::None;
+        if(q81Hadamard) {
+            for(int kvHead=0;kvHead<2;++kvHead) {
+                for(int coordinate=0;coordinate<256;++coordinate) {
+                    double mean=0;
+                    for(int token=1;token<tokens;++token)
+                        mean+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+                    expectedHadamardValues[kvHead][coordinate]=static_cast<float>(mean);
+                }
+                kv_hadamard::applyInverseHadamardHost(
+                    expectedHadamardValues[kvHead].data(),
+                    expectedHadamardValues[kvHead].data(),
+                    256,view.values.q81_hadamard_basis,0);
+            }
+        }
         for(int head=0;head<24;++head) for(int coordinate=0;coordinate<256;++coordinate) {
             const int kvHead=head/12;
             double expected=0;
-            for(int token=1;token<tokens;++token) {
-                if(view.values.codec==TensorType::TQ4 || view.values.codec==TensorType::TQ8) {
-                    for(int d=0;d<256;++d) {
-                        const unsigned code=unsigned(token*19+kvHead*23+d*11)%(view.values.codec==TensorType::TQ4 ? 16u : 256u);
-                        expected+=double(view.values.rotations[kvHead][d*256+coordinate])*view.values.centroids[code]*0.5/(tokens-1);
-                    }
-                } else expected+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+            if(q81Hadamard) {
+                expected=static_cast<double>(expectedHadamardValues[kvHead][coordinate]);
+            } else {
+                for(int token=1;token<tokens;++token) {
+                    if(view.values.codec==TensorType::TQ4 || view.values.codec==TensorType::TQ8) {
+                        for(int d=0;d<256;++d) {
+                            const unsigned code=unsigned(token*19+kvHead*23+d*11)%(view.values.codec==TensorType::TQ4 ? 16u : 256u);
+                            expected+=double(view.values.rotations[kvHead][d*256+coordinate])*view.values.centroids[code]*0.5/(tokens-1);
+                        }
+                    } else expected+=double(value.decoded[(token*2+kvHead)*256+coordinate])/(tokens-1);
+                }
             }
             EXPECT_NEAR(output.data()[head*256+coordinate],expected,2e-6);
         }

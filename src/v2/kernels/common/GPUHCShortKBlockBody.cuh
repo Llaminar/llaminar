@@ -36,6 +36,14 @@ __device__ __forceinline__ int decodeIQ4NLHalfWord(unsigned w,unsigned hp) {
  const unsigned p1=__builtin_amdgcn_perm(0x71594535u,0x26190d01u,idx);
  const unsigned sel=0x03020100u|((shifted>>1u)&0x04040404u);
  return static_cast<int>(__builtin_amdgcn_perm(p1,p0,sel));
+#elif defined(__CUDA_ARCH__)
+ const unsigned shifted=w>>(hp<<2);
+ const unsigned nibs=shifted&0x0f0f0f0fu;
+ const unsigned sel=(nibs&0x0007u)|((nibs>>4u)&0x0070u)|((nibs>>8u)&0x0700u)|((nibs>>12u)&0x7000u);
+ const unsigned p0=__byte_perm(0xbfad9881u,0xf6eaddcfu,sel);
+ const unsigned p1=__byte_perm(0x26190d01u,0x71594535u,sel);
+ const unsigned hiMask=((shifted&0x08080808u)>>3u)*0xffu;
+ return static_cast<int>((p0&~hiMask)|(p1&hiMask));
 #else
  static constexpr signed char kLut[16]{-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
  const unsigned shifted=w>>(hp<<2);
@@ -64,6 +72,7 @@ __device__ __forceinline__ void contribution(const GPUQ8ResidualCorrectionArgs& 
   int dot0=0,dot1=0;
   if(a.weights.codebook_id==4u) {
    const int4 raw=reader.template read<int4>(a.weights.payload+linear*16);
+#if defined(__HIP_DEVICE_COMPILE__)
    const unsigned words[4]{static_cast<unsigned>(raw.x),static_cast<unsigned>(raw.y),
                            static_cast<unsigned>(raw.z),static_cast<unsigned>(raw.w)};
 #pragma unroll 1
@@ -75,6 +84,21 @@ __device__ __forceinline__ void contribution(const GPUQ8ResidualCorrectionArgs& 
     dot0=hc_short_k_native::dot4(p0[i+4],w1,dot0);
     dot1=hc_short_k_native::dot4(p1[i+4],w1,dot1);
    }
+#else
+   // Avoid local-memory spilling of a runtime-indexed 4-word array on nvcc.
+   const auto accWord=[&](unsigned word,int i) __attribute__((always_inline)) {
+    const int w0=decodeIQ4NLHalfWord(word,0u);
+    dot0=hc_short_k_native::dot4(p0[i],w0,dot0);
+    dot1=hc_short_k_native::dot4(p1[i],w0,dot1);
+    const int w1=decodeIQ4NLHalfWord(word,1u);
+    dot0=hc_short_k_native::dot4(p0[i+4],w1,dot0);
+    dot1=hc_short_k_native::dot4(p1[i+4],w1,dot1);
+   };
+   accWord(static_cast<unsigned>(raw.x),0);
+   accWord(static_cast<unsigned>(raw.y),1);
+   accWord(static_cast<unsigned>(raw.z),2);
+   accWord(static_cast<unsigned>(raw.w),3);
+#endif
   } else {
    const auto*payload=a.weights.payload+linear*32;
    const int4 low=reader.template read<int4>(payload),high=reader.template read<int4>(payload+16);
