@@ -9,6 +9,7 @@
 #include "Qwen4ExpSidecarManifest.h"
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -40,6 +41,30 @@ bool tokenizationKey(const std::string &key)
     const bool rendering = key == "tokenizer.chat_template" || key == "tokenizer.chat_templates" ||
         key.rfind("tokenizer.chat_template.", 0) == 0;
     return key.rfind("tokenizer.", 0) == 0 && !rendering;
+}
+/**
+ * @brief Return the canonical GGUF default for optional tokenizer boolean keys.
+ *
+ * Different GGUF exporters either omit these optional BPE/Qwen tokenizer flags
+ * or write their canonical default values explicitly (`add_eos_token=false`,
+ * `clean_spaces=false`, `normalizer.nfc=true`). Normalizing omission to the
+ * canonical default permits sharing one predictor across identically tokenized
+ * quantizations (e.g. `IQ4_NL` + shared `Q8_0` MTP) while still rejecting any
+ * non-default flag, type mismatch, or unknown extra `tokenizer.*` key.
+ */
+std::optional<bool> canonicalDefaultOptionalTokenizerBool(const std::string &key)
+{
+    if (key == "tokenizer.ggml.add_eos_token") return false;
+    if (key == "tokenizer.ggml.clean_spaces") return false;
+    if (key == "tokenizer.ggml.normalizer.nfc") return true;
+    return std::nullopt;
+}
+/** @brief True iff `value` is an exact GGUF BOOL equal to `key`'s canonical omission default. */
+bool isCanonicalDefaultOptionalTokenizerValue(const std::string &key, const GGUFValue &value)
+{
+    const auto expected = canonicalDefaultOptionalTokenizerBool(key);
+    return expected.has_value() && value.type == GGUFValueType::BOOL &&
+        value.data.size() == 1u && (value.data[0] != 0u) == *expected;
 }
 /** @brief Reject native extent overflow/truncation while preserving the actual codebook. */
 void nativeExtent(const GGUFTensorInfo &tensor)
@@ -104,10 +129,16 @@ Qwen4ExpSidecarManifest::Qwen4ExpSidecarManifest(const GGUFModel &main, const GG
         "target tokenizer vocabulary extent");
     for (const auto &[key, value] : main.metadata)
         if (tokenizationKey(key))
-            require(sameValue(value, metadata(predictor, key)), key + " mismatch");
+        {
+            const auto found = predictor.metadata.find(key);
+            if (found != predictor.metadata.end())
+                require(sameValue(value, found->second), key + " mismatch");
+            else
+                require(isCanonicalDefaultOptionalTokenizerValue(key, value), "missing " + key);
+        }
     for (const auto &[key, value] : predictor.metadata)
-        if (tokenizationKey(key))
-            require(sameValue(value, metadata(main, key)), key + " unexpected predictor policy");
+        if (tokenizationKey(key) && main.metadata.find(key) == main.metadata.end())
+            require(isCanonicalDefaultOptionalTokenizerValue(key, value), key + " unexpected predictor policy");
 
     std::set<std::string> expected;
     const auto bind = [&](const GGUFModel &directory, Qwen4ExpTensorSource owner, const std::string &name,

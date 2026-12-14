@@ -2627,3 +2627,76 @@ TEST(Test__PrefillGraphCache, BalancedPPAdaptiveChunkingPreservesChunkCountAndEx
         EXPECT_FALSE(planPrefillChunkSchedule(bad));
     }
 }
+
+/** @test Incomplete dependency ledger on finish() or throwing capture body resets phase cleanly so teardown invalidateAll() never aborts. */
+TEST(Test__PrefillGraphCache, CaptureFinishIncompleteDependencyPlanResetsPhaseForTeardownInvalidation)
+{
+    PrefillGraphConfig config;
+    PrefillGraphCache cache(config);
+    PrefillMockGPUContext gpu_ctx;
+    void *explicit_stream = gpu_ctx.createStream();
+
+    const auto key = makeGPUKey(512);
+    cache.markWarmedUp(key);
+
+    int stage0_token = 0;
+    int stage1_token = 0;
+    GraphCaptureDependencyLedger ledger(
+        key.device_id,
+        explicit_stream,
+        {
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage0_token,
+                .stage_name = "stage_0",
+                .recording_stream = explicit_stream,
+            },
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage1_token,
+                .stage_name = "stage_1",
+                .recording_stream = explicit_stream,
+            },
+        },
+        "incomplete_sibling_abort_replay");
+
+    // Simulate a sibling rank aborting mid-capture: stage_0 records, stage_1 is
+    // skipped before body returns false, so ScopedBackendGraphCapture::finish()
+    // exits native capture and throws std::logic_error for the incomplete plan.
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            [&]() {
+                ledger.beginStage(&stage0_token);
+                ledger.completeStage(&stage0_token);
+                return false;
+            },
+            &ledger),
+        std::logic_error);
+
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+
+    // Teardown invalidation must succeed cleanly instead of calling std::terminate().
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+
+    // A throwing capture body must also leave the entry Cold and safe for teardown invalidation.
+    cache.markWarmedUp(key);
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            []() -> bool {
+                throw std::runtime_error("injected capture body exception");
+            }),
+        std::runtime_error);
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 2);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 2);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
+}

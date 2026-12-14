@@ -80,6 +80,7 @@
 #include <type_traits>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -586,11 +587,14 @@ namespace llaminar2
          * @param model_ctx Model context with weights and metadata
          * @param config Multi-device configuration
          * @param tp_ctx Optional pre-constructed LOCAL TP context (ownership transferred)
+         * @param precreated_pp_stage_tp_contexts Optional stage-indexed pre-constructed
+         *        LOCAL TP contexts for multi-GPU LOCAL PP stages (ownership transferred per stage)
          */
         RankOrchestrator(
             std::shared_ptr<IModelContext> model_ctx,
             const Config &config,
-            std::unique_ptr<ILocalTPContext> tp_ctx = nullptr);
+            std::unique_ptr<ILocalTPContext> tp_ctx = nullptr,
+            std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts = nullptr);
 
         /** @brief Retire composed PP parents before their borrowed participant owners. */
         ~RankOrchestrator() override;
@@ -1958,9 +1962,11 @@ namespace llaminar2
          * @brief Initialize device runners for PP mode
          *
          * Creates one DeviceGraphOrchestrator per PP stage (or one
-         * RankOrchestrator per stage for TP+PP mode).
+         * RankOrchestrator per stage for TP+PP mode), adopting any
+         * pre-constructed per-stage LOCAL TP context owned by the caller.
          */
-        void initializePPDeviceRunners();
+        void initializePPDeviceRunners(
+            std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts = nullptr);
 
         /**
          * @brief Freeze the participant-local graph order for LocalPP.

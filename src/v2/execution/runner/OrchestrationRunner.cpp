@@ -1839,58 +1839,91 @@ namespace llaminar2
 
     bool OrchestrationRunner::setupLocalTPContext()
     {
-        // A global graph owns each stage's exact domain context rather than an
-        // enclosing rank-wide local_tp_ctx_.  Pre-create measured multi-GPU
-        // pipeline stage contexts here so their cold peer-push quotes enter the
-        // PMA BOM before AdmittedMoEPipelineMemory seals capacity, then move
-        // exact ownership into StageRunnerFactory::buildLocalTP without
-        // duplicating communicators.
-        if (requiresNamedDomainGlobalGraph(config_))
+        // Pipeline graphs (both named-domain global PP and rank-local PP) own
+        // each stage's exact domain context rather than an enclosing rank-wide
+        // local_tp_ctx_.  Pre-create measured multi-GPU pipeline stage contexts
+        // here so their cold peer-push quotes enter the PMA BOM before
+        // AdmittedMoEPipelineMemory seals capacity, then move exact ownership
+        // into StageRunnerFactory::buildLocalTP or RankOrchestrator::initializePPDeviceRunners
+        // without duplicating communicators.
+        if (requiresNamedDomainGlobalGraph(config_) || plan_.usesLocalPP())
         {
             pipeline_stage_local_tp_ctxs_.clear();
             plan_.runtime.rank_ordered_resources.clear();
+            auto precreate_stage_tp_context = [&](int stage_id,
+                                                  const std::vector<GlobalDeviceAddress> &devices,
+                                                  const std::vector<float> &weights,
+                                                  CollectiveBackendType backend,
+                                                  const std::shared_ptr<MoERoutedExpertPlacementPlan> &stage_overlay_plan) -> bool
+            {
+                if (devices.size() < 2)
+                    return true;
+                const bool all_cuda_local_tp =
+                    std::all_of(devices.begin(), devices.end(),
+                                [](const GlobalDeviceAddress &addr)
+                                { return addr.toLocalDeviceId().is_cuda(); }) &&
+                    (backend == CollectiveBackendType::NCCL ||
+                     backend == CollectiveBackendType::AUTO);
+                const bool admit_measured_peer_push =
+                    (stage_overlay_plan && stage_overlay_plan->usesGFX906MI50Kernels()) ||
+                    all_cuda_local_tp;
+                if (!admit_measured_peer_push)
+                    return true;
+                auto stage_ctx = createLocalTPContext(
+                    devices,
+                    weights,
+                    backend,
+                    RankOrderedQuotePolicy::MeasuredDomain);
+                if (!stage_ctx)
+                {
+                    return setError("Failed to create LOCAL TP context for pipeline stage " +
+                                    std::to_string(stage_id));
+                }
+                for (const auto &resource : stage_ctx->rankOrderedResources())
+                {
+                    const bool exists = std::any_of(
+                        plan_.runtime.rank_ordered_resources.begin(),
+                        plan_.runtime.rank_ordered_resources.end(),
+                        [&](const RankOrderedNativeResources &existing)
+                        { return existing.device == resource.device; });
+                    if (!exists)
+                        plan_.runtime.rank_ordered_resources.push_back(resource);
+                }
+                pipeline_stage_local_tp_ctxs_.emplace(stage_id, std::move(stage_ctx));
+                return true;
+            };
             if (moe_pipeline_topology_)
             {
                 for (const auto &stage : moe_pipeline_topology_->pipelineStages())
                 {
                     const auto &stage_plan = stage.rankPlan();
-                    if (!stage_plan.usesLocalTP() || stage_plan.local_tp_devices.size() < 2)
+                    if (!stage_plan.usesLocalTP())
                         continue;
-                    const auto &devices = stage_plan.local_tp_devices;
-                    const auto backend = stage_plan.local_tp_backend;
-                    const bool all_cuda_local_tp =
-                        std::all_of(devices.begin(), devices.end(),
-                                    [](const GlobalDeviceAddress &addr)
-                                    { return addr.toLocalDeviceId().is_cuda(); }) &&
-                        (backend == CollectiveBackendType::NCCL ||
-                         backend == CollectiveBackendType::AUTO);
-                    const bool admit_measured_peer_push =
-                        (stage.config().moe_routed_expert_plan &&
-                         stage.config().moe_routed_expert_plan->usesGFX906MI50Kernels()) ||
-                        all_cuda_local_tp;
-                    if (!admit_measured_peer_push)
-                        continue;
-                    auto stage_ctx = createLocalTPContext(
-                        devices,
-                        stage_plan.local_tp_weights,
-                        backend,
-                        RankOrderedQuotePolicy::MeasuredDomain);
-                    if (!stage_ctx)
+                    if (!precreate_stage_tp_context(
+                            stage.stageId(),
+                            stage_plan.local_tp_devices,
+                            stage_plan.local_tp_weights,
+                            stage_plan.local_tp_backend,
+                            stage.config().moe_routed_expert_plan))
                     {
-                        return setError("Failed to create LOCAL TP context for pipeline stage " +
-                                        std::to_string(stage.stageId()));
+                        return false;
                     }
-                    for (const auto &resource : stage_ctx->rankOrderedResources())
+                }
+            }
+            else if (plan_.usesLocalPP())
+            {
+                for (std::size_t stage_idx = 0; stage_idx < plan_.local_pp_stage_tp_info.size(); ++stage_idx)
+                {
+                    const auto &stage_tp = plan_.local_pp_stage_tp_info[stage_idx];
+                    if (!precreate_stage_tp_context(
+                            static_cast<int>(stage_idx),
+                            stage_tp.devices,
+                            stage_tp.tp_weights,
+                            stage_tp.tp_backend,
+                            nullptr))
                     {
-                        const bool exists = std::any_of(
-                            plan_.runtime.rank_ordered_resources.begin(),
-                            plan_.runtime.rank_ordered_resources.end(),
-                            [&](const RankOrderedNativeResources &existing)
-                            { return existing.device == resource.device; });
-                        if (!exists)
-                            plan_.runtime.rank_ordered_resources.push_back(resource);
+                        return false;
                     }
-                    pipeline_stage_local_tp_ctxs_.emplace(stage.stageId(), std::move(stage_ctx));
                 }
             }
             return true;
@@ -1899,22 +1932,6 @@ namespace llaminar2
         if (plan_.local_tp_devices.empty())
         {
             LOG_DEBUG("No LOCAL TP devices configured");
-            return true;
-        }
-
-        /*
-         * The overlay rank-role resolver has already reduced non-root ranks to
-         * endpoint-only plans with no local_tp_devices. If devices remain here,
-         * they are the continuation root's real dense LocalTP graph and must
-         * receive the same collective context as any other production LocalTP
-         * model. Overlay sparse-expert endpoints remain independent inside that
-         * graph; they do not justify dropping its dense TP authority.
-         *
-         * LOCAL PP is different: each nested stage owns its own TP context.
-         */
-        if (plan_.usesLocalPP())
-        {
-            LOG_DEBUG("LOCAL PP active — TP will be handled per-stage by nested MDOs");
             return true;
         }
 
@@ -3847,7 +3864,8 @@ namespace llaminar2
         std::vector<std::vector<GlobalDeviceAddress>> router_stages;
         for(const auto& stage:mdo_config.pp_stages)router_stages.push_back(stage.stage_devices);
         std::unique_ptr<RankOrchestrator> orch;
-        orch = std::make_unique<RankOrchestrator>(model_ctx_, mdo_config);
+        orch = std::make_unique<RankOrchestrator>(
+            model_ctx_, mdo_config, nullptr, &pipeline_stage_local_tp_ctxs_);
         GlobalBackendRouter::initForPipeline(PipelineRouterAdmission::admit(
             mpi_ctx_,router_stages,orch->pipelineGraphExecutionPlan()));
         runner_ = std::move(orch);

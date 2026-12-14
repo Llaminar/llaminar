@@ -450,25 +450,7 @@ namespace llaminar2
         if (config_.trace)
             LOG_INFO("[PrefillGraphCache] Capture started for seq_len=" << key.seq_len);
 
-        bool body_succeeded = false;
-        try
-        {
-            body_succeeded = record_graph_body();
-        }
-        catch (...)
-        {
-            entry.phase = PrefillGraphPhase::Cold;
-            throw;
-        }
-
-        /*
-         * `finish()` is unconditional. Even a graph-body failure must leave
-         * native stream capture before ordinary C++ control flow can inspect
-         * the result. A failed backend endCapture is fatal inside the owner.
-         * Layer-1 compute-node budget violations throw here after exiting
-         * native stream capture; reset the entry cleanly and rethrow fatally.
-         */
-        const auto reset_entry_on_budget_violation = [&]() {
+        const auto reset_entry_on_capture_failure = [&]() noexcept {
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
             entry.captured_stage_timeline.reset();
@@ -477,13 +459,34 @@ namespace llaminar2
             entry.node_count = 0;
             entry.replay_count = 0;
         };
+
+        bool body_succeeded = false;
+        try
+        {
+            body_succeeded = record_graph_body();
+        }
+        catch (...)
+        {
+            reset_entry_on_capture_failure();
+            throw;
+        }
+
+        /*
+         * `finish()` is unconditional. Even a graph-body failure must leave
+         * native stream capture before ordinary C++ control flow can inspect
+         * the result. A failed backend endCapture is fatal inside the owner.
+         * Any exception thrown by `finish()` (compute-node budget violation or
+         * incomplete dependency ledger after a sibling abort) occurs strictly
+         * after native stream capture has closed; reset the entry cleanly out
+         * of Capturing so teardown invalidation does not abort, then rethrow.
+         */
         try
         {
             capture_transaction.finish();
         }
-        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        catch (...)
         {
-            reset_entry_on_budget_violation();
+            reset_entry_on_capture_failure();
             throw;
         }
         if (entry.phase != PrefillGraphPhase::Capturing)
@@ -494,7 +497,7 @@ namespace llaminar2
             LOG_ERROR(
                 "[PrefillGraphCache] Graph body failed during mandatory prefill capture"
                 << " seq_len=" << key.seq_len);
-            reset_entry_on_budget_violation();
+            reset_entry_on_capture_failure();
             return false;
         }
 
@@ -510,9 +513,9 @@ namespace llaminar2
                 pending_capture->backendName(),
                 "PrefillGraphCache::captureAndInstantiate");
         }
-        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        catch (...)
         {
-            reset_entry_on_budget_violation();
+            reset_entry_on_capture_failure();
             throw;
         }
 

@@ -13006,3 +13006,37 @@ TEST_F(Test__RankOrchestrator, PipelineDomainTailEnablesCompactShardArgmaxContra
     EXPECT_EQ(expr.find("!pipeline_domain_tail"), std::string::npos)
         << "PipelineDomainTail must permit compact 8B shard argmax on greedy penalty-free TP decode";
 }
+
+/** @test Local PP adopts pre-created MeasuredDomain stage TP contexts and rejects ambiguous dual TP ownership. */
+TEST_F(Test__RankOrchestrator, LocalPPPrecreatedStageTPContextOwnershipContract)
+{
+    auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
+    auto single_tp = makeTPContextForRunnerCount(2);
+    std::unordered_map<int, std::unique_ptr<ILocalTPContext>> stage_ctxs;
+    stage_ctxs.emplace(0, makeTPContextForRunnerCount(2));
+    auto config = makeRankConfigForRunnerCount(2);
+
+    EXPECT_THROW(
+        (void)RankOrchestrator(model_ctx, config, std::move(single_tp), &stage_ctxs),
+        std::invalid_argument);
+
+    const std::string runner_src = readSourceFileForRankOrchestratorTest(
+        "src/v2/execution/runner/OrchestrationRunner.cpp");
+    ASSERT_FALSE(runner_src.empty());
+    const auto setup_pos = runner_src.find("bool OrchestrationRunner::setupLocalTPContext()");
+    ASSERT_NE(setup_pos, std::string::npos);
+    const auto setup_end = runner_src.find("bool OrchestrationRunner::setupLocalPPContext()", setup_pos);
+    ASSERT_NE(setup_end, std::string::npos);
+    const std::string setup_body = runner_src.substr(setup_pos, setup_end - setup_pos);
+    EXPECT_NE(setup_body.find("requiresNamedDomainGlobalGraph(config_) || plan_.usesLocalPP()"), std::string::npos)
+        << "Local PP must pre-create MeasuredDomain stage TP contexts before PMA capacity sealing";
+    EXPECT_NE(setup_body.find("RankOrderedQuotePolicy::MeasuredDomain"), std::string::npos);
+
+    const auto build_pp_pos = runner_src.find("bool OrchestrationRunner::buildLocalPPComputeGraph()");
+    ASSERT_NE(build_pp_pos, std::string::npos);
+    const auto build_pp_end = runner_src.find("bool OrchestrationRunner::buildSingleDeviceComputeGraph()", build_pp_pos);
+    ASSERT_NE(build_pp_end, std::string::npos);
+    const std::string build_pp_body = runner_src.substr(build_pp_pos, build_pp_end - build_pp_pos);
+    EXPECT_NE(build_pp_body.find("&pipeline_stage_local_tp_ctxs_"), std::string::npos)
+        << "buildLocalPPComputeGraph must transfer pre-created stage TP contexts into RankOrchestrator";
+}
