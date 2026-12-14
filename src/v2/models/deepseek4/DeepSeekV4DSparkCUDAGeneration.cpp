@@ -55,11 +55,11 @@ DeepSeekV4DSparkCUDAGeneration::DeepSeekV4DSparkCUDAGeneration(
 }
 
 void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDeviceContext &context,
-    IWorkerGPUContext &worker, void *stream)
+    IWorkerGPUContext &worker, void *stream, IBackend &backend)
 {
     // Compose the fixed draft graph over the original target and prepared sidecar.
     auto draft = DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_);
-    (void)draft; (void)executor; (void)context; (void)worker; (void)stream;
+    (void)draft; (void)executor; (void)context; (void)worker; (void)stream; (void)backend;
 }
 
 void DeepSeekV4DSparkCUDAGeneration::appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family)

@@ -26,6 +26,7 @@ class DeviceGraphExecutor;
 class IDeviceContext;
 class IGPUGraphCapture;
 class IWorkerGPUContext;
+class IBackend;
 struct WorkspaceGraphParticipant;
 }
 
@@ -85,7 +86,7 @@ public:
      * @param worker Original admitted CUDA worker owning the capture stream.
      * @param stream Exact non-null original capture stream.
      */
-    void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream);
+    void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream, IBackend &backend);
     /** @brief Admit one explicit native request law after retirement and before starting its output. */
     void admit(DSparkCUDAGenerationRequest request);
     /** @return Whether this program still owns the admitted request law and stop view. */
