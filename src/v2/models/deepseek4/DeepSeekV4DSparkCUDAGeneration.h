@@ -121,6 +121,7 @@ private:
     const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_;
     const DeviceId device_;
     std::unique_ptr<IGPUGraphCapture> parent_;
+    const FrozenModelWeightSet *targetWeights_;
     DeepSeekV4Graph &graph_;
     IKVCache &cache_;
     std::optional<Active> active_;

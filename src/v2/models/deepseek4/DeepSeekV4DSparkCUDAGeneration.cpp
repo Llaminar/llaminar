@@ -47,17 +47,19 @@ DeepSeekV4DSparkCUDAGeneration::DeepSeekV4DSparkCUDAGeneration(
     : arena_(originalArena(original)), sidecar_(std::move(sidecar)),
       contextLimit_(cold.weights().manifest().contextLimit()), draftLimit_(cold.weights().manifest().contextLimit()),
       blockRows_(cold.weights().manifest().blockSize()), width_(0), targetSupport_(0),
-      device_(original.config().default_device), graph_(original), cache_(cache)
+      device_(original.config().default_device), graph_(original), cache_(cache), targetWeights_(&targetWeights)
 {
     // The original target owns the joined prefill before any draft leaf is built.
     original.sealCUDAPairedPrefill(sidecar_);
-    (void)targetWeights; (void)memory; (void)authoredDraft;
+    (void)memory; (void)authoredDraft;
 }
 
 void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDeviceContext &context,
     IWorkerGPUContext &worker, void *stream)
 {
-    (void)executor; (void)context; (void)worker; (void)stream;
+    // Compose the fixed draft graph over the original target and prepared sidecar.
+    auto draft = DSparkCUDADraftGraph::buildGreedy(sidecar_, *targetWeights_, arena_, cache_);
+    (void)draft; (void)executor; (void)context; (void)worker; (void)stream;
 }
 
 void DeepSeekV4DSparkCUDAGeneration::appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family)
