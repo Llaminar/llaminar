@@ -298,6 +298,196 @@ class AuthoredPanelTests(unittest.TestCase):
         self.assertFalse(panel.gate(self.policy, [dict(s, rows=[], summary=[]) for s in scores])['passed'])
 
 
+class TopFiveMassDisplacementTests(unittest.TestCase):
+    """Per-row probability-mass displacement diagnostics of the paired panel.
+
+    Tiny authored rows only, no model or device: a confident reference winner
+    kept by one candidate while the tail swaps, a candidate that knocks it out
+    of its top five, an exact tie at the top-five boundary, and receipts of the
+    historical shape that carry no optional displacement evidence. The arm
+    metric blocks are asserted to stay exactly the shared collector schema, so
+    the add-on is panel-owned reporting only.
+    """
+
+    VOCABULARY = 8
+    # Three distinct authored histories (the descriptor requires at least three);
+    # every bank row is the same tiny row matrix, so assertions hold per row.
+    CASES = [
+        dict(id='a', context_group='short', prompt_ids=[1, 2, 3], continuation_ids=[4, 5], decode_rows=1),
+        dict(id='b', context_group='short', prompt_ids=[2, 3], continuation_ids=[6, 7], decode_rows=1),
+        dict(id='c', context_group='long', prompt_ids=[4, 5, 6, 7], continuation_ids=[0, 1], decode_rows=1)]
+    # Confident reference winner token 0 with well-separated tail tokens.
+    WINNER = np.array([np.log(9.), 0., -3., -4., -5., -6., -7., -8.], dtype='<f4')
+    # Slight tail swap: token 4 and 5 exchange logits; the winner set is intact.
+    TAIL_SWAP = np.array([np.log(9.), 0., -3., -4., -6., -5., -7., -8.], dtype='<f4')
+    # The reference winner token 0 collapses below the candidate top-five cutoff.
+    KNOCKOUT = np.array([-8., 0., -1., -2., -3., -4., -5., -6.], dtype='<f4')
+    # Row with an exact tie at the top-five boundary, all sixes tie.
+    TIE = np.array([9., 9., 8., 7., 6., 6., 6., 6.], dtype='<f4')
+    TIE_CANDIDATE = np.array([9., 9., 8., 7., 5.5, 6., 6., 6.], dtype='<f4')
+    # Panel-owned, reporting-only row fields: absent from historical receipts.
+    DISPLACEMENT_FIELDS = frozenset({
+        'control_reference_top5_mass_displaced', 'candidate_reference_top5_mass_displaced',
+        'paired_reference_top5_mass_displaced', 'control_top5_mass_entered',
+        'candidate_top5_mass_entered', 'paired_top5_mass_entered',
+        'paired_candidate_probability_at_reference_top1'})
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.policy = json.loads(POLICY.read_text())
+        self.source = self.root / 'authored-source.bin'
+        self.source.write_bytes(b'not a model')
+        self.workload = self.root / 'workload.json'
+        self.authored = dict(schema='llaminar.deepseek4-frozen-history.v1', model=str(self.source),
+            vocabulary=self.VOCABULARY, cases=self.CASES)
+        self.workload.write_text(json.dumps(self.authored))
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    @staticmethod
+    def normalized(row):
+        """Independent closed softmax over the FP32 values as stored on disk."""
+        values = np.asarray(row, dtype=np.float64)
+        shifted = values - values.max()
+        return np.exp(shifted) / np.exp(shifted).sum()
+
+    def pair(self, rows):
+        """Replicate one reference row over this case's prefill and decode rows."""
+        return np.vstack([rows, rows])
+
+    def bank(self, name, rows, *, native):
+        """Write every case bank and its receipt; ``rows`` is the (2, V) FP32 matrix."""
+        directory = self.root / name
+        directory.mkdir()
+        items = []
+        for case in self.authored['cases']:
+            path = directory / (case['id'] + '.f32')
+            np.asarray(rows, dtype='<f4').tofile(path)
+            item = dict(history_id=case['id'], logits_file=str(path),
+                        rows=list(panel.coordinates(case, self.VOCABULARY)))
+            if not native:
+                item['sha256'] = panel.fingerprint(path)
+            items.append(item)
+        receipt = dict(schema='llaminar.deepseek4-frozen-observation.v1' if native
+                       else 'llaminar.deepseek4-frozen-reference.v1',
+                       complete=True, native_retired=True, cases=items)
+        if native:
+            receipt['reset_byte_equal'] = True
+        else:
+            receipt.update(descriptor_sha256=panel.fingerprint(self.workload),
+                           original_source={str(self.source.resolve()): list(identity(self.source))})
+        path = directory / 'receipt.json'
+        path.write_text(json.dumps(receipt))
+        return path
+
+    def scored(self, reference, control, candidate, tag='first'):
+        """Score both required topologies over one authored case."""
+        reference_path = self.bank(f'{tag}-reference', self.pair(reference), native=False)
+        control_path = self.bank(f'{tag}-control', self.pair(control), native=True)
+        candidate_path = self.bank(f'{tag}-candidate', self.pair(candidate), native=True)
+        result = []
+        for topology in TOPOLOGIES:
+            output = self.root / f'{tag}.{topology}.score.json'
+            self.assertEqual(panel.main(['score', str(self.workload), str(reference_path), str(control_path),
+                                         str(candidate_path), topology, str(output)]), 0)
+            result.append(json.loads(output.read_text()))
+        return result
+
+    def assert_displaced(self, row, *, expected_reference, expected_candidate):
+        # ``candidate_top5_ids`` is the arm's own top five; the reference top
+        # five is identical in both arms.
+        self.assertEqual(row['control']['candidate_top5_ids'], [0, 1, 2, 3, 4])
+        self.assertEqual(row['candidate']['candidate_top5_ids'], [0, 1, 2, 3, 5])
+        self.assertEqual(row['control']['reference_top5_ids'], [0, 1, 2, 3, 4])
+        self.assertEqual(row['control_reference_top5_mass_displaced'], 0.)
+        self.assertAlmostEqual(row['candidate_reference_top5_mass_displaced'], expected_reference, places=15)
+        self.assertAlmostEqual(row['candidate_top5_mass_entered'], expected_candidate, places=15)
+        self.assertEqual(row['paired_reference_top5_mass_displaced'],
+                         row['candidate_reference_top5_mass_displaced'] - row['control_reference_top5_mass_displaced'])
+        self.assertEqual(row['paired_top5_mass_entered'],
+                         row['candidate_top5_mass_entered'] - row['control_top5_mass_entered'])
+        self.assertEqual(row['paired_candidate_probability_at_reference_top1'],
+                         row['candidate']['candidate_probability_at_reference_top1']
+                         - row['control']['candidate_probability_at_reference_top1'])
+
+    def test_confident_winner_tiny_tail_swap_vs_meaningful_swap(self):
+        """Winner kept with a tiny tail swap stays a tail story; a knockout moves the winner mass."""
+        scores = self.scored(self.WINNER, self.WINNER, self.TAIL_SWAP, 'tail')
+        reference = self.normalized(self.WINNER)
+        winner = int(np.argmax(reference))
+        self.assertEqual(winner, 0)
+        for row in scores[0]['rows']:
+            # The arm metric blocks remain exactly the shared collector schema.
+            self.assertEqual(row['candidate'],
+                             full_vocabulary_metrics(self.WINNER, self.TAIL_SWAP, vocabulary=self.VOCABULARY))
+            self.assertEqual(row['control']['reference_top1_probability'],
+                             row['candidate']['reference_top1_probability'])
+            self.assertAlmostEqual(row['control']['reference_top1_probability'], reference[winner], places=15)
+            # Reference winner stays the candidate's top1 and keeps its mass.
+            self.assertTrue(row['candidate']['top1_same'])
+            self.assertAlmostEqual(row['candidate']['candidate_probability_at_reference_top1'],
+                                   reference[winner], places=3)
+            self.assert_displaced(row, expected_reference=reference[4],
+                                  expected_candidate=self.normalized(self.TAIL_SWAP)[5])
+            # The tail swap displaces a tiny tail share, far below the winner mass.
+            self.assertLess(row['paired_reference_top5_mass_displaced'], reference[winner] / 100)
+            self.assertLess(abs(row['paired_candidate_probability_at_reference_top1']), 1e-5)
+        scores = self.scored(self.WINNER, self.WINNER, self.KNOCKOUT, 'knockout')
+        candidate = self.normalized(self.KNOCKOUT)
+        for row in scores[0]['rows']:
+            self.assertEqual(row['candidate']['candidate_top5_ids'], [1, 2, 3, 4, 5])
+            # The winner is out of the candidate top five: its whole reference
+            # mass is the displaced mass, and the candidate gives it nearly none.
+            self.assertAlmostEqual(row['candidate_reference_top5_mass_displaced'], reference[winner], places=15)
+            self.assertAlmostEqual(row['candidate_top5_mass_entered'], candidate[5], places=15)
+            self.assertGreater(
+                abs(row['candidate']['candidate_probability_at_reference_top1'] - reference[winner]), .5)
+            self.assertAlmostEqual(row['candidate']['candidate_probability_at_reference_top1'],
+                                   candidate[winner], places=15)
+            self.assertAlmostEqual(row['paired_candidate_probability_at_reference_top1'],
+                                   candidate[winner] - reference[winner], places=15)
+            # The confused winner displaces more than 100x the tiny tail swap.
+            self.assertGreater(row['candidate_reference_top5_mass_displaced'], reference[winner] / 2)
+
+    def test_exact_tie_at_top5_boundary_uses_lowest_token_id(self):
+        """Strict tie order admits one boundary token, so only its mass displaces."""
+        scores = self.scored(self.TIE, self.TIE, self.TIE_CANDIDATE, 'tie')
+        reference = self.normalized(self.TIE)
+        # Logit 6 ties among tokens 4..7: lowest ID 4 fills the fifth slot.
+        self.assertEqual(reference[4], reference[5])
+        for row in scores[0]['rows']:
+            self.assertEqual(row['control']['candidate_top5_ids'], [0, 1, 2, 3, 4])
+            self.assertEqual(row['candidate']['candidate_top5_ids'], [0, 1, 2, 3, 5])
+            self.assertEqual(row['candidate']['top5_overlap'], .8)
+            # Only token 4's boundary mass displaces, not both tie tokens.
+            self.assertAlmostEqual(row['candidate_reference_top5_mass_displaced'], reference[4], places=15)
+            self.assertLess(row['candidate_reference_top5_mass_displaced'], 2 * reference[4])
+            self.assertAlmostEqual(row['candidate_top5_mass_entered'],
+                                   self.normalized(self.TIE_CANDIDATE)[5], places=15)
+
+    def test_historical_rows_missing_optional_diagnostics_gate_unchanged(self):
+        """Legacy receipts without the new fields replay identically; nothing is invented."""
+        scores = self.scored(self.WINNER, self.WINNER, self.TAIL_SWAP, 'legacy')
+        historical = [dict(s, rows=[{key: value for key, value in row.items()
+                                     if key not in self.DISPLACEMENT_FIELDS} for row in s['rows']])
+                      for s in scores]
+        for legacy in historical:
+            for row in legacy['rows']:
+                self.assertFalse(self.DISPLACEMENT_FIELDS & set(row))
+        full = panel.gate(self.policy, scores)
+        legacy_verdict = panel.gate(self.policy, historical)
+        self.assertEqual(full, legacy_verdict)
+        self.assertEqual(panel.verdict_text(full), panel.verdict_text(legacy_verdict))
+        self.assertEqual(panel.diagnose(self.policy, scores[0]),
+                         panel.diagnose(self.policy, historical[0]))
+        # No check reads the optional evidence and no value is synthesized for it.
+        for check in legacy_verdict['checks']:
+            self.assertNotIn('displaced', check['identity'])
+        self.assertFalse(self.DISPLACEMENT_FIELDS & set(historical[0]['rows'][0]))
+
+
 class StandInTensor:
     """The few tensor operations the collector uses, over an FP32 NumPy array."""
 

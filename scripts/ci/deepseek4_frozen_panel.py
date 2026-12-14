@@ -14,7 +14,13 @@ and is recorded in the receipt; see ``collect``. The native observations come
 from ``llaminar_model_kld_canary`` given the same descriptor as its workload.
 
 ``score`` writes one ``llaminar.deepseek4-frozen-score.v1`` receipt per
-topology. ``gate`` applies the authored paired policy
+topology. Every scored row carries the shared complete-vocabulary FP64
+observations for both arms and, in addition, per-row probability-mass
+diagnostics: the reference mass each arm's top-five change displaced from the
+reference top five, the arm mass its top five newly entered, the reference
+winning probability, each arm's probability at that winner, and the paired
+deltas of these quantities. None of them feeds a check. ``gate`` applies the
+authored paired policy
 (``deepseek4_fixed_k_paired_gate.json``) to the receipts of every required
 topology and prints the verdict; it exits nonzero when any check fails.
 
@@ -22,7 +28,9 @@ Ownership: this module owns the row coordinates, receipt validation and the
 paired checks. It owns no numeric limit (the policy file does), no metric
 (``full_vocabulary_metrics`` does), no prompt weighting
 (``release_accuracy_panels.summarize`` does) and no reference arithmetic
-(``python/reference/deepseek4.py`` does).
+(``python/reference/deepseek4.py`` does). The probability-mass diagnostics
+above are panel-owned side observations computed with the shared collector's
+normalization and tie order; they never alter an arm's metric block.
 """
 from __future__ import annotations
 
@@ -33,7 +41,7 @@ import math
 from pathlib import Path
 import sys
 
-from full_vocabulary_metrics import full_vocabulary_metrics
+from full_vocabulary_metrics import full_vocabulary_metrics, top_five_mass_displacement
 from model_kld_corpus import identity, unchanged
 from production_artifacts import write_json
 from release_accuracy_panels import summarize
@@ -212,6 +220,13 @@ def uncalibrated_summary(rows):
 def score(workload, reference, control, candidate, topology, output):
     """Score control and candidate observations of one topology against the reference.
 
+    Each paired row carries the shared arm metric blocks plus the
+    panel-owned probability-mass diagnostics: per-arm reference top-five mass
+    displaced and top-five mass entered (computed by the shared collector), and
+    the paired deltas of those masses and of each arm's probability at the
+    reference winner. Arm metric blocks are the shared schema exactly; no check
+    below reads the new fields, so old receipts never acquire them.
+
     Args:
         workload: authored frozen-history descriptor.
         reference: ``llaminar.deepseek4-frozen-reference.v1`` receipt.
@@ -234,11 +249,29 @@ def score(workload, reference, control, candidate, topology, output):
         for row, original, baseline, changed in zip(coords, p, b, c, strict=True):
             metrics = {arm: full_vocabulary_metrics(original, values, vocabulary=row['vocabulary'])
                        for arm, values in [('control', baseline), ('candidate', changed)]}
+            displaced = {arm: top_five_mass_displacement(original, values, vocabulary=row['vocabulary'])
+                         for arm, values in [('control', baseline), ('candidate', changed)]}
             context = dict(model='deepseek4', history=row['history_id'], context_group=row['context_group'],
                            phase=row['phase'], decode_offset=row['decode_offset'])
             for arm, values in metrics.items():
                 rows.append(dict(context, case=f'{topology}/{arm}', **values))
-            paired.append(dict(row, **metrics, paired_kl_nats=metrics['candidate']['kl_nats'] - metrics['control']['kl_nats']))
+            # Probability-mass diagnostics are side observations only: no check reads
+            # them, and the arm metric blocks above stay exactly the shared schema.
+            # The reference winning probability is one row-level value; each arm's
+            # probability at that winner already flows in its own metric block.
+            entry = dict(row, **metrics,
+                         paired_kl_nats=metrics['candidate']['kl_nats'] - metrics['control']['kl_nats'])
+            for arm, values in displaced.items():
+                entry[f'{arm}_reference_top5_mass_displaced'] = values['reference_top5_mass_displaced']
+                entry[f'{arm}_top5_mass_entered'] = values['candidate_top5_mass_entered']
+            entry['paired_reference_top5_mass_displaced'] = (entry['candidate_reference_top5_mass_displaced']
+                                                             - entry['control_reference_top5_mass_displaced'])
+            entry['paired_top5_mass_entered'] = (entry['candidate_top5_mass_entered']
+                                                 - entry['control_top5_mass_entered'])
+            entry['paired_candidate_probability_at_reference_top1'] = (
+                metrics['candidate']['candidate_probability_at_reference_top1']
+                - metrics['control']['candidate_probability_at_reference_top1'])
+            paired.append(entry)
     write_json(output, dict(schema=SCORE_SCHEMA, topology=topology,
         calibration='uncalibrated', descriptor_sha256=fingerprint(workload), rows=paired,
         summary=uncalibrated_summary(rows)))

@@ -7,6 +7,11 @@ model/reference loading, token timeline, backend policy or acceptance verdict.
 Callers must authenticate original row positions and vocabulary before calling.
 Ties always prefer the smaller token ID, including at the top-five boundary.
 
+``top_five_mass_displacement`` is one additional deterministic observation: how
+much full-vocabulary probability mass a top-five change moves, split by
+reference mass that left the reference top five and compared-arm mass that
+entered it. It is reporting only and owns no limit.
+
 ``prompt_balanced_interval`` is the one aggregate observation here. It reports
 how well a prompt-balanced mean is determined by the prompts that were scored.
 It is reporting only: it applies no limit and contributes to no verdict.
@@ -142,6 +147,53 @@ def full_vocabulary_metrics(reference, candidate, *, vocabulary):
         reference_top1_probability_error=float(delta[first]),
         max_probability_error=float(np.max(np.abs(delta))),
         mean_absolute_probability_error=float(np.mean(np.abs(delta))))
+
+
+def top_five_mass_displacement(reference, candidate, *, vocabulary):
+    """Observe the probability mass a top-five change moves (FP64, deterministic).
+
+    The compared arm's top five is matched against the reference top five with
+    the same complete-row validation, the same max-shifted FP64 normalization
+    and the same explicit token-ID tie order as ``full_vocabulary_metrics``.
+    Reporting only: this applies no limit and contributes to no verdict.
+
+    * ``reference_top5_mass_displaced``: reference probability mass of
+      reference top-five tokens the compared arm's top five no longer contains
+      (mass that left the reference winner set). A confident reference winner
+      knocked out of the compared top five contributes its own winning
+      probability here; a tiny tail swap contributes only the tail mass.
+    * ``candidate_top5_mass_entered``: compared-arm probability mass of tokens
+      its top five newly contains that the reference top five did not have.
+
+    The two directions stay separate so a tail swap (tiny on both sides) is
+    distinguishable from a winner confusion (large displaced reference mass at
+    a tiny entered arm mass).
+
+    Args:
+        reference: Original reference logits, one real finite numeric vector.
+        candidate: Compared-arm logits for the same original position/vocabulary.
+        vocabulary: Independently authenticated integer extent, at least two.
+    Returns:
+        JSON-compatible dict with the two observed masses.
+    Raises:
+        ValueError: Incomplete/malformed/nonfinite rows, invalid vocabulary, or
+            an arithmetic result not representable as finite FP64 evidence.
+    """
+    import numpy as np
+    if type(vocabulary) is not int or vocabulary < 2:
+        raise ValueError('Explicit complete vocabulary of at least two required')
+    p = _row(reference, vocabulary)
+    q = _row(candidate, vocabulary)
+    probability = np.exp(_log_probabilities(p))
+    candidate_probability = np.exp(_log_probabilities(q))
+    reference_top = set(map(int, _top_ids(p, min(5, vocabulary))))
+    candidate_top = set(map(int, _top_ids(q, min(5, vocabulary))))
+    # Sorted original token IDs keep the fsum reduction order deterministic.
+    displaced = sorted(reference_top - candidate_top)
+    entered = sorted(candidate_top - reference_top)
+    return dict(
+        reference_top5_mass_displaced=float(math.fsum(probability[displaced])),
+        candidate_top5_mass_entered=float(math.fsum(candidate_probability[entered])))
 
 
 def _t_quantile(degrees):
