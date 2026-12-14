@@ -83,15 +83,15 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
 
     auto weights = DSparkPairedWeightRequirements::declare(loader, participant.device);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
-        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace)));
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier)));
 }
 
 DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
     PhysicalMemoryAllocatorIdentity participant, DSparkPairedWeightRequirements weights,
     std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
-    llaminar2::SerialWorkspaceFamilyPlan workspace)
+    llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier)
     : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
-      activation_bytes_(activationBytes), workspace_(std::move(workspace))
+      activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier))
 {}
 
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,

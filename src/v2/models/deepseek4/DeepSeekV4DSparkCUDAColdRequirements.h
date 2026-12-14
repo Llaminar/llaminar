@@ -59,6 +59,8 @@ public:
     [[nodiscard]] std::size_t activationBytes() const noexcept { return activation_bytes_; }
     /** @return Exact serial workspace family shared by the draft, verifier and context stages. */
     [[nodiscard]] const auto &workspace() const noexcept { return workspace_; }
+    /** @return Exact verifier workspace layout used by the CUDA exact target family. */
+    [[nodiscard]] const auto &verifierWorkspace() const noexcept { return verifier_; }
 
 private:
     friend class ::llaminar2::MemoryPlanner;
@@ -70,13 +72,15 @@ private:
     /** @brief Store declarations authenticated against the original loader and rank-local allocator. */
     DeepSeekV4DSparkCUDAColdRequirements(PhysicalMemoryAllocatorIdentity participant,
         DSparkPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
-        std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace);
+        std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace,
+        DeepSeekV4VerifierWorkspace verifier);
 
     const PhysicalMemoryAllocatorIdentity participant_;
     const DSparkPairedWeightRequirements weights_;
     const std::vector<GraphArenaStorageEntry> activations_;
     const std::size_t activation_bytes_;
     const llaminar2::SerialWorkspaceFamilyPlan workspace_;
+    const DeepSeekV4VerifierWorkspace verifier_;
 };
 } // namespace deepseek4
 } // namespace llaminar2
