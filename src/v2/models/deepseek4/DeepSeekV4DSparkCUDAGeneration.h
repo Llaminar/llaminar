@@ -24,6 +24,8 @@ class IKVCache;
 class FrozenModelWeightSet;
 class DeviceGraphExecutor;
 class IDeviceContext;
+class IGPUGraphCapture;
+class IWorkerGPUContext;
 struct WorkspaceGraphParticipant;
 }
 
@@ -76,6 +78,14 @@ public:
 
     /** @brief Declare actual existing graph consumers for the original serial workspace binding. */
     void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
+    /**
+     * @brief Compose and capture the device-controlled generation parent on the original owners.
+     * @param executor Original CUDA graph execution authority.
+     * @param context Original exact CUDA execution context.
+     * @param worker Original admitted CUDA worker owning the capture stream.
+     * @param stream Exact non-null original capture stream.
+     */
+    void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream);
     /** @brief Admit one explicit native request law after retirement and before starting its output. */
     void admit(DSparkCUDAGenerationRequest request);
     /** @return Whether this program still owns the admitted request law and stop view. */
@@ -110,6 +120,9 @@ private:
     const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar_;
     const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_;
     const DeviceId device_;
+    std::unique_ptr<IGPUGraphCapture> parent_;
+    DeepSeekV4Graph &graph_;
+    IKVCache &cache_;
     std::optional<Active> active_;
 };
 } // namespace llaminar2::deepseek4

@@ -45,6 +45,8 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->weights().manifest().block().vocab, .topP = 1.f, .temperature = 1.f}, pma);
     if (!materializeForwardGraphForShape(1, 1))
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not seal its original serial workspace family");
+    auto &worker = permit.worker();
+    dspark_cuda_program_->prepare(executor_, *getDeviceContext(state_.device_id), *worker, worker->defaultStream());
 }
 
 bool DeviceGraphOrchestrator::hasPreparedDSparkCUDAProgram() const noexcept
