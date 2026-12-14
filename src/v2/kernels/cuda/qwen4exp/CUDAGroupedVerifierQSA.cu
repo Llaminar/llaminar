@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -1441,8 +1442,10 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
     auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
+    bool occupancy_demoted = false;
     if (!dense_fa_m1_q8 && !isVerifierQSACompatCodebookMode(mode) && admitted.maximumGrid() <= 32u)
     {
+        occupancy_demoted = true;
         mode = VerifierQSACodebookMode::GeneralCompat;
         entry = detail::lookupVerifierQSAPreShardCompatEntry();
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
@@ -1452,14 +1455,21 @@ GroupedVerifierQSAPreAdmission prepareCUDAGroupedVerifierQSAPre(
 
     if (isVerifierQSACompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDAGroupedVerifierQSAPre] Dispatching guarded GeneralCompat shard for wq_cb=" << int(wq_cb)
-                     << " wk=" << int(inv.wk.weights.codebook_id) << " wv=" << int(inv.wv.weights.codebook_id)
-                     << " hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
-                     << ") allwarp=" << hc_allwarp_ok << " key_ok=" << key_fast << " qry_ok=" << query_fast
-                     << " hd_kb=" << hd_kb << " slots=" << (hd_slots0 + hd_slots1 + hd_slots2)
-                     << " inj_enc=" << int(inv.hc_injection.encoding) << " inj_cb=" << int(inv.hc_injection_quant.weights.codebook_id));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierQSAPre",
+            device.toString(),
+            "hc=(" + std::to_string(int(inv.hc_down.weights.codebook_id)) + "," +
+                std::to_string(int(inv.hc_up_weights.codebook_id)) + ") wq=" +
+                std::to_string(int(wq_cb)) + " wk=" + std::to_string(int(inv.wk.weights.codebook_id)) +
+                " wv=" + std::to_string(int(inv.wv.weights.codebook_id)),
+            occupancy_demoted ? "low_occupancy_demotion" : "codebook_or_shape",
+            "allwarp=" + std::to_string(int(hc_allwarp_ok)) +
+                " key_ok=" + std::to_string(int(key_fast)) +
+                " qry_ok=" + std::to_string(int(query_fast)) +
+                " hd_kb=" + std::to_string(hd_kb) +
+                " slots=" + std::to_string(hd_slots0 + hd_slots1 + hd_slots2) +
+                " inj_enc=" + std::to_string(int(inv.hc_injection.encoding)) +
+                " inj_cb=" + std::to_string(int(inv.hc_injection_quant.weights.codebook_id)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_qsa_pre_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"wq_cb", std::to_string(wq_cb)}});
@@ -1530,9 +1540,10 @@ GroupedVerifierQSAPostAdmission prepareCUDAGroupedVerifierQSAPost(
 
     if (isVerifierQSACompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDAGroupedVerifierQSAPost] Dispatching guarded GeneralCompat shard for wo_cb=" << int(wo_cb));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierQSAPost",
+            device.toString(),
+            "wo=" + std::to_string(int(wo_cb)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_qsa_post_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"wo_cb", std::to_string(wo_cb)}});

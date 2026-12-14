@@ -7,6 +7,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -166,19 +167,26 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
     if (!entry) entry = detail::lookupMappedVerifierHCFFNShard6Entry(shard);
     if (!entry) entry = detail::lookupMappedVerifierHCFFNShardCompatEntry();
 
+    const auto formatCodebookSig = [&]() {
+        return "hc=(" + std::to_string(int(inv.hc_down.weights.codebook_id)) + "," +
+            std::to_string(int(inv.hc_up_weights.codebook_id)) + ") sh=(" +
+            std::to_string(sh_g_cb) + "," + std::to_string(sh_u_cb) + "," +
+            std::to_string(sh_d_cb) + ") gu=" +
+            llaminar2::kernels::formatCompatHexMask(inv.routed_gate_up_codebook_mask) +
+            " dn=" + llaminar2::kernels::formatCompatHexMask(inv.routed_down_codebook_mask);
+    };
+
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAMappedGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard for "
-                     << "hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
-                     << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
-                     << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
-                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec
-                     << " allwarp=" << hc_allwarp_ok << " sched=" << specialized_sched_ok
-                     << " rt_bps1=" << rt_bps1 << " sh_bps1=" << sh_bps1);
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAMappedGroupedVerifierHCFFN",
+            device.toString(),
+            formatCodebookSig(),
+            "codebook_or_shape",
+            "allwarp=" + std::to_string(int(hc_allwarp_ok)) +
+                " sched=" + std::to_string(int(specialized_sched_ok)) +
+                " rt_bps1=" + std::to_string(int(rt_bps1)) +
+                " sh_bps1=" + std::to_string(int(sh_bps1)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_mapped_verifier_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),
@@ -203,17 +211,15 @@ MappedGroupedVerifierHCFFNAdmission prepareCUDAMappedGroupedVerifierHCFFN(
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
             device, entry, kThreads, 0u, workspace_generation,
             NativeResidentLaunchPolicy::Cooperative, co_residency);
-        static std::atomic<bool> occupancy_demote_warned{false};
-        if (!occupancy_demote_warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAMappedGroupedVerifierHCFFN] "
-                     << "Specialized shard=" << static_cast<int>(original_shard)
-                     << " (m1=" << original_m1 << ") demoted to GeneralCompat due to low occupancy "
-                     << "(max_grid=" << original_grid << " <= 32, compat_grid=" << admitted.maximumGrid()
-                     << ") on " << device.toString()
-                     << " gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
-                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec);
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAMappedGroupedVerifierHCFFN",
+            device.toString(),
+            formatCodebookSig(),
+            "low_occupancy_demotion",
+            "original_shard=" + std::to_string(static_cast<int>(original_shard)) +
+                " m1=" + std::to_string(int(original_m1)) +
+                " max_grid=" + std::to_string(original_grid) +
+                "<=32 compat_grid=" + std::to_string(admitted.maximumGrid()));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_mapped_verifier_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

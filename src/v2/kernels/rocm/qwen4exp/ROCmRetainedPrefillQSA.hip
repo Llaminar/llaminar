@@ -16,6 +16,7 @@
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSALayout.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -163,25 +164,18 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
 
     if (is_general)
     {
-        static std::atomic<bool> warned_pre_compat{false};
-        if (!warned_pre_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[ROCmRetainedPrefillQSA] Slow compatibility-layer Pre-Attention codebook dispatch on ROCm:"
-                     << device << " (hc_down/hc_up/wq/wk/wv="
-                     << int(bound.hc_down.quantised.codebook_id) << "/"
-                     << int(bound.hc_up.quantised.codebook_id) << "/"
-                     << int(bound.wq.quantised.codebook_id) << "/"
-                     << int(bound.wk.quantised.codebook_id) << "/"
-                     << int(bound.wv.quantised.codebook_id)
-                     << "). Add a specialized prefill QSA Pre shard for production models.");
-        }
-        llaminar2::PerfStatsCollector::Tags tags;
-        tags.emplace("codebooks",
+        const std::string cb_sig =
             std::to_string(int(bound.hc_down.quantised.codebook_id)) + "/" +
             std::to_string(int(bound.hc_up.quantised.codebook_id)) + "/" +
             std::to_string(int(bound.wq.quantised.codebook_id)) + "/" +
             std::to_string(int(bound.wk.quantised.codebook_id)) + "/" +
-            std::to_string(int(bound.wv.quantised.codebook_id)));
+            std::to_string(int(bound.wv.quantised.codebook_id));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedPrefillQSAPre",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "hc_down/hc_up/wq/wk/wv=" + cb_sig);
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks", cb_sig);
         llaminar2::PerfStatsCollector::addCounter(
             "forward_graph", "rocm_prefill_qsa_compat_codebook_dispatches", 1.0, "prepare_pre",
             "ROCm:" + std::to_string(device), std::move(tags));
@@ -283,13 +277,10 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     const bool is_general = isPrefillQSAPostCompatCodebookMode(post_mode);
     if (is_general)
     {
-        static std::atomic<bool> warned_post_compat{false};
-        if (!warned_post_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[ROCmRetainedPrefillQSA] Slow compatibility-layer Post-Attention codebook dispatch on ROCm:"
-                     << device << " (wo=" << int(bound.wo.quantised.codebook_id)
-                     << "). Add a specialized prefill QSA Post shard for production models.");
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedPrefillQSAPost",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "wo=" + std::to_string(int(bound.wo.quantised.codebook_id)));
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("codebook", std::to_string(int(bound.wo.quantised.codebook_id)));
         llaminar2::PerfStatsCollector::addCounter(

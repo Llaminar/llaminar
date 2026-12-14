@@ -9,6 +9,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -179,13 +180,15 @@ namespace llaminar2::rocm
             throw std::invalid_argument("ROCm grouped mapped follower MoE has no compiled specialized kernel for execution masks");
         if (isFastMappedFollowerMoEGroupedCompatFunction(fn))
         {
-            std::ostringstream mask_oss;
-            mask_oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
-            LOG_WARN("[ROCmMappedFollowerMoEGrouped] Slow compatibility-layer codebook dispatch on ROCm:"
-                     << device.ordinal << " (masks gate/down=" << mask_oss.str()
-                     << "). Add a specialized grouped follower shard for production models.");
+            const std::string masks =
+                llaminar2::kernels::formatCompatHexMask(args.gate_execution_mask) + "/" +
+                llaminar2::kernels::formatCompatHexMask(args.down_execution_mask);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "ROCmMappedFollowerMoEGrouped",
+                llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+                "gate/down=" + masks);
             PerfStatsCollector::Tags tags;
-            tags.emplace("masks", mask_oss.str());
+            tags.emplace("masks", masks);
             PerfStatsCollector::addCounter(
                 "forward_graph", "rocm_mapped_follower_grouped_compat_codebook_dispatches", 1.0, "prepare",
                 "ROCm:" + std::to_string(device.ordinal), std::move(tags));
@@ -332,13 +335,15 @@ namespace llaminar2::rocm
             throw std::invalid_argument("ROCm prefill mapped follower MoE has no compiled kernel for execution masks");
         if (isFastMappedFollowerMoEPrefillCompatFunction(fn))
         {
-            std::ostringstream mask_oss;
-            mask_oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
-            LOG_WARN("[ROCmMappedFollowerMoEPrefill] Slow compatibility-layer codebook dispatch on ROCm:"
-                     << device.ordinal << " (masks gate/down=" << mask_oss.str()
-                     << "). Add a specialized prefill follower shard for production models.");
+            const std::string masks =
+                llaminar2::kernels::formatCompatHexMask(args.gate_execution_mask) + "/" +
+                llaminar2::kernels::formatCompatHexMask(args.down_execution_mask);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "ROCmMappedFollowerMoEPrefill",
+                llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+                "gate/down=" + masks);
             PerfStatsCollector::Tags tags;
-            tags.emplace("masks", mask_oss.str());
+            tags.emplace("masks", masks);
             PerfStatsCollector::addCounter(
                 "forward_graph", "rocm_mapped_follower_prefill_compat_codebook_dispatches", 1.0, "prepare",
                 "ROCm:" + std::to_string(device.ordinal), std::move(tags));

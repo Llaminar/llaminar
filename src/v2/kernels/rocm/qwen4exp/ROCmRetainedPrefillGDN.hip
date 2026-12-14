@@ -18,6 +18,7 @@
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNLayout.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -144,25 +145,18 @@ hipError_t prepareROCmRetainedPrefillGDN(
     const bool is_general = isPrefillGDNCompatCodebookMode(cb_mode);
     if (is_general)
     {
-        static std::atomic<bool> warned_compat{false};
-        if (!warned_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[ROCmRetainedPrefillGDN] Slow compatibility-layer codebook dispatch on ROCm:"
-                     << device << " (codebooks hc_down/hc_up/qkv/z/ssm_out="
-                     << int(invocation.hc_down.quantised.codebook_id) << "/"
-                     << int(invocation.hc_up.quantised.codebook_id) << "/"
-                     << int(invocation.w_qkv.quantised.codebook_id) << "/"
-                     << int(invocation.w_z.quantised.codebook_id) << "/"
-                     << int(invocation.ssm_out.quantised.codebook_id)
-                     << "). Add a specialized prefill GDN shard for production models.");
-        }
-        llaminar2::PerfStatsCollector::Tags tags;
-        tags.emplace("codebooks",
+        const std::string cb_sig =
             std::to_string(int(invocation.hc_down.quantised.codebook_id)) + "/" +
             std::to_string(int(invocation.hc_up.quantised.codebook_id)) + "/" +
             std::to_string(int(invocation.w_qkv.quantised.codebook_id)) + "/" +
             std::to_string(int(invocation.w_z.quantised.codebook_id)) + "/" +
-            std::to_string(int(invocation.ssm_out.quantised.codebook_id)));
+            std::to_string(int(invocation.ssm_out.quantised.codebook_id));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedPrefillGDN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "hc_down/hc_up/qkv/z/ssm_out=" + cb_sig);
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks", cb_sig);
         llaminar2::PerfStatsCollector::addCounter(
             "forward_graph", "rocm_prefill_gdn_compat_codebook_dispatches", 1.0, "prepare",
             "ROCm:" + std::to_string(device), std::move(tags));

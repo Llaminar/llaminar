@@ -3,6 +3,7 @@
  * @brief Dispatch, scratch sizing, admission, and router Q8 quantizer for the
  *        sharded ROCm persistent prefill HC+FFN megakernel.
  */
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -311,28 +312,16 @@ hipError_t prepareROCmRetainedPrefillHCFFN(
     if (general)
     {
         fn = prefillHCFFNShardGenFunction(short_chunk);
-        static std::atomic<bool> warned_hcffn_compat{false};
-        if (!warned_hcffn_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN(
-                "ROCmRetainedPrefillHCFFN: entering guarded ShardGen compatibility path "
-                "(hc_down_cb=" + std::to_string(sealed.hc_down.quantised.codebook_id) +
-                ", hc_up_cb=" + std::to_string(sealed.hc_up.quantised.codebook_id) +
-                ", sh_gate_cb=" + std::to_string(sealed.shared_gate.quantised.codebook_id) +
-                ", sh_up_cb=" + std::to_string(sealed.shared_up.quantised.codebook_id) +
-                ", sh_down_cb=" + std::to_string(sealed.shared_down.quantised.codebook_id) +
-                ", gu_mask=0x" + [&]() {
-                    char buf[24];
-                    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(gu_mask));
-                    return std::string(buf);
-                }() +
-                ", dn_mask=0x" + [&]() {
-                    char buf[24];
-                    std::snprintf(buf, sizeof(buf), "%llx", static_cast<unsigned long long>(dn_mask));
-                    return std::string(buf);
-                }() +
-                "). Add a compile-time specialized prefill HCFFN shard for production performance.");
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedPrefillHCFFN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "hc=(" + std::to_string(sealed.hc_down.quantised.codebook_id) + "," +
+                std::to_string(sealed.hc_up.quantised.codebook_id) + ") sh=(" +
+                std::to_string(sealed.shared_gate.quantised.codebook_id) + "," +
+                std::to_string(sealed.shared_up.quantised.codebook_id) + "," +
+                std::to_string(sealed.shared_down.quantised.codebook_id) + ") gu=" +
+                llaminar2::kernels::formatCompatHexMask(gu_mask) +
+                " dn=" + llaminar2::kernels::formatCompatHexMask(dn_mask));
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("hc_down_cb", std::to_string(sealed.hc_down.quantised.codebook_id));
         tags.emplace("hc_up_cb", std::to_string(sealed.hc_up.quantised.codebook_id));

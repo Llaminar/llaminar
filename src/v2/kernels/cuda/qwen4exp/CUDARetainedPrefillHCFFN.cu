@@ -6,6 +6,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -139,15 +140,15 @@ PrefillHCFFNAdmission prepareCUDARetainedPrefillHCFFN(
 
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[CUDARetainedPrefillHCFFN] Dispatching guarded GeneralCompat shard for "
-                     << "hc=(" << int(inv.hc_down.quantised.codebook_id) << "," << int(inv.hc_up.quantised.codebook_id)
-                     << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
-                     << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
-                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec);
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedPrefillHCFFN",
+            device.toString(),
+            "hc=(" + std::to_string(int(inv.hc_down.quantised.codebook_id)) + "," +
+                std::to_string(int(inv.hc_up.quantised.codebook_id)) + ") sh=(" +
+                std::to_string(sh_g_cb) + "," + std::to_string(sh_u_cb) + "," +
+                std::to_string(sh_d_cb) + ") gu=" +
+                llaminar2::kernels::formatCompatHexMask(inv.routed_gate_up_codebook_mask) +
+                " dn=" + llaminar2::kernels::formatCompatHexMask(inv.routed_down_codebook_mask));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_prefill_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

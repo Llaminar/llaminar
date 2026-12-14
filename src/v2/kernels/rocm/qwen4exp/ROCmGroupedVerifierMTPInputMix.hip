@@ -5,6 +5,7 @@
  *        and complete 19-codebook general entry point.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Prefix.cuh"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Dense.cuh"
 
@@ -828,6 +829,10 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     GroupedVerifierMTPInputMixInvocation bound = invocation;
     if (!fast_q8)
     {
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierMTPInputMix",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            "fc=" + std::to_string(invocation.fc.quantised.codebook_id));
         if (!rocmNativeEmbeddingIQTableView(device_ordinal, &bound.iq_tables))
             return hipErrorInvalidDevice;
     }

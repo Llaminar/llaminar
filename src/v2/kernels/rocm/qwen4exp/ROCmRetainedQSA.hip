@@ -33,6 +33,7 @@
 #include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeEquivalentMath.h"
 #include "kernels/rocm/gemm/ROCmQ8ResidualNativeDecode.cuh"
 #include "kernels/rocm/moe/ROCmOriginalRouterPhase.hip.inc"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -4155,15 +4156,16 @@ hipError_t prepareROCmRetainedQSAPreAttention(
         isQ6KOrFloatingROCmIndexer(resolved.qsa_key) && isQ6KOrFloatingROCmIndexer(resolved.qsa_query));
     if (isQSAPreCompatCodebookMode(cb_mode))
     {
-        LOG_WARN("[ROCmRetainedQSA] Slow compatibility-layer Pre-Attention codebook dispatch on ROCm:"
-                 << device << " (wq/wk/wv=" << int(resolved.wq.weights.codebook_id) << "/"
-                 << int(resolved.wk.weights.codebook_id) << "/" << int(resolved.wv.weights.codebook_id)
-                 << "). Add a specialized QSA Pre-Attention mode for production models.");
-        PerfStatsCollector::Tags tags;
-        tags.emplace("codebooks",
+        const std::string cb_sig =
             std::to_string(int(resolved.wq.weights.codebook_id)) + "/" +
             std::to_string(int(resolved.wk.weights.codebook_id)) + "/" +
-            std::to_string(int(resolved.wv.weights.codebook_id)));
+            std::to_string(int(resolved.wv.weights.codebook_id));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedQSAPre",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "wq/wk/wv=" + cb_sig);
+        PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks", cb_sig);
         PerfStatsCollector::addCounter(
             "forward_graph", "rocm_qsa_compat_codebook_dispatches", 1.0, "prepare_pre",
             "ROCm:" + std::to_string(device), std::move(tags));
@@ -4302,9 +4304,10 @@ hipError_t prepareROCmRetainedQSAPostAttention(
     const QSAPostCodebookMode post_mode = selectQSAPostCodebookMode(wo_spec);
     if (isQSAPostCompatCodebookMode(post_mode))
     {
-        LOG_WARN("[ROCmRetainedQSA] Slow compatibility-layer Post-Attention codebook dispatch on ROCm:"
-                 << device << " (wo=" << int(invocation.wo.weights.codebook_id)
-                 << "). Add a specialized QSA Post-Attention mode for production models.");
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedQSAPost",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "wo=" + std::to_string(int(invocation.wo.weights.codebook_id)));
         PerfStatsCollector::Tags tags;
         tags.emplace("codebook", std::to_string(int(invocation.wo.weights.codebook_id)));
         PerfStatsCollector::addCounter(

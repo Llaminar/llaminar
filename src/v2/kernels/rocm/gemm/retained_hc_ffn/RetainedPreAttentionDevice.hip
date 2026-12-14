@@ -30,6 +30,7 @@
 #include "kernels/common/FullNativeHCFFNBarrierLayout.h"
 #include "kernels/rocm/gemm/ROCmResidentGridBarrier.cuh"
 #include "kernels/rocm/gemm/ROCmFullNativeHCFFNPrefixBody.hip.inc"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 #include <algorithm>
@@ -2703,12 +2704,14 @@ hipError_t prepare(const Invocation& invocation,int device,Admission& admission)
     const GDNCodebookMode cb_mode = selectGDNCodebookMode(qkv_spec, z_spec, out_spec, resolved.full_gdn.enabled);
     const bool general_codebooks = isGDNCompatCodebookMode(cb_mode);
     if (general_codebooks) {
-        LOG_WARN("[ROCmRetainedGDN] Slow compatibility-layer codebook dispatch on ROCm:"
-                 << device << " (codebooks qkv/z/ssm_out=" << int(qkv_w.codebook_id) << "/"
-                 << int(z_w.codebook_id) << "/"
-                 << (resolved.full_gdn.enabled ? int(out_w.codebook_id) : -1)
-                 << ", full_gdn=" << (resolved.full_gdn.enabled ? "true" : "false")
-                 << "). Add a specialized GDN decode mode for production models.");
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmRetainedGDN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+            "qkv/z/ssm_out=" + std::to_string(int(qkv_w.codebook_id)) + "/" +
+                std::to_string(int(z_w.codebook_id)) + "/" +
+                std::to_string(resolved.full_gdn.enabled ? int(out_w.codebook_id) : -1),
+            "codebook_or_shape",
+            std::string("full_gdn=") + (resolved.full_gdn.enabled ? "true" : "false"));
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("codebooks",
             std::to_string(int(qkv_w.codebook_id)) + "/" + std::to_string(int(z_w.codebook_id)) + "/" +

@@ -18,6 +18,7 @@
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedQuantisedSubTile.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -1435,13 +1436,13 @@ CUDARetainedGDNAdmission prepareCUDARetainedGDN(
 
     if (isRetainedGDNCompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[CUDARetainedGDN] Dispatching guarded General compat mode for codebooks "
-                     << "hc_down=" << int(hc.down.codebook_id) << " hc_up=" << int(hc.up.weights.codebook_id)
-                     << " qkv=" << int(qkv_cb) << " z=" << int(z_cb) << " ssm_out=" << int(out_cb));
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedGDN",
+            device.toString(),
+            "hc=(" + std::to_string(int(hc.down.codebook_id)) + "," +
+                std::to_string(int(hc.up.weights.codebook_id)) + ") qkv=" +
+                std::to_string(int(qkv_cb)) + " z=" + std::to_string(int(z_cb)) +
+                " ssm_out=" + std::to_string(int(out_cb)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_retained_gdn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

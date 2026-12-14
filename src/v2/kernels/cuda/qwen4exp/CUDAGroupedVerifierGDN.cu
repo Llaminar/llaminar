@@ -5,6 +5,7 @@
 #include "kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.h"
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
@@ -107,8 +108,10 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
     auto admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
         device, entry, kThreads, 0u, workspace_generation,
         NativeResidentLaunchPolicy::Cooperative, co_residency);
+    bool occupancy_demoted = false;
     if (!isVerifierGDNCompatCodebookMode(mode) && admitted.maximumGrid() <= 32u)
     {
+        occupancy_demoted = true;
         mode = VerifierGDNCodebookMode::GeneralCompat;
         entry = detail::lookupVerifierGDNShardCompatEntry();
         admitted = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(
@@ -118,12 +121,14 @@ GroupedVerifierGDNAdmission prepareCUDAGroupedVerifierGDN(
 
     if (isVerifierGDNCompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[CUDAGroupedVerifierGDN] Dispatching guarded GeneralCompat shard for codebooks "
-                     << "qkv=" << int(qkv_cb) << " z=" << int(z_cb) << " ssm_out=" << int(out_cb));
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierGDN",
+            device.toString(),
+            "hc=(" + std::to_string(int(inv.hc_down.weights.codebook_id)) + "," +
+                std::to_string(int(inv.hc_up_weights.codebook_id)) + ") qkv=" +
+                std::to_string(int(qkv_cb)) + " z=" + std::to_string(int(z_cb)) +
+                " ssm_out=" + std::to_string(int(out_cb)),
+            occupancy_demoted ? "low_occupancy_demotion" : "codebook_or_shape");
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_gdn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

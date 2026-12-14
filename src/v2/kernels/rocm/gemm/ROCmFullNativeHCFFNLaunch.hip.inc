@@ -11,6 +11,7 @@
 #pragma once
 #include "ROCmFullNativeHCFFN.h"
 #include "ROCmFastFullNativeHCFFN.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -150,15 +151,19 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
     const bool hit_compat_layer = !uses_fast || isFastFullNativeHCFFNCompatFunction(admission.function());
     if (hit_compat_layer) {
         const auto& exec = args.suffix.ffn.execution;
-        std::ostringstream mask_oss;
-        mask_oss << std::hex << "0x" << exec.routed_gate << "/0x" << exec.routed_down
-                 << "/0x" << exec.shared_gate << "/0x" << exec.shared_down;
-        LOG_WARN("[ROCmFullNativeHCFFN] Slow compatibility-layer codebook dispatch on ROCm:"
-                 << device.ordinal << " (masks routed_gate/routed_down/shared_gate/shared_down="
-                 << mask_oss.str() << ", uses_fast=" << (uses_fast ? "true" : "false")
-                 << ", grid=" << grid << "). Add a specialized decode shard for production models.");
+        const std::string masks =
+            llaminar2::kernels::formatCompatHexMask(exec.routed_gate) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.routed_down) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.shared_gate) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.shared_down);
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmFullNativeHCFFN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+            "routed_gate/routed_down/shared_gate/shared_down=" + masks,
+            uses_fast ? "compat_dynamic" : "generic_family",
+            "grid=" + std::to_string(grid));
         PerfStatsCollector::Tags tags;
-        tags.emplace("masks", mask_oss.str());
+        tags.emplace("masks", masks);
         tags.emplace("path", uses_fast ? "compat_dynamic" : "generic_family");
         PerfStatsCollector::addCounter(
             "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",

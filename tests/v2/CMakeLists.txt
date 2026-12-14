@@ -2774,6 +2774,29 @@ add_v2_test(V2_Unit_NativeQuantisedDispatchCache
     MPI_PROCS 1
 )
 
+# Test: canonical loud GeneralCompat / ShardGen dispatch warning deduplication.
+# Host-only, device-free, tests multi-device / multi-codebook / multi-reason emission.
+add_executable(v2_test_general_compat_dispatch_warning
+    unit/kernels/Test__GeneralCompatDispatchWarning.cpp
+)
+if(TARGET v2_test_general_compat_dispatch_warning)
+    target_link_libraries(v2_test_general_compat_dispatch_warning
+        PRIVATE llaminar2_core GTest::gtest GTest::gtest_main
+    )
+    add_v2_test(V2_Unit_GeneralCompatDispatchWarning
+        COMMAND $<TARGET_FILE:v2_test_general_compat_dispatch_warning>
+        LABELS "V2;Unit;ProductionTestPreflight;Kernels;Logging;GeneralCompat;DeviceFree;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        NO_MPI
+        TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1"
+    )
+    if(TEST V2_Unit_GeneralCompatDispatchWarning)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_GeneralCompatDispatchWarning)
+    endif()
+endif()
+
 # Prefill task ownership is a pure geometry policy, independent of ISA or devices.
 add_executable(v2_test_native_quantised_prefill_schedule
     unit/kernels/Test__NativeQuantisedPrefillSchedule.cpp)
@@ -6507,6 +6530,23 @@ set_tests_properties(V2_Unit_GPUSpillGuard PROPERTIES
     LABELS "V2;Unit;Build;Regression"
     TIMEOUT 30
 )
+add_test(NAME V2_Unit_Static_GeneralCompatDispatchWarnings
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_general_compat_dispatch_warnings.py
+)
+set_tests_properties(V2_Unit_Static_GeneralCompatDispatchWarnings PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;GPU;CUDA;ROCm;Logging;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_GeneralCompatDispatchWarningsPolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_general_compat_dispatch_warnings.py
+)
+set_tests_properties(V2_Integration_GeneralCompatDispatchWarningsPolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;CUDA;ROCm;Logging;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
 add_test(NAME V2_Integration_GPUSpillEvidence
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_spill_guard.py

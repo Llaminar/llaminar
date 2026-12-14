@@ -4,6 +4,7 @@
  *        plus complete 19-codebook generic fallback for M = 1..16 live rows.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Prefix.cuh"
 #include "kernels/common/GPUHCShortKBlockBody.cuh"
 
@@ -1160,6 +1161,10 @@ hipError_t prepareROCmGroupedVerifierHCHead(
         }
         fn = reinterpret_cast<const void *>(&groupedVerifierHCHeadGenericKernel);
         launch_threads = kThreads;
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierHCHead",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            "down=" + std::to_string(down_cb) + " up=" + std::to_string(up_cb));
     }
 
     int max_blocks_per_cu = 0;

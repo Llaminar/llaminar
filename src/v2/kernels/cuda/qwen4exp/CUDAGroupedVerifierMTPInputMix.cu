@@ -21,6 +21,7 @@
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -673,10 +674,10 @@ GroupedVerifierMTPInputMixAdmission prepareCUDAGroupedVerifierMTPInputMix(
 
     if (isVerifierMTPInputMixCompatMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDAGroupedVerifierMTPInputMix] Dispatching all-codebook general kernel for fc_cb="
-                     << int(fc_cb));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierMTPInputMix",
+            device.toString(),
+            "fc=" + std::to_string(int(fc_cb)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_mtp_input_mix_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"fc_cb", std::to_string(fc_cb)}});

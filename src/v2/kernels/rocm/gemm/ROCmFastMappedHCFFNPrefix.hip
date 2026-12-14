@@ -9,6 +9,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -211,14 +212,17 @@ namespace llaminar2::rocm
         if (isFastMappedFFNSuffixCompatFunction(suffix_fn))
         {
             const auto &exec = suffix_args.execution;
-            std::ostringstream mask_oss;
-            mask_oss << std::hex << "0x" << exec.routed_gate << "/0x" << exec.routed_down
-                     << "/0x" << exec.shared_gate << "/0x" << exec.shared_down;
-            LOG_WARN("[ROCmMappedRetainedHCFFN] Slow compatibility-layer codebook dispatch on ROCm:"
-                     << device.ordinal << " (masks routed_gate/routed_down/shared_gate/shared_down="
-                     << mask_oss.str() << "). Add a specialized decode shard for production models.");
+            const std::string masks =
+                llaminar2::kernels::formatCompatHexMask(exec.routed_gate) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.routed_down) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.shared_gate) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.shared_down);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "ROCmMappedRetainedHCFFN",
+                llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+                "routed_gate/routed_down/shared_gate/shared_down=" + masks);
             PerfStatsCollector::Tags tags;
-            tags.emplace("masks", mask_oss.str());
+            tags.emplace("masks", masks);
             tags.emplace("path", "mapped_compat_dynamic");
             PerfStatsCollector::addCounter(
                 "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",

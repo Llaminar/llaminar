@@ -7,6 +7,7 @@
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCCommon.hip.inc"
 #include "backends/rocm/ROCmHardwareMetadata.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 
 extern "C" bool rocmNativeEmbeddingIQTableView(int device_ordinal, llaminar2::NativeEmbeddingIQTables *out);
@@ -378,6 +379,14 @@ hipError_t prepareROCmRetainedPrefillSPHC(
             if (need_compat_bufs && (!sealed.hc_normalized_out || !sealed.hc_read_logits_out))
                 return hipErrorInvalidValue;
             fn = detail::getSPHCGenKernelFn(qsa_contract, short_chunk);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "ROCmRetainedPrefillSPHC",
+                llaminar2::kernels::formatCompatDeviceLabel("ROCm", device),
+                "hc_down=" + std::to_string(int(sealed.hc_down.quantised.codebook_id)) +
+                    " hc_up=" + std::to_string(int(sealed.hc_up.quantised.codebook_id)) +
+                    " hc_inj=" + (sealed.hc_injection.encoding == WeightEncoding::NativeQuantised
+                                      ? std::to_string(int(sealed.hc_injection.quantised.codebook_id))
+                                      : std::string("non_quant")));
         }
     }
 

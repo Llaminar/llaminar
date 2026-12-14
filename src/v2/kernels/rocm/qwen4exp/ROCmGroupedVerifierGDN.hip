@@ -3,6 +3,8 @@
  * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier GDN megakernel.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -149,6 +151,28 @@ hipError_t prepareROCmGroupedVerifierGDN(
         return st;
 
     const bool uses_gen = (fn == detail::getGDNVerifierKernelShardGen());
+    if (uses_gen)
+    {
+        const std::string cb_sig =
+            "hc=(" + std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "," +
+            std::to_string(invocation.hc.hc_up.quantised.codebook_id) + ") qkv=" +
+            std::to_string(invocation.w_qkv.quantised.codebook_id) + " z=" +
+            std::to_string(invocation.w_z.quantised.codebook_id) + " ssm_out=" +
+            std::to_string(invocation.w_out.quantised.codebook_id);
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierGDN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            cb_sig);
+        llaminar2::PerfStatsCollector::Tags tags;
+        tags.emplace("codebooks", cb_sig);
+        llaminar2::PerfStatsCollector::addCounter(
+            "forward_graph",
+            "rocm_grouped_verifier_gdn_compat_codebook_dispatches",
+            1.0,
+            "prepare",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            std::move(tags));
+    }
     const int launch_threads = uses_gen ? kThreads : 1024;
     int cu_count = 0;
     int warp_size = 0;

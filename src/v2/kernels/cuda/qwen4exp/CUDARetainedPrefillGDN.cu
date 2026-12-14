@@ -6,6 +6,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -130,13 +131,12 @@ PrefillGDNAdmission prepareCUDARetainedPrefillGDN(
 
     if (isPrefillGDNCompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[CUDARetainedPrefillGDN] Dispatching guarded GeneralCompat shard for codebooks "
-                     << "hc_down=" << int(hc_down_cb) << " hc_up=" << int(hc_up_cb)
-                     << " qkv=" << int(qkv_cb) << " z=" << int(z_cb) << " ssm_out=" << int(out_cb));
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedPrefillGDN",
+            device.toString(),
+            "hc=(" + std::to_string(int(hc_down_cb)) + "," + std::to_string(int(hc_up_cb)) +
+                ") qkv=" + std::to_string(int(qkv_cb)) + " z=" + std::to_string(int(z_cb)) +
+                " ssm_out=" + std::to_string(int(out_cb)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_prefill_gdn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

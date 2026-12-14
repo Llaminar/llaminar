@@ -15,6 +15,7 @@
 #include "kernels/cuda/qwen4exp/CUDARetainedQSA.h"
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
 #include "kernels/common/NativeCounter64.h"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
@@ -1265,6 +1266,18 @@ CUDARetainedQSAPreAdmission prepareCUDARetainedQSAPreAttention(
         indexer_matches(invocation.qsa_key, 7u) &&
         indexer_matches(invocation.qsa_query, 7u);
 
+    const bool is_compat = !all_q8 && !all_q6 && !all_q5;
+    if (is_compat)
+    {
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedQSAPre",
+            device.toString(),
+            "hc=(" + std::to_string(int(hc.down.codebook_id)) + "," +
+                std::to_string(int(hc.up.weights.codebook_id)) + ") wq=" +
+                std::to_string(int(invocation.wq.weights.codebook_id)) + " wk=" +
+                std::to_string(int(invocation.wk.weights.codebook_id)) + " wv=" +
+                std::to_string(int(invocation.wv.weights.codebook_id)));
+    }
     const void *fn = all_q8
         ? reinterpret_cast<const void *>(&cudaRetainedQSAPreAttentionKernel<19u>)
         : all_q6
@@ -1329,6 +1342,13 @@ CUDARetainedQSAPostAdmission prepareCUDARetainedQSAPostAttention(
     const bool q8_wo = isQ8Proj(invocation.wo);
     const bool q6_wo = invocation.wo.weights.codebook_id == 8u;
     const bool q5_wo = invocation.wo.weights.codebook_id == 7u;
+    if (!q8_wo && !q6_wo && !q5_wo)
+    {
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedQSAPost",
+            device.toString(),
+            "wo=" + std::to_string(int(invocation.wo.weights.codebook_id)));
+    }
     auto select_post = [&]<int Parts>() -> const void * {
         if (q8_wo)
             return reinterpret_cast<const void *>(&cudaRetainedQSAPostAttentionKernel<Parts, 19u>);

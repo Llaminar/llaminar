@@ -4,6 +4,7 @@
  *        and host dispatcher (0-ULP, 0B spills).
  */
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 
 #include <algorithm>
@@ -260,6 +261,17 @@ namespace
         const void *fn = selectSPHCKernelFn(invocation, valid_fn);
         if (!valid_fn || !fn)
             return false;
+        if (!invocation.write_only && fn == detail::getCUDASPHCCompatKernelFn())
+        {
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "CUDARetainedPrefillSPHC",
+                llaminar2::kernels::formatCompatDeviceLabel("CUDA", device_ordinal),
+                "hc_down=" + std::to_string(int(invocation.hc_down.quantised.codebook_id)) +
+                    " hc_up=" + std::to_string(int(invocation.hc_up.quantised.codebook_id)) +
+                    " hc_inj=" + (invocation.hc_injection.encoding == WeightEncoding::NativeQuantised
+                                      ? std::to_string(int(invocation.hc_injection.quantised.codebook_id))
+                                      : std::string("non_quant")));
+        }
         const int grid = cachedCoopGrid(device_ordinal, fn);
         if (grid <= 0)
             return false;

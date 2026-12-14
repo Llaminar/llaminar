@@ -3,6 +3,7 @@
  * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier HC+FFN+MoE megakernel.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -316,26 +317,16 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
         : nullptr;
     if (fn && uses_compat)
     {
-        static std::atomic<bool> warned_verifier_hcffn_compat{false};
-        if (!warned_verifier_hcffn_compat.exchange(true, std::memory_order_relaxed))
-        {
-            char gu_buf[24];
-            char dn_buf[24];
-            std::snprintf(gu_buf, sizeof(gu_buf), "0x%llx",
-                          static_cast<unsigned long long>(invocation.routed_gate_up_codebook_mask));
-            std::snprintf(dn_buf, sizeof(dn_buf), "0x%llx",
-                          static_cast<unsigned long long>(invocation.routed_down_codebook_mask));
-            LOG_WARN(
-                "ROCmGroupedVerifierHCFFN: entering guarded ShardGen compatibility path "
-                "(hc_down_cb=" + std::to_string(invocation.hc.hc_down.quantised.codebook_id) +
-                ", hc_up_cb=" + std::to_string(invocation.hc.hc_up.quantised.codebook_id) +
-                ", sh_gate_cb=" + std::to_string(invocation.shared_gate.quantised.codebook_id) +
-                ", sh_up_cb=" + std::to_string(invocation.shared_up.quantised.codebook_id) +
-                ", sh_down_cb=" + std::to_string(invocation.shared_down.quantised.codebook_id) +
-                ", gu_mask=" + std::string(gu_buf) +
-                ", dn_mask=" + std::string(dn_buf) +
-                "). Add a compile-time specialized verifier HCFFN shard for production performance.");
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierHCFFN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            "hc=(" + std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "," +
+                std::to_string(invocation.hc.hc_up.quantised.codebook_id) + ") sh=(" +
+                std::to_string(invocation.shared_gate.quantised.codebook_id) + "," +
+                std::to_string(invocation.shared_up.quantised.codebook_id) + "," +
+                std::to_string(invocation.shared_down.quantised.codebook_id) + ") gu=" +
+                llaminar2::kernels::formatCompatHexMask(invocation.routed_gate_up_codebook_mask) +
+                " dn=" + llaminar2::kernels::formatCompatHexMask(invocation.routed_down_codebook_mask));
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("hc_down_cb", std::to_string(invocation.hc.hc_down.quantised.codebook_id));
         tags.emplace("sh_gate_cb", std::to_string(invocation.shared_gate.quantised.codebook_id));

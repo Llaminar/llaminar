@@ -13,6 +13,7 @@
 #include "kernels/common/OriginalSingleQ8Block32.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 #include "kernels/qwen4exp/GPUBranchRMSNormBody.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -807,11 +808,11 @@ GroupedVerifierHCHeadAdmission prepareCUDAGroupedVerifierHCHead(
 
     if (isVerifierHCHeadCompatMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDAGroupedVerifierHCHead] Dispatching all-codebook general kernel for down_cb="
-                     << int(inv.hc_down.weights.codebook_id)
-                     << " up_cb=" << int(inv.hc_up.weights.codebook_id));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierHCHead",
+            device.toString(),
+            "down=" + std::to_string(int(inv.hc_down.weights.codebook_id)) +
+                " up=" + std::to_string(int(inv.hc_up.weights.codebook_id)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_hc_head_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),

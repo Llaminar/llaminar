@@ -7,6 +7,7 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -333,18 +334,15 @@ namespace llaminar2::cuda::mapped_follower_moe
         const bool is_compat = isCUDAMappedFollowerMoECompatFunction(fn);
         if (is_compat)
         {
-            static std::atomic<bool> warned{false};
-            if (!warned.exchange(true, std::memory_order_relaxed))
-            {
-                std::ostringstream oss;
-                oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
-                LOG_WARN("[CUDAMappedFollowerMoE] Guarded 19-codebook compat dispatch on CUDA:"
-                         << device.ordinal << " (masks gate/down=" << oss.str() << ")");
-            }
-            std::ostringstream oss;
-            oss << std::hex << "0x" << args.gate_execution_mask << "/0x" << args.down_execution_mask;
+            const std::string masks =
+                llaminar2::kernels::formatCompatHexMask(args.gate_execution_mask) + "/" +
+                llaminar2::kernels::formatCompatHexMask(args.down_execution_mask);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "CUDAMappedFollowerMoE",
+                device.toString(),
+                "gate/down=" + masks);
             PerfStatsCollector::Tags tags;
-            tags.emplace("masks", oss.str());
+            tags.emplace("masks", masks);
             PerfStatsCollector::addCounter(
                 "forward_graph", "cuda_mapped_follower_compat_codebook_dispatches", 1.0, "prepare",
                 "CUDA:" + std::to_string(device.ordinal), std::move(tags));

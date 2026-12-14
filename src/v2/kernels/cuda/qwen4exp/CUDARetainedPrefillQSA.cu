@@ -6,6 +6,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -133,13 +134,13 @@ PrefillQSAPreAdmission prepareCUDARetainedPrefillQSAPre(
 
     if (isPrefillQSAPreCompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[CUDARetainedPrefillQSAPre] Dispatching guarded GeneralCompat shard for codebooks "
-                     << "wq=" << int(wq_cb) << " wk=" << int(inv.wk.quantised.codebook_id)
-                     << " wv=" << int(inv.wv.quantised.codebook_id));
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedPrefillQSAPre",
+            device.toString(),
+            "hc=(" + std::to_string(int(inv.hc_down.quantised.codebook_id)) + "," +
+                std::to_string(int(inv.hc_up.quantised.codebook_id)) + ") wq=" +
+                std::to_string(int(wq_cb)) + " wk=" + std::to_string(int(inv.wk.quantised.codebook_id)) +
+                " wv=" + std::to_string(int(inv.wv.quantised.codebook_id)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_prefill_qsa_pre_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"wq_cb", std::to_string(wq_cb)}});
@@ -203,9 +204,10 @@ PrefillQSAPostAdmission prepareCUDARetainedPrefillQSAPost(
 
     if (isPrefillQSAPostCompatCodebookMode(mode))
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-            LOG_WARN("[CUDARetainedPrefillQSAPost] Dispatching guarded GeneralCompat shard for wo_cb=" << int(wo_cb));
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDARetainedPrefillQSAPost",
+            device.toString(),
+            "wo=" + std::to_string(int(wo_cb)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_prefill_qsa_post_compat_codebook_dispatches", 1.0,
             "setup", device.toString(), {{"wo_cb", std::to_string(wo_cb)}});

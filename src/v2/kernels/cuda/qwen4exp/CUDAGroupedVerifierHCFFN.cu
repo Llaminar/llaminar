@@ -6,6 +6,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -172,20 +173,26 @@ GroupedVerifierHCFFNAdmission prepareCUDAGroupedVerifierHCFFN(
     }
     if (shard == PrefillHCFFNCodebookShard::GeneralCompat)
     {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN("[PERFORMANCE WARNING][GeneralCompat][CUDAGroupedVerifierHCFFN] Dispatching guarded GeneralCompat shard"
-                     << (occupancy_demoted ? " (occupancy demotion: maxGrid<=32)" : "")
-                     << " for hc=(" << int(inv.hc_down.weights.codebook_id) << "," << int(inv.hc_up_weights.codebook_id)
-                     << ") sh=(" << sh_g_cb << "," << sh_u_cb << "," << sh_d_cb
-                     << ") gu_mask=0x" << std::hex << inv.routed_gate_up_codebook_mask
-                     << " dn_mask=0x" << inv.routed_down_codebook_mask << std::dec
-                     << " allwarp=" << hc_allwarp_ok << " sched=" << specialized_sched_ok
-                     << " rtr_q=" << router_quant << " inj_q=" << inj_quant << " inj_cb=" << inj_cb
-                     << " hd_kb=" << hd_kb << " slots=" << (hd_slots0 + hd_slots1)
-                     << " rt_bps1=" << rt_bps1 << " sh_bps1=" << sh_bps1 << " fp32gu=" << fast_fp32_gu_ok);
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "CUDAGroupedVerifierHCFFN",
+            device.toString(),
+            "hc=(" + std::to_string(int(inv.hc_down.weights.codebook_id)) + "," +
+                std::to_string(int(inv.hc_up_weights.codebook_id)) + ") sh=(" +
+                std::to_string(sh_g_cb) + "," + std::to_string(sh_u_cb) + "," +
+                std::to_string(sh_d_cb) + ") gu=" +
+                llaminar2::kernels::formatCompatHexMask(inv.routed_gate_up_codebook_mask) +
+                " dn=" + llaminar2::kernels::formatCompatHexMask(inv.routed_down_codebook_mask),
+            occupancy_demoted ? "low_occupancy_demotion" : "codebook_or_shape",
+            "allwarp=" + std::to_string(int(hc_allwarp_ok)) +
+                " sched=" + std::to_string(int(specialized_sched_ok)) +
+                " rtr_q=" + std::to_string(int(router_quant)) +
+                " inj_q=" + std::to_string(int(inj_quant)) +
+                " inj_cb=" + std::to_string(inj_cb) +
+                " hd_kb=" + std::to_string(hd_kb) +
+                " slots=" + std::to_string(hd_slots0 + hd_slots1) +
+                " rt_bps1=" + std::to_string(int(rt_bps1)) +
+                " sh_bps1=" + std::to_string(int(sh_bps1)) +
+                " fp32gu=" + std::to_string(int(fast_fp32_gu_ok)));
         PerfStatsCollector::addCounter("qfn_cuda_megakernel",
             "cuda_verifier_hcffn_compat_codebook_dispatches", 1.0,
             "setup", device.toString(),
