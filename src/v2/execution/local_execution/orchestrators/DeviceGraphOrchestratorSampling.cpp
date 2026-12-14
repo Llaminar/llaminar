@@ -1536,6 +1536,39 @@ namespace llaminar2
             !publishMTPRequestPenaltyPolicyOnDevice(stream, "device_generation_admission"))
             return false;
 
+        // A speculative continuation whose leading condition row was already
+        // emitted and counted in MTP_GENERATED_TOKEN_COUNTS (including a
+        // DeferredBudgetOneDirectEmit where direct-history publication cleared
+        // the policy bit) must enter the verifier with
+        // first_token_already_in_history = 1 so neither penalty evaluation nor
+        // history commit double-counts row zero.
+        if (!depth_policy.isOrdinary() && !depth_policy.isForwardOnly() &&
+            request.initial_leading_row_disposition ==
+                sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted &&
+            mtp_greedy_penalty_policy_dev_)
+        {
+            if (!arena_->prepareForRead(
+                    BufferId::MTP_GREEDY_PENALTY_POLICY, state_.device_id, stream) ||
+                !backend->enqueueConfigureMTPGreedyPenaltyPolicyDevice(
+                    mtp_greedy_penalty_policy_dev_,
+                    mtp_request_penalty_policy_.presence_penalty,
+                    mtp_request_penalty_policy_.frequency_penalty,
+                    /*first_token_already_in_history=*/true,
+                    state_.device_id.gpu_ordinal(),
+                    stream,
+                    mtp_request_penalty_policy_.repetition_penalty) ||
+                !publishPreparedArenaGraphInput(
+                    BufferId::MTP_GREEDY_PENALTY_POLICY,
+                    mtp_greedy_penalty_policy_dev_,
+                    stream,
+                    state_.device_id,
+                    "device_generation_admission_already_emitted"))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Could not synchronize AlreadyEmitted MTP penalty history bit");
+                return false;
+            }
+        }
+
         // Seed metadata is admitted once, never embedded as a graph scalar.
         // TransferEngine retains the tensor's host source through the exact
         // upload event. The existing reset edge retires all prior GPU readers;
@@ -2146,7 +2179,14 @@ namespace llaminar2
 
         if (!hosted_device_generation_cursor_.schedulerStarted())
         {
+            // Inherit and retire any externally scheduled accepted-state
+            // publication onto the retained controller stream (matching
+            // PipelineDeviceGeneration follower submission).
             if (loop.launched ||
+                !joinPublishedLiveStateHandoffs(
+                    loop.stream.get(),
+                    DeviceTimelineRole::DeviceGenerationController,
+                    "hosted_device_generation_ticket_scheduler") ||
                 !consumeDeviceGenerationStateReady(
                     loop.stream.get(),
                     DeviceTimelineRole::DeviceGenerationController,
@@ -3062,7 +3102,11 @@ namespace llaminar2
         }
 
         void *const loop_stream = loop.stream.get();
-        if (!consumeDeviceGenerationStateReady(
+        if (!joinPublishedLiveStateHandoffs(
+                loop_stream,
+                DeviceTimelineRole::DeviceGenerationController,
+                "device_generation_parent_loop") ||
+            !consumeDeviceGenerationStateReady(
                 loop_stream,
                 DeviceTimelineRole::DeviceGenerationController,
                 request_count,

@@ -935,9 +935,12 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         (use_compact_shard_argmax && graph_builder_->config().tp_ctx)
             ? graph_builder_->config().tp_ctx->degree() : 0;
 
+    // Include pipeline_tail so this identity matches PipelineDeviceGeneration's
+    // hosted ticketPublisher binding and avoids false cache misses on ROCm PP
+    // continuations and request resets.
     sampling_math::DeviceGenerationDispatchTicket *const
         mapped_ticket_device_ptr =
-            (hosted && !pipeline_tail && backend &&
+            (hosted && backend &&
              backend->supportsMappedHostDispatchTicketPublication() &&
              device_generation_dispatch_ticket_host_scratch_ &&
              device_generation_dispatch_ticket_host_scratch_->canServe(1))
