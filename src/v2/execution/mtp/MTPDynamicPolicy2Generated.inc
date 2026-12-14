@@ -87,21 +87,22 @@ namespace llaminar2::mtp2
         }
     }
 
-    LLAMINAR_MTP2_HD constexpr float lookupGeneratedMTP2TransactionCostUs(int entry_idx, uint32_t depth) noexcept
+    LLAMINAR_MTP2_HD float lookupGeneratedMTP2TransactionCostUs(int entry_idx, uint32_t depth) noexcept
     {
         if (depth > kMaxDraftDepth) return 0.0f;
+        const float fd = static_cast<float>(depth);
         switch (entry_idx)
         {
         case 0: switch (depth) { case 0u: return 6760.320000f; case 1u: return 14282.230000f; case 2u: return 15399.320000f; case 3u: return 16373.220000f; case 4u: return 17337.080000f; case 5u: return 18267.240000f; case 6u: return 19430.720000f; case 7u: return 15951.150000f; case 8u: return 23116.680000f; case 9u: return 23596.080000f; case 10u: return 24075.490000f; case 11u: return 24554.890000f; case 12u: return 25034.290000f; case 13u: return 25513.690000f; case 14u: return 25993.100000f; default: return 26472.500000f; }
         case 1: switch (depth) { case 0u: return 6760.320000f; case 1u: return 14282.230000f; case 2u: return 15399.320000f; case 3u: return 16373.220000f; case 4u: return 17337.080000f; case 5u: return 18267.240000f; case 6u: return 19430.720000f; case 7u: return 15951.150000f; case 8u: return 23116.680000f; case 9u: return 23596.080000f; case 10u: return 24075.490000f; case 11u: return 24554.890000f; case 12u: return 25034.290000f; case 13u: return 25513.690000f; case 14u: return 25993.100000f; default: return 26472.500000f; }
-        case 2: return (depth == 0u ? 11337.870000f : (depth <= 3u ? 13612.381429f : (depth <= 7u ? 13534.960000f : 13416.077143f))) + static_cast<float>(depth) * 1148.842857f;
-        case 3: return (depth == 0u ? 11337.870000f : (depth <= 3u ? 13612.381429f : (depth <= 7u ? 13534.960000f : 13416.077143f))) + static_cast<float>(depth) * 1148.842857f;
-        case 4: return (depth == 0u ? 6975.810000f : (depth <= 3u ? 9091.782857f : (depth <= 7u ? 9521.620000f : 10045.964286f))) + static_cast<float>(depth) * 783.795714f;
-        case 5: return (depth == 0u ? 6975.810000f : (depth <= 3u ? 9091.782857f : (depth <= 7u ? 9521.620000f : 10045.964286f))) + static_cast<float>(depth) * 783.795714f;
+        case 2: return mtp2AddRn((depth == 0u ? 11337.870000f : (depth <= 3u ? 13612.381429f : (depth <= 7u ? 13534.960000f : 13416.077143f))), mtp2MulRn(fd, 1148.842857f));
+        case 3: return mtp2AddRn((depth == 0u ? 11337.870000f : (depth <= 3u ? 13612.381429f : (depth <= 7u ? 13534.960000f : 13416.077143f))), mtp2MulRn(fd, 1148.842857f));
+        case 4: return mtp2AddRn((depth == 0u ? 6975.810000f : (depth <= 3u ? 9091.782857f : (depth <= 7u ? 9521.620000f : 10045.964286f))), mtp2MulRn(fd, 783.795714f));
+        case 5: return mtp2AddRn((depth == 0u ? 6975.810000f : (depth <= 3u ? 9091.782857f : (depth <= 7u ? 9521.620000f : 10045.964286f))), mtp2MulRn(fd, 783.795714f));
         case 6: switch (depth) { case 0u: return 6760.320000f; case 1u: return 14282.230000f; case 2u: return 15399.320000f; case 3u: return 16373.220000f; case 4u: return 17337.080000f; case 5u: return 18267.240000f; case 6u: return 19430.720000f; case 7u: return 15951.150000f; case 8u: return 23116.680000f; case 9u: return 23596.080000f; case 10u: return 24075.490000f; case 11u: return 24554.890000f; case 12u: return 25034.290000f; case 13u: return 25513.690000f; case 14u: return 25993.100000f; default: return 26472.500000f; }
         case 7: switch (depth) { case 0u: return 6760.320000f; case 1u: return 14282.230000f; case 2u: return 15399.320000f; case 3u: return 16373.220000f; case 4u: return 17337.080000f; case 5u: return 18267.240000f; case 6u: return 19430.720000f; case 7u: return 15951.150000f; case 8u: return 23116.680000f; case 9u: return 23596.080000f; case 10u: return 24075.490000f; case 11u: return 24554.890000f; case 12u: return 25034.290000f; case 13u: return 25513.690000f; case 14u: return 25993.100000f; default: return 26472.500000f; }
-        case 8: return (depth == 0u ? 96700.000000f : (depth <= 3u ? 131900.000000f : (depth <= 7u ? 131900.000000f : 131900.000000f))) + static_cast<float>(depth) * 49500.000000f;
-        case 9: return (depth == 0u ? 96700.000000f : (depth <= 3u ? 131900.000000f : (depth <= 7u ? 131900.000000f : 131900.000000f))) + static_cast<float>(depth) * 49500.000000f;
+        case 8: return mtp2AddRn((depth == 0u ? 96700.000000f : (depth <= 3u ? 131900.000000f : (depth <= 7u ? 131900.000000f : 131900.000000f))), mtp2MulRn(fd, 49500.000000f));
+        case 9: return mtp2AddRn((depth == 0u ? 96700.000000f : (depth <= 3u ? 131900.000000f : (depth <= 7u ? 131900.000000f : 131900.000000f))), mtp2MulRn(fd, 49500.000000f));
         default: return 0.0f;
         }
     }

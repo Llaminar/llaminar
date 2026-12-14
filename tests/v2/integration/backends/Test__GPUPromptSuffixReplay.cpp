@@ -289,10 +289,9 @@ namespace
         });
     }
 
-    TEST_P(GPUPromptSuffixReplay, CUDANativeConditionalIfSkipsNeuralGroupWhenSuffixActive)
+#ifdef HAVE_CUDA
+    TEST(CUDAPromptSuffixReplay, CUDANativeConditionalIfSkipsNeuralGroupWhenSuffixActive)
     {
-        if (GetParam() != "CUDA")
-            GTEST_SKIP() << "Native conditional graph IF-skip test is CUDA-specific";
         IBackend *const backend = getCUDABackend();
         ASSERT_NE(backend, nullptr);
         auto &gpu_ctx = GPUDeviceContextPool::instance().getContext(DeviceId::cuda(0));
@@ -440,6 +439,7 @@ namespace
             run_case(*dyn_parent, 1u, 1, {10, 0, 0, 0, 99});
         });
     }
+#endif
 
     INSTANTIATE_TEST_SUITE_P(
         Backends,

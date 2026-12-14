@@ -10719,6 +10719,7 @@ namespace
         depth_policy.min_samples = 1;
         depth_policy.cooldown_steps = 0;
         depth_policy.demote_zero_accept_rate = 0.30;
+        depth_policy.use_generated_policy = false;
 
         auto [runner, mock] = createRunner(
             /*mtp_enabled=*/true,

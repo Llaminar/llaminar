@@ -243,7 +243,7 @@ namespace llaminar2
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
-        mtp2_ema_t_ = mtp2_ema_l_ / mtp2_lambda_;
+        mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
     }
 
@@ -280,7 +280,7 @@ namespace llaminar2
             ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
         mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
             ? mtp2_policy_.prior_tokens : 4.0f;
-        mtp2_ema_t_ = mtp2_ema_l_ / mtp2_lambda_;
+        mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
         mtp2_issued_drafts_ = 0;
         std::fill(rejected_depths_.begin(), rejected_depths_.end(), uint8_t{0});
     }
@@ -298,7 +298,10 @@ namespace llaminar2
             return false;
         mtp2_draft_conf_q15_[static_cast<size_t>(draft_slot)] =
             mtp2::packConfidenceQ15(confidence_q);
-        if (config_.mode != MTPDepthPolicyMode::Dynamic)
+        if (config_.mode != MTPDepthPolicyMode::Dynamic ||
+            config_.min_depth == 0 ||
+            !config_.use_generated_policy ||
+            !mtp2_policy_.valid)
             return true;
         if (draft_slot == 0)
             mtp2_survival_ = 1.0f;
@@ -655,7 +658,11 @@ namespace llaminar2
         mtp2_survival_ = 1.0f;
         mtp2_issued_drafts_ = 0;
 
-        if (config_.mode == MTPDepthPolicyMode::Dynamic && active_mtp2_issued > 0)
+        if (config_.mode == MTPDepthPolicyMode::Dynamic &&
+            config_.min_depth > 0 &&
+            config_.use_generated_policy &&
+            mtp2_policy_.valid &&
+            active_mtp2_issued > 0)
         {
             ++window_.verifier_runs;
             window_.attempted_draft_tokens += static_cast<uint64_t>(mtp2_played);
@@ -680,6 +687,7 @@ namespace llaminar2
         }
 
         if (config_.mode == MTPDepthPolicyMode::Dynamic &&
+            config_.min_depth > 0 &&
             config_.use_generated_policy && mtp2_policy_.valid && mtp2_policy_.ledger.valid())
         {
             ++window_.verifier_runs;
@@ -692,7 +700,14 @@ namespace llaminar2
             if (observation.rollback) ++window_.rollbacks;
             ++steps_since_change_;
 
-            const uint64_t eval_cadence = static_cast<uint64_t>(std::max(4, config_.min_samples));
+            const int base_cadence = config_.min_samples > 0
+                ? config_.min_samples
+                : (config_.window_size > 0 ? config_.window_size : 4);
+            const int max_cadence = std::max(config_.window_size, config_.min_samples);
+            const int cadence = (max_cadence > 0 && base_cadence > max_cadence)
+                ? max_cadence
+                : base_cadence;
+            const uint64_t eval_cadence = static_cast<uint64_t>(cadence);
             if (window_.verifier_runs < eval_cadence)
             {
                 decision.reason = MTPDepthDecisionReason::WindowNotReady;

@@ -1450,7 +1450,7 @@ namespace llaminar2::sampling_math
             const float init_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
             const float raw_prior = mtp2::lookupGeneratedMTP2PriorTokens(mtp2_idx);
             const float prior_l = raw_prior > 0.0f ? raw_prior : 4.0f;
-            const float prior_t = prior_l / init_lambda;
+            const float prior_t = mtp2::mtp2DivRn(prior_l, init_lambda);
             control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(prior_l);
             control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(prior_t);
             control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(init_lambda);
@@ -2153,6 +2153,11 @@ namespace llaminar2::sampling_math
         if (publication.publishedStateTokens() != static_cast<uint32_t>(accepted_prefix + 1))
             return fail_device_generation_control(control, DeviceGenerationError::InvalidVerifierCounts);
 
+        // Validate prior window counters BEFORE mutating any MTP 2.0 or window
+        // telemetry word so corrupted state fails fatally with zero mutation.
+        if (!valid_device_generation_prior_depth_window(current, accepted_prefix, control))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);
+
         // Track 105 & 106 unified update: record exact 32B prefix histogram and
         // update online ratio-of-EMAs renewal rate lambda = EMA(L)/EMA(T).
         const int mtp2_issued = control[kDeviceGenerationControlMtp2IssuedDraftCount];
@@ -2237,10 +2242,13 @@ namespace llaminar2::sampling_math
                 ++control[kDeviceGenerationControlDepthStepsSinceChange];
 
                 const int runs = control[kDeviceGenerationControlDepthWindowVerifierRuns];
-                const int min_samples = control[kDeviceGenerationControlDepthMinimumSamples] > 0
-                    ? control[kDeviceGenerationControlDepthMinimumSamples]
-                    : 4;
-                const int eval_cadence = min_samples < 4 ? 4 : min_samples;
+                const int window_size = control[kDeviceGenerationControlDepthWindowSize];
+                const int min_samples = control[kDeviceGenerationControlDepthMinimumSamples];
+                const int base_cadence = min_samples > 0 ? min_samples : (window_size > 0 ? window_size : 4);
+                const int max_cadence = window_size > min_samples ? window_size : min_samples;
+                const int eval_cadence = (max_cadence > 0 && base_cadence > max_cadence)
+                    ? max_cadence
+                    : base_cadence;
                 if (runs >= eval_cadence)
                 {
                     const uint32_t next_depth_u = mtp2::selectNextDepthFromHistogram32B(
@@ -2263,8 +2271,6 @@ namespace llaminar2::sampling_math
             }
         }
 
-        if (!valid_device_generation_prior_depth_window(current, accepted_prefix, control))
-            return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);
         ++control[kDeviceGenerationControlDepthWindowVerifierRuns];
         control[kDeviceGenerationControlDepthWindowAttemptedTokens] += current;
         control[kDeviceGenerationControlDepthWindowAcceptedTokens] +=

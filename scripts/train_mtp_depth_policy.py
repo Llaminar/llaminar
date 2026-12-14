@@ -1542,9 +1542,10 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
     lines.append("        }")
     lines.append("    }")
     lines.append("")
-    lines.append("    LLAMINAR_MTP2_HD constexpr float lookupGeneratedMTP2TransactionCostUs(int entry_idx, uint32_t depth) noexcept")
+    lines.append("    LLAMINAR_MTP2_HD float lookupGeneratedMTP2TransactionCostUs(int entry_idx, uint32_t depth) noexcept")
     lines.append("    {")
     lines.append("        if (depth > kMaxDraftDepth) return 0.0f;")
+    lines.append("        const float fd = static_cast<float>(depth);")
     lines.append("        switch (entry_idx)")
     lines.append("        {")
     for idx, entry in enumerate(fitted_entries):
@@ -1554,10 +1555,10 @@ def emit_dynamic_policy2_inc(path: Path, fitted_entries: list[dict]) -> None:
             lines.append(f"        case {idx}: switch (depth) {{ {cases} default: return {led.exact_rows_us[15]:.6f}f; }}")
         else:
             lines.append(
-                f"        case {idx}: return "
+                f"        case {idx}: return mtp2AddRn("
                 f"(depth == 0u ? {led.verifier_m1_us:.6f}f : (depth <= 3u ? {led.verifier_m4_us:.6f}f : "
-                f"(depth <= 7u ? {led.verifier_m8_us:.6f}f : {led.verifier_m16_us:.6f}f))) + "
-                f"static_cast<float>(depth) * {led.draft_hop_us:.6f}f;"
+                f"(depth <= 7u ? {led.verifier_m8_us:.6f}f : {led.verifier_m16_us:.6f}f))), "
+                f"mtp2MulRn(fd, {led.draft_hop_us:.6f}f));"
             )
     lines.append("        default: return 0.0f;")
     lines.append("        }")

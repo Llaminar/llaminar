@@ -2926,7 +2926,9 @@ namespace llaminar2
             mtp_depth_controller_ != nullptr;
         const bool cpu_mtp2_per_hop_stopping =
             cpu_mtp2_capture_confidence &&
-            mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic;
+            mtp.depth_policy.mode == MTPDepthPolicyMode::Dynamic &&
+            mtp.depth_policy.min_depth > 0 &&
+            mtp.depth_policy.use_generated_policy;
         if (cpu_mtp2_capture_confidence)
             mtp_depth_controller_->beginDraftTransaction();
         for (int draft_idx = 0; draft_idx < speculative_draft_count; ++draft_idx)

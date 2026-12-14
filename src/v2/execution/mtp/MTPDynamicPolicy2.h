@@ -394,6 +394,48 @@ namespace llaminar2::mtp2
      * tracks the true renewal ratio `E[L] / E[T]` without the Jensen bias of
      * `EMA(L / T)`.
      */
+    LLAMINAR_MTP2_HD float mtp2AddRn(float lhs, float rhs) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        float value;
+        asm("add.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(lhs), "f"(rhs));
+        return value;
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return __fadd_rn(lhs, rhs);
+#else
+        volatile float value = lhs + rhs;
+        return value;
+#endif
+    }
+
+    LLAMINAR_MTP2_HD float mtp2MulRn(float lhs, float rhs) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        float value;
+        asm("mul.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(lhs), "f"(rhs));
+        return value;
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return __fmul_rn(lhs, rhs);
+#else
+        volatile float value = lhs * rhs;
+        return value;
+#endif
+    }
+
+    LLAMINAR_MTP2_HD float mtp2DivRn(float num, float den) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        float value;
+        asm("div.rn.f32 %0, %1, %2;" : "=f"(value) : "f"(num), "f"(den));
+        return value;
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return __fdiv_rn(num, den);
+#else
+        volatile float value = num / den;
+        return value;
+#endif
+    }
+
     LLAMINAR_MTP2_HD float updateRenewalRateEMA(
         float &ema_L,
         float &ema_T,
@@ -411,12 +453,14 @@ namespace llaminar2::mtp2
             }
             else
             {
-                const float one_minus_eta = 1.0f - eta;
-                ema_L = one_minus_eta * ema_L + eta * verified_progress;
-                ema_T = one_minus_eta * ema_T + eta * transaction_cost_us;
+                // Keep every multiply, add, and divide at an explicit binary32 RNE boundary
+                // so CPU, CUDA (--use_fast_math), and ROCm publish bitwise-identical words.
+                const float one_minus_eta = mtp2AddRn(1.0f, -eta);
+                ema_L = mtp2AddRn(mtp2MulRn(one_minus_eta, ema_L), mtp2MulRn(eta, verified_progress));
+                ema_T = mtp2AddRn(mtp2MulRn(one_minus_eta, ema_T), mtp2MulRn(eta, transaction_cost_us));
             }
         }
-        return (ema_L > 0.0f && ema_T > 0.0f) ? (ema_L / ema_T) : 0.0f;
+        return (ema_L > 0.0f && ema_T > 0.0f) ? mtp2DivRn(ema_L, ema_T) : 0.0f;
     }
 
     /**

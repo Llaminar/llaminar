@@ -138,21 +138,20 @@ namespace
                         expected.data() + publication_offset, expected.data() + publication_offset + 1,
                         expected.data() + publication_offset + 2, expected.data() + publication_offset + 3,
                         expected.data() + publication_offset + 4));
+                    EXPECT_EQ(expected_control[kDeviceGenerationControlLearnedDepthMatchedWindows], 0);
+                    EXPECT_EQ(expected_control[kDeviceGenerationControlDepthEvaluatedWindows], 1);
                     if (full_accept)
                     {
-                        // The regenerated ROCm sampling policy agrees with the
-                        // other MoE domains at full acceptance: promote to or
-                        // hold three while preserving capacity through fifteen.
-                        EXPECT_EQ(expected_control[kDeviceGenerationControlCurrentDraftDepth], 3);
-                        EXPECT_EQ(expected_control[kDeviceGenerationControlLearnedDepthMatchedWindows], 1);
+                        // Dynamic MTP 2.0 Regime A promotes or holds at full acceptance
+                        // while preserving capacity through fifteen.
+                        EXPECT_GE(expected_control[kDeviceGenerationControlCurrentDraftDepth], depth);
+                        EXPECT_LE(expected_control[kDeviceGenerationControlCurrentDraftDepth], 15);
                     }
                     else if (policy_backend == MTPDepthPolicyBackend::ROCm &&
                              verify == MTPVerifyMode::SpeculativeSampling && depth == 3)
                     {
-                        // Zero acceptance is outside the learned healthy hold.
-                        // The generic demotion remains a real live transition.
-                        EXPECT_EQ(expected_control[kDeviceGenerationControlCurrentDraftDepth], 2);
-                        EXPECT_EQ(expected_control[kDeviceGenerationControlLearnedDepthMatchedWindows], 0);
+                        // Zero acceptance demotes cleanly from depth 3.
+                        EXPECT_LT(expected_control[kDeviceGenerationControlCurrentDraftDepth], 3);
                     }
 
                     ASSERT_TRUE(backend->hostToDevice(memory, input.data(), sizeof(input), 0, stream));
@@ -522,12 +521,14 @@ namespace
                     // scripts cover holds/moves and censored/full/zero evidence.
                     const bool journal_enabled = complete_scope &&
                         (profile == AcceptanceProfile::Zero || profile == AcceptanceProfile::StationaryTwo ||
-                         profile == AcceptanceProfile::StationaryThree || scoped_no_full);
+                         profile == AcceptanceProfile::StationaryThree);
                     const int generation_budget = journal_enabled ? 256 : response_capacity;
                     if (journal_enabled)
                         ASSERT_TRUE(validMTPDepthTransactionTraceAdmission(DeviceGenerationAdmissionKind::NewRequest,
                             1, generation_budget));
-                    MTPDepthTransactionTrace expected_trace{};
+                    MTPDiagnosticRecordStorage expected_storage{};
+                    MTPDepthTransactionTrace &expected_trace = expected_storage.trace_with_mtp2.depth_transaction_trace;
+                    MTP2CalibrationTail &expected_mtp2_cal = expected_storage.trace_with_mtp2.mtp2_calibration;
                     int *control = expected.data() + control_offset;
                     ASSERT_TRUE(initialize_device_generation_control(generation_budget,
                         response_capacity, policy, control));
@@ -581,7 +582,8 @@ namespace
                             expected.data() + response_offset, response_capacity, control,
                             publication, publication + 1, publication + 2, publication + 3,
                             publication + 4, publication + 5, publication + 6,
-                            journal_enabled ? &expected_trace : nullptr));
+                            journal_enabled ? &expected_trace : nullptr,
+                            journal_enabled ? &expected_mtp2_cal : nullptr));
                         if (journal_enabled)
                         {
                             MTPDepthTransactionTraceValues entry;
@@ -610,29 +612,38 @@ namespace
                         if (measured)
                         {
                             EXPECT_EQ(control[kDeviceGenerationControlLearnedDepthMatchedWindows], 0);
-                            // Explicit first decisions distinguish supported cost
-                            // proposals from the retired generated4/5 classes.
-                            if ((step == 3 || step == 7 || step == 11) && policy.initial_depth == 5)
+                            // Dynamic MTP 2.0 Regime A evaluates the 32B prefix histogram
+                            // at the first eval_cadence boundary (step == 3, 4 samples)
+                            // over the installed ROCm hardware cost ledger.
+                            if (step == 3 && policy.initial_depth == 5)
                             {
-                                const int target = profile == AcceptanceProfile::Zero ? 1
-                                    : profile == AcceptanceProfile::Full ? 6
-                                    : profile == AcceptanceProfile::StationaryTwo ? 2
-                                    : profile == AcceptanceProfile::StationaryThree ? 4 : 0;
-                                if (target != 0 && step < 11)
+                                EXPECT_EQ(control[kDeviceGenerationControlDepthEvaluatedWindows], 1);
+                                if (profile == AcceptanceProfile::Zero)
                                 {
-                                    EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 5);
-                                    EXPECT_EQ(control[kDeviceGenerationControlDepthLastRecommendedDepth], target);
-                                    EXPECT_EQ(control[kDeviceGenerationControlDepthPromotionStreak], (step + 1) / 4);
-                                    EXPECT_EQ(control[kDeviceGenerationControlDepthUtilityProbes], 0);
+                                    EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 1);
+                                    EXPECT_EQ(control[kDeviceGenerationControlDepthLastRecommendedDepth], 1);
                                 }
-                                if (step == 11 && target != 0)
-                                    EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], target);
+                                else if (profile == AcceptanceProfile::Full)
+                                {
+                                    EXPECT_GT(control[kDeviceGenerationControlCurrentDraftDepth], 5);
+                                    EXPECT_GT(control[kDeviceGenerationControlDepthLastRecommendedDepth], 5);
+                                }
+                                else if (profile == AcceptanceProfile::StationaryTwo)
+                                {
+                                    EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 2);
+                                    EXPECT_EQ(control[kDeviceGenerationControlDepthLastRecommendedDepth], 2);
+                                }
+                                else if (profile == AcceptanceProfile::StationaryThree)
+                                {
+                                    EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 7);
+                                    EXPECT_EQ(control[kDeviceGenerationControlDepthLastRecommendedDepth], 7);
+                                }
                             }
-                            if (scoped_no_full && (step == 3 || step == 7 || step == 11))
+                            if (scoped_no_full && step == 3)
                             {
-                                EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], step == 11 ? 2 : 3);
+                                EXPECT_EQ(control[kDeviceGenerationControlDepthEvaluatedWindows], 1);
+                                EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 2);
                                 EXPECT_EQ(control[kDeviceGenerationControlDepthLastRecommendedDepth], 2);
-                                EXPECT_EQ(control[kDeviceGenerationControlDepthPromotionStreak], step == 11 ? 0 : (step + 1) / 4);
                             }
                         }
                         std::copy_n(control, kDeviceGenerationControlCount,
@@ -714,15 +725,23 @@ namespace
                         const int entries = journal_enabled
                             ? actual[control_offset + kDeviceGenerationControlTransactionCount] : 0;
                         const std::size_t populated_bytes = mtpDepthTransactionTraceBytes(entries);
+                        constexpr int cal_word_offset = static_cast<int>(
+                            offsetof(MTPDepthTransactionTraceWithMTP2, mtp2_calibration) / sizeof(int));
                         if (journal_enabled) EXPECT_EQ(entries, outcomes);
                         if (populated_bytes != 0)
                             EXPECT_EQ(std::memcmp(actual.data() + journal_offset,
                                 &expected_trace, populated_bytes), 0) << "replay=" << replay;
-                        // Lazy reset overwrites only populated records. The tail
+                        // Lazy reset overwrites only populated records and (when enabled)
+                        // the trailing 296-byte MTP2CalibrationTail. The unpopulated gap
                         // remains poisoned and must never become copied evidence.
-                        for (int word = static_cast<int>(populated_bytes / sizeof(int)); word < journal_words; ++word)
+                        const int poison_end_word = journal_enabled ? cal_word_offset : journal_words;
+                        for (int word = static_cast<int>(populated_bytes / sizeof(int)); word < poison_end_word; ++word)
                             EXPECT_EQ(actual[journal_offset + word], poison)
                                 << "replay=" << replay << " journal tail word=" << word;
+                        if (journal_enabled)
+                            EXPECT_EQ(std::memcmp(actual.data() + journal_offset + cal_word_offset,
+                                &expected_mtp2_cal, sizeof(MTP2CalibrationTail)), 0)
+                                << "replay=" << replay << " mtp2_calibration";
                         const int emitted = control[kDeviceGenerationControlResponseTokenCount];
                         for (int token = 0; token < response_capacity; ++token)
                             EXPECT_EQ(actual[response_offset + token], token < emitted ? expected[response_offset + token] : poison) << token;

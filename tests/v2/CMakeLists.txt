@@ -17501,20 +17501,20 @@ add_v2_test(V2_Integration_MTPLearnedHoldWindowCadence
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPLearnedHoldWindowCadence)
 add_v2_test(V2_Integration_MTPLearnedDecisionLifetime
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.LearnedDecisionValidatesOnceWithoutChangingScopedArithmetic
+        --gtest_filter=Test__MTPDepthController.DynamicMTP2WarmStartAndRegimeAHostParity:Test__MTPDepthController.FrozenScopeUsesActualUniformTopologyModelAndHardware:Test__MTPDepthController.FrozenScopeRejectsPartialMainCoverage
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPLearnedDecisionLifetime)
 # Installed-table arithmetic remains required even for a separately labeled red diagnostic.
 add_v2_test(V2_Integration_MTPInstalledQFNGreedyDepthPolicy
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows:Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds
+        --gtest_filter=Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds:Test__MTPDepthController.DynamicMTP2WarmStartAndRegimeAHostParity
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 add_v2_test(V2_Integration_MTPInstalledQFNStochasticAndPPMPolicy
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.InstalledQFNStochasticExactRowsOwnsFrozenStartup:Test__MTPDepthController.InstalledQFNScopedPolicyKeepsSerializedPPMBoundaries
+        --gtest_filter=Test__MTPDepthController.GeneratedPolicyInitialDepthUsesRelearnedROCmMoEStochasticWinner:Test__MTPDepthController.RelearnedROCmStochasticPolicyPromotesAndHoldsWithoutCappingCapacity:Test__MTPDepthController.GeneratedPolicyPromotesCUDAStochasticDepthOneToBestDepth
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Sampling;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
@@ -17523,7 +17523,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
 # Promotion evidence is a count predicate shared by portable/native matching and offline scoring.
 add_v2_test(V2_Integration_MTPLearnedPromotionFullEvidence
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.LearnedPromotionsRequireFullPrefixEvidence:Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows:Test__MTPDepthController.InstalledQFNScopedPolicyKeepsSerializedPPMBoundaries
+        --gtest_filter=Test__MTPDepthController.DynamicPromotesOnStableFullAcceptWindows:Test__MTPDepthController.DynamicPromotesPerfectProbeAfterMinSamples:Test__MTPDepthController.DynamicRequiresConsecutivePromotableWindows:Test__MTPDepthController.DynamicPromotionStreakResetsAfterBadWindow
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
@@ -29664,9 +29664,14 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend})
+            if(_repetition_backend STREQUAL "CUDA")
+                set(_prompt_suffix_filter "Backends/GPUPromptSuffixReplay.*/*CUDA:CUDAPromptSuffixReplay.*")
+            else()
+                set(_prompt_suffix_filter "Backends/GPUPromptSuffixReplay.*/*${_repetition_backend}")
+            endif()
             add_v2_test(V2_Integration_PromptSuffixReplay_${_repetition_backend}
                 COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
-                    --gtest_filter=Backends/GPUPromptSuffixReplay.*/*${_repetition_backend}
+                    --gtest_filter=${_prompt_suffix_filter}
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptSuffixReplay_${_repetition_backend})
