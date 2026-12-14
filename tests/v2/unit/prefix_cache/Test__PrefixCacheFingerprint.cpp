@@ -19,6 +19,7 @@
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "DeepSeekV4PrefillK64Layout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
@@ -1501,6 +1502,61 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillR4K64RejectsDroppedCaptureAn
     const auto capacity=std::size_t(132)*kR4K64TailFloatsPerCTA*sizeof(float);
     EXPECT_TRUE(r4K64TailFits(132,capacity));
     EXPECT_FALSE(r4K64TailFits(132,capacity-1));
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4K64LayoutLadderAndLiveLoanRetirement)
+{
+    using llaminar2::deepseek4::PrefillK64Layout;
+    for (const unsigned rows : {64u,128u,256u,512u,1024u,1536u,2560u,4096u})
+    {
+        SCOPED_TRACE(rows);
+        const auto layout = PrefillK64Layout::quote(rows,1024,std::size_t(rows)*32768,132);
+        EXPECT_EQ(layout.ctaLimit(), std::min(rows/2u,132u));
+        EXPECT_EQ(layout.stripe().operandWord(16,8,0), std::size_t(rows+16)*4096);
+        for (const unsigned live : {rows,17u,0u,17u,rows})
+        {
+            const auto grid = std::min(live,layout.ctaLimit());
+            EXPECT_EQ(layout.liveCTAs(live),grid);
+            EXPECT_THROW((void)layout.tailOffset(live,grid),std::out_of_range);
+            if (grid)
+            {
+                EXPECT_EQ(layout.tailOffset(live,grid-1),std::size_t(grid-1)*32768);
+                EXPECT_LE(layout.tailOffset(live,grid-1)+32768,layout.resultBytes());
+            }
+        }
+        EXPECT_THROW((void)layout.liveCTAs(rows+1),std::invalid_argument);
+    }
+    const auto ragged = PrefillK64Layout::quote(65,1024,128u*32768,132);
+    EXPECT_EQ(ragged.stripe().rowsPerGroup(),128u);
+    EXPECT_EQ(ragged.ctaLimit(),32u); // BF16 padding does not enlarge the FP32 loan.
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4K64LayoutRejectsBadOwners)
+{
+    using llaminar2::deepseek4::PrefillK64Layout;
+    using Range = PrefillK64Layout::ByteRange;
+    constexpr std::size_t stripeBytes = 64u*32768, resultBytes = 64u*16384;
+    constexpr Range stripe{0x100000,stripeBytes}, result{0x300000,resultBytes};
+    constexpr Range live[]{ {0x400000,128}, {0,0} };
+    const auto layout = PrefillK64Layout::quote(64,1024,stripeBytes,132);
+    EXPECT_NO_THROW(layout.requireBinding(stripe,result,live));
+    EXPECT_THROW(layout.requireBinding(stripe,{result.base,result.bytes-1},live),std::invalid_argument);
+    EXPECT_THROW(layout.requireBinding(stripe,{result.base+4,result.bytes},live),std::invalid_argument);
+    EXPECT_THROW(layout.requireBinding(stripe,{stripe.base+256,result.bytes},live),std::invalid_argument);
+    constexpr Range alias[]{ {result.base+result.bytes-1,2} };
+    EXPECT_THROW(layout.requireBinding(stripe,result,alias),std::invalid_argument);
+    constexpr Range stripeAlias[]{ {stripe.base+stripe.bytes-1,2} };
+    EXPECT_THROW(layout.requireBinding(stripe,result,stripeAlias),std::invalid_argument);
+    constexpr Range wrapped[]{ {std::numeric_limits<std::uintptr_t>::max()-15,32} };
+    EXPECT_THROW(layout.requireBinding(stripe,result,wrapped),std::invalid_argument);
+    EXPECT_THROW((void)PrefillK64Layout::quote(64,1024,stripeBytes-1,132),std::invalid_argument);
+    EXPECT_THROW((void)PrefillK64Layout::quote(1,1, stripeBytes,132),std::invalid_argument);
+    EXPECT_THROW((void)PrefillK64Layout::quote(0,1024,stripeBytes,132),std::invalid_argument);
+    EXPECT_THROW(layout.requireBinding({stripe.base+16,stripe.bytes},result,live),std::invalid_argument);
+    EXPECT_THROW((void)PrefillK64Layout::quote(std::numeric_limits<unsigned>::max(),1024,
+        std::numeric_limits<std::size_t>::max(),132),std::invalid_argument);
+    EXPECT_THROW((void)PrefillK64Layout::quote(std::numeric_limits<unsigned>::max()-63u,
+        std::numeric_limits<unsigned>::max(),std::numeric_limits<std::size_t>::max(),132),std::invalid_argument);
 }
 
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4HCMixerArithmeticDropAliasesExactIdentities)
