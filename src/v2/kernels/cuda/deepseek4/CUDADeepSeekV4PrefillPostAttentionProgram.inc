@@ -19,7 +19,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
 {
     SealedNativePrefillPost sealNativePrefillPost(DeviceId device, NativePrefillPostArguments args,
         NativePrefillPostRole role, std::uint64_t generation, NativeCoResidencyReservation reserve,
-        bool exact, std::span<std::uint16_t> rounded)
+        bool exact, std::span<std::uint16_t> rounded, const std::optional<GroupedBF16PostBinding> &grouped,
+        CountedRoutedArithmetic arithmetic, std::optional<shared_fp8::Wave> fp8)
     {
 #if CUDART_VERSION >= 13000
         if (role != NativePrefillPostRole::DeviceOnly && role != NativePrefillPostRole::ColocatedCPU)
@@ -91,7 +92,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 g.gateUp.up != a.ownership.up || g.down.down != a.ownership.down)
                 throw std::invalid_argument("DeepSeek-V4 prefill lost the original packed expert and slot geometry");
         }
-        if (a.commit.shared && !exact && (a.shared.gateUp.count != 2u || a.shared.down.count != 1u ||
+        if (a.commit.shared && !exact && !fp8 && (a.shared.gateUp.count != 2u || a.shared.down.count != 1u ||
             a.shared.gateUp.input != prefix.ffnRead.output || a.commit.shared != a.shared.down.projections[0].output))
             throw std::invalid_argument("DeepSeek-V4 prefill lost the original dense shared expert");
         const auto &out = args.ticket.outbound;
@@ -116,12 +117,44 @@ namespace llaminar2::deepseek4::cuda::post_attention
             (!a.commit.shared || (wave::waveUsesOnlyQ8PackedTiles(a.shared.gateUp) &&
                                   wave::waveUsesOnlyQ8PackedTiles(a.shared.down)));
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        args.compute.prefix.arithmetic = deepSeekV4CountedPostArithmetic({.cuda = true,
+        const DeepSeekV4PrefillFacts facts{.cuda = true,
             .sm_major = hardware.sm_major, .sm_minor = hardware.sm_minor,
             .boundary = sharded ? PostAttentionBoundary::LocalIntermediateShard
                 : hosted ? PostAttentionBoundary::ColocatedCPU : PostAttentionBoundary::DeviceOnly,
             .row_authority = exact || a.dsparkTape.bank ? DeepSeekV4PrefillRowAuthority::ExactVerifier
-                : DeepSeekV4PrefillRowAuthority::CountedMainPrefill});
+                : DeepSeekV4PrefillRowAuthority::CountedMainPrefill,
+            .routed_arithmetic = arithmetic};
+        args.compute.prefix.arithmetic = deepSeekV4CountedPostArithmetic(facts);
+        const auto routedPost = deepSeekV4CountedRoutedPost(facts);
+        const bool a16 = routedPost == CountedRoutedPost::HopperGroupedBF16;
+        const bool routedFP8 = routedPost == CountedRoutedPost::HopperGroupedFP8;
+        if (hasGroupedRoutedPost(routedPost))
+        {
+            if (!grouped || floating || !reduced || hosted || !onlyQ8 || width != 4096 ||
+                a.ownership.experts != 256 || a.ownership.topK != 6 || a.routed.packed.gateUp.columns != 1024 ||
+                grouped->activation.size_bytes() != countedPrefillRoutedBytes(capacity, 6, 4096) ||
+                grouped->middle.size_bytes() != countedPrefillRoutedBytes(capacity, 6, 1024) ||
+                !grouped->activation.data() || !grouped->middle.data() ||
+                grouped->activation.data() == grouped->middle.data() ||
+                reinterpret_cast<std::uintptr_t>(grouped->activation.data()) % kPrefillPostRoundedAlignment ||
+                reinterpret_cast<std::uintptr_t>(grouped->middle.data()) % kPrefillPostRoundedAlignment ||
+                !a.commit.shared || (!fp8 && (!a.shared.gateUp.fixedKDouble || !a.shared.down.fixedKDouble)) ||
+                a.prefix.ffnMix.count != 1 || a.prefix.ffnMix.projections[0].kind != wave::ResidentProjectionEncoding::F32)
+                throw std::invalid_argument("DeepSeek-V4 Hopper grouped BF16 post requires the admitted H4096/F1024/top6 packed TP shard and exact workspace");
+        }
+        else if (grouped)
+            throw std::invalid_argument("DeepSeek-V4 original post cannot borrow grouped BF16 workspace");
+        if (routedFP8)
+        {
+            if (grouped->activation.data() != reinterpret_cast<std::uint16_t *>(a.routed.packed.down.output))
+                throw std::invalid_argument("DeepSeek-V4 grouped FP8 activation must alias compact Down");
+            const auto activation = reinterpret_cast<std::uintptr_t>(grouped->activation.data());
+            const auto middle = reinterpret_cast<std::uintptr_t>(grouped->middle.data());
+            const auto downBytes = 2 * grouped->activation.size_bytes();
+            if (activation <= middle ? middle - activation < downBytes
+                                     : activation - middle < grouped->middle.size_bytes())
+                throw std::invalid_argument("DeepSeek-V4 grouped FP8 middle overlaps compact Down");
+        }
         if (prefix.arithmetic == kCountedPostInlineArithmetic)
         {
             const auto need = countedPrefillPostRoundedBytes(capacity, width);
@@ -132,6 +165,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
         else if (rounded.data() || !rounded.empty())
             throw std::invalid_argument("DeepSeek-V4 original post cannot borrow a rounded BF16 plane");
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+            if (a16) return groupedBF16PostEntry();
+            if (routedFP8) return groupedFP8PostEntry();
+#endif
             if constexpr (kDeepSeekV4HopperSplitCompiled)
                 if (prefix.arithmetic == kCountedPostInlineArithmetic)
                 {
@@ -162,18 +199,37 @@ namespace llaminar2::deepseek4::cuda::post_attention
             a.ownership.ownership != expert::ResidentWholeExpertOwnership::FullyReplicated ||
             a.ownership.demand != MoEGroupedPlanDemand::None || a.commit.shared != a.verifierShared.output))
             throw std::invalid_argument("DeepSeek-V4 exact post requires its complete local native expert owner");
-        const auto *const kernel = exact && a.dsparkTape.bank ? (reduced
+        const auto *kernel = exact && a.dsparkTape.bank ? (reduced
             ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, true, true>)
             : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, true, true>))
             : exact ? (reduced
             ? reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::Reduced, false, true>)
             : reinterpret_cast<const void *>(nativePrefillPostAttentionKernel<false, Domain::AllCodebooks, false, AttentionHCProducer::LocalProjection, false, true>))
             : floating ? entry.template operator()<true>() : entry.template operator()<false>();
-        const auto *const selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
-                                            : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
+        if (fp8)
+        {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+            if (exact || hosted || floating || a.dsparkTape.bank || !a.commit.shared || fp8->output != a.commit.shared || fp8->input != prefix.ffnRead.output ||
+                hardware.sm_major != 9 || hardware.sm_minor != 0 || !rounded.data() || fp8->capacity != capacity)
+                throw std::invalid_argument("DeepSeek-V4 shared FP8 requires counted local Hopper prefill");
+            kernel = routedFP8 ? groupedFP8SharedFP8PostEntry()
+                : a16 ? groupedBF16SharedFP8PostEntry() : sharedFP8HopperEntry(onlyQ8);
+#else
+            throw std::invalid_argument("DeepSeek-V4 shared FP8 Hopper entry was not built");
+#endif
+        }
+        const auto *selector = hosted ? reinterpret_cast<const void *>(selectNativePrefillPostAttention<true>)
+                                      : reinterpret_cast<const void *>(selectNativePrefillPostAttention<false>);
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+        if (a16) selector = groupedBF16PostSelectorEntry();
+#endif
         const bool packedPrefill=!floating&&!exact;
         unsigned dynamicShared=0u;
-        if(packedPrefill)
+        if (routedFP8)
+            dynamicShared = kGroupedFP8DynamicBytes;
+        else if (a16)
+            dynamicShared = kGroupedBF16PostDynamicBytes;
+        else if(packedPrefill)
         {
             using Geometry=expert::ResidentRoutedImmaGeometry;
             const auto &native=::llaminar2::cudaHardwareMetadata().at(device.ordinal);
@@ -190,11 +246,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
             dynamicShared=geometry.sharedBytes();
         }
         return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
-            cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
+            routedFP8 ? kGroupedFP8Threads : a16 ? kGroupedBF16PostThreads : cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
             packedPrefill?NativeCooperativeOccupancy::OneBlockPerProcessor:NativeCooperativeOccupancy::AnyResident),
-            args, exact ? nullptr : selector, hosted ? 32u : 1u, rounded.data()};
+            args, exact ? nullptr : selector, hosted ? 32u : 1u, routedPost, rounded.data(),
+            grouped ? GroupedBF16PostViews{grouped->activation.data(), grouped->middle.data()} : GroupedBF16PostViews{}, std::move(fp8)};
 #else
-        (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact; (void)rounded;
+        (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact; (void)rounded; (void)grouped; (void)arithmetic; (void)fp8;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
 #endif
     }
@@ -234,6 +291,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
     void recordNativePrefillPost(const SealedNativePrefillPost &program, void *stream, std::uint64_t generation)
     {
         if (program.selector) return recordCountedPrefill(program, stream, generation);
+        if (program.fp8) throw std::logic_error("DeepSeek-V4 shared FP8 requires counted graph work");
         auto args = program.args;
         auto resident = program.admission.maximumGrid();
         void *parameters[]{&args, &resident};
@@ -472,7 +530,7 @@ namespace llaminar2::deepseek4::cuda
                 throw std::invalid_argument("DeepSeek-V4 split output lacks its exact aligned PMA-owned activation bank");
             using Native = NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>;
             const auto admitted = Native::prepare(device, split_output::prepareEntry(), cuda_detail::kThreads,
-                split_output::kDynamicShared, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
+                split_output::kCountedWoDynamicShared, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
             // Two CTAs share no writable state: each owns a private TMA ring and
             // whole output tiles. Seal the loaded residency, not a nominal SM count.
             if (admitted.resources().blocks_per_processor != 2u)
@@ -571,6 +629,7 @@ namespace llaminar2::deepseek4::cuda
     struct PackedPrefillPostAttentionProgram::Impl
     {
         post::SealedNativePrefillPost program;
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> fp8Owner;
     };
 
     PackedPrefillPostAttentionProgram PackedPrefillPostAttentionProgram::prepare(DeviceId device,
@@ -703,7 +762,7 @@ namespace llaminar2::deepseek4::cuda
         }
 
         post::NativeDenseSharedPrefill shared{};
-        if (b.shared)
+        if (b.shared && !b.shared->diagnosticFP8)
             shared = bindDenseSharedPrefill(device, *b.shared, rows, width, b.ffnRead.output,
                 b.combined.data(), b.routed.routed.data(),
                 !std::holds_alternative<ColocatedCPUPostAttention>(b.boundary));
@@ -772,6 +831,53 @@ namespace llaminar2::deepseek4::cuda
         const auto tables = std::visit([](const auto &p) {
             return std::array<void *, 3>{p.gate.data(), p.up.data(), p.down.data()};
         }, projection);
+        std::optional<shared_fp8::Wave> fp8;
+        if (b.shared && b.shared->diagnosticFP8)
+        {
+            using Geometry = ::llaminar2::deepseek4::SharedFP8Geometry;
+            const auto *packed = std::get_if<PackedExpertPrefillBinding>(&b.routed.projection);
+            if (!packed || !Geometry::supports(width, b.shared->gate.columns))
+                throw std::invalid_argument("DeepSeek-V4 shared FP8 requires compatible packed routed backing");
+            const auto &p = b.shared->diagnosticFP8->planes;
+            // Routed IMMA joins the same grid before shared publication; the
+            // terminal commit still reads compact routes and all original FP32 banks.
+            const auto codesRange = hcInterval(hiddenCodes, Geometry::activationCodes(rows), 1u);
+            const auto scalesRange = hcInterval(hiddenScales, Geometry::activationScaleWords(rows), sizeof(float));
+            const auto checkAlias = [&](const void *ptr, std::size_t count, std::size_t size) {
+                const auto range = hcInterval(ptr, count, size);
+                if (!disjointHCIntervals(codesRange, range) || !disjointHCIntervals(scalesRange, range))
+                    throw std::invalid_argument("DeepSeek-V4 shared FP8 activation bank overlaps a live post operand");
+            };
+            checkAlias(b.ffnRead.output, hiddenElements, sizeof(float));
+            const auto localElements = std::size_t(rows) * Geometry::intermediate;
+            checkAlias(b.shared->gate.output, localElements, sizeof(float));
+            checkAlias(b.shared->up.output, localElements, sizeof(float));
+            checkAlias(b.shared->down.output, hiddenElements, sizeof(float));
+            checkAlias(compact, routeElements, sizeof(float));
+            checkAlias(b.routed.originalToGrouped.data(), b.routed.originalToGrouped.size(), sizeof(int));
+            checkAlias(b.combined.data(), b.combined.size(), sizeof(float));
+            checkAlias(b.routed.routed.data(), hiddenElements, sizeof(float));
+            checkAlias(rounded.data(), rounded.size(), sizeof(std::uint16_t));
+            for (const auto plane : {p.gateUpCodes, p.gateUpScales, p.downCodes, p.downScales})
+                checkAlias(plane.data(), plane.size(), 1u);
+            fp8 = shared_fp8::bindWave({p.gateUpCodes, p.gateUpScales}, {p.downCodes, p.downScales},
+                {{reinterpret_cast<unsigned char *>(hiddenCodes), packed->hiddenCodes.size()}, packed->hiddenScales},
+                rows, b.ffnRead.output, b.shared->gate.output, b.shared->up.output, b.shared->down.output,
+                b.shared->activation.operandLimit());
+        }
+        if (!exact && startupPrefillHCMixerArithmetic() == PrefillHCMixerArithmetic::HopperBF16)
+        {
+            const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+            const auto &mix = prefix.ffnMix;
+            const bool aligned = rounded.data() && !(reinterpret_cast<std::uintptr_t>(rounded.data()) & 31u) &&
+                rounded.size_bytes() >= std::size_t(rows) * 24u * 8u * sizeof(float);
+            if (!admitsPrefillHCMixer(bool(fp8) && reduced && b.groupedBF16.has_value(), hardware.sm_major, hardware.sm_minor,
+                    mix.reduction, mix.projections[0].columns,
+                    mix.count == 1 && !mix.packs && mix.projections[0].kind == post::wave::ResidentProjectionEncoding::F32,
+                    aligned))
+                throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer requires the counted grouped-BF16 Hopper shared-FP8 post and its rounded bank");
+            prefix.mixerArithmetic = PrefillHCMixerArithmetic::HopperBF16;
+        }
         auto program = post::sealNativePrefillPost(device, {b.rows, {
             .prefix = prefix,
             .ownership = {b.routed.runtime, b.router.ids.data(), b.router.weights.data(), b.routed.originalToGrouped.data(),
@@ -783,8 +889,8 @@ namespace llaminar2::deepseek4::cuda
             .commit = {b.routed.canonical.data(), topK, b.routed.routed.data(),
                 exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
             .verifierShared = verifierShared, .dsparkTape = dsparkTape,
-        }, ticket}, role, workspaceGeneration, reserve, exact, rounded);
-        return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program)}));
+        }, ticket}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8));
+        return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program), b.shared ? b.shared->diagnosticFP8 : nullptr}));
     }
 
     void PackedPrefillPostAttentionProgram::record(void *stream, std::uint64_t workspaceGeneration) const

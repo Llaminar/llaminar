@@ -23,6 +23,7 @@
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "../../kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "../../kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "memory/GraphArenaStorageLayout.h"
 
 #include <array>
@@ -185,6 +186,8 @@ private:
     void postLayerComposition(ComputeGraph &graph, const LayerComposition &composition) override;
     /** @copydoc Qwen35MoEGraph::declaresResidentLocalWholeExperts */
     bool declaresResidentLocalWholeExperts(DeviceId device) const override;
+    /** @brief Resolve GPU grouped eligibility from shared model and TP facts. */
+    [[nodiscard]] deepseek4::CountedRoutedArithmetic countedRoutedArithmetic() const;
     /** @brief M15: ordered prefill-arithmetic roster facts (empty when not CUDA). */
     [[nodiscard]] std::vector<deepseek4::DeepSeekV4PrefillFacts> deepSeekV4PrefillArithmeticRosterFacts() const;
     /** @brief Config-only resident family predicate (no forward input; M15 R1). */
@@ -226,5 +229,6 @@ private:
     std::shared_ptr<const deepseek4::DeepSeekV4DSparkPreparedSidecar> cuda_prefill_tape_; ///< Immutable original pair owns the tape geometry.
     enum class CUDAPrefillPublication { TapeOnly, JoinedContext };
     CUDAPrefillPublication cuda_prefill_publication_ = CUDAPrefillPublication::TapeOnly;
+    const std::vector<deepseek4::CountedSparseRecipe> counted_sparse_layer_recipes_; ///< One roster for every prefix extension and retained family member.
 };
 } // namespace llaminar2

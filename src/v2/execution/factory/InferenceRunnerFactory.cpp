@@ -3300,6 +3300,7 @@ namespace llaminar2
         // Propagate activation precision from runtime config
         // This determines buffer types (FP32/Q8_1) and kernel selection
         graph_config.activation_precision = config.activation_precision;
+        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
         LOG_DEBUG("[InferenceRunner] Activation precision: " << activationPrecisionToString(config.activation_precision));
 
         // Propagate fused attention backend selection
@@ -4331,6 +4332,7 @@ namespace llaminar2
             config.batch_size, *graph_row_capacity);
         graph_config.max_request_count = std::max(1, config.batch_size);
         graph_config.activation_precision = config.activation_precision;
+        graph_config.deepseek_v4_routed_prefill_arithmetic = config.deepseek_v4_routed_prefill_arithmetic;
         graph_config.fused_attention_backend = config.fused_attention_backend;
         // kv_cache_scale_k/v set by config builder — don't overwrite
         graph_config.kv_cache_precision = config.kv_cache_precision;

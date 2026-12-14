@@ -2541,7 +2541,11 @@ if(HAVE_CUDA)
     if(_dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu)
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedFP8Post.cu)
         set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
             CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
             CUDA_ARCHITECTURES "90a-real"
@@ -2560,6 +2564,23 @@ if(HAVE_CUDA)
         # change the ordinary shard images. Host admission imports one handle.
         add_library(cuda_deepseek4_hopper_ingress_general STATIC
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
+
+        add_library(cuda_deepseek4_hopper_shared_fp8 OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedFP8Hopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4DecodeSharedFP8Hopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_shared_fp8 PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_shared_fp8>)
+        set(_dsv4_link "${REPO_ROOT}/cmake/LinkHopperFP8.py")
+        set_property(TARGET cuda_backend PROPERTY RULE_LAUNCH_LINK "\"${Python3_EXECUTABLE}\" \"${_dsv4_link}\"")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dsv4_link}")
         foreach(shard RANGE 0 7)
             target_sources(cuda_deepseek4_hopper_ingress_general PRIVATE
                 kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
@@ -2584,7 +2605,8 @@ if(HAVE_CUDA)
             # no runtime knob. The same build fact is visible to prefix lookup.
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
-            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu APPEND PROPERTY
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
         endif()

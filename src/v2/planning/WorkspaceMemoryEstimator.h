@@ -142,6 +142,9 @@ struct WorkspaceMemoryGeometry
      * ordinary graph geometry when no explicit compact capacity is supplied.
      */
     std::optional<int> compact_routed_expert_token_rows;
+    deepseek4::CountedRoutedArithmetic deepseek_v4_resolved_routed_prefill_arithmetic =
+        deepseek4::CountedRoutedArithmetic::ExactQ8;
+    int deepseek_v4_grouped_routed_intermediate = 0; ///< Admitted original local routed interval width, not shared F.
     RoutedProjectionWorkspaceOwnership routed_projection_workspace =
         RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
     TensorType attention_kv_format = TensorType::FP32; ///< Actual native attention operands.

@@ -145,6 +145,7 @@ namespace llaminar2
         /** Candidate graph rows; zero selects the configured maximum shape. */
         int resident_graph_rows = 0;
         /** Exact max rows embedded by every retained activation transaction. */
+        deepseek4::CountedRoutedArithmetic requested_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
         int activation_channel_row_capacity = 0;
         /** Main plus routed MTP graph families sharing each channel. */
         std::size_t activation_graph_family_count = 0;

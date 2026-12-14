@@ -17,6 +17,7 @@
 #include <map>
 
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "execution/local_execution/device/AlignedWorkspaceSlices.h"
 #include "execution/moe/MoERuntimePointerWorkspaceOwners.h"
 #include "backends/BackendManager.h"
@@ -1856,6 +1857,61 @@ TEST_F(
     EXPECT_TRUE(manager.bindSerialParticipant(decode));
     EXPECT_EQ(manager.getBuffer("dsv4.prefill.decoded_kv"),
               manager.getBuffer("moe_prefill_gate"));
+}
+
+/** @test The grouped post needs both canonical banks, with no additional physical bytes. */
+TEST_F(Test__DeviceWorkspaceManager, GroupedPostMiddleReusesOnlyCanonicalUp)
+{
+    using namespace llaminar2::deepseek4;
+    for (const std::size_t decodedBytes : {12'779'520u, 272'760'832u}) // C33024, C1048576
+    for (const std::size_t intermediate : {768u, 1024u, 1280u}) // unequal original intervals, and hot TP2
+    {
+        constexpr int rows = 4096;
+        constexpr std::size_t width = 4096, slots = rows * 6u;
+        SCOPED_TRACE(decodedBytes);
+        SCOPED_TRACE(intermediate);
+        WorkspaceRequirements main;
+        main.buffers = {{kPrefillGateAnchor, slots * width * sizeof(float), 256, true},
+            {MoEWorkspaceBuffers::PREFILL_UP, slots * intermediate * sizeof(float), 256, true},
+            dsv4Plane("dsv4_prefill_ingress_split_bf16", 135'266'304u),
+            dsv4Plane("dsv4.prefill.decoded_kv", decodedBytes),
+            dsv4Plane("dsv4_prefill_output_split_bf16", 134'217'728u),
+            dsv4Plane(kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, width))};
+        WorkspaceRequirements floating;
+        // Floating decode consumes both original planes; neither is allowed to
+        // alias the other when this member runs first or last in the roster.
+        floating.buffers = {{kPrefillGateAnchor, 6u * intermediate * sizeof(float), 256, true},
+            {MoEWorkspaceBuffers::PREFILL_UP, 6u * intermediate * sizeof(float), 256, true}};
+        const auto base = DeviceWorkspaceManager::planSerialFamily({main, floating});
+        ASSERT_TRUE(base.valid()) << base.error;
+        auto activation = dsv4Plane(kPrefillRoutedActivationBank, countedPrefillRoutedBytes(rows, 6, width));
+        WorkspaceDescriptor middle{kPrefillRoutedMiddleBank, countedPrefillRoutedBytes(rows, 6, intermediate),
+            256, true, WorkspaceExecutionRegime::PrefillOnly};
+        describeGroupedPostScratchLifetime(activation);
+        describeGroupedPostScratchLifetime(middle);
+        main.buffers.push_back(std::move(activation));
+        main.buffers.push_back(std::move(middle));
+        for (const auto &roster : {std::vector{main, floating}, std::vector{floating, main}})
+        {
+            const auto plan = DeviceWorkspaceManager::planSerialFamily(roster);
+            ASSERT_TRUE(plan.valid()) << plan.error;
+            ASSERT_EQ(plan.total_bytes, base.total_bytes);
+            const auto *const a = plan.find(kPrefillRoutedActivationBank);
+            const auto *const m = plan.find(kPrefillRoutedMiddleBank);
+            const auto *const gate = plan.find(kPrefillGateAnchor);
+            const auto *const up = plan.find(MoEWorkspaceBuffers::PREFILL_UP);
+            ASSERT_TRUE(a && m && gate && up);
+            EXPECT_EQ(a->offset, gate->offset);
+            EXPECT_EQ(m->offset, up->offset);
+            EXPECT_GE(up->descriptor.size_bytes, m->descriptor.size_bytes);
+            const auto disjoint = [](const auto &lhs, const auto &rhs) {
+                return lhs.offset + lhs.descriptor.size_bytes <= rhs.offset ||
+                       rhs.offset + rhs.descriptor.size_bytes <= lhs.offset;
+            };
+            EXPECT_TRUE(disjoint(*a, *m));    // GateUp reads input and writes middle.
+            EXPECT_TRUE(disjoint(*gate, *m)); // Down reads middle and writes Gate.
+        }
+    }
 }
 
 /**

@@ -87,6 +87,8 @@ public:
      * allocation agree from the GGUF alone.
      */
     bool visionCapable() const noexcept { return vision_capable_; }
+    /** @brief Whether every main layer has the source encodings required by the grouped post. */
+    bool groupedRoutedPrefillEncodings() const noexcept { return grouped_routed_prefill_encodings_; }
 
 private:
     int layers_ = 0, hidden_ = 0, hc_mult_ = 0, heads_ = 0, head_dim_ = 0, rope_dim_ = 0;
@@ -97,6 +99,7 @@ private:
     float hc_eps_ = 0.0f, norm_eps_ = 0.0f;
     int context_length_ = 0, vocab_ = 0;
     bool vision_capable_ = false;
+    bool grouped_routed_prefill_encodings_ = true;
     std::vector<DeepSeekV4LayerPolicy> layer_policy_;
 };
 

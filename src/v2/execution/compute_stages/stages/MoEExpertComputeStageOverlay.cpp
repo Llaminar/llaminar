@@ -232,10 +232,28 @@ namespace llaminar2
         return true;
     }
 
+    /** @brief The immutable FP8 triplet is consumed only by retained post lowering. */
+    SharedExpertFFNStage::ProjectionOwner SharedExpertFFNStage::projectionOwner() const
+    {
+        if (!params_.prepared_store) return ProjectionOwner::StageGemm;
+        const auto owner = [&](const auto &ref) {
+            return ref ? params_.prepared_store->sharedFP8Lifetime(*ref) : nullptr;
+        };
+        const auto gate = owner(params_.prepared_ref_gate);
+        const auto up = owner(params_.prepared_ref_up);
+        const auto down = owner(params_.prepared_ref_down);
+        if (!gate && !up && !down) return ProjectionOwner::StageGemm;
+        if (!params_.device_id.is_cuda() || !gate || gate != up || gate != down)
+            throw std::logic_error("Shared expert requires one CUDA FP8 post megakernel weight owner");
+        return ProjectionOwner::RetainedPostMegakernel;
+    }
+
     void SharedExpertFFNStage::ensureGemmEnginesCached() const
     {
         if (cached_gate_gemm_)
             return;
+        if (projectionOwner() == ProjectionOwner::RetainedPostMegakernel)
+            throw std::logic_error("Retained post megakernel owns the FP8 shared expert; standalone GEMM is invalid");
 
         if (!params_.prepared_store ||
             !params_.prepared_ref_gate.has_value() ||
@@ -1306,8 +1324,7 @@ namespace llaminar2
 
     WorkspaceRequirements SharedExpertFFNStage::getWorkspaceRequirements(int m, int n, int k) const
     {
-        auto *self = const_cast<SharedExpertFFNStage *>(this);
-        self->ensureGemmEnginesCached();
+        if (projectionOwner() == ProjectionOwner::StageGemm) ensureGemmEnginesCached();
 
         const int rows = std::max({1, m, params_.seq_len});
         const int d_model =
@@ -1399,7 +1416,7 @@ namespace llaminar2
     void SharedExpertFFNStage::bindWorkspace(DeviceWorkspaceManager *workspace)
     {
         const bool workspace_changed = bound_workspace_ != workspace;
-        ensureGemmEnginesCached();
+        if (projectionOwner() == ProjectionOwner::StageGemm) ensureGemmEnginesCached();
 
         if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
             c->bindWorkspace(workspace);

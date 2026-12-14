@@ -47,33 +47,43 @@ namespace llaminar2::cuda::moe::original_floating
      * @param activation Returns one original FP32 K operand (stored or clamped SwiGLU).
      * @return Original block reduction result in lane zero of this warp.
      */
-    template<bool Pair, class Input>
-    __device__ __forceinline__ WarpResult projectWarp(DeviceMoEFloatingMatrixDesc first, DeviceMoEFloatingMatrixDesc second,
-        int n, DeviceMoEWeightFormat format, const Input &activation)
+    template<bool Pair, class Input, class FirstWeight, class SecondWeight>
+    __device__ __forceinline__ WarpResult projectWarpOperands(int reduction,
+        const Input &activation, const FirstWeight &first, const SecondWeight &second)
     {
         namespace warp = device_moe_floating_warp;
         const auto lane = static_cast<int>(threadIdx.x) % warp::width;
-        const auto offset = static_cast<std::size_t>(n) * first.k;
         float firstSum[warp::partitions_per_lane]{}, secondSum[warp::partitions_per_lane]{};
         // Register p is the original lane + 32*p. Its increasing-K FMA
         // order and the original inter-partition tree are independent of
         // the adjacent columns owned by other warps in this CTA.
-        for (int base = 0; base < first.k; base += warp::partitions)
+        for (int base = 0; base < reduction; base += warp::partitions)
         {
 #pragma unroll
             for (int p = 0; p < warp::partitions_per_lane; ++p)
             {
                 const auto k = base + lane + p * warp::width;
-                if (k < first.k)
+                if (k < reduction)
                 {
                     const float x = activation(k);
-                    firstSum[p] = fmaf(x, weight(first.data, offset + k, format), firstSum[p]);
-                    if constexpr (Pair) secondSum[p] = fmaf(x, weight(second.data, offset + k, format), secondSum[p]);
+                    firstSum[p] = fmaf(x, first(k), firstSum[p]);
+                    if constexpr (Pair) secondSum[p] = fmaf(x, second(k), secondSum[p]);
                 }
             }
         }
         if constexpr (Pair) return {warp::reduce(firstSum), warp::reduce(secondSum)};
         return {warp::reduce(firstSum), 0.f};
+    }
+
+    /** @brief Keep the original contiguous matrices on the same reduction tree. */
+    template<bool Pair, class Input>
+    __device__ __forceinline__ WarpResult projectWarp(DeviceMoEFloatingMatrixDesc first, DeviceMoEFloatingMatrixDesc second,
+        int n, DeviceMoEWeightFormat format, const Input &activation)
+    {
+        const auto offset = static_cast<std::size_t>(n) * first.k;
+        return projectWarpOperands<Pair>(first.k, activation,
+            [&](int k) { return weight(first.data, offset + k, format); },
+            [&](int k) { return weight(second.data, offset + k, format); });
     }
 
     /** @brief One original block reduction or a paired Gate/Up reduction without changing either tree. */

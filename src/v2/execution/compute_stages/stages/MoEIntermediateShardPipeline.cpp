@@ -1076,7 +1076,9 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
     if (shared_cursor != shared_f)
         throw std::invalid_argument("Final FFN original shared assignment omits source F columns");
     DeviceMoEExpertDescriptor prepared{};
-    if (!exportDeviceMoEExpertWeightDescriptors(s.prepared_store->gemmKernel(*s.prepared_ref_gate),
+    // The ungated native fold consumes the already-published shared result,
+    // not GEMM descriptors. Its producer owns the prepared triplet contract.
+    if (!ungated && !exportDeviceMoEExpertWeightDescriptors(s.prepared_store->gemmKernel(*s.prepared_ref_gate),
             s.prepared_store->gemmKernel(*s.prepared_ref_up), s.prepared_store->gemmKernel(*s.prepared_ref_down),
             routed.model_columns, s.intermediate, prepared))
         throw std::invalid_argument(scope + " prepared GEMM descriptor triple cannot export original H=" +

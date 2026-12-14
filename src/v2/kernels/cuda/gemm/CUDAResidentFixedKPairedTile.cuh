@@ -31,6 +31,7 @@ __device__ __forceinline__ void issuePairedStage(PairedScratch &bank, unsigned s
     copyAsync16(&bank.b[slot][0][c][bChunk(c, bLane) * 8u], sources.firstWeight + base, true);
     copyAsync16(&bank.b[slot][1][c][bChunk(c, bLane) * 8u], sources.secondWeight + base, true);
 }
+template<class Phase = void>
 __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projection &q,
     unsigned firstRow, unsigned liveRows, unsigned firstColumn, unsigned secondColumn, PairedScratch &bank)
 {
@@ -40,6 +41,10 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
         p.activation_stride != q.activation_stride || p.activation_stride % 4 ||
         (reinterpret_cast<std::uintptr_t>(p.activation) | reinterpret_cast<std::uintptr_t>(p.weight) |
          reinterpret_cast<std::uintptr_t>(q.weight)) % 16) __trap();
+    const auto join = [] {
+        if constexpr (std::is_void_v<Phase>) __syncthreads();
+        else Phase::join();
+    };
     const unsigned k = p.reduction;
     const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
     const unsigned rowBase = warp / 4u * 16u, colBase = warp % 4u * 16u;
@@ -60,7 +65,7 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
             + (tid % 4u) * 8u,
         liveRow};
     // The previous task's final readers retire before this task's first issue.
-    __syncthreads();
+    join();
 #pragma unroll
     for (unsigned i = 0; i + 1u < depth; ++i)
     {
@@ -77,7 +82,7 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
         for (; s < end; ++s)
         {
             asm volatile("cp.async.wait_group %0;" :: "n"(depth - 2u));
-            __syncthreads();
+            join();
             const unsigned next = s + depth - 1u;
             if (next < stages) issuePairedStage(bank, next % depth, sources, next);
             asm volatile("cp.async.commit_group;");
@@ -117,7 +122,7 @@ __device__ __forceinline__ void pairedBF16Tile(const Projection &p, const Projec
             }
     }
     asm volatile("cp.async.wait_group 0;");
-    __syncthreads(); // the caller may reuse the ring for its next task
+    join(); // the caller may reuse the ring for its next task
 #pragma unroll
     for (unsigned h = 0; h < 2u; ++h)
     {

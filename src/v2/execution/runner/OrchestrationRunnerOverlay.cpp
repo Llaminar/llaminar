@@ -452,6 +452,10 @@ namespace llaminar2
                         local_candidate->inputs.prefill_segment_rows;
                     plan_.runtime.resident_graph_rows =
                         selected_local_capacity->resident_graph_rows;
+                    plan_.runtime.deepseek_v4_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::ExactQ8;
+                    for (const auto &cfg : selected_local_capacity->device_inputs)
+                        if (deepseek4::requiresGroupedRoutedPrefillWorkspace(cfg.deepseek_v4_resolved_routed_prefill_arithmetic))
+                            plan_.runtime.deepseek_v4_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic;
                     break;
                 }
 

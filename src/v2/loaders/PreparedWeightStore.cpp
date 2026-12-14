@@ -324,10 +324,14 @@ namespace llaminar2
         PreparedWeightKind kind,
         DeviceId device,
         std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> handle,
-        std::optional<PhysicalMemoryOwner> memory_owner)
+        std::optional<PhysicalMemoryOwner> memory_owner,
+        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8)
     {
         if (memory_owner && !isPersistentWeightOwner(*memory_owner))
             throw std::invalid_argument("Registered prepared GEMM requires an explicit persistent owner");
+        if (sharedFP8 && (!device.is_cuda() || !memory_owner || !binding.immutable ||
+            !isSharedExpertRole(binding.identity.role)))
+            throw std::invalid_argument("Registered shared FP8 requires an immutable CUDA shared expert owner");
         validateBindingForStore(binding, model_id_, kind);
         // A real engine is the arithmetic authority. Reject a contradictory
         // advertised binding before publishing either tensor state or a ref.
@@ -346,7 +350,7 @@ namespace llaminar2
             stored.tensor->publishPreparedDeviceState();
 
         std::lock_guard<std::mutex> lock(mutex_);
-        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner});
+        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8)});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
             binding.identity.canonical_name,
@@ -487,7 +491,8 @@ namespace llaminar2
             // Copy the actual handle/owner before publish can rehash entries_.
             auto handle = selected->owned_handle;
             const auto owner = selected->memory_owner;
-            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner});
+            auto sharedFP8 = selected->sharedFP8;
+            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner, std::move(sharedFP8)});
             return true;
         }
 
@@ -667,6 +672,15 @@ namespace llaminar2
             return nullptr;
         // Phase 8: Direct kernel resolution — no KernelFactory delegation.
         return handle->prepared_weights->kernel;
+    }
+
+    std::shared_ptr<const deepseek4::SharedFP8PreparedOwner>
+    PreparedWeightStore::sharedFP8Lifetime(const PreparedWeightRef &ref) const
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(keyFor(ref));
+        if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
+        return found->second.sharedFP8;
     }
 
     std::shared_ptr<ITensorGemm> PreparedWeightStore::gemmKernelLifetime(const PreparedWeightRef& ref) const

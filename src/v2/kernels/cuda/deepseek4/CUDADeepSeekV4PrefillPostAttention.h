@@ -7,6 +7,7 @@
  * device owns every actual row, route, expert tile, and transport extent.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4CountedHC.h"
@@ -80,6 +81,9 @@ namespace llaminar2::deepseek4::cuda
         MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::None; ///< Existing device ledger, never a new counter bank.
     };
 
+    /** @brief Private diagnostic views; the prepared-weight store retains both allocations. */
+    using SharedPrefillFP8Planes = ::llaminar2::deepseek4::SharedFP8PreparedPlanes;
+
     /** @brief Original dense ordinary-prefill shared expert, without synthetic grouping or router weights. */
     struct DenseSharedPrefillBinding
     {
@@ -87,6 +91,7 @@ namespace llaminar2::deepseek4::cuda
         ExpertSwiGLUActivationPolicy activation;
         std::span<std::int8_t> codes; ///< Original dense workspace reused across these serialized roles.
         std::span<float> scales;
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> diagnosticFP8 = {};
     };
 
     /** @brief The original local GPU ownership, independent of graph transport. */
@@ -165,6 +170,12 @@ namespace llaminar2::deepseek4::cuda
         std::span<float> swigluScales, output;
     };
 
+    /** @brief Cold views retained by the named workspace owner for one counted post. */
+    struct GroupedBF16PostBinding
+    {
+        std::span<std::uint16_t> activation, middle;
+    };
+
     struct PackedPrefillPostAttentionBinding
     {
         DeviceRowRange rows;
@@ -179,6 +190,8 @@ namespace llaminar2::deepseek4::cuda
         PrefillPostAttentionBoundary boundary;
         std::optional<DSparkHCTape> dsparkTape; ///< Optional original local residual observation, never hosted or sharded.
         std::optional<GroupedVerifierSharedBinding> verifierShared; ///< Mutually exclusive with ordinary dense shared.
+        std::optional<GroupedBF16PostBinding> groupedBF16; ///< Required by grouped BF16 only.
+        CountedRoutedArithmetic routedArithmetic = kDefaultCountedRoutedArithmetic;
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */

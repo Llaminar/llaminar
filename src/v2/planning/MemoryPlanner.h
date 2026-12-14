@@ -577,6 +577,8 @@ struct DevicePlanConfig
         RoutedExpertCompactBufferLifetime::PerLayerGraphOwned;
 
     /** Routed projection arithmetic selected by the original graph decision. */
+    deepseek4::CountedRoutedArithmetic deepseek_v4_resolved_routed_prefill_arithmetic =
+        deepseek4::CountedRoutedArithmetic::ExactQ8;
     RoutedProjectionWorkspaceOwnership routed_projection_workspace =
         RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
 

@@ -18,6 +18,8 @@
 
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
 using namespace llaminar2;
@@ -1436,6 +1438,197 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillInlinePostArithmeticIdentity
     auto duplicate = now;
     EXPECT_THROW(appendDeepSeekV4PrefillArithmeticFingerprintFields(duplicate, v[0], v[1], v[2], router),
         std::invalid_argument);
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerCaptureArithmeticDropAliasesExactSignature)
+{
+    using namespace llaminar2::deepseek4;
+    constexpr std::uint64_t original = 14695981039346656037ull;
+    const auto exact = mixIndexerCaptureArithmetic(original, IndexerArithmetic::Exact);
+    EXPECT_EQ(exact, original);
+    EXPECT_NE(exact, mixIndexerCaptureArithmetic(original, IndexerArithmetic::HopperE4M3));
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerArithmeticDropAliasesExactPrefix)
+{
+    using namespace llaminar2::deepseek4;
+    std::vector<PrefixFingerprintField> exact, fp8;
+    appendIndexerArithmeticFingerprint(exact, IndexerArithmetic::Exact);
+    appendIndexerArithmeticFingerprint(fp8, IndexerArithmetic::HopperE4M3);
+    ASSERT_TRUE(exact.empty());
+    ASSERT_EQ(fp8.size(), 1u);
+    const auto key = [](const auto &fields) { return hashPrefixFingerprintFields("runtime", fields); };
+    EXPECT_NE(key(exact), key(fp8));
+    fp8.clear();
+    EXPECT_EQ(key(exact), key(fp8));
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillR4K64RejectsDroppedCaptureAndPrefixIdentity)
+{
+    using namespace llaminar2::deepseek4;
+    constexpr auto original=CountedSparseRecipe::Original, fast=CountedSparseRecipe::HopperR4K64;
+    constexpr auto seed=14695981039346656037ull;
+    EXPECT_EQ(countedSparseRecipe(fast,true,4),fast);
+    EXPECT_EQ(countedSparseRecipe(fast,true,128),original);
+    EXPECT_EQ(countedSparseRecipe(fast,false,4),original);
+    EXPECT_EQ(mixCountedSparseRecipeCapture(seed,original),seed);
+    EXPECT_NE(mixCountedSparseRecipeCapture(seed,fast),seed);
+
+    std::vector<PrefixFingerprintField> exact, optedIn;
+    const auto ratio=[](int layer) { return layer == 4 ? 128 : 4; };
+    const auto selected=countedSparseLayerRecipes(fast,3,4,ratio);
+    ASSERT_EQ(selected,(std::vector{fast,original,fast,original}));
+    appendCountedSparseLayerRecipes(exact,3,countedSparseLayerRecipes(original,3,4,ratio));
+    appendCountedSparseLayerRecipes(optedIn,3,selected);
+    auto missing=selected;
+    missing[2]=original;
+    std::vector<PrefixFingerprintField> missingLayer;
+    appendCountedSparseLayerRecipes(missingLayer,3,missing);
+    ASSERT_TRUE(exact.empty());
+    ASSERT_EQ(optedIn.size(),1u);
+    const auto key=[](const auto &fields) { return hashPrefixFingerprintFields("runtime",fields); };
+    EXPECT_NE(key(optedIn),key(exact));
+    EXPECT_NE(key(optedIn),key(missingLayer));
+    auto dropped=optedIn;
+    dropped.pop_back();
+    EXPECT_EQ(key(dropped),key(exact));
+
+    EXPECT_TRUE(r4K64Geometry(4096,32,512,64,128,512,4,4096));
+    EXPECT_FALSE(r4K64Geometry(2048,32,512,64,128,512,4,4096));
+    EXPECT_EQ(r4K64Grid(4096,132),132u);
+    EXPECT_EQ(r4K64Grid(17,132),17u);
+    EXPECT_EQ(r4K64Grid(0,132),0u);
+    const auto capacity=std::size_t(132)*kR4K64TailFloatsPerCTA*sizeof(float);
+    EXPECT_TRUE(r4K64TailFits(132,capacity));
+    EXPECT_FALSE(r4K64TailFits(132,capacity-1));
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4HCMixerArithmeticDropAliasesExactIdentities)
+{
+    using namespace deepseek4;
+    using Arithmetic = PrefillHCMixerArithmetic;
+    constexpr std::uint64_t original = 14695981039346656037ull;
+    EXPECT_EQ(mixPrefillHCMixerIdentity(original, Arithmetic::OrderedFP32), original);
+    EXPECT_NE(mixPrefillHCMixerIdentity(original, Arithmetic::HopperBF16), original);
+    std::vector<PrefixFingerprintField> exact, fast;
+    appendDeepSeekV4HCMixerFingerprintField(exact, Arithmetic::OrderedFP32);
+    appendDeepSeekV4HCMixerFingerprintField(fast, Arithmetic::HopperBF16);
+    ASSERT_TRUE(exact.empty());
+    ASSERT_EQ(fast.size(), 1u);
+    EXPECT_NE(hashPrefixFingerprintFields("runtime", exact), hashPrefixFingerprintFields("runtime", fast));
+    EXPECT_TRUE(admitsPrefillHCMixer(true, 9, 0, 16384, 24, true, true));
+    EXPECT_FALSE(admitsPrefillHCMixer(false, 9, 0, 16384, 24, true, true));
+    EXPECT_FALSE(admitsPrefillHCMixer(true, 9, 0, 16384, 24, true, false));
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillSharedFP8RejectsDroppedArithmetic)
+{
+    using namespace deepseek4;
+    const std::array roster{cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard,
+                                    DSV4Row::CountedMainPrefill)};
+    const auto values = deepSeekV4PrefillArithmeticFieldValues(roster);
+    ASSERT_TRUE(values);
+    const auto build = [&](SharedArithmetic arithmetic) {
+        std::vector<PrefixFingerprintField> fields;
+        appendDeepSeekV4PrefillArithmeticFingerprintFields(fields, (*values)[0], (*values)[1],
+            (*values)[2], deepSeekV4PrefillRouterArithmeticFieldValue(roster), arithmetic);
+        return fields;
+    };
+    const auto key = [](const auto &fields) { return hashPrefixFingerprintFields("runtime", fields); };
+    const auto fp8 = build(SharedArithmetic::HopperFP8K128V2);
+    auto dropped = fp8;
+    ASSERT_EQ(std::erase_if(dropped, [](const auto &field) {
+        return field.name == "deepseek4_shared_diagnostic";
+    }), 1u);
+    EXPECT_EQ(key(fp8), key(build(SharedArithmetic::HopperFP8K128V2)));
+    EXPECT_EQ(key(dropped), key(build(SharedArithmetic::Original)));
+    EXPECT_NE(key(fp8), key(dropped));
+    EXPECT_THROW(build(static_cast<SharedArithmetic>(1)), std::invalid_argument);
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
+{
+    using namespace deepseek4;
+    auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    hopper.routed_arithmetic = CountedRoutedArithmetic::GroupedBF16;
+    auto exact = hopper;
+    exact.routed_arithmetic = CountedRoutedArithmetic::ExactQ8;
+    const auto ampere = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    const std::array tp{hopper, hopper}, exactTP{exact, exact}, mixed{hopper, ampere}, reverse{ampere, hopper};
+    constexpr std::string_view active = "counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1";
+    constexpr std::string_view original = "original-routed-prefill-v1";
+    constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::HopperGroupedBF16);
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(exact), CountedRoutedPost::HopperInlineExactQ8);
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(exactTP).has_value());
+    EXPECT_EQ(*deepSeekV4PrefillRoutedArithmeticFieldValue(tp), active);
+    EXPECT_EQ(*deepSeekV4PrefillRoutedArithmeticFieldValue(mixed), "mixed-v2:" + std::string(active) + "," + std::string(original));
+    EXPECT_EQ(*deepSeekV4PrefillRoutedArithmeticFieldValue(reverse), "mixed-v2:" + std::string(original) + "," + std::string(active));
+#else
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::Original);
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(exact), CountedRoutedPost::Original);
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(exactTP).has_value());
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(tp).has_value());
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(mixed).has_value());
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(reverse).has_value());
+#endif
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    PrefixFingerprintMaterial withGrouped, withFP8, withExact, missing;
+    auto fp8 = hopper;
+    fp8.routed_arithmetic = CountedRoutedArithmetic::GroupedFP8;
+    const std::array fp8TP{fp8, fp8};
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withFP8.runtime, fp8TP);
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withGrouped.runtime, tp);
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withExact.runtime, exactTP);
+    const auto key = [](const PrefixFingerprintMaterial &material) {
+        return combinePrefixFingerprintParts(buildPrefixFingerprintParts(material));
+    };
+    EXPECT_NE(key(withGrouped), key(withExact));
+    EXPECT_NE(key(withGrouped), key(missing));
+    EXPECT_NE(key(withFP8), key(missing));
+    EXPECT_NE(key(withFP8), key(withExact));
+    EXPECT_NE(key(withFP8), key(withGrouped));
+#endif
+    // A roster with no active counted Hopper group emits no routed field.
+    const std::array absent{ampere, cudaFact(9, 1, hopper.boundary, hopper.row_authority),
+        cudaFact(9, 0, DSV4Boundary::DeviceOnly, hopper.row_authority),
+        cudaFact(9, 0, DSV4Boundary::ColocatedCPU, hopper.row_authority),
+        cudaFact(9, 0, hopper.boundary, DSV4Row::ExactVerifier),
+        cudaFact(9, 0, hopper.boundary, hopper.row_authority, true), DSV4Facts{}};
+    for (const auto &f : absent)
+        EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue({&f, 1u}).has_value());
+}
+
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticGraphSideEmission)
+{
+    // The graph builder emits the routed-arithmetic authority through
+    // appendDeepSeekV4PrefillRoutedArithmeticFingerprintField. A dropped field
+    // here breaks this test (rule: a dropped fingerprint field must fail a
+    // test), so the graph-side emission cannot silently disappear.
+    using namespace deepseek4;
+    const auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    const auto ampere = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    auto grouped = hopper;
+    grouped.routed_arithmetic = CountedRoutedArithmetic::GroupedBF16;
+    const std::array tp{grouped, grouped};
+    constexpr std::string_view active = "counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1";
+    constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
+    std::vector<PrefixFingerprintField> fields;
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(fields, tp);
+    ASSERT_EQ(fields.size(), 1u);
+    EXPECT_EQ(fields[0].name, fieldName);
+    EXPECT_EQ(fields[0].value, active);
+#else
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(fields, tp);
+    EXPECT_TRUE(fields.empty());
+#endif
+    // An unaffected roster emits nothing, at the graph side too.
+    std::vector<PrefixFingerprintField> untouched;
+    const std::array single{ampere};
+    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(untouched, single);
+    EXPECT_TRUE(untouched.empty());
 }
 
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherFamilies)

@@ -8,6 +8,9 @@
  */
 #include "CUDADeepSeekV4NativeAttention.h"
 #include "CUDADeepSeekV4FusedWo.h"
+#include "CUDADeepSeekV4PrefillK64.h"
+#include "kernels/deepseek4/DeepSeekV4FP8IndexerTiling.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "CUDADeepSeekV4CountedIndexer.cuh"
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
 #include "CUDADeepSeekV4SpreadGeometry.h"
@@ -22,6 +25,12 @@
 
 namespace llaminar2::deepseek4::cuda
 {
+#ifdef LLAMINAR_CUDA_DSV4_HOPPER_SPLIT
+namespace indexer_fp8 {
+const void *shortlistEntry() noexcept;
+unsigned shortlistSharedBytes() noexcept;
+}
+#endif
 namespace
 {
     namespace backend = cuda_detail;
@@ -35,7 +44,10 @@ namespace
         unsigned groups, window;
         unsigned decodedRatio = 0, decodedResident = 0;
         unsigned windowResident = 0;
+        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Uses the original trailing padding.
     };
+    static_assert(offsetof(AttentionRows,windowResident)==sizeof(DeviceRowRange)+sizeof(void*)+4u*sizeof(unsigned));
+    static_assert(sizeof(AttentionRows)==sizeof(DeviceRowRange)+sizeof(void*)+6u*sizeof(unsigned));
 
     /** @brief A bounded score window, including rows that need a shortlist but not scores. */
     struct CompetitiveShortlist
@@ -44,6 +56,7 @@ namespace
         OrderedVisibleTileWork work; ///< Fixed-row decode keeps its original score tile domain.
         unsigned firstCompetitivePosition;
         counted_indexer::TileLayout tile; ///< Only for counted prefill's adjacent row groups.
+        IndexerArithmetic arithmetic = IndexerArithmetic::Exact;
     };
 
     /** @brief Reject foreign original position/count pairs before any unsigned prefix arithmetic. */
@@ -74,6 +87,8 @@ namespace
     __device__ __forceinline__ unsigned countedScoreBlocks(const CompetitiveShortlist &s, unsigned start,
         unsigned rows, CountedIndexerPass pass, unsigned resident)
     {
+        if (s.arithmetic == IndexerArithmetic::HopperE4M3)
+            return fp8IndexerGrid(pass.pitch, min(rows, pass.rows), resident);
         if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
         const auto bound = [&](unsigned base, unsigned count) {
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
@@ -262,6 +277,7 @@ namespace
     __device__ __forceinline__ unsigned sparsePrefillBlocks(const AttentionRows &a, unsigned first, unsigned rows)
     {
         if (a.windowResident) return min(a.windowResident, rows * a.groups);
+        if (a.sparseRecipe==CountedSparseRecipe::HopperR4K64) return r4K64Grid(rows,a.decodedResident);
         return a.decodedResident ? prefillDecodedKVGrid(prefillDecodedKVWork(first, rows, a.decodedRatio, a.window),
             a.groups, backend::kWarps, a.decodedResident) : rows * a.groups;
     }
@@ -420,6 +436,11 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     Impl p{.rows = {b.rows, a.positions, groups, static_cast<unsigned>(a.window)}, .attention = a,
         .raw = raw, .generation = generation, .phase = b.phase};
     const bool predecode = prefillDecodedKVSelected(device, b.phase, a.ratio);
+    const bool k64 = b.sparseRecipe==CountedSparseRecipe::HopperR4K64;
+    if (k64 && (!predecode || !b.fusedWo || a.access!=CompressedAccess::Selected ||
+        a.ratio!=4 || !a.selected || a.tokens || reinterpret_cast<std::uintptr_t>(a.query)%alignof(float4)))
+        throw std::invalid_argument("DeepSeek-V4 R4 K64 requires the original text-only counted Hopper CSA owner");
+    p.rows.sparseRecipe = b.sparseRecipe;
     if (b.decoded.has_value() != predecode)
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
     const bool fusedWindow = b.fusedWo && !predecode && a.ratio == 0 && a.access == CompressedAccess::None;
@@ -461,21 +482,53 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
                 throw std::invalid_argument("DeepSeek-V4 decoded KV bank lost its compiled stride, pool, or capture capacity");
             const void *entry = reinterpret_cast<const void *>(backend::sparseAttentionKernel<true, backend::CountedPredecodedSparseArgs>);
             auto shared = backend::decodedSparseTilesSharedBytes(a.format.headDim);
+            std::size_t loanCapacity = 0;
             if (const auto &f = b.fusedWo)
             {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
                 // Decoded KV and the split bank can share backing only across
                 // sparse retirement; neither may overlap the live Wo-a stripe.
                 f->stripeLayout.requireDisjoint(f->stripeActivation, d.operandImage, layout.bytes());
-                entry = split_output::prepareFusedWoEntry();
-                shared = split_output::kFusedWoDynamicShared;
+                if (k64)
+                {
+                    const auto &out=f->projection;
+                    if (!r4K64Geometry(m,a.heads,a.format.headDim,a.rope.ropeDim,a.window,a.topK,
+                        out.stripe.groups,out.stripe.reduction) || f->stripeLayout.rowsPerGroup()!=kR4K64PhysicalRows ||
+                        !out.stripe.output || reinterpret_cast<std::uintptr_t>(out.stripe.output)%alignof(float4))
+                        throw std::invalid_argument("DeepSeek-V4 R4 K64 requires the original M4096/32x512/Hopper stripe geometry");
+                    loanCapacity=std::size_t(m)*out.stripe.groups*out.stripe.columns*sizeof(float);
+                    // The original Wo-a result owns the loan; neither decoded
+                    // KV, its future Wo-b alias, nor live Q may alias it.
+                    const auto result=reinterpret_cast<std::uintptr_t>(out.stripe.output);
+                    const auto overlaps=[&](const void *ptr,std::size_t bytes) {
+                        const auto other=reinterpret_cast<std::uintptr_t>(ptr);
+                        return other<result ? result-other<bytes : other-result<loanCapacity;
+                    };
+                    if (overlaps(d.operandImage,layout.bytes()) || overlaps(out.planes,
+                        prefillOutputSplitBytes(m,out.stripe.groups,out.stripe.reduction,out.full.reduction)) ||
+                        overlaps(a.query,std::size_t(m)*a.heads*a.format.headDim*sizeof(float)))
+                        throw std::invalid_argument("DeepSeek-V4 R4 K64 Wo-a tail loan overlaps a live operand");
+                    const auto admitted=k64_output::prepareFusedK64WoEntry();
+                    entry=admitted.function; shared=admitted.dynamicShared;
+                }
+                else
+                {
+                    entry = split_output::prepareFusedWoEntry();
+                    shared = split_output::kFusedWoDynamicShared;
+                }
 #else
                 throw std::invalid_argument("DeepSeek-V4 fused Wo kernel is absent from the compiled member");
 #endif
             }
-            p.countedSparse.emplace(Native::prepare(device, entry, backend::kThreads,
+            p.countedSparse.emplace(Native::prepare(device, entry, k64 ? kR4K64Threads : backend::kThreads,
                 shared, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
-            if (p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
+            if (k64)
+            {
+                if (p.countedSparse->resources().blocks_per_processor!=1 ||
+                    !r4K64TailFits(r4K64Grid(m,p.countedSparse->maximumGrid()),loanCapacity))
+                    throw std::invalid_argument("DeepSeek-V4 R4 K64 lost one-CTA residency or exceeded the Wo-a tail loan");
+            }
+            else if (p.countedSparse->resources().blocks_per_processor < backend::kHopperCountedSparseMinBlocksPerSM)
                 throw std::invalid_argument("DeepSeek-V4 decoded KV sparse kernel fell below its required loaded residency");
             p.rows.decodedRatio = static_cast<unsigned>(a.ratio);
             p.rows.decodedResident = p.countedSparse->maximumGrid();
@@ -531,6 +584,22 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             check(cudaGetDevice(&current), "DeepSeek-V4 counted indexer current device");
             if (current != device.ordinal) throw std::logic_error("DeepSeek-V4 counted indexer has a foreign device worker");
             const auto *entry = reinterpret_cast<const void *>(competitiveShortlistKernel);
+            const auto &hardware = cudaHardwareMetadata().at(current);
+            p.indexed->arithmetic = resolveCountedIndexerArithmetic(
+                b.phase == NativeAttentionPhase::CountedTensorParallelPrefill,
+#ifdef LLAMINAR_CUDA_DSV4_HOPPER_SPLIT
+                true,
+#else
+                false,
+#endif
+                true, hardware.sm_major, hardware.sm_minor);
+#ifdef LLAMINAR_CUDA_DSV4_HOPPER_SPLIT
+            if (p.indexed->arithmetic == IndexerArithmetic::HopperE4M3) {
+                if (i.heads != 64 || i.format.headDim != 128 || i.topK != 512)
+                    throw std::invalid_argument("FP8 indexer measurement requires SM90 and 64x128 heads with top-512");
+                entry = indexer_fp8::shortlistEntry();
+            }
+#endif
             cudaFuncAttributes attr{};
             check(cudaFuncGetAttributes(&attr, entry), "DeepSeek-V4 counted indexer resources");
             const auto limit = cudaHardwareMetadata().at(current).shared_memory_optin_per_block;
@@ -539,7 +608,14 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             if (admittedThreads != 256u && admittedThreads != counted_indexer::kMaxThreads)
                 throw std::invalid_argument("DeepSeek-V4 counted indexer has an unexpected loaded CTA bound");
             p.indexed->tile = counted_indexer::quote(i, limit - attr.sharedSizeBytes, admittedThreads);
-            const auto bytes = p.indexed->tile.sharedBytes(static_cast<unsigned>(i.heads), i.format);
+            auto bytes = p.indexed->tile.sharedBytes(static_cast<unsigned>(i.heads), i.format);
+#ifdef LLAMINAR_CUDA_DSV4_HOPPER_SPLIT
+            if (entry == indexer_fp8::shortlistEntry()) {
+                if (p.indexed->tile.threads() != 512)
+                    throw std::invalid_argument("FP8 indexer measurement requires a 512-thread selector");
+                bytes = indexer_fp8::shortlistSharedBytes();
+            }
+#endif
             p.cooperative.emplace(Native::prepare(device, entry, p.indexed->tile.threads(), bytes, generation,
                 NativeResidentLaunchPolicy::Cooperative, reserve));
         }
@@ -621,7 +697,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     }
     const auto sparse = work(const_cast<void *>(impl_->countedSparse->function()), attentionArgs,
         static_cast<unsigned>(impl_->countedSparse->dynamicSharedBytes()),
-        (fused || predecoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary);
+        (fused || predecoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary,
+        impl_->countedSparse->threads());
     const auto window = work(reinterpret_cast<void *>(prefillSurvivingRawRowsKernel), rawArgs);
     if (impl_->phase == NativeAttentionPhase::CountedPrefillProjectionOwnsRaw ||
         impl_->phase == NativeAttentionPhase::CountedTensorParallelPrefill)
@@ -633,6 +710,8 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
             // when smaller admitted tiles permit higher native occupancy.
             auto resident = impl_->cooperative->availableProcessors();
             void *scoreArgs[]{&indexed, &resident};
+            if (indexed.arithmetic == IndexerArithmetic::HopperE4M3)
+                scoreArgs[0] = &indexed.indexer;
             void *controlArgs[]{&shortlist, &sparseHandle, &rows, &indexed, &resident};
             control.func = reinterpret_cast<void *>(selectPrefillCSAProjectionOwnedRawGrids);
             control.kernelParams = controlArgs;

@@ -8,7 +8,12 @@
  * declared. All joins occur within one cooperative CUDA compute launch.
  */
 #include "CUDADeepSeekV4PackedDecodePostAttention.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+#include "CUDADeepSeekV4SharedFP8DecodeWave.cuh"
+#endif
 #include "CUDADeepSeekV4PackedDecodeExperts.cuh"
+#include "CUDADeepSeekV4SharedFP8ExactWeight.cuh"
 #include "CUDADeepSeekV4HostedPostAttention.cuh"
 #include "CUDADeepSeekV4PostAttentionCommit.cuh"
 #include "CUDADeepSeekV4PostAttentionRouting.cuh"
@@ -20,6 +25,8 @@ namespace
 {
     namespace pa = post_attention;
     namespace rank_experts = ::llaminar2::cuda::moe;
+
+    struct PackedSharedDecodeOperands { shared_fp8::ExactWeight gate, up, down; };
 
     /** @brief Same CUDA row and other phase-owned banks for the whole cooperative launch. */
     struct PackedDecodePostArguments
@@ -34,6 +41,7 @@ namespace
         pa::PackedDecodeExperts experts;
         pa::FloatingDecodeRoutedRows routedFloating;
         pa::FloatingDecodeSharedExpert sharedFloating;
+        PackedSharedDecodeOperands sharedFP8;
         pa::PreweightedFFNCommit terminal;
         pa::HostedTicketEndpoints ticket;
     };
@@ -110,6 +118,24 @@ namespace
         else pa::publishResidentAttentionHC(a.output.hc, 1u, grid);
         publishDecodeFFNRead(a, scratch, grid);
         publishDecodeRoutes<Hosted>(a, scratch, grid);
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+        if (a.sharedFloating.output)
+        {
+            // FP8 borrows the as-yet unwritten routed SwiGLU planes (4096 codes,
+            // 32 scales). Its final grid join retires the last reads before
+            // routed Gate/Up overwrites those planes. The routed input pack has
+            // independent storage and is published by the same frontier.
+            pa::packDecodeExpertHidden(a.experts);
+            shared_fp8::publishDecodeWave({a.read.output, a.sharedFP8.gate.codes, a.sharedFP8.gate.scales,
+                a.sharedFP8.down.codes, a.sharedFP8.down.scales,
+                reinterpret_cast<unsigned char *>(a.experts.routed.codes), a.experts.routed.scales,
+                a.sharedFloating.gateScratch, a.sharedFloating.upScratch, a.sharedFloating.output,
+                a.sharedFloating.operandLimit}, grid);
+        }
+        static_assert(!Hosted && !FloatingRoutes);
+        pa::publishPackedDecodeExperts<false, true, pa::DecodeHiddenPublication::SharedGateFrontier>(
+            a.experts, a.terminal, scratch.experts, grid);
+#else
         if constexpr (!Hosted && !FloatingRoutes)
         {
             if (a.sharedFloating.output)
@@ -129,6 +155,7 @@ namespace
                 pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
             pa::publishPackedDecodeExperts<Hosted, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
         }
+#endif
         if constexpr (FloatingRoutes)
             pa::publishFloatingDecodeRouted<Hosted>(a.experts, a.routedFloating, a.terminal, grid);
         if constexpr (Hosted)
@@ -139,6 +166,14 @@ namespace
         }
     }
 
+#if defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
+}
+extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept
+{
+    return reinterpret_cast<const void *>(&packedDecodePostAttentionKernel<Program::F32, false, false,
+        pa::AttentionHCProducer::Reduced>);
+}
+#else
     /** @brief Select original output arithmetic without introducing a second administrative launch. */
     template<bool Hosted, bool FloatingRoutes>
     const void *decodePostEntry(Program kind)
@@ -168,12 +203,17 @@ namespace
     }
 }
 
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+extern "C" const void *llaminarSharedFP8DecodeHopperEntry() noexcept;
+#endif
+
 /** @brief Immutable loaded program and the capture's complete address-bearing argument image. */
 struct PackedDecodePostAttentionProgram::Impl
 {
     NativeCooperativeKernelAdmission admitted;
     PackedDecodePostArguments args;
     unsigned blocks;
+    std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> fp8Owner;
 };
 
 PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(DeviceId device,
@@ -259,6 +299,8 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         throw std::invalid_argument("DeepSeek-V4 decode post-attention requires aligned original K32 workspaces");
     pa::PackedDecodeSharedExpert shared{};
     pa::FloatingDecodeSharedExpert sharedFloating{};
+    PackedSharedDecodeOperands sharedFP8{};
+    std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> fp8Owner;
     if (b.shared && std::holds_alternative<PackedDecodeSharedExpertBinding>(*b.shared))
     {
         const auto &s = std::get<PackedDecodeSharedExpertBinding>(*b.shared);
@@ -273,7 +315,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     {
         const auto &s = std::get<FloatingDecodeSharedExpertBinding>(*b.shared);
         requirePostSpan(s.output, width, "floating decode shared output");
-        if (!deviceMoEWeightFormatIsFloating(s.format) || !s.gate.valid() || !s.up.valid() || !s.down.valid() ||
+        if ((!s.diagnosticFP8 && (!deviceMoEWeightFormatIsFloating(s.format) || !s.gate.valid() || !s.up.valid() || !s.down.valid())) ||
             s.gate.k != width || s.up.k != width || s.gate.n != s.up.n || s.down.k != s.gate.n || s.down.n != width ||
             s.output.data() == b.routed.data() || s.output.data() == b.combined.data() || s.gateScratch.data() == s.upScratch.data())
             throw std::invalid_argument("DeepSeek-V4 floating decode shared expert requires one exact original triplet");
@@ -281,6 +323,18 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         requirePostSpan(s.upScratch, s.up.n, "floating decode shared up");
         sharedFloating = {s.gate, s.up, s.down, s.format, s.activation.operandLimit(),
             s.gateScratch.data(), s.upScratch.data(), s.output.data()};
+        if (s.diagnosticFP8)
+        {
+            using G = ::llaminar2::deepseek4::SharedFP8Geometry;
+            using M = shared_fp8::ExactWeight::Matrix;
+            if (!G::supports(width, s.gate.n))
+                throw std::invalid_argument("DeepSeek-V4 shared FP8 decode shape mismatch");
+            fp8Owner = s.diagnosticFP8;
+            const auto &p = fp8Owner->planes;
+            sharedFP8 = {{p.gateUpCodes.data(), p.gateUpScales.data(), G::hidden, M::Gate},
+                         {p.gateUpCodes.data(), p.gateUpScales.data(), G::hidden, M::Up},
+                         {p.downCodes.data(), p.downScales.data(), G::intermediate, M::Down}};
+        }
     }
     if (routedPacked.codes || shared.output)
     {
@@ -325,7 +379,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         .experts = {{b.runtime, b.router.ids.data(), b.router.weights.data(), experts, topK, ownership,
             hosted ? Peer::ColocatedCPU : Peer::DeviceOnly, b.demand == DecodeDemandPublication::OriginalDeviceLedger, format},
             h.output, width, b.hiddenCodes.data(), b.hiddenScales.data(), routedPacked, b.canonical.data(), shared},
-        .routedFloating = routedFloating, .sharedFloating = sharedFloating,
+        .routedFloating = routedFloating, .sharedFloating = sharedFloating, .sharedFP8 = sharedFP8,
         .terminal = {b.canonical.data(), topK, b.routed.data(), sharedFloating.output ? sharedFloating.output : shared.output,
             b.combined.data(), t},
         .ticket = ticket,
@@ -336,7 +390,22 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
                 pa::AttentionHCProducer::Reduced>);
         return hosted ? decodePostEntry<true, FloatingRoutes>(output.arithmetic) : decodePostEntry<false, FloatingRoutes>(output.arithmetic);
     };
-    const auto fn = routedFloating.gate ? entry.template operator()<true>() : entry.template operator()<false>();
+    auto fn = routedFloating.gate ? entry.template operator()<true>() : entry.template operator()<false>();
+    if (fp8Owner)
+    {
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+        const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+        if (!reduced || hosted || routedFloating.gate || !routedPacked.codes ||
+            hardware.sm_major != 9 || hardware.sm_minor != 0)
+            throw std::invalid_argument("DeepSeek-V4 shared FP8 decode requires reduced-HC Hopper with local packed routes");
+        const auto swigluCells = static_cast<std::size_t>(routedPacked.intermediate) * topK;
+        if (swigluCells < static_cast<std::size_t>(width) || !routedPacked.scales)
+            throw std::invalid_argument("DeepSeek-V4 shared FP8 decode needs a complete, retired routed SwiGLU bank");
+        fn = llaminarSharedFP8DecodeHopperEntry();
+#else
+        throw std::invalid_argument("DeepSeek-V4 shared FP8 decode Hopper entry was not built");
+#endif
+    }
     const auto admitted = Boundary::prepare(device, fn, kThreads, 0u, workspaceGeneration, NativeResidentLaunchPolicy::Cooperative, reserve);
     // Every submitted CTA owns an actual output, mix or BF16 router tile.
     // Expert work follows the acquired live local mask, not top-k capacity.
@@ -344,7 +413,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     const auto sharedColumns = sharedFloating.output ? static_cast<unsigned>(std::max(sharedFloating.gate.n, sharedFloating.down.n)) : 0u;
     const auto sharedWork = sharedColumns / columnsPerCTA + (sharedColumns % columnsPerCTA != 0u);
     const auto work = std::max({static_cast<unsigned>(experts), output.usefulTiles, mix.tiles, sharedWork});
-    return PackedDecodePostAttentionProgram(std::make_shared<Impl>(Impl{admitted, args, std::min(work, admitted.maximumGrid())}));
+    return PackedDecodePostAttentionProgram(std::make_shared<Impl>(Impl{admitted, args, std::min(work, admitted.maximumGrid()), std::move(fp8Owner)}));
 }
 
 void PackedDecodePostAttentionProgram::record(void *stream, std::uint64_t workspaceGeneration) const
@@ -353,4 +422,5 @@ void PackedDecodePostAttentionProgram::record(void *stream, std::uint64_t worksp
     void *params[] = {&args};
     Boundary::launch(impl_->admitted, params, impl_->blocks, stream, workspaceGeneration);
 }
+#endif // LLAMINAR_DSV4_SHARED_FP8_DECODE_TU
 } // namespace llaminar2::deepseek4::cuda

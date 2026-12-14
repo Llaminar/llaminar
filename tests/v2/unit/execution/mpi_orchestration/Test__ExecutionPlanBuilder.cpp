@@ -16,6 +16,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <cstdlib>
+#include <cstdio>
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
@@ -102,6 +104,43 @@ TEST_F(Test__ExecutionPlanBuilder, CreateBuilder_ReturnsNonNull)
 {
     EXPECT_NE(builder, nullptr);
 }
+
+#if defined(__linux__)
+TEST_F(Test__ExecutionPlanBuilder, DeepSeekV4FastArithmeticRequiresGPUOnlyTopology)
+{
+    model.name = "deepseek4";
+    const auto cluster = ClusterInventoryBuilder()
+        .addRank(0, "localhost", 0, {{DeviceType::CUDA, 0}, {DeviceType::CUDA, 1}})
+        .build();
+    const char *names[] = {"LLAMINAR_DSV4_FP8_INDEXER", "LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8",
+        "LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL"};
+    for (int selected = -1; selected < 3; ++selected)
+    {
+        // Each child resolves its own startup policy; no GPU context is opened.
+        ASSERT_EXIT(([&] {
+            for (const auto *name : names) unsetenv(name);
+            if (selected >= 0) setenv(names[selected], selected == 2 ? "grouped-bf16" : "1", 1);
+            config.tp_degree = 2;
+            config.tp_scope = TPScope::RANK_LOCAL;
+            config.tp_devices = {GlobalDeviceAddress::cuda(0, 0), GlobalDeviceAddress::cuda(1, 0)};
+            if (builder->buildAllPlans(config, model, cluster).empty()) std::exit(2);
+            config.tp_devices.back() = GlobalDeviceAddress::cpu(0);
+            try {
+                if (builder->buildAllPlans(config, model, cluster).empty()) std::exit(3);
+                std::exit(selected < 0 ? 0 : 4);
+            } catch (const std::invalid_argument &error) {
+                if (selected < 0 || std::string_view(error.what()) !=
+                    "DeepSeek-V4 fast arithmetic requires a GPU-only topology; an admitted participant is CPU")
+                {
+                    std::fprintf(stderr, "%s\n", error.what());
+                    std::exit(5);
+                }
+                std::exit(0);
+            }
+        }()), ::testing::ExitedWithCode(0), "");
+    }
+}
+#endif
 
 // ============================================================================
 // Single Device Tests

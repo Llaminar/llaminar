@@ -3,6 +3,7 @@
  * Each warp owns 32x32 results, preserving ascending K16 and the full FP32 chain.
  */
 #pragma once
+#include "kernels/cuda/CUDABlockPhaseScope.cuh"
 namespace llaminar2::deepseek4::cuda::post_attention::scored256
 {
     using namespace inline_dense;
@@ -27,6 +28,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
     }
 
     /** Four-stage K64 ring. Empty commits drain the last three groups. */
+    template<class Phase = ::llaminar2::cuda::FullBlockPhase>
     __device__ __forceinline__ void project(Stage *ring, const std::uint16_t *x, const std::uint16_t *gate,
         float *out, unsigned rows)
     {
@@ -40,7 +42,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
             if(t<61) issue(ring[(t+3)%4],x,gate,t+3,rows);
             else asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 3;" ::: "memory");
-            __syncthreads();
+            Phase::join();
             auto &s=ring[t%4];
 #pragma unroll
             for(unsigned k=0;k<64;k+=16)
@@ -70,7 +72,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
                     }
                 }
             }
-            __syncthreads();
+            Phase::join();
         }
         asm volatile("cp.async.wait_group 0;" ::: "memory");
 #pragma unroll
@@ -112,7 +114,8 @@ namespace llaminar2::deepseek4::cuda::post_attention::scored256
     __device__ __forceinline__ void select(const ScoredPostAttentionRoutes &a, unsigned rows)
     {
         const int lane=threadIdx.x%32;
-        for(unsigned row=blockIdx.x*8+threadIdx.x/32;row<rows;row+=gridDim.x*8)
+        const unsigned warps = blockDim.x / 32u;
+        for(unsigned row=blockIdx.x*warps+threadIdx.x/32;row<rows;row+=gridDim.x*warps)
         {
             const auto &p=a.selection;
             const int token=p.imageBias?p.tokens[row]:-1;

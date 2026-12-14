@@ -84,7 +84,7 @@ namespace llaminar2::deepseek4
 
     /** @brief Publish the rounded post plane before serial graph-family workspace is sealed. */
     void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
-        const PostAttentionFrontier &frontiers);
+        const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic);
 
     /** @brief Bind original local FFN and residual writes after the retained verifier projection. */
     void lowerExactVerifierPostAttention(ComputeGraph &graph, DeviceId device, int width, const PostAttentionFrontier &frontiers,

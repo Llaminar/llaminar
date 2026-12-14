@@ -18,6 +18,7 @@
  */
 
 #include "ExecutionPlanBuilder.h"
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "planning/RankHardwareOwnership.h"
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
@@ -383,6 +384,25 @@ namespace llaminar2
                     config.pp_degree == 1));
             for (auto &plan : plans)
                 plan.runtime.mtp.terminal_head_policy = head_policy;
+        }
+
+        if (model_config.name == "deepseek4")
+        {
+            using deepseek4::FastArithmeticTopology;
+            const auto cpu = [](const GlobalDeviceAddress &device) {
+                return device.device_type == DeviceType::CPU;
+            };
+            const bool includes_cpu = std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                return cpu(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, cpu) ||
+                    std::ranges::any_of(plan.local_pp_devices, cpu) ||
+                    std::ranges::any_of(plan.local_pp_stage_tp_info, [&](const auto &stage) {
+                        return std::ranges::any_of(stage.devices, cpu);
+                    }) || std::ranges::any_of(plan.my_domains, [&](const auto &domain) {
+                        return std::ranges::any_of(domain.devices, cpu);
+                    });
+            });
+            deepseek4::requireFastArithmeticTopology(includes_cpu
+                ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
         }
 
         // Declared ngram source/cache roles may be outside compute domains,

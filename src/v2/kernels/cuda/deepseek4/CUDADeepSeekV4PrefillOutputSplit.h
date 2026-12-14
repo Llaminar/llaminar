@@ -53,6 +53,9 @@ namespace llaminar2::deepseek4::cuda::split_output
     constexpr unsigned kRingSlots = 2;
     constexpr unsigned kDynamicShared = kRingSlots * kSplitOutputReduction *
         (kSplitOutputRows + kSplitOutputColumns) * sizeof(std::uint16_t);
+    // Quote the raw bank plus one worst-case address correction, not a second ring.
+    inline constexpr unsigned kCountedWoSharedAlignment = 1024;
+    inline constexpr unsigned kCountedWoDynamicShared = kDynamicShared + kCountedWoSharedAlignment - 1;
 
     [[nodiscard]] inline constexpr unsigned roundTiles(unsigned x, unsigned tile)
     {

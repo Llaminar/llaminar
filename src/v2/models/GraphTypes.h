@@ -295,6 +295,7 @@ namespace llaminar2
         float rms_norm_eps = 1e-6f;
         float rope_theta = 10000.0f;
         ActivationPrecision activation_precision = ActivationPrecision::FP32;
+        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         // =================================================================
         // Q16 KV Cache VNNI Safety (Phase 5.4)

@@ -69,7 +69,10 @@
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
 
 #include "fort.hpp"
@@ -1919,8 +1922,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.device,
                         /*shard_index=*/0,
                         /*total_shards=*/1,
-                        cfg.first_layer,
-                        weight_last_layer,
+                        // This quote contributes only global embedding/head components.
+                        // An empty layer interval avoids pricing an unowned dense replica.
+                        /*first_layer=*/1,
+                        /*last_layer=*/0,
                         mirrored_residency,
                         std::nullopt,
                         weight_components, cfg.native_source_placement, weight_source_policy);
@@ -2499,6 +2504,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .mtp_terminal_logits_collective =
                         terminal_logits_collective,
                     .compact_routed_expert_token_rows = compact_routed_expert_token_rows,
+                    .deepseek_v4_resolved_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic,
+                    .deepseek_v4_grouped_routed_intermediate = deepseek4::requiresGroupedRoutedPrefillWorkspace(
+                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic)
+                        ? MoEIntermediateShardArenaGeometry::resolve(profile, cfg.total_shards, cfg.shard_index,
+                            cfg.tensor_parallel_assignment, cfg.first_layer, std::min(last_layer, profile.mainLayerCount() - 1),
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate()
+                        : 0,
                     .routed_projection_workspace = cfg.routed_projection_workspace,
                     .attention_kv_format = KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision),
                     .attention_visibility = cfg.device.is_gpu() &&
@@ -2943,7 +2955,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 prefix_cache_host_staging_bytes);
             host_builder.add(
                 PhysicalMemoryOwner::WeightLoadStaging,
-                cfg.weight_load_staging.host_bytes);
+                checkedAdd(cfg.weight_load_staging.host_bytes,
+                    deepseek4::resolveSharedArithmetic(cfg.device, profile.architecture) ==
+                        deepseek4::SharedArithmetic::HopperFP8K128V2
+                        ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
+                            deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))
+                        : 0u,
+                    "shared FP8 cold host scratch"));
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());

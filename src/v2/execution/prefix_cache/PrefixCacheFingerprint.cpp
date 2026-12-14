@@ -120,14 +120,20 @@ namespace llaminar2
         std::string_view output_value,
         std::string_view shared_value,
         std::string_view query_value,
-        std::string_view router_value)
+        std::string_view router_value,
+        deepseek4::SharedArithmetic shared_execution)
     {
+        if (shared_execution != deepseek4::SharedArithmetic::Original &&
+            shared_execution != deepseek4::SharedArithmetic::HopperFP8K128V2)
+            throw std::invalid_argument("Unknown DeepSeek-V4 shared arithmetic policy");
         constexpr std::string_view kOutput = "deepseek4_prefill_output_arithmetic";
         constexpr std::string_view kShared = "deepseek4_prefill_shared_arithmetic";
         constexpr std::string_view kQuery = "deepseek4_prefill_query_arithmetic";
         constexpr std::string_view kRouter = "deepseek4_prefill_router_arithmetic";
+        constexpr std::string_view kSharedDiagnostic = "deepseek4_shared_diagnostic";
         for (const auto &field : fields)
-            if (field.name == kOutput || field.name == kShared || field.name == kQuery || field.name == kRouter)
+            if (field.name == kOutput || field.name == kShared || field.name == kQuery || field.name == kRouter ||
+                field.name == kSharedDiagnostic)
                 throw std::invalid_argument("Duplicate DeepSeek-V4 prefill arithmetic fingerprint authority");
         // S8: one spelling of every valid value comes from the resolver header.
         const auto known = deepseek4::deepSeekV4KnownPrefillArithmeticFamilyValue;
@@ -139,6 +145,23 @@ namespace llaminar2
         fields.push_back({std::string(kShared), std::string(shared_value)});
         fields.push_back({std::string(kQuery), std::string(query_value)});
         if (!router_value.empty()) fields.push_back({std::string(kRouter), std::string(router_value)});
+        if (shared_execution == deepseek4::SharedArithmetic::HopperFP8K128V2)
+            fields.push_back({std::string(kSharedDiagnostic), std::string(deepseek4::kHopperFP8K128V2PrefixValue)});
+    }
+
+    void appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(
+        std::vector<PrefixFingerprintField> &fields,
+        std::span<const deepseek4::DeepSeekV4PrefillFacts> roster)
+    {
+        constexpr std::string_view kRouted = "deepseek4_prefill_routed_arithmetic";
+        // The graph-side authority: the same pure resolver the selectors call.
+        // A roster that admits the grouped Hopper BF16 member (or a mixed-v2
+        // gap) carries the field; an unaffected roster omits it. Emitting here
+        // (rather than inline in the graph) makes a dropped field break the
+        // fingerprint test that asserts these bytes.
+        const auto routed = deepseek4::deepSeekV4PrefillRoutedArithmeticFieldValue(roster);
+        if (routed)
+            fields.push_back({std::string(kRouted), *routed});
     }
 
     void appendQwen4ExpArithmeticFingerprintFields(

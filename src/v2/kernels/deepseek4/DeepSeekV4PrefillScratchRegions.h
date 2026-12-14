@@ -19,12 +19,11 @@
  * Decode and verifier participants run after the prefill family on the same
  * event-ordered stream, so this region never overlaps live bytes.
  *
- * A member that is live at the same time as another member (ds-5's
- * grouped-BF16 activation is simultaneous-with middle, and middle is
- * simultaneous-with the gate because the Down phase reads middle while the
- * compact-Down/gate is written) declares that pair via `simultaneous_with`
- * instead of aliasing it. For ds-5's routed pair this raises the region
- * capacity to gate (402,653,184) + middle (50,331,648) = 452,984,832 B.
+ * Grouped BF16 activation also retires before compact Down writes the gate.
+ * BF16 middle is live during both intervals and must not alias either bank.
+ * Middle instead shares a separate region with the canonical floating Up
+ * plane. The packed grouped member does not read or write that plane; other
+ * members that do use it retire it within their own serial launches.
  */
 #pragma once
 #include "DeepSeekV4PrefillIngressWorkspace.h"
@@ -52,5 +51,18 @@ namespace llaminar2::deepseek4
     {
         return {kPrefillGateAnchor, kPrefillIngressSplitBank, kPrefillOutputSplitBank,
                 kPrefillPostRoundedBank, kPrefillDecodedKVBank};
+    }
+
+    /** @brief Place the grouped-post activation and middle in disjoint components.
+     * GateUp reads activation while writing middle; after its grid join, Down
+     * reads middle while publishing compact Down into the retired activation's region.
+     * Never add a cross-component alias: floating members use Up and Gate together.
+     */
+    inline void describeGroupedPostScratchLifetime(WorkspaceDescriptor &descriptor)
+    {
+        if (descriptor.name == kPrefillRoutedActivationBank)
+            descriptor.alias_with = prefillLaunchScratchAliases();
+        else if (descriptor.name == kPrefillRoutedMiddleBank)
+            descriptor.alias_with = {MoEWorkspaceBuffers::PREFILL_UP};
     }
 }

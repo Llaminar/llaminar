@@ -2444,6 +2444,8 @@ namespace llaminar2
          * assigned. The engines receive the stage's exact stream immediately
          * before launch preparation or arithmetic execution.
          */
+        enum class ProjectionOwner { StageGemm, RetainedPostMegakernel };
+        [[nodiscard]] ProjectionOwner projectionOwner() const;
         void ensureGemmEnginesCached() const;
         /**
          * @brief Publish the one-entry typed gate/up table used by grouped decode.

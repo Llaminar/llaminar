@@ -356,6 +356,7 @@ namespace
     }
 }
 
+#if !defined(LLAMINAR_DSV4_SHARED_FP8_DECODE_TU)
 DecodeOutputProgram DecodeOutputProgram::prepare(DeviceId device, DecodeOutputBinding binding,
     std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
 {
@@ -397,4 +398,5 @@ std::uint64_t DecodeOutputProgram::captureIdentity() const noexcept
         h = (h ^ word) * 1099511628211ull;
     return h;
 }
+#endif // !LLAMINAR_DSV4_SHARED_FP8_DECODE_TU
 } // namespace llaminar2::deepseek4::cuda

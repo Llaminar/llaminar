@@ -1347,6 +1347,7 @@ namespace llaminar2
                                                  runner_config.batch_size = config_.batch_size;
                                                  runner_config.ordinary_terminal_projection = config_.ordinary_terminal_projection;
                                                  runner_config.activation_precision = config_.activation_precision;
+                                                 runner_config.deepseek_v4_routed_prefill_arithmetic = config_.deepseek_v4_routed_prefill_arithmetic;
                                                  runner_config.fused_attention_backend = config_.fused_attention_backend;
                                                  runner_config.kv_cache_scale_k = config_.kv_cache_scale_k;
                                                  runner_config.kv_cache_scale_v = config_.kv_cache_scale_v;
@@ -1769,6 +1770,7 @@ namespace llaminar2
             runner_config.batch_size = child_config.batch_size;
             runner_config.ordinary_terminal_projection = child_config.ordinary_terminal_projection;
             runner_config.activation_precision = child_config.activation_precision;
+            runner_config.deepseek_v4_routed_prefill_arithmetic = child_config.deepseek_v4_routed_prefill_arithmetic;
             runner_config.fused_attention_backend = child_config.fused_attention_backend;
             runner_config.kv_cache_scale_k = child_config.kv_cache_scale_k;
             runner_config.kv_cache_scale_v = child_config.kv_cache_scale_v;

@@ -4,6 +4,12 @@
  */
 #include "WeightManagerInternal.h"
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "loaders/DeepSeekV4SharedFP8Source.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
+#include <map>
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#endif
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 
 namespace llaminar2
@@ -1941,10 +1947,47 @@ namespace llaminar2
         size_t planned_storage_count = 0;
         std::vector<std::pair<std::string, const NativeQuantisedFormatInfo *>> weight_formats;
         weight_formats.reserve(gemm_weights.size());
-
-        for (const auto &job : gemm_weights)
+        std::map<int, deepseek4::SharedFP8TripletJobs> sharedFP8Jobs;
+        if (deepseek4::resolveSharedArithmetic(target_device, loader_.architecture()) ==
+            deepseek4::SharedArithmetic::HopperFP8K128V2)
         {
+            for (std::size_t i = 0; i < gemm_weights.size(); ++i)
+            {
+                const auto &job = gemm_weights[i];
+                if (!job.binding || !isSharedExpertRole(job.binding->identity.role)) continue;
+                const auto &identity = job.binding->identity;
+                if (identity.layer < 0 || !job.binding->immutable || !job.tensor || job.tensor->native_type() != TensorType::BF16)
+                    throw std::invalid_argument("DeepSeek-V4 FP8 requires a frozen BF16 shared-expert job");
+                sharedFP8Jobs[identity.layer].add(identity.role, job.tensor->rows(), job.tensor->cols(), i);
+            }
+            for (const auto &[layer, jobs] : sharedFP8Jobs)
+            {
+                const auto ids = jobs.ordered();
+                const auto &gate = gemm_weights[ids[0]].binding->identity;
+                deepseek4::requireSharedFP8Scope(gate, gemm_weights[ids[1]].binding->identity);
+                deepseek4::requireSharedFP8Scope(gate, gemm_weights[ids[2]].binding->identity);
+            }
+        }
+
+        std::vector<bool> sharedFP8Replaced(gemm_weights.size());
+        for (const auto &[layer, jobs] : sharedFP8Jobs)
+        {
+            const auto ids = jobs.ordered();
+            deepseek4::planSharedFP8Payloads(*orchestrator, target_device.ordinal,
+                gemm_weights[ids[0]].name, gemm_weights[ids[2]].name);
+            using Geometry = deepseek4::SharedFP8Geometry;
+            max_raw_bytes = std::max(max_raw_bytes, Geometry::ownerPayloadBytes(Geometry::Matrix::Gate));
+            for (const auto i : ids) sharedFP8Replaced[i] = true;
+        }
+        for (std::size_t i = 0; i < gemm_weights.size(); ++i)
+        {
+            const auto &job = gemm_weights[i];
             const std::string &name = job.name;
+            if (sharedFP8Replaced[i])
+            {
+                weight_formats.emplace_back(name, nullptr);
+                continue;
+            }
             TensorBase *tensor = job.tensor;
             if (!tensor)
                 continue;
@@ -2074,6 +2117,8 @@ namespace llaminar2
 
                 logical_job.raw_bytes = bounded ? bounded->sourceBytes() : quantizedViewRawBytes(*mj.view);
                 logical_job.format = *repack_format;
+                logical_job.require_routed_e4m3_exponents = logical_job.format == RepackFormat::MXFP4 &&
+                    deepseek4::startupCountedRoutedArithmetic() == deepseek4::CountedRoutedArithmetic::GroupedFP8;
                 logical_job.N = static_cast<int>(mj.view->rows());
                 logical_job.K = static_cast<int>(mj.view->cols());
                 logical_job.is_asymmetric = canonicalDeviceVnniFormat(*vnni).is_asymmetric;
@@ -2370,8 +2415,53 @@ namespace llaminar2
         // ------------------------------------------------------------------
         // Step 5: Create weight jobs
         // ------------------------------------------------------------------
+        if (!sharedFP8Jobs.empty())
+        {
+            using Geometry = deepseek4::SharedFP8Geometry;
+            using Matrix = Geometry::Matrix;
+            using Encode = deepseek4::SharedFP8WeightEncoding;
+            constexpr auto cells = std::size_t(Geometry::hidden) * Geometry::intermediate;
+            if (staging_slot_bytes < Geometry::ownerPayloadBytes(Matrix::Gate))
+                throw std::invalid_argument("DeepSeek-V4 shared FP8 requires a whole Gate/Up staging slot");
+            const auto readSource = [](const DenseGemmJob &job, std::span<std::uint16_t> destination) {
+                const auto *bounded = boundedGPUWeightSource(*job.tensor);
+                deepseek4::readSharedFP8BF16(destination, bounded ? nullptr : job.tensor->raw_data(),
+                    bounded ? bounded->sourceBytes() : job.tensor->size_bytes(),
+                    [&](std::span<std::byte> bytes) {
+                        if (!bounded) throw std::invalid_argument("DeepSeek-V4 shared FP8 missing BF16 source");
+                        bounded->source()->read(bounded->sourceOffset(), bytes);
+                    });
+            };
+            for (const auto &[layer, jobs] : sharedFP8Jobs)
+            {
+                const auto ids = jobs.ordered();
+                auto gate = gemm_weights[ids[0]], up = gemm_weights[ids[1]], down = gemm_weights[ids[2]];
+                orchestrator->addWeightJob(target_device.ordinal, deepseek4::sharedFP8UploadJob(gate.name,
+                    Matrix::Gate, [memory_authority, readSource, gate, up](std::span<std::uint8_t> output) {
+                        deepseek4::withSharedFP8HostScratch(memory_authority, DeviceId::cpu(),
+                            2 * cells + Geometry::packStagingBytes() / sizeof(std::uint16_t),
+                            [&](std::span<std::uint16_t> scratch) {
+                                auto g = scratch.first(cells), u = scratch.subspan(cells, cells);
+                                readSource(gate, g);
+                                readSource(up, u);
+                                auto staging = scratch.subspan(2 * cells);
+                                Encode::packGateUp(g, u, output,
+                                    {reinterpret_cast<std::uint8_t *>(staging.data()), staging.size_bytes()});
+                            });
+                    }));
+                orchestrator->addWeightJob(target_device.ordinal, deepseek4::sharedFP8UploadJob(down.name,
+                    Matrix::Down, [memory_authority, readSource, down](std::span<std::uint8_t> output) {
+                        deepseek4::withSharedFP8HostScratch(memory_authority, DeviceId::cpu(), cells,
+                            [&](std::span<std::uint16_t> scratch) {
+                                readSource(down, scratch);
+                                Encode::packDown(scratch, output);
+                            });
+                    }));
+            }
+        }
         for (size_t i = 0; i < gemm_weights.size(); ++i)
         {
+            if (sharedFP8Replaced[i]) continue;
             const auto &dense_job = gemm_weights[i];
             const std::string &name = dense_job.name;
             TensorBase *tensor = dense_job.tensor;
@@ -2581,8 +2671,29 @@ namespace llaminar2
             }
         };
 
+        for (const auto &[layer, jobs] : sharedFP8Jobs)
+        {
+            const auto ids = jobs.ordered();
+            const auto fp8 = deepseek4::bindSharedFP8PoolOwner(orchestrator, target_device.ordinal,
+                gemm_weights[ids[0]].name, gemm_weights[ids[2]].name);
+            for (const auto i : ids)
+            {
+                auto binding = *gemm_weights[i].binding;
+                binding.residency.home_device = target_device;
+                binding.residency.resident_device = target_device;
+                preparedWeightStore()->registerPreparedGemmHandle(binding, prepared_kind_for_device(target_device),
+                    target_device, nullptr, effective_persistent_owner, fp8);
+                markPrepState(gemm_weights[i].name, target_device, WeightPrepState::UPLOADED_DEVICE, true,
+                              "GPU pipeline: shared FP8 payload uploaded");
+                markPrepState(gemm_weights[i].name, target_device, WeightPrepState::READY, true,
+                              "GPU pipeline: shared FP8 owner registered");
+                // Count logical READY bindings, not the two physical payloads.
+                ++registered;
+            }
+        }
         for (size_t i = 0; i < gemm_weights.size(); ++i)
         {
+            if (sharedFP8Replaced[i]) continue;
             const auto &dense_job = gemm_weights[i];
             const std::string &name = dense_job.name;
             TensorBase *tensor = dense_job.tensor;

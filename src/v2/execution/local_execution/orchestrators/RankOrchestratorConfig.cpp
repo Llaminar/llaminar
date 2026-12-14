@@ -240,6 +240,7 @@ namespace llaminar2
         config.ordinary_terminal_projection = runtime.ordinary_terminal_projection;
         config.batch_size = runtime.batch_size;
         config.activation_precision = runtime.activation_precision;
+        config.deepseek_v4_routed_prefill_arithmetic = runtime.deepseek_v4_routed_prefill_arithmetic;
         config.kv_cache_precision = runtime.kv_cache_precision;
         config.tp_allreduce_precision_override =
             runtime.tp_allreduce_precision_override;

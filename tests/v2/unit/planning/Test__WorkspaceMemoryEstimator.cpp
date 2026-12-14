@@ -2993,9 +2993,18 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
     profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
         43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
 
-    // Use common release geometry with no weight inventory: only the full
-    // layer interval selects counted scratch. The empty interval still quotes
-    // the same MoE envelope, isolating whether the overlay discards that bill.
+    // The release estimator authenticates ingress and Wo codebooks before
+    // quoting its split banks. Type-only sources avoid adding generic GEMM
+    // geometry to this isolated envelope witness.
+    for (int layer = 0; layer < profile.n_layers; ++layer)
+        for (const auto *name : {"hc_attn_fn.weight", "attn_q_a.weight", "attn_kv.weight",
+                "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_compressor_kv.weight",
+                "attn_compressor_gate.weight", "indexer_compressor_kv.weight", "indexer_compressor_gate.weight",
+                "indexer.proj.weight", "indexer.attn_q_b.weight"})
+            profile.tensors.push_back({.name = "blk." + std::to_string(layer) + "." + name,
+                .quant_type = std::string_view(name) == "hc_attn_fn.weight" ? "F32" : "BF16", .layer_index = layer});
+    // Only the full layer interval selects counted scratch. The empty interval
+    // still quotes the same MoE envelope.
     for (const int context : {33024, 1048576})
         for (const int card : {0, 1})
         {
@@ -3014,6 +3023,11 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProdu
                       kMetadataOnlyWorkspaceBytes);
             EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
                       kMetadataOnlyWorkspaceBytes);
+            auto grouped = geometry;
+            grouped.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            EXPECT_THROW((void)WorkspaceMemoryEstimator::estimate(profile, grouped), std::invalid_argument);
+            grouped.deepseek_v4_grouped_routed_intermediate = 1024;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, grouped), kMetadataOnlyWorkspaceBytes);
 
             // Force a smaller gate in a geometry-only witness. The production
             // estimator must now price the largest live plane, not zero and
@@ -3145,6 +3159,16 @@ TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEG
         << "All four chunk-local planes must fit inside the already-paid gate anchor";
     EXPECT_EQ(before - after, 575799296u)
         << "ds-10/d55 serial phase overlay saving at C=1,048,576, M=4096";
+
+    auto grouped = combined;
+    auto activation = plane(kPrefillRoutedActivationBank, countedPrefillRoutedBytes(4096, 6, 4096));
+    auto middle = plane(kPrefillRoutedMiddleBank, countedPrefillRoutedBytes(4096, 6, 1024));
+    describeGroupedPostScratchLifetime(activation);
+    describeGroupedPostScratchLifetime(middle);
+    grouped.merge(WorkspaceRequirements{.buffers = {activation, middle}});
+    EXPECT_EQ(middle.alias_with, std::vector<std::string>{MoEWorkspaceBuffers::PREFILL_UP});
+    EXPECT_EQ(grouped.total_bytes_with_alignment(), after)
+        << "Activation reuses Gate; middle overlaps with Gate's lifetime and reuses only Up";
 
     // Smaller context: decoded shrinks but the overlay still costs zero marginal bytes.
     const size_t decoded_small = PrefillDecodedKVLayout(512, (33024u + 3u) / 4u, 128, 4096).bytes();

@@ -565,6 +565,13 @@ TEST(DeepSeekV4CPUVerifierTargetGraphContract, HeadMixArithmeticFreezesPerFamily
         DeepSeekV4Graph cpu_graph(config);
         EXPECT_EQ(cpu_graph.config().deepseek4_head_mix_arithmetic,
                   PrefillProjectionArithmetic::Ordinary);
+        EXPECT_EQ(cpu_graph.config().deepseek_v4_routed_prefill_arithmetic,
+                  CountedRoutedArithmetic::ExactQ8);
+        PrefixFingerprintMaterial material;
+        cpu_graph.appendPrefixCacheFingerprintMaterial(material);
+        EXPECT_TRUE(std::none_of(material.runtime.begin(), material.runtime.end(), [](const auto &field) {
+            return field.name == "deepseek4_prefill_routed_arithmetic";
+        }));
         // Non-CUDA families keep the exact prior runtime material: appending
         // the head-mix authority with Ordinary yields a distinct key from the
         // CUDA contract but must still be the documented stable name.

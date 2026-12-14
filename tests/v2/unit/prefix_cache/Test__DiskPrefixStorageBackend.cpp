@@ -12,6 +12,13 @@
 #include <gtest/gtest.h>
 
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
+#if defined(HAVE_CUDA) && defined(__linux__)
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
+#include "models/deepseek4/DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
+#endif
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
@@ -2991,6 +2998,137 @@ namespace
  * Test__DiskPrefixStorageBackend.cpp:2770-2860 (openShared / captureLookupSource
  * / selectHydrationSections + hydrateSelected + fill/word pattern), plus the
  * writeBlock/evicted/disposition shape of :493-509. */
+#if defined(HAVE_CUDA) && defined(__linux__)
+namespace llaminar2
+{
+    // Cold identity construction consumes admitted facts, not a CUDA context.
+    const CUDAHardwareInventory &cudaHardwareMetadata()
+    {
+        static const CUDAHardwareInventory inventory({CUDADeviceHardware{
+            .ordinal=0, .name="Recorded H100", .pci_address="0000:01:00.0",
+            .uuid={1}, .pci_domain=0, .pci_bus=1, .pci_device=0,
+            .sm_major=9, .sm_minor=0, .sm_count=132, .native_warp_width=32,
+            .maximum_threads_per_block=1024, .maximum_threads_per_sm=2048,
+            .maximum_blocks_per_sm=32, .registers_per_block=65536, .registers_per_sm=65536,
+            .shared_memory_per_block=49152, .shared_memory_optin_per_block=227328,
+            .shared_memory_per_sm=233472, .total_memory=96ull<<30, .maximum_grid_y=65535}});
+        return inventory;
+    }
+}
+
+TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparatesArithmetic)
+{
+    using Grid = deepseek4::cuda::DenseTPPrefillGridControl;
+    for (const bool fp8 : {false, true})
+    {
+        ASSERT_EXIT(([&] {
+            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
+            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
+            // Only pointer identity is read: no device work or host mirror.
+            std::int32_t count = 0, position = 0;
+            const auto rows = DeviceRowRange::deviceCounted(1, &count);
+            const Grid grid(DeviceId::cuda(0), rows, &position, true);
+            constexpr auto published = 0x4453503454500501ull;
+            const auto actual = grid.captureSignature(Grid::Role::Attention);
+            if ((actual != published) != fp8) std::exit(6);
+            if (grid.captureSignature(Grid::Role::Ingress) != (published & ~1ull)) std::exit(7);
+            std::exit(0);
+        }()), ::testing::ExitedWithCode(0), "");
+    }
+}
+
+TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCrossArithmetic)
+{
+    const auto directory = tempDir();
+    const auto archive = archivePath(directory);
+    const auto layout = makeLayout();
+    const auto capacity = 4 * layout.totalBytes();
+    // Fork before resolving the process-wide diagnostic option. Each child
+    // owns a separate initialization of the same production graph hook.
+    for (const bool fp8 : {false, true})
+    {
+        ASSERT_EXIT(([&] {
+            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
+            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
+            GraphConfig config;
+            config.default_device = DeviceId::cuda(0);
+            DeepSeekV4GraphConfigBuilder::populateFromDirectory(test::deepSeekV4MetadataFixture(), config);
+            config.max_seq_len = 512;
+            config.max_activation_rows = 64;
+            config.max_request_count = 1;
+            config.deepseek4_head_mix_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands;
+            DeepSeekV4Graph graph(config);
+            PrefixFingerprintMaterial material;
+            static_cast<const IGraphBuilder &>(graph).appendPrefixCacheFingerprintMaterial(material);
+            const auto fingerprint = buildPrefixCacheFingerprint(std::move(material), true,
+                PrefixCacheMoEPolicy::PlacementFingerprint);
+            const auto key = makePrefixCacheKey(fingerprint.key, 0, 0, 0, {1, 2});
+            auto authority = makeArchiveAuthority();
+            std::string error;
+            auto disk = DiskPrefixStorageBackend::openShared(archive, capacity, kModelArtifactIdentity, authority, &error);
+            if (!disk || fingerprint.bypass) std::exit(2);
+            if (fp8)
+            {
+                if (disk->captureLookupSource(key, layout, &error).has_value() ||
+                    disk->beginHydration(key, layout, &error).has_value()) std::exit(3);
+            }
+            else
+            {
+                RamPrefixStorageBackend ram(capacity);
+                auto source = ram.allocate(key, layout);
+                if (!source.valid() || !disk->writeBlock(source, nullptr, nullptr, &error) ||
+                    !disk->captureLookupSource(key, layout, &error).has_value()) std::exit(4);
+                if (!ram.release(source)) std::exit(5);
+            }
+            disk.reset();
+            std::exit(0);
+        }()), ::testing::ExitedWithCode(0), "");
+    }
+    std::filesystem::remove_all(directory);
+}
+#endif
+
+TEST(Test__DiskPrefixStorageBackend, DeepSeekV4PrefillArithmeticSharedFP8ArchiveRejectsDroppedField)
+{
+    const auto values = diskResolved(diskFamilies()[0].roster);
+    std::vector<PrefixFingerprintField> fp8;
+    appendDeepSeekV4PrefillArithmeticFingerprintFields(fp8, values[0], values[1], values[2], {},
+        deepseek4::SharedArithmetic::HopperFP8K128V2);
+    auto dropped = fp8;
+    ASSERT_EQ(std::erase_if(dropped, [](const auto &field) {
+        return field.name == "deepseek4_shared_diagnostic";
+    }), 1u);
+    const auto key = [](const auto &fields) {
+        return makePrefixCacheKey(hashPrefixFingerprintFields("runtime", fields), 0, 0, 0, {1, 2});
+    };
+    const auto layout = makeLayout();
+    const auto capacity = 4 * layout.totalBytes();
+    const auto directory = tempDir();
+    const auto authority = makeArchiveAuthority();
+    std::string error;
+    RamPrefixStorageBackend ram(capacity);
+    auto source = ram.allocate(key(fp8), layout);
+    ASSERT_TRUE(source.valid());
+    ASSERT_TRUE(source.terminal_logits);
+    std::memset(source.terminal_logits, 0, source.terminalLogitsBytes());
+    {
+        auto disk = DiskPrefixStorageBackend::openShared(
+            archivePath(directory), capacity, kModelArtifactIdentity, authority, &error);
+        ASSERT_NE(disk, nullptr) << error;
+        ASSERT_TRUE(disk->writeBlock(source, nullptr, nullptr, &error)) << error;
+    }
+    ASSERT_TRUE(ram.release(source));
+    {
+        auto disk = DiskPrefixStorageBackend::openShared(
+            archivePath(directory), capacity, kModelArtifactIdentity, authority, &error);
+        ASSERT_NE(disk, nullptr) << error;
+        EXPECT_TRUE(disk->captureLookupSource(key(fp8), layout, &error).has_value());
+        EXPECT_FALSE(disk->captureLookupSource(key(dropped), layout, &error).has_value());
+        EXPECT_FALSE(disk->beginHydration(key(dropped), layout, &error).has_value());
+    }
+    std::filesystem::remove_all(directory);
+}
+
 TEST(Test__DiskPrefixStorageBackend, DeepSeekV4PrefillArithmeticLegacyMissAndFamilyHits)
 {
     const auto layout = makeLayout();

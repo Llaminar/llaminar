@@ -18,6 +18,7 @@
 #pragma once
 
 #include "collective/RankOrderedNativeResources.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 
 #include "../../backends/ComputeBackend.h"
 #include "../../utils/CPUFeatures.h"
@@ -2225,6 +2226,8 @@ namespace llaminar2
 
         /// Optional native GPU TP sum precision; empty selects global FP16.
         std::string tp_allreduce_precision_override;
+        /// Resolved member published from the selected memory admission, never an authored request.
+        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         /// Routed MoE expert execution mode.
         RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;

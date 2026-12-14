@@ -33,6 +33,7 @@
 
 namespace llaminar2
 {
+    namespace deepseek4 { struct SharedFP8PreparedOwner; }
     class ITensorGemm;
     class ITensorFusedGateUpGemm;
     class PhysicalMemoryAuthority;
@@ -156,7 +157,8 @@ namespace llaminar2
             PreparedWeightKind kind,
             DeviceId device,
             std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> handle,
-            std::optional<PhysicalMemoryOwner> memory_owner = std::nullopt);
+            std::optional<PhysicalMemoryOwner> memory_owner = std::nullopt,
+            std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8 = {});
         /**
          * @brief Attach an existing prepared GEMM to a materialized binding.
          *
@@ -213,6 +215,10 @@ namespace llaminar2
         /// Resolve GEMM kernel from a prepared ref. O(1) lookup by binding_id.
         /// Returns nullptr if ref not found or handle missing.
         ITensorGemm *gemmKernel(const PreparedWeightRef &ref) const;
+
+        /** @brief Retain the exact shared-FP8 payload for this immutable prepared reference. */
+        [[nodiscard]] std::shared_ptr<const deepseek4::SharedFP8PreparedOwner>
+        sharedFP8Lifetime(const PreparedWeightRef &ref) const;
 
         /**
          * @brief Retain the exact prepared handle allocation while borrowing its GEMM.
@@ -497,6 +503,7 @@ namespace llaminar2
             // Phase 8: Store owns the prepared handle directly (not borrowed from KernelFactory).
             std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> owned_handle;
             std::optional<PhysicalMemoryOwner> memory_owner; ///< Explicit allocator owner retained for derived physical slices.
+            std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8 = {};
 
             /// Resolve the active handle (owned or legacy).
             const llaminar::v2::kernels::KernelFactory::PreparedGemmHandle *activeHandle() const

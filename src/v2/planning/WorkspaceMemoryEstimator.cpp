@@ -24,6 +24,7 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
@@ -31,6 +32,7 @@
 #include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #endif
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "memory/CPUGroupedMoEStorageLayout.h"
@@ -2488,6 +2490,15 @@ size_t WorkspaceMemoryEstimator::estimate(
     // below; the region-aware total overlays them on the existing MoE gate
     // anchor (rule 15, proven disjoint [write,last-read] intervals, one stream).
     WorkspaceRequirements dsv4_launch_scratch;
+    if (profile.deepseek_v4 && profile.deepseek_v4->csa_layers && geometry.device.is_cuda() &&
+        geometry.total_shards > 1 && geometry.resident_graph_rows > 0)
+    {
+        const auto *hardware = geometry.runtime_device_policy_available
+            ? &cudaHardwareMetadata().at(geometry.device.ordinal) : nullptr;
+        // Both scorer modes use the same persistent layout; only CTA-local scratch differs.
+        (void)deepseek4::resolveCountedIndexerArithmetic(true, deepseek4::kDeepSeekV4HopperSplitCompiled,
+            hardware != nullptr, hardware ? hardware->sm_major : 0, hardware ? hardware->sm_minor : 0);
+    }
     const auto dsv4AliasedPlane = [](WorkspaceDescriptor descriptor) {
         descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
         return descriptor;
@@ -2535,7 +2546,14 @@ size_t WorkspaceMemoryEstimator::estimate(
             for (int layer=geometry.first_layer;layer<=geometry.last_layer;++layer)
             {
                 const auto w=layerWeights(layer);
-                hasSplitWo |= deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
+                const bool splitWo=deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
+                hasSplitWo |= splitWo;
+                if (m.csa_layers && deepseek4::countedSparseRecipe(deepseek4::requestedCountedSparseRecipe(),
+                    splitWo,4)==deepseek4::CountedSparseRecipe::HopperR4K64 &&
+                    !deepseek4::r4K64Geometry(checkedWorkspaceDimension(rows,"DeepSeek-V4 R4 K64 rows"),
+                        local.head_count,m.head_dim,m.rope_dim,m.window,m.index_topk,local.group_count,
+                        checkedWorkspaceDimension(groupWidth,"DeepSeek-V4 R4 K64 group")))
+                    throw std::invalid_argument("DeepSeek-V4 R4 K64 quote requires the original M4096/32x512/Hopper stripe geometry");
             }
             if (hasSplitWo) dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
                 deepseek4::kSplitOutputAlignment, true}));
@@ -2545,6 +2563,27 @@ size_t WorkspaceMemoryEstimator::estimate(
                 checkedWorkspaceDimension(rows, "DeepSeek-V4 post rows"), m.hidden);
             dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillPostRoundedBank, post,
                 deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly}));
+            // Packed grouped post reuses two distinct allocations: the
+            // activation retires before compact Down writes Gate, while
+            // middle shares the otherwise idle floating Up plane.
+            if (deepseek4::requiresGroupedRoutedPrefillWorkspace(geometry.deepseek_v4_resolved_routed_prefill_arithmetic))
+            {
+                const auto postRows = checkedWorkspaceDimension(rows, "DeepSeek-V4 grouped post rows");
+                if (geometry.deepseek_v4_grouped_routed_intermediate <= 0)
+                    throw std::invalid_argument("DeepSeek-V4 grouped post quote requires an admitted local routed interval");
+                const auto localF = checkedWorkspaceDimension(geometry.deepseek_v4_grouped_routed_intermediate,
+                    "DeepSeek-V4 grouped post local routed interval");
+                for (auto descriptor : {WorkspaceDescriptor{deepseek4::kPrefillRoutedActivationBank,
+                        deepseek4::countedPrefillRoutedBytes(postRows, m.experts_used, unsigned(m.hidden)),
+                        deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly},
+                    WorkspaceDescriptor{deepseek4::kPrefillRoutedMiddleBank,
+                        deepseek4::countedPrefillRoutedBytes(postRows, m.experts_used, localF),
+                        deepseek4::kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly}})
+                {
+                    deepseek4::describeGroupedPostScratchLifetime(descriptor);
+                    dsv4_launch_scratch.buffers.push_back(std::move(descriptor));
+                }
+            }
             const auto denseIngress = [&] {
                 if (!geometry.runtime_device_policy_available) return true;
                 const auto &h = cudaHardwareMetadata().at(geometry.device.ordinal);
@@ -2597,8 +2636,13 @@ size_t WorkspaceMemoryEstimator::estimate(
     }
     if (!dsv4_launch_scratch.buffers.empty())
     {
-        // The common addition below owns the entire merged envelope. Its
-        // alias accounting removes the duplicate planes, not the live MoE banks.
+        // The common addition below charges the whole merged envelope once.
+        if (const auto *middle = dsv4_launch_scratch.find(deepseek4::kPrefillRoutedMiddleBank))
+        {
+            const auto *up = moe_workspace.find(MoEWorkspaceBuffers::PREFILL_UP);
+            if (!up || up->size_bytes < middle->size_bytes)
+                throw std::logic_error("DeepSeek-V4 grouped BF16 middle requires its admitted canonical Up plane");
+        }
         for (auto &descriptor : moe_workspace.buffers)
             if (descriptor.name == deepseek4::kPrefillGateAnchor)
                 descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();

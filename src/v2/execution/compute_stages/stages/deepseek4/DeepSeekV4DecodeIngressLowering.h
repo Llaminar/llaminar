@@ -12,6 +12,8 @@
 #include "execution/local_execution/graph/GraphComposer.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+
 #include <memory>
 #include <variant>
 
@@ -27,6 +29,9 @@ namespace llaminar2::deepseek4
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid; ///< Present only in the declared dense TP layer.
         /// Ingress arithmetic selected by the graph owner from the admitted boundary family.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        CountedRoutedArithmetic routedArithmetic = CountedRoutedArithmetic::ExactQ8;
+        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Sealed layer recipe, not inferred from available kernels.
+        int modelLayer = -1; ///< Absolute model layer for native binding diagnostics.
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);

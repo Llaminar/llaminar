@@ -109,7 +109,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
     }
 
     /** @brief Reuse A across GU, or across adjacent Down panels, without crossing the existing grid join. */
-    template<bool GateUp>
+    template<bool GateUp, class Phase = void>
     __device__ __forceinline__ void publishPairedSharedWave(const NativeDenseSharedPrefill &a, unsigned rows,
         fixed::wide::PairedScratch &scratch, cooperative_groups::grid_group grid)
     {
@@ -126,13 +126,17 @@ namespace llaminar2::deepseek4::cuda::post_attention
         for (auto work = blockIdx.x; work < rowTiles * kPanels; work += gridDim.x)
         {
             const unsigned r = work / kPanels * fixed::wide::rows, c = work % kPanels * kColumns;
-            fixed::wide::pairedBF16Tile(p, q, r, min(rows - r, fixed::wide::rows), c, c + (GateUp ? 0u : 64u), scratch);
+            if constexpr (!std::is_void_v<Phase>)
+            {
+                if (!Phase::participates()) break;
+            }
+            fixed::wide::pairedBF16Tile<Phase>(p, q, r, min(rows - r, fixed::wide::rows), c, c + (GateUp ? 0u : 64u), scratch);
         }
         grid.sync();
     }
 
     /** @brief Produce the original dense shared expert, without synthetic local routing. */
-    template<::llaminar2::cuda::prefill::ResidentBK64TileDomain Domain, bool Paired = false>
+    template<::llaminar2::cuda::prefill::ResidentBK64TileDomain Domain, bool Paired = false, class Phase = void>
     __device__ __forceinline__ void publishDenseSharedPrefill(const NativeDenseSharedPrefill &a, unsigned rows,
         wave::ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid)
     {
@@ -142,7 +146,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // policy or prefix identity: every output retains its FP64 K chain,
         // ordered FP32 fold, and original SwiGLU/publication.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        if constexpr (Paired) publishPairedSharedWave<true>(a, rows, scratch.doublePaired, grid);
+        if constexpr (Paired) publishPairedSharedWave<true, Phase>(a, rows, scratch.doublePaired, grid);
         else
 #endif
         wave::publishResidentProjectionWave<Domain>(a.gateUp, a.bank, rows, scratch, grid);
@@ -162,7 +166,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 gate[i] = swiglu(g, u);
             }
             grid.sync();
-            publishPairedSharedWave<false>(a, rows, scratch.doublePaired, grid);
+            publishPairedSharedWave<false, Phase>(a, rows, scratch.doublePaired, grid);
         }
         else
 #endif

@@ -17,6 +17,7 @@
  */
 #pragma once
 
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include "tensors/TensorType.h"
 
 #include <array>
@@ -181,6 +182,7 @@ namespace llaminar2::deepseek4
         PostAttentionBoundary boundary = PostAttentionBoundary::DeviceOnly;
         DeepSeekV4PrefillRowAuthority row_authority = DeepSeekV4PrefillRowAuthority::CountedMainPrefill;
         bool base_ffn = false; ///< No packed DSV4 post program (early-return family).
+        CountedRoutedArithmetic routed_arithmetic = kDefaultCountedRoutedArithmetic;
     };
 
     /** @brief Immutable post arithmetic family shared by cold binding and pre-lookup identity. */
@@ -202,6 +204,32 @@ namespace llaminar2::deepseek4
             f.boundary == PostAttentionBoundary::LocalIntermediateShard &&
             deepSeekV4CountedHopperFixedKSelected(f.sm_major, f.sm_minor)
             ? kCountedPostInlineArithmetic : CountedPostArithmetic::Original;
+    }
+
+    /** @brief Cold-resolved compute and selector pair; never carried in the original CUDA ABI. */
+    enum class CountedRoutedPost : std::uint8_t { Original, HopperInlineExactQ8, HopperGroupedBF16, HopperGroupedFP8 };
+
+    constexpr bool hasGroupedRoutedPost(CountedRoutedPost member) noexcept
+    {
+        return member == CountedRoutedPost::HopperGroupedBF16 || member == CountedRoutedPost::HopperGroupedFP8;
+    }
+    inline constexpr unsigned kGroupedBF16PostThreads = 384;
+    inline constexpr unsigned kGroupedBF16PostDynamicBytes = 122880;
+    inline constexpr unsigned kGroupedFP8Threads = 256;
+    inline constexpr unsigned kGroupedFP8DynamicBytes = 96 * 1024;
+
+    constexpr CountedRoutedPost deepSeekV4CountedRoutedPost(const DeepSeekV4PrefillFacts &f)
+    {
+        if (deepSeekV4CountedPostArithmetic(f) != kCountedPostInlineArithmetic)
+            return CountedRoutedPost::Original;
+        switch (f.routed_arithmetic)
+        {
+        case CountedRoutedArithmetic::ExactQ8: return CountedRoutedPost::HopperInlineExactQ8;
+        case CountedRoutedArithmetic::GroupedBF16: return CountedRoutedPost::HopperGroupedBF16;
+        case CountedRoutedArithmetic::GroupedFP8: return CountedRoutedPost::HopperGroupedFP8;
+        case CountedRoutedArithmetic::GroupedFP8RevisedRounding: return CountedRoutedPost::Original;
+        }
+        return CountedRoutedPost::Original;
     }
 
     inline constexpr std::string_view kDeepSeekV4InlineRouterValue = "counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1";
@@ -354,11 +382,37 @@ namespace llaminar2::deepseek4
         return deepSeekV4RosterArithmeticContract(values);
     }
 
-    /** @brief Emit a router field only for a roster that actually selects the changed member.
-     *
-     * Mixed CUDA rosters include the unchanged participants in their original
-     * order. Entirely unaffected families retain their existing key bytes.
+    /** @brief Encode each selected counted routed family before the prefix-cache lookup.
+     * Entirely unaffected rosters retain their existing key bytes.
      */
+    inline std::optional<std::string> deepSeekV4PrefillRoutedArithmeticFieldValue(std::span<const DeepSeekV4PrefillFacts> roster)
+    {
+        std::vector<std::string_view> values;
+        bool any = false;
+        for (const auto &f : roster)
+        {
+            const auto member = deepSeekV4CountedRoutedPost(f);
+            any |= hasGroupedRoutedPost(member);
+            switch (member)
+            {
+            case CountedRoutedPost::HopperGroupedFP8:
+                values.push_back("counted-hopper-tp-mxfp4-grouped-e4m3-k128-bf16-middle-v1");
+                break;
+            case CountedRoutedPost::HopperGroupedBF16:
+                values.push_back("counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1");
+                break;
+            case CountedRoutedPost::HopperInlineExactQ8:
+                values.push_back("counted-hopper-tp-exact-q8-k32-routed-v1");
+                break;
+            case CountedRoutedPost::Original:
+                values.push_back("original-routed-prefill-v1");
+                break;
+            }
+        }
+        if (!any) return std::nullopt;
+        return deepSeekV4RosterArithmeticContract(values);
+    }
+
     inline std::string deepSeekV4PrefillRouterArithmeticFieldValue(std::span<const DeepSeekV4PrefillFacts> roster)
     {
         bool any = false;

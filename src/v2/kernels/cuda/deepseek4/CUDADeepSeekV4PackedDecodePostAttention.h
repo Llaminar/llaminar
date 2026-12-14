@@ -7,6 +7,7 @@
  * policy. This declaration never enables itself from a padded prefill bucket.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4PrefillPostAttention.h"
@@ -50,6 +51,7 @@ namespace llaminar2::deepseek4::cuda
         DeviceMoEWeightFormat format;
         ExpertSwiGLUActivationPolicy activation;
         std::span<float> gateScratch, upScratch, output;
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> diagnosticFP8 = {};
     };
 
     using DecodeSharedExpertBinding = std::variant<PackedDecodeSharedExpertBinding, FloatingDecodeSharedExpertBinding>;

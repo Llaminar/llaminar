@@ -5,6 +5,8 @@ namespace llaminar2::test
     cudaError_t recordDeepSeekV4TerminalFold(bool vector, const unsigned *live, unsigned width, unsigned topK,
         const int *inverse, const float *compact, const float *shared, float *routed, float *combined,
         cudaStream_t stream);
+    cudaError_t recordDeepSeekV4GroupedTerminalFold(const unsigned *live, const int *inverse,
+        const float *compact, const float *shared, float *routed, float *combined, cudaStream_t stream);
 }
 
 TEST_F(DeepSeekV4CUDAKernels, PackedPrefillTerminalRouteFoldReplay)
@@ -80,5 +82,57 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillTerminalRouteFoldReplay)
             priorRouted=vR; priorCombined=vC;
             ++epoch;
         }
+    }
+}
+
+TEST_F(DeepSeekV4CUDAKernels, GroupedBF16TerminalFoldAbsentSlotsReplay)
+{
+    constexpr unsigned capacity = 4, width = 4096, slots = 6;
+    constexpr auto cells = capacity * width;
+    DeviceBuffer<unsigned> live(1);
+    DeviceBuffer<int> inverse(capacity * slots);
+    DeviceBuffer<float> compact(cells * slots), shared(cells);
+    DeviceBuffer<float> expectedRouted(cells), expectedCombined(cells), actualRouted(cells), actualCombined(cells);
+    for (auto *p : {expectedRouted.data, expectedCombined.data, actualRouted.data, actualCombined.data})
+        CUDA_OK(cudaMemsetAsync(p, 0xa5, cells * sizeof(float), stream_));
+    struct GraphOwner {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        ~GraphOwner() { if (executable) cudaGraphExecDestroy(executable); if (graph) cudaGraphDestroy(graph); }
+    } graph;
+    CUDA_OK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4TerminalFold(false,live.data,width,slots,inverse.data,compact.data,
+        shared.data,expectedRouted.data,expectedCombined.data,stream_));
+    CUDA_OK(llaminar2::test::recordDeepSeekV4GroupedTerminalFold(live.data,inverse.data,compact.data,
+        shared.data,actualRouted.data,actualCombined.data,stream_));
+    CUDA_OK(cudaStreamEndCapture(stream_, &graph.graph));
+    CUDA_OK(cudaGraphInstantiate(&graph.executable, graph.graph, 0));
+    const std::vector<int> map{-1,-1,-1,-1,-1,-1, 6,7,8,9,10,11,
+                               -1,13,-1,15,-1,17, 18,-1,20,-1,22,-1};
+    upload(inverse,map);
+    constexpr std::array words{16777216.0f,1.0f,-16777216.0f,-0.0f,0.0f,-0.0f};
+    std::vector<float> down(cells * slots), sh(cells,-0.0f);
+    for (unsigned i = 0; i < down.size(); ++i) down[i] = words[(i / width + i % width) % slots];
+    sh[1] = std::bit_cast<float>(std::uint32_t{1});
+    upload(compact,down);
+    upload(shared,sh);
+    const float poison = std::bit_cast<float>(0xa5a5a5a5u);
+    std::vector<float> previousRouted(cells,poison), previousCombined(cells,poison);
+    for (const unsigned rows : {4u, 1u, 0u, 3u, 2u, 4u})
+    {
+        SCOPED_TRACE(rows);
+        CUDA_OK(cudaMemcpyAsync(live.data,&rows,sizeof(rows),cudaMemcpyHostToDevice,stream_));
+        CUDA_OK(cudaGraphLaunch(graph.executable,stream_));
+        const auto refRouted = download(expectedRouted), refCombined = download(expectedCombined);
+        auto routed = download(actualRouted), combined = download(actualCombined);
+        ASSERT_EQ(std::memcmp(refRouted.data(),routed.data(),cells*sizeof(float)),0);
+        ASSERT_EQ(std::memcmp(refCombined.data(),combined.data(),cells*sizeof(float)),0);
+        const auto cut = rows * width;
+        ASSERT_EQ(std::memcmp(previousRouted.data()+cut,routed.data()+cut,(cells-cut)*sizeof(float)),0);
+        ASSERT_EQ(std::memcmp(previousCombined.data()+cut,combined.data()+cut,(cells-cut)*sizeof(float)),0);
+        if (rows) EXPECT_EQ(std::bit_cast<std::uint32_t>(routed[0]),0u);
+        if (rows > 1) EXPECT_EQ(std::bit_cast<std::uint32_t>(routed[width]),0u);
+        previousRouted = std::move(routed);
+        previousCombined = std::move(combined);
     }
 }

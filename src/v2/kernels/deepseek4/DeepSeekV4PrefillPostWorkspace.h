@@ -16,6 +16,9 @@ namespace llaminar2::deepseek4
 {
     inline constexpr char kPrefillPostRoundedBank[] = "dsv4_prefill_post_rounded_bf16";
     inline constexpr std::size_t kPrefillPostRoundedAlignment = 256;
+    inline constexpr char kPrefillRoutedActivationBank[] = "dsv4_prefill_routed_activation_bf16";
+    inline constexpr char kPrefillRoutedMiddleBank[] = "dsv4_prefill_routed_middle_bf16";
+
 
     /** @brief Pad only the row stride for naturally aligned 16-byte copy sources. */
 #if defined(__CUDACC__)
@@ -31,6 +34,14 @@ namespace llaminar2::deepseek4
         if (!capacity || !hidden || !stride || capacity > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t) / stride)
             throw std::invalid_argument("DeepSeek-V4 invalid post BF16 workspace geometry");
         return static_cast<std::size_t>(capacity) * stride * sizeof(std::uint16_t);
+    }
+
+    /** @brief Named grouped operands have exact capacity; tickets use only the live extent. */
+    [[nodiscard]] inline std::size_t countedPrefillRoutedBytes(unsigned capacity, unsigned routes, unsigned width)
+    {
+        if (!routes || !capacity || capacity > std::numeric_limits<unsigned>::max() / routes)
+            throw std::invalid_argument("DeepSeek-V4 invalid grouped BF16 route capacity");
+        return countedPrefillPostRoundedBytes(capacity * routes, width);
     }
 
 }

@@ -298,6 +298,7 @@ namespace llaminar2
 
             /// Activation precision for intermediate buffers
             ActivationPrecision activation_precision = ActivationPrecision::FP32;
+            deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
             /// Preserve the selected attention implementation across TP composition.
             FusedAttentionBackend fused_attention_backend = FusedAttentionBackend::JIT;

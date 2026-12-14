@@ -188,6 +188,21 @@ DeepSeekV4Config::DeepSeekV4Config(const GGUFModel &model)
         const uint64_t mix = static_cast<uint64_t>((2 + hc_mult_) * hc_mult_);
         requireTensor(model, p + "hc_attn_fn.weight", {mix, d * hc_mult_});
         requireTensor(model, p + "hc_ffn_fn.weight", {mix, d * hc_mult_});
+        // Resolve the specialization from identical GGUF metadata on every
+        // rank, before capture or a durable prefix key is constructed. Models
+        // with any other source encoding remain in the complete exact family.
+        const auto hasEncoding = [&](std::string_view suffix, GGUFTensorType type) {
+            const auto *tensor = model.findTensor(p + std::string(suffix));
+            return tensor && tensor->type == type;
+        };
+        grouped_routed_prefill_encodings_ &=
+            hasEncoding("hc_ffn_fn.weight", GGUFTensorType::F32) &&
+            hasEncoding("ffn_gate_exps.weight", GGUFTensorType::MXFP4) &&
+            hasEncoding("ffn_up_exps.weight", GGUFTensorType::MXFP4) &&
+            hasEncoding("ffn_down_exps.weight", GGUFTensorType::MXFP4) &&
+            hasEncoding("ffn_gate_shexp.weight", GGUFTensorType::BF16) &&
+            hasEncoding("ffn_up_shexp.weight", GGUFTensorType::BF16) &&
+            hasEncoding("ffn_down_shexp.weight", GGUFTensorType::BF16);
         requireTensor(model, p + "attn_q_a.weight", {static_cast<uint64_t>(q_lora_rank_), d});
         requireTensor(model, p + "attn_q_b.weight", {hd * heads_, static_cast<uint64_t>(q_lora_rank_)});
         requireTensor(model, p + "attn_kv.weight", {hd, d});

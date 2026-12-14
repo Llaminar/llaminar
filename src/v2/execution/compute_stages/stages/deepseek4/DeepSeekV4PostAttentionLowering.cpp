@@ -8,7 +8,6 @@
  * their original NUMA participant, completion checks and abort behavior.
  */
 #include "DeepSeekV4PostAttentionLowering.h"
-#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #include "execution/local_execution/graph/ICapturedCoResidentStage.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
@@ -19,6 +18,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.h"
 #include "DeepSeekV4PostAttentionCut.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "DeepSeekV4ResidentPostWorkspace.h"
@@ -33,6 +33,7 @@
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "loaders/PreparedWeightStore.h"
 #include "transfer/TransferEngine.h"
 
@@ -111,6 +112,7 @@ namespace
         std::optional<PreparedWeightRef> ref;
         int n, k;
         ITensorGemm *engine = nullptr;
+        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> fp8Owner{};
 
         /** @return Immutable original source and prepared effective kernel pair. */
         bool valid() const
@@ -204,6 +206,15 @@ namespace
         WorkspaceDescriptor descriptor{kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, hidden),
             kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
         descriptor.alias_with = deepseek4::prefillLaunchScratchAliases();
+        return descriptor;
+    }
+
+    WorkspaceDescriptor countedGroupedPostBank(const char *name, int rows, int routes, int width)
+    {
+        requirePost(rows > 0 && routes > 0 && width > 0, "DeepSeek-V4 grouped BF16 post requires positive geometry");
+        WorkspaceDescriptor descriptor{name, countedPrefillRoutedBytes(rows, routes, width),
+            kPrefillPostRoundedAlignment, true, WorkspaceExecutionRegime::PrefillOnly};
+        deepseek4::describeGroupedPostScratchLifetime(descriptor);
         return descriptor;
     }
 
@@ -492,6 +503,8 @@ namespace
             if (const auto bytes = splitBankBytes())
             {
                 h = ((h ^ 0x44535634574f0003ull) * 1099511628211ull ^ bytes) * 1099511628211ull;
+                if (capture_ == Capture::Standalone)
+                    h = (h ^ backend::split_output::kCountedWoDynamicShared) * 1099511628211ull;
                 // Workspace layout identity: an aliased split bank changes its
                 // physical offset with the family plan (rule 13).
                 for (const auto &lease : workLeases_)
@@ -730,6 +743,16 @@ namespace
                 requirePost(shared_.has_value(), "DeepSeek-V4 counted Hopper TP post requires shared geometry");
                 auto bank = countedRoundedPostBank(e.rows, read_.hidden);
                 postRoundedBytes_ = bank.size_bytes;
+                if (requiresGroupedRoutedPrefillWorkspace(prefill()->routedArithmetic))
+                {
+                    requirements_.buffers.push_back(countedGroupedPostBank(kPrefillRoutedActivationBank,
+                        e.rows, router_.top_k, read_.hidden));
+                    auto middle = countedGroupedPostBank(kPrefillRoutedMiddleBank, e.rows, router_.top_k, routedIntermediate());
+                    const auto *const up = requirements_.find(MoEWorkspaceBuffers::PREFILL_UP);
+                    requirePost(up && up->size_bytes >= middle.size_bytes,
+                        "DeepSeek-V4 grouped BF16 middle requires its admitted canonical Up plane");
+                    requirements_.buffers.push_back(std::move(middle));
+                }
                 requirements_.buffers.push_back(std::move(bank));
             }
 
@@ -833,7 +856,12 @@ namespace
         bool validatePreparedWeights(std::string *error) const override
         {
             const bool valid = (!localAttention_ || localAttention_->woB.valid()) && mix_.valid() && (!shared_ || std::all_of(sharedProjections_.begin(),
-                sharedProjections_.end(), [](const auto &p) { return p.valid(); }));
+                sharedProjections_.end(), [&](const auto &p) {
+                    if (p.valid()) return true;
+                    if (verifier() || !p.store || !p.ref || !p.tensor || p.n <= 0 || p.k <= 0) return false;
+                    const auto view = p.store->binding(*p.ref);
+                    return view && view->immutable && view->tensor == p.tensor && p.store->sharedFP8Lifetime(*p.ref);
+                }));
             if (!valid && error) *error = "DeepSeek-V4 post lost an original prepared projection";
             return valid;
         }
@@ -882,16 +910,29 @@ namespace
                 hosted_ ? static_cast<const void *>(hosted_->dispatch.ticket_storage.get()) : nullptr,
                 hosted_ ? static_cast<const void *>(hosted_->acquire.canonical_route_ticket_storage.get()) : nullptr})
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
+            if (const auto fp8 = admittedSharedFP8Owner()) h = fp8->captureSignature(h);
+            if (prefill() && !verifier())
+                h = mixPrefillHCMixerIdentity(h, startupPrefillHCMixerArithmetic());
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             if (postRoundedBytes_)
             {
                 h = (h ^ postRoundedBytes_) * 1099511628211ull;
                 h = (h ^ static_cast<uint8_t>(kCountedPostInlineArithmetic)) * 1099511628211ull;
+                const auto family = prefill()->routedArithmetic;
+                h = mixCountedRoutedPrefillArithmetic(h, family);
                 if (workspace_)
                 {
                     h = (h ^ workspace_->id()) * 1099511628211ull;
-                    h = (h ^ reinterpret_cast<std::uintptr_t>(workspace_->getBuffer(kPrefillPostRoundedBank))) * 1099511628211ull;
+                    h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillPostRoundedBank));
+                    if (requiresGroupedRoutedPrefillWorkspace(family))
+                    {
+                        const bool fp8 = family == CountedRoutedArithmetic::GroupedFP8;
+                        h = (h ^ (fp8 ? kGroupedFP8Threads : kGroupedBF16PostThreads)) * 1099511628211ull;
+                        h = (h ^ (fp8 ? kGroupedFP8DynamicBytes : kGroupedBF16PostDynamicBytes)) * 1099511628211ull;
+                        h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillRoutedActivationBank));
+                        h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillRoutedMiddleBank));
+                    }
                 }
             }
             if (const auto *p = prefill(); p && p->denseGrid)
@@ -921,6 +962,23 @@ namespace
         void resetSessionStatePreservingLazyInitialization() override {}
 
     private:
+        /** @return The immutable triplet selected by the same participant policy as the quote. */
+        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> admittedSharedFP8Owner() const
+        {
+            if (!shared_ || verifier()) return {};
+            const auto owner = [](const PreparedPostProjection &p) {
+                return p.store && p.ref ? p.store->sharedFP8Lifetime(*p.ref) : nullptr;
+            };
+            const auto fp8 = owner(sharedProjections_[0]);
+            requirePost(fp8 == owner(sharedProjections_[1]) && fp8 == owner(sharedProjections_[2]),
+                "DeepSeek-V4 shared FP8 capture requires one immutable triplet owner");
+            const bool admittedFP8 = deepseek4::resolveSharedArithmetic(device(), "deepseek4") ==
+                deepseek4::SharedArithmetic::HopperFP8K128V2;
+            requirePost(static_cast<bool>(fp8) == admittedFP8,
+                "DeepSeek-V4 shared FP8 prepared owner disagrees with participant admission");
+            return fp8;
+        }
+
         /** @return The original ordered routed result; never the canonical route scratch. */
         TensorBase *routedTensor() const noexcept
         {
@@ -1042,7 +1100,8 @@ namespace
             }
             if (shared_)
                 for (const auto &p : sharedProjections_)
-                    requirePost(p.store->gemmKernel(*p.ref) == p.engine, "DeepSeek-V4 native shared expert identity changed");
+                    requirePost(p.fp8Owner ? p.store->sharedFP8Lifetime(*p.ref) == p.fp8Owner :
+                        p.store->gemmKernel(*p.ref) == p.engine, "DeepSeek-V4 native shared expert identity changed");
             if (shard_) shard_->validatePreparedStorage();
             for (const auto &l : tensorLeases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
@@ -1209,13 +1268,21 @@ namespace
             {
                 requirePost(shared_->gate_scratch && shared_->up_scratch, "DeepSeek-V4 prefill post lost dense shared Gate/Up scratch");
                 const auto f = static_cast<std::size_t>(shared_->intermediate);
-                auto g = sharedProjections_[0].bind(), u = sharedProjections_[1].bind(), d = sharedProjections_[2].bind();
-                const auto k32 = m * std::max(usesPack(g) || usesPack(u) ? width : 0u, usesPack(d) ? f : 0u);
+                auto fp8 = admittedSharedFP8Owner();
+                if (fp8) for (auto &p : sharedProjections_) p.fp8Owner = fp8;
+                backend::DecodeProjectionWeights g{}, u{}, d{};
+                if (!fp8)
+                {
+                    g = sharedProjections_[0].bind();
+                    u = sharedProjections_[1].bind();
+                    d = sharedProjections_[2].bind();
+                }
+                const auto k32 = fp8 ? 0u : m * std::max(usesPack(g) || usesPack(u) ? width : 0u, usesPack(d) ? f : 0u);
                 shared.emplace(backend::DenseSharedPrefillBinding{
                     {g, f32({*shared_->gate_scratch, shared_->gate_scratch_buffer_id}, m * f, true), shared_->intermediate},
                     {u, f32({*shared_->up_scratch, shared_->up_scratch_buffer_id}, m * f, true), shared_->intermediate},
                     {d, sharedOutput(), read_.hidden}, shared_->swiglu_activation, k32 ? code(k32) : std::span<std::int8_t>{},
-                    k32 ? scale(k32) : std::span<float>{}});
+                    k32 ? scale(k32) : std::span<float>{}, std::move(fp8)});
             }
             const auto packed = std::max(outputPack, usesPack(mix) ? mixCells : 0u);
             using Policy = CUDAMoEBatchInvariantPolicy;
@@ -1229,6 +1296,24 @@ namespace
                     return backend::FloatingExpertPrefillBinding{routedIntermediate(), original.format,
                         w.activation, original.gate, original.up, original.down, original.swiglu, w.compactDown};
             }, w.projection);
+            std::optional<backend::GroupedBF16PostBinding> groupedBF16;
+            if (p && requiresGroupedRoutedPrefillWorkspace(p->routedArithmetic))
+            {
+                requirePost(postRoundedBytes_ != 0, "DeepSeek-V4 grouped admission lost its rounded TP member");
+                const auto cells = m * static_cast<std::size_t>(router_.top_k);
+                const auto activation = scratch<std::uint16_t>(kPrefillRoutedActivationBank, cells * width);
+                const auto middle = scratch<std::uint16_t>(kPrefillRoutedMiddleBank, cells * routedIntermediate());
+                const auto disjoint = [](auto a, auto b) {
+                    const auto lhs = reinterpret_cast<std::uintptr_t>(a.data());
+                    const auto rhs = reinterpret_cast<std::uintptr_t>(b.data());
+                    return lhs <= rhs ? rhs - lhs >= a.size_bytes() : lhs - rhs >= b.size_bytes();
+                };
+                requirePost(static_cast<const void *>(activation.data()) == static_cast<const void *>(w.compactDown.data()) &&
+                    static_cast<const void *>(middle.data()) == workspace_->getBuffer(MoEWorkspaceBuffers::PREFILL_UP) &&
+                    disjoint(activation, middle) && disjoint(w.compactDown, middle),
+                    "DeepSeek-V4 grouped GateUp/Down require disjoint original Gate and Up intervals");
+                groupedBF16 = backend::GroupedBF16PostBinding{activation, middle};
+            }
             const backend::PackedPrefillPostAttentionBinding binding{
                 .rows = p ? p->rows : DeviceRowRange::fullyActive(e.rows),
                 .attention = source(packed),
@@ -1239,7 +1324,8 @@ namespace
                     .demand = localDemand() ? MoEGroupedPlanDemand::OrdinaryPrefill : MoEGroupedPlanDemand::None},
                 .shared = shared,
                 .combined = combined, .terminal = finalHC, .boundary = endpoints,
-                .dsparkTape = bindTape(), .verifierShared = exactShared};
+                .dsparkTape = bindTape(), .verifierShared = exactShared, .groupedBF16 = groupedBF16,
+                .routedArithmetic = p ? p->routedArithmetic : CountedRoutedArithmetic::ExactQ8};
             if (verifier())
                 program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
             else if (postRoundedBytes_)
@@ -1255,8 +1341,26 @@ namespace
             std::optional<backend::DecodeSharedExpertBinding> shared;
             if (shared_)
             {
-                const auto g = sharedProjections_[0].bind(), u = sharedProjections_[1].bind(), d = sharedProjections_[2].bind();
+                auto fp8 = admittedSharedFP8Owner();
                 const auto f = static_cast<std::size_t>(shared_->intermediate);
+                if (fp8)
+                {
+                    requirePost(shared_->gate_scratch && shared_->up_scratch,
+                        "DeepSeek-V4 decode shared FP8 requires original FP32 scratch");
+                    for (auto &p : sharedProjections_) p.fp8Owner = fp8;
+                    const auto shape = [](const PreparedPostProjection &p) {
+                        return DeviceMoEFloatingMatrixDesc{nullptr, p.n, p.k};
+                    };
+                    shared.emplace(backend::FloatingDecodeSharedExpertBinding{
+                        shape(sharedProjections_[0]), shape(sharedProjections_[1]), shape(sharedProjections_[2]),
+                        DeviceMoEWeightFormat::BF16, shared_->swiglu_activation,
+                        {f32({*shared_->gate_scratch, shared_->gate_scratch_buffer_id}, f, true), f},
+                        {f32({*shared_->up_scratch, shared_->up_scratch_buffer_id}, f, true), f},
+                        {sharedOutput(), width}, std::move(fp8)});
+                }
+                else
+                {
+                const auto g = sharedProjections_[0].bind(), u = sharedProjections_[1].bind(), d = sharedProjections_[2].bind();
                 if (const auto *native = std::get_if<backend::NativeDecodeProjection>(&g))
                 {
                     const auto *up = std::get_if<backend::NativeDecodeProjection>(&u);
@@ -1289,6 +1393,7 @@ namespace
                         {f32({*shared_->gate_scratch, shared_->gate_scratch_buffer_id}, f, true), f},
                         {f32({*shared_->up_scratch, shared_->up_scratch_buffer_id}, f, true), f}, {sharedOutput(), width}});
                 }
+            }
             }
             const auto f = static_cast<std::size_t>(routedIntermediate()) * router_.top_k;
             const auto format = decodeRoutedFormat_.value();
@@ -1347,7 +1452,7 @@ void declareCountedAttentionOutputWorkspace(ComputeGraph &graph, DeviceId device
 }
 
 void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput &input,
-    const PostAttentionFrontier &frontiers)
+    const PostAttentionFrontier &frontiers, CountedRoutedArithmetic routedArithmetic)
 {
     const auto device = input.device;
     requirePost(graph.isWorkspaceDeclaration() && device.is_cuda() && input.seq_len > 0 && input.batch_size == 1 &&
@@ -1370,6 +1475,19 @@ void declareCountedRoundedPostWorkspace(ComputeGraph &graph, const ForwardInput 
         .stage = std::make_unique<CountedPostWorkspaceDeclaration>(device,
             countedRoundedPostBank(input.seq_len, read.hidden)), .device = device});
     graph.addDependency(cut.terminal.name(), quote.name());
+    if (!requiresGroupedRoutedPrefillWorkspace(routedArithmetic)) return;
+    const auto &router = cut.router->declaration();
+    const auto intermediate = cut.shard->localIntermediate();
+    // The original routed owner in the declaration graph contributes the
+    // canonical MoE Gate/Up roots; these stages add the two typed aliases only.
+    for (auto bank : {countedGroupedPostBank(kPrefillRoutedActivationBank, input.seq_len, router.top_k, read.hidden),
+                      countedGroupedPostBank(kPrefillRoutedMiddleBank, input.seq_len, router.top_k, intermediate)})
+    {
+        const auto name = cut.terminal.name() + "_" + bank.name;
+        const auto root = composer.add({.name = name,
+            .stage = std::make_unique<CountedPostWorkspaceDeclaration>(device, std::move(bank)), .device = device});
+        graph.addDependency(cut.terminal.name(), root.name());
+    }
 }
 
 void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, GraphNodeRef grouped, GraphNodeRef projection)

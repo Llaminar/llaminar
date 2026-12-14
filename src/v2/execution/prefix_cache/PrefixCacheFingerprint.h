@@ -8,8 +8,12 @@
  */
 #pragma once
 #include "kernels/CPUGDNStateLayout.h"
+#include "kernels/deepseek4/DeepSeekV4SharedArithmetic.h"
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 
 #include "execution/config/RuntimeConfig.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
+#include <span>
 #include "config/GDNProjectionArithmeticPolicy.h"
 #include "config/MoERouterArithmeticPolicy.h"
 #include "kernels/common/QuantizedActivationOperandPrecision.h"
@@ -45,6 +49,13 @@ namespace llaminar2
     };
 
     /** @brief Compatibility inputs contributed by the model and execution layout. */
+    inline void appendDeepSeekV4HCMixerFingerprintField(std::vector<PrefixFingerprintField> &fields,
+        deepseek4::PrefillHCMixerArithmetic arithmetic)
+    {
+        if (const auto value = deepseek4::prefillHCMixerFingerprintValue(arithmetic); !value.empty())
+            fields.push_back({"deepseek4_prefill_hc_mixer", std::string(value)});
+    }
+
     struct PrefixFingerprintMaterial
     {
         std::vector<PrefixFingerprintField> model;
@@ -135,7 +146,24 @@ namespace llaminar2
         std::string_view output_value,
         std::string_view shared_value,
         std::string_view query_value,
-        std::string_view router_value = {});
+        std::string_view router_value = {},
+        deepseek4::SharedArithmetic shared_execution = deepseek4::SharedArithmetic::Original);
+
+    /**
+     * @brief Record the DeepSeek-V4 counted routed-post member (D41).
+     * @param fields Runtime compatibility fields owned by the prefix builder.
+     * @param roster The same roster the graph builder resolves (single decision
+     *        table).
+     *
+     * Appends `deepseek4_prefill_routed_arithmetic` when the roster admits the
+     * grouped Hopper BF16 member, or a mixed-v2 gap, leaving the field absent
+     * for an unaffected roster. This is the graph-side emission: it is the
+     * authority for the field, and a test asserts the emitted bytes so a dropped
+     * field breaks that test.
+     */
+    void appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(
+        std::vector<PrefixFingerprintField> &fields,
+        std::span<const deepseek4::DeepSeekV4PrefillFacts> roster);
 
     /**
      * @brief Distinguish Flash Next activation policies before prefix payload I/O.

@@ -40,6 +40,16 @@ namespace
 {
 #include "CUDADeepSeekV4PrefillOutputSplitDevice.cuh"
 
+[[nodiscard]] __host__ __device__ constexpr unsigned countedWoSharedPadding(unsigned address)
+{
+    return (0u - address) & (kCountedWoSharedAlignment - 1u);
+}
+
+// Regress the failed linked 0x410 layout, an aligned base, and maximum slack.
+static_assert(countedWoSharedPadding(0x410) == 0x3f0);
+static_assert(countedWoSharedPadding(0x800) == 0);
+static_assert(countedWoSharedPadding(1) + kDynamicShared == kCountedWoDynamicShared);
+
 // Admission requires two resident CTAs; constrain registers accordingly.
 __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
     const __grid_constant__ Arguments a,unsigned resident,const __grid_constant__ Descriptors maps)
@@ -50,12 +60,19 @@ __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
     const auto full=ceilUnits(rows,M)*ceilUnits(a.full.columns,N);
     const auto raw=a.raw.ring?min(rows,static_cast<unsigned>(a.raw.window)):0u;
     if (!rows || gridDim.x!=min(resident,max(raw,max(stripe,full)))) __trap();
+    // A linked cubin can lower the extern base with only 16-byte alignment.
+    // Round the actual address before any raw scratch or SW128 tile access.
     extern __shared__ __align__(1024) unsigned char storage[];
+    unsigned address;
+    // Do not let the C++ frontend fold the correction using the declaration.
+    asm volatile("mov.u32 %0, %1;" : "=r"(address) : "r"(sharedAddress(storage)));
+    auto *const aligned = storage + countedWoSharedPadding(address);
+    if (sharedAddress(aligned) % kCountedWoSharedAlignment) __trap();
     __shared__ std::uint64_t ready[Slots];
     auto grid=cooperative_groups::this_grid();
     if (a.raw.ring)
     {
-        auto &pack=*reinterpret_cast<cuda_detail::RawRingPackScratch *>(storage);
+        auto &pack=*reinterpret_cast<cuda_detail::RawRingPackScratch *>(aligned);
         const auto begin=rows-raw;
         for (auto r=begin+blockIdx.x;r<rows;r+=gridDim.x)
             cuda_detail::packRawRingRow(a.raw,int(r),cuda_detail::contiguousStart(a.raw.positions,int(r))+int(r),pack);
@@ -71,7 +88,7 @@ __global__ __launch_bounds__(Threads,2) void countedWoSplitKernel(
         // its TMA reads through the async proxy after the grid rendezvous.
         asm volatile("fence.proxy.async.global;" ::: "memory");
         grid.sync();
-        projectLive(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(storage),ready,rows,cap);
+        projectLive(matrix,role==0 ? maps.stripe : maps.full,reinterpret_cast<Element *>(aligned),ready,rows,cap);
         grid.sync();
     }
 }
@@ -136,8 +153,8 @@ const void *prepareEntry()
     const auto *entry=reinterpret_cast<const void *>(countedWoSplitKernel);
     cudaFuncAttributes attributes{};
     check(cudaFuncGetAttributes(&attributes,entry),"DeepSeek-V4 split output compiled resources");
-    if (attributes.maxDynamicSharedSizeBytes<int(kDynamicShared))
-        check(cudaFuncSetAttribute(entry,cudaFuncAttributeMaxDynamicSharedMemorySize,kDynamicShared),
+    if (attributes.maxDynamicSharedSizeBytes<int(kCountedWoDynamicShared))
+        check(cudaFuncSetAttribute(entry,cudaFuncAttributeMaxDynamicSharedMemorySize,kCountedWoDynamicShared),
             "DeepSeek-V4 split output dynamic shared opt-in");
     return entry;
 }

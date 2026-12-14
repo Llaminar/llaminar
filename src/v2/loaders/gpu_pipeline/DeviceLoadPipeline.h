@@ -123,6 +123,9 @@ namespace llaminar2
          */
         int packed_payload_capacity_bytes_per_block = 0;
 
+        /** Require every streamed MXFP4 block to fit the routed E4M3 reader. */
+        bool require_routed_e4m3_exponents = false;
+
         /** Owned bounded producer, mutually exclusive with host_raw_data. */
         std::shared_ptr<const WeightJobSource> bounded_source;
         /** Output-byte offset in bounded_source; complete-row chunking advances it. */

@@ -47,8 +47,8 @@ namespace llaminar2::deepseek4::cuda
         int columns;             ///< Original hidden width, not the local low-rank K interval.
         std::span<std::int8_t> codes;
         std::span<float> scales;
-        std::optional<RawStoreArgs> raw; ///< Optional original fixed-row raw retirement after sparse attention.
-        std::span<std::uint16_t> splitPlanes; ///< Counted Hopper BF16 pair: one PMA-owned reusable activation bank.
+        std::optional<RawStoreArgs> raw{}; ///< Optional original fixed-row raw retirement after sparse attention.
+        std::span<std::uint16_t> splitPlanes{}; ///< Counted Hopper BF16 pair: one PMA-owned reusable activation bank.
     };
 
     /** @brief Compiled resident program and its sealed native resource admission. */

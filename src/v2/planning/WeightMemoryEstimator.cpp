@@ -8,6 +8,7 @@
  * remain distinct physical consumers of one logical source tensor.
  */
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -445,6 +446,7 @@ namespace llaminar2
         CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
+        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;
@@ -571,7 +573,21 @@ namespace llaminar2
                 PreparedWeightRepresentationContract::resolve(
                     role, std::string_view(t.quant_type), t.name, profile.architecture,
                     source_policy.gdn_projection_arithmetic, source_policy.moe_router_arithmetic);
-            if (device.is_cpu())
+            const auto fp8Role = shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2
+                ? deepseek4::sharedFP8MatrixRole(role) : std::nullopt;
+            if (fp8Role)
+            {
+                using G = deepseek4::SharedFP8Geometry;
+                const auto &matrix = geometry.matrix();
+                if (tensorTypeFromName(t.quant_type) != TensorType::BF16 || !matrix || matrix->instances != 1 ||
+                    !deepseek4::sharedFP8MatrixShape(*fp8Role, matrix->rows, matrix->columns))
+                    throw std::invalid_argument("DeepSeek-V4 shared FP8 requires an exact local BF16 triplet geometry: tensor=" +
+                        t.name + " type=" + t.quant_type + " shard=" + std::to_string(shard_index) + "/" +
+                        std::to_string(total_shards) + " resolved=" + (matrix ? std::to_string(matrix->instances) + "x" +
+                        std::to_string(matrix->rows) + "x" + std::to_string(matrix->columns) : "no matrix"));
+                device_size = alignUp(G::ownerPayloadBytes(*fp8Role), kWeightPoolAlignment);
+            }
+            else if (device.is_cpu())
             {
                 const auto type = tensorTypeFromName(t.quant_type);
                 if (!type) throw std::invalid_argument("CPU final weight estimate has unknown original source format: " + t.quant_type);

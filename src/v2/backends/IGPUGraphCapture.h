@@ -303,10 +303,10 @@ namespace llaminar2
      */
     struct DeviceControlledLoopProgram
     {
-        std::span<const DeviceControlledLoopEntryFragment> entry;
-        std::span<const DeviceControlledLoopFragment> initialization;
+        std::span<const DeviceControlledLoopEntryFragment> entry{};
+        std::span<const DeviceControlledLoopFragment> initialization{};
         std::span<const DeviceControlledLoopFragment> iteration;
-        std::span<const DeviceControlledLoopEntryFragment> terminal; ///< Unconditional once-only release after WHILE exits, including unhealthy/zero-iteration exits.
+        std::span<const DeviceControlledLoopEntryFragment> terminal{}; ///< Unconditional once-only release after WHILE exits, including unhealthy/zero-iteration exits.
     };
 
     /**

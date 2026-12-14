@@ -1808,8 +1808,37 @@ activation/workspace VRAM; larger chunks may improve prefill throughput.
 The option replaces the startup `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES` list with
 the canonical buckets up to that size, including the exact requested endpoint.
 Without the option, an explicit environment bucket list remains authoritative.
+
 ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
+
+**DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
+Leave these switches unset for exact arithmetic, including mixed CPU/GPU runs.
+The measured two-H100 NVL TP2 experiment used these process-start settings:
+
+```sh
+export LLAMINAR_DSV4_FP8_INDEXER=1
+export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
+export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16
+export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
+export LLAMINAR_DSV4_PREFILL_R4_K64=1
+export LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096
+```
+
+Use `--moe-overlay-prefill-segment-rows 4096` **without** the max-bucket
+option above. K64 targets eligible fused R4 layers, not the standalone
+terminal layer. The mixer requires grouped BF16 and shared FP8. Routed
+prefill (`exact-q8` by default) does not change routed decode, but shared
+FP8 also changes decode. Arithmetic choices participate in graph and prefix
+identity.
+
+Cold uncached 32K prefill took 4.343 s median across four combined runs
+(4.338–4.361 s), versus 7.200 s for the published exact baseline and
+2.033 s for vLLM. This is not a general bucket-ladder result. The combined
+recipe exceeded 7 of 47 paired TP2 checks against same-build exact controls
+and a frozen CPU/FP32 reference. The mixer experiment without K64 exceeded
+two per-offset top-five limits. These are diagnostic results, not full
+multi-topology certification or evidence attributing drift to K64 alone.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without
