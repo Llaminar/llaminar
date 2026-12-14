@@ -33,6 +33,7 @@
 #include "interfaces/IWorkspaceConsumer.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
 #include "backends/cuda/CUDAGraphCapture.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -42,6 +43,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -97,6 +99,11 @@ protected:
 
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
     struct RoutedMXFP4Shape { int hidden, intermediate; };
+
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
+    void replayGroupedRoutedSmallShape(CountedRoutedArithmetic routed,
+        PrefillHCMixerArithmetic mixer, bool sharedFP8);
+#endif
 
     enum class IndexerReplayGeometry { DeepGrid, Shape };
     void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
