@@ -10,14 +10,17 @@
 
 namespace llaminar2::deepseek4::cuda::shared_fp8 {
 /** @brief Reuse the activation bank only after every Gate/Up reader retires. */
+template<unsigned Panels>
 __device__ __forceinline__ void publish(const Wave &w, unsigned rows,
-    TileScratch &scratch, cooperative_groups::grid_group grid)
+    TileScratchPanels<Panels> &scratch, cooperative_groups::grid_group grid)
 {
     using G = ::llaminar2::deepseek4::SharedFP8Geometry;
     if (!rows || rows > w.capacity) __trap();
     constexpr unsigned guColumns = 2 * G::intermediate;
-    constexpr unsigned guTiles = guColumns / G::tileColumns;
-    constexpr unsigned downTiles = G::hidden / G::tileColumns;
+    constexpr unsigned tileWidth = G::tileColumns * Panels; ///< One 64-column panel per MMA warpgroup.
+    static_assert(G::tileColumns == 64 && guColumns % tileWidth == 0 && G::hidden % tileWidth == 0);
+    constexpr unsigned guTiles = guColumns / tileWidth;
+    constexpr unsigned downTiles = G::hidden / tileWidth;
     const unsigned rowTiles = rows / G::tileRows + unsigned(rows % G::tileRows != 0);
     packActivations(w.input, w.codes, w.scales, rows, G::hidden);
     // Publish each writer's generic stores to the TMA async proxy before the grid join.
@@ -26,7 +29,7 @@ __device__ __forceinline__ void publish(const Wave &w, unsigned rows,
     for (unsigned tile = blockIdx.x; tile < rowTiles * guTiles; tile += gridDim.x)
         projectTile(w.gateUp, w.scales, w.gateUpWeightScales, w.gate, w.up,
             rows, guColumns, G::hidden, tile / guTiles * G::tileRows,
-            tile % guTiles * G::tileColumns, scratch);
+            tile % guTiles * tileWidth, scratch);
     grid.sync();
     const auto stride = std::size_t(gridDim.x) * blockDim.x;
     for (auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -43,7 +46,7 @@ __device__ __forceinline__ void publish(const Wave &w, unsigned rows,
     for (unsigned tile = blockIdx.x; tile < rowTiles * downTiles; tile += gridDim.x)
         projectTile(w.down, w.scales, w.downWeightScales, w.output, nullptr,
             rows, G::hidden, G::intermediate, tile / downTiles * G::tileRows,
-            tile % downTiles * G::tileColumns, scratch);
+            tile % downTiles * tileWidth, scratch);
     grid.sync();
 }
 

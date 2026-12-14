@@ -1,7 +1,8 @@
 #pragma once
 /** @file CUDADeepSeekV4SharedFP8Tile.cuh
  * @brief Two-slot FP8 TMA tile for a resident post CTA. All CTA threads
- * participate in barriers; only the first warpgroup owns MMA arithmetic.
+ * participate in barriers; the first Panels warpgroups own MMA arithmetic, one 64-column panel each,
+ * all reading the same staged 64-row activation block.
  */
 #include <cute/tensor.hpp>
 #include <cute/atom/mma_traits_sm90_gmma.hpp>
@@ -9,16 +10,31 @@
 #include <cuda_bf16.h>
 
 namespace llaminar2::deepseek4::cuda::shared_fp8 {
-struct alignas(1024) TileScratch {
-    unsigned char staging[2][16384]; ///< TMA owns the raw E4M3 bytes; no shared constructors.
+/**
+ * @brief Two K128 slots, each one 64x128 activation block and @p Panels 64x128 weight blocks.
+ *
+ * A CTA tile is 64 rows x (64 * Panels) columns. Warpgroup p computes the 64x64 panel at column
+ * col + 64p with exactly the single-panel GMMA, operand layout and per-K128 scale fold, so the panel
+ * count changes only how many output columns share one staged activation block (activation tile traffic
+ * falls by 1 / Panels), never the bytes published. One panel fits the fused post-attention program's
+ * scratch budget; the grouped posts run three warpgroups and bind WideTileScratch.
+ */
+template<unsigned Panels>
+struct alignas(1024) TileScratchPanels {
+    static_assert(Panels >= 1);
+    static constexpr unsigned kPanels = Panels;
+    static constexpr unsigned kStageBytes = 8192u * (1u + Panels);
+    unsigned char staging[2][kStageBytes]; ///< TMA owns the raw E4M3 bytes; no shared constructors.
     uint64_t ready[2];
 };
+using TileScratch = TileScratchPanels<1>;
+using WideTileScratch = TileScratchPanels<2>;
 /** @brief Two TMA slots overlap the next K128 transfer with the current FP8 MMA.
  * Each output CTA owns its FP32 fold, including the original per-K128 scales. */
-template<class Maps>
+template<class Maps, unsigned Panels>
 __device__ __forceinline__ void projectTile(const Maps &maps,
     const float *as, const unsigned char *ws, float *output, float *second, unsigned rows, unsigned n, unsigned k,
-    unsigned row, unsigned col, TileScratch &scratch)
+    unsigned row, unsigned tileCol, TileScratchPanels<Panels> &scratch)
 {
     using namespace cute;
     using E = float_e4m3_t;
@@ -29,7 +45,10 @@ __device__ __forceinline__ void projectTile(const Maps &maps,
     auto &staging=scratch.staging;
     auto &ready=scratch.ready;
     const auto mma=make_tiled_mma(Op{});
-    const bool ownsMma = threadIdx.x < 128;
+    constexpr unsigned stageBytes = TileScratchPanels<Panels>::kStageBytes;
+    const bool ownsMma = threadIdx.x < 128 * Panels;
+    const unsigned panel = ownsMma ? threadIdx.x / 128 : 0;
+    const unsigned col = tileCol + 64 * panel; ///< This warpgroup's 64-column panel.
     const auto thr=mma.get_slice(threadIdx.x % 128);
     auto part=partition_fragment_C(mma,Shape<_64,_64>{});
     auto acc=part;
@@ -37,9 +56,11 @@ __device__ __forceinline__ void projectTile(const Maps &maps,
     const auto address=[](const void *p){return unsigned(__cvta_generic_to_shared(p));};
     const auto issue=[&](unsigned slot,unsigned offset){
         if (threadIdx.x==0) {
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16384;" :: "r"(address(ready+slot)) : "memory");
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(address(ready+slot)), "r"(stageBytes) : "memory");
             SM90_TMA_LOAD_2D::copy(&maps.a,ready+slot,0,staging[slot],int(offset),int(row));
-            SM90_TMA_LOAD_2D::copy(&maps.b,ready+slot,0,staging[slot]+8192,int(offset),int(col));
+#pragma unroll
+            for (unsigned p=0;p<Panels;++p)
+                SM90_TMA_LOAD_2D::copy(&maps.b,ready+slot,0,staging[slot]+8192*(1+p),int(offset),int(tileCol+64*p));
         }
     };
     if (threadIdx.x==0) {
@@ -64,7 +85,7 @@ __device__ __forceinline__ void projectTile(const Maps &maps,
                 : "=r"(done) : "r"(address(ready+slot)),"r"((block/2)%2) : "memory");
         } while (!done);
         auto a=make_tensor(make_smem_ptr(reinterpret_cast<E *>(staging[slot])),ALayout{});
-        auto b=make_tensor(make_smem_ptr(reinterpret_cast<E *>(staging[slot]+8192)),BLayout{});
+        auto b=make_tensor(make_smem_ptr(reinterpret_cast<E *>(staging[slot]+8192*(1+panel))),BLayout{});
         auto fa=thr.make_fragment_A(thr.partition_A(a));
         auto fb=thr.make_fragment_B(thr.partition_B(b));
         if (ownsMma) {

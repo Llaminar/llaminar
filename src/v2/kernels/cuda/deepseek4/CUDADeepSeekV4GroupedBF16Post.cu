@@ -121,11 +121,13 @@ __device__ __forceinline__ void executeGroupedBF16Post(
         reinterpret_cast<scored256::Stage *>(storage));
     if constexpr (SharedFP8)
     {
-        static_assert(sizeof(shared_fp8::TileScratch) <= kGroupedBF16PostDynamicBytes);
+        // Three resident warpgroups and the whole dynamic bank: two MMA panels share each activation block.
+        static_assert(sizeof(shared_fp8::WideTileScratch) <= kGroupedBF16PostDynamicBytes &&
+            kGroupedBF16PostThreads >= 128u * shared_fp8::WideTileScratch::kPanels);
         // The final shared Down grid join retires the codes/scales loan and
         // phase scratch before the routed phase can overwrite either bank.
         shared_fp8::publish(*sharedFP8, rows,
-            *reinterpret_cast<shared_fp8::TileScratch *>(storage), grid);
+            *reinterpret_cast<shared_fp8::WideTileScratch *>(storage), grid);
     }
     expert::owner_body::resetResidentOwnerCountsLanes(*owner,rows);
     grid.sync();
