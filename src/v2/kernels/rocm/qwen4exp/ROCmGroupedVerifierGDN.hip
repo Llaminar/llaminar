@@ -109,9 +109,13 @@ namespace
 std::size_t groupedVerifierGDNScratchBytes(
     int row_capacity, int hidden, int low_rank, int n_v_heads) noexcept
 {
-    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    // Pad ExactRows buckets [2..8] -> 8 and [9..16] -> 16 so transposed Compact8Fast / Compact16Fast
+    // Scalar-K$ scratch layouts fit identically without extra PMA BOM (overlaid SerialGraphFamily bank).
+    const int scratch_rows =
+        (row_capacity <= 1) ? 1 : (row_capacity <= 8 ? 8 : (row_capacity <= 16 ? 16 : row_capacity));
+    const std::size_t m = static_cast<std::size_t>(scratch_rows);
     const std::size_t n_z = static_cast<std::size_t>(n_v_heads > 0 ? n_v_heads : 1) * 128u;
-    std::size_t off = hcPrefixScratchBytes(row_capacity, hidden, low_rank);
+    std::size_t off = hcPrefixScratchBytes(scratch_rows, hidden, low_rank);
     off += align64(m * n_z * sizeof(std::int8_t));
     off += align64(m * (n_z / 32u) * sizeof(float2));
     return off;
@@ -195,7 +199,8 @@ hipError_t prepareROCmGroupedVerifierGDN(
             const int z_cb = bound.w_z.quantised.codebook_id;
             const int out_cb = bound.w_out.quantised.codebook_id;
             const void *fast_fn = nullptr;
-            if (bound.row_capacity == 8 && bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
+            if (bound.row_capacity >= 2 && bound.row_capacity <= 8 &&
+                bound.n_k_heads == 4 && bound.n_v_heads == 12 &&
                 bound.w_qkv.k_partitions == 16 &&
                 bound.w_z.k_partitions == 16 &&
                 bound.w_out.k_partitions == 16 &&
@@ -261,7 +266,7 @@ hipError_t prepareROCmGroupedVerifierGDN(
         }
     }
     else if (st == hipSuccess && !uses_gen && warp_size == 64 && cu_count == 60 &&
-             bound.row_capacity == 16 &&
+             bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
              bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
              bound.hc.hc_down.quantised.codebook_id == 19 &&
              bound.hc.hc_up.quantised.codebook_id == 19 &&

@@ -73,6 +73,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
      * `QKNorm` + `RoPE` + inline FP16 `KV_CACHE_APPEND` with ring cursor advance) into ONE cooperative
      * launch on 60-CU GFX9 (`0-ULP` bit-identical to unfused stages, `0B` spills).
      */
+    template <bool InlineEmbeddingPP>
     __global__ __launch_bounds__(kThreads1024, 1)
     void groupedVerifierDenseFAM1WithInputMixKernel(GroupedVerifierQSAPreInvocation inv)
     {
@@ -171,7 +172,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
             auto run_norm_embedding = [&]() __attribute__((always_inline)) {
                 float *warp_sums = reinterpret_cast<float *>(lds_raw);
                 auto *lds_vals4 = reinterpret_cast<float4 *>(lds_raw + 256u);
-                if (inv.mtp_mix.inline_embedding_peer_push_enabled)
+                if constexpr (InlineEmbeddingPP)
                 {
                     inline_pp::rocmInlinePeerPushP4Small2560<false>(
                         inv.mtp_mix.inline_embedding_peer_push,
@@ -249,7 +250,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 return rocm_integer_contract::signedDot4(a.w, static_cast<int>(w.w), acc);
             };
 
-            if (inv.mtp_mix.inline_embedding_peer_push_enabled)
+            if constexpr (InlineEmbeddingPP)
             {
                 // Disjoint from gridBarrier1024 [0..63] AND prefillGridSync<0..7> (words 0,16,...,112)!
                 auto *nh_arr = bar + inline_pp::kOverlapNormHiddenArrWordOffset;  // byte 272 (CL4)
@@ -588,9 +589,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         return reinterpret_cast<const void *>(groupedVerifierDenseFAM1Kernel);
     }
 
-    const void *getDenseFAM1WithInputMixVerifierKernelFast() noexcept
+    const void *getDenseFAM1WithInputMixVerifierKernelFast(bool inline_embedding_pp) noexcept
     {
-        return reinterpret_cast<const void *>(groupedVerifierDenseFAM1WithInputMixKernel);
+        return inline_embedding_pp
+                   ? reinterpret_cast<const void *>(groupedVerifierDenseFAM1WithInputMixKernel<true>)
+                   : reinterpret_cast<const void *>(groupedVerifierDenseFAM1WithInputMixKernel<false>);
     }
 
     const void *getDenseFAM1PostVerifierKernelFast() noexcept

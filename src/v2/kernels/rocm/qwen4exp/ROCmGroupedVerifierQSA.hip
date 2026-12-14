@@ -28,7 +28,7 @@ namespace detail
     const void *getQSAPreVerifierCompact1KernelFast(int qkv) noexcept;
     const void *getQSAPostVerifierCompact1Q6KKernelFast() noexcept;
     const void *getDenseFAM1PreVerifierKernelFast() noexcept;
-    const void *getDenseFAM1WithInputMixVerifierKernelFast() noexcept;
+    const void *getDenseFAM1WithInputMixVerifierKernelFast(bool inline_embedding_pp) noexcept;
     const void *getDenseFAM1PostVerifierKernelFast() noexcept;
     const void *getQSAPreVerifierKernelGen() noexcept;
     const void *getQSAPostVerifierKernelGen() noexcept;
@@ -102,8 +102,11 @@ const void *resolveROCmGroupedVerifierQSAPostKernel(
 
 std::size_t groupedVerifierQSAPreScratchBytes(int row_capacity, int hidden, int low_rank) noexcept
 {
-    const std::size_t hc_bytes = hcPrefixScratchBytes(row_capacity, hidden, low_rank);
-    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    // Pad ExactRows buckets [2..8] -> 8 and [9..16] -> 16 so transposed Scalar-K$ scratch strides stay fixed.
+    const int scratch_rows =
+        (row_capacity <= 1) ? 1 : (row_capacity <= 8 ? 8 : (row_capacity <= 16 ? 16 : row_capacity));
+    const std::size_t hc_bytes = hcPrefixScratchBytes(scratch_rows, hidden, low_rank);
+    const std::size_t m = static_cast<std::size_t>(scratch_rows);
     const std::size_t h = static_cast<std::size_t>(hidden > 0 ? hidden : 64);
     const std::size_t mix_bytes =
         align64(kBarrierBytes) +
@@ -114,7 +117,9 @@ std::size_t groupedVerifierQSAPreScratchBytes(int row_capacity, int hidden, int 
 
 std::size_t groupedVerifierQSAPostScratchBytes(int row_capacity, int feature_dim) noexcept
 {
-    const std::size_t m = static_cast<std::size_t>(row_capacity > 0 ? row_capacity : 1);
+    const int scratch_rows =
+        (row_capacity <= 1) ? 1 : (row_capacity <= 8 ? 8 : (row_capacity <= 16 ? 16 : row_capacity));
+    const std::size_t m = static_cast<std::size_t>(scratch_rows);
     const std::size_t f = static_cast<std::size_t>(feature_dim > 0 ? feature_dim : 32);
     return align64(kBarrierBytes) + align64(m * f * sizeof(std::int8_t)) + align64(m * (f / 32u) * sizeof(float2));
 }
@@ -222,7 +227,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
           bound.local_q_heads == 12 && bound.wq.n == 6144));
 
     if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
-        bound.row_capacity == 16 &&
+        bound.row_capacity >= 9 && bound.row_capacity <= 16 &&
         bound.hc.hidden == 2560 && bound.hc.low_rank == 320 &&
         bound.hc.hc_down.quantised.codebook_id == 19 &&
         bound.hc.hc_up.quantised.codebook_id == 19 &&
@@ -304,7 +309,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
              bound.mtp_mix.fc.k_partitions == 16 &&
              bound.mtp_mix.fc.n == 2560 && bound.mtp_mix.fc.k == 5120)
     {
-        fn = detail::getDenseFAM1WithInputMixVerifierKernelFast();
+        fn = detail::getDenseFAM1WithInputMixVerifierKernelFast(bound.mtp_mix.inline_embedding_peer_push_enabled);
         uses_gen = false;
         needs_iq = false;
         if (bound.hc.optional_read_logits_omittable)
@@ -366,7 +371,7 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     if (bound.mtp_mix.inline_embedding_peer_push_enabled)
     {
         const auto &pp = bound.mtp_mix.inline_embedding_peer_push;
-        if (fn != detail::getDenseFAM1WithInputMixVerifierKernelFast() ||
+        if (fn != detail::getDenseFAM1WithInputMixVerifierKernelFast(true) ||
             grid_blocks != 60u || launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||
             bound.hc.hidden != 2560 || bound.mtp_mix.embedding_in_out == nullptr ||
@@ -452,7 +457,7 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
         st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
 
     if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
-        invocation.row_capacity == 16 &&
+        invocation.row_capacity >= 9 && invocation.row_capacity <= 16 &&
         invocation.hidden == 2560 && invocation.feature_dim == 1536 &&
         invocation.wo.k_partitions == 16)
     {

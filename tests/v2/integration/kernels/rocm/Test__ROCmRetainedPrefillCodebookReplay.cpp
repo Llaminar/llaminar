@@ -3667,6 +3667,10 @@ TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNQSAScalarKZeroULPRepla
             };
             const std::vector<GDNCase> gdn_cases = {
                 {"SK_GDN_Q8_Q8AB_C8_L8_PW",  "Q8_0", "Q8_0", "Q8_0", 8,  8,  ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q8_Q8AB_C3_L3_EX",  "Q8_0", "Q8_0", "Q8_0", 3,  3,  ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q5_C3_L3_EX",   "Q5_K", "Q6_K", "Q5_K", 3,  3,  ABKind::FP16, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q5Q6Q5_C11_L11_EX", "Q5_K", "Q6_K", "Q5_K", 11, 11, ABKind::FP16, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_GDN_Q8_Q8AB_C11_L9_EX", "Q8_0", "Q8_0", "Q8_0", 11, 9,  ABKind::Q8_0, false, GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_GDN_Q8_Q8AB_C16_L16_PW","Q8_0", "Q8_0", "Q8_0", 16, 16, ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_GDN_Q8_Q8AB_C16_L1",    "Q8_0", "Q8_0", "Q8_0", 16, 1,  ABKind::Q8_0, false, GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_GDN_Q8_Q8AB_C16_L11",   "Q8_0", "Q8_0", "Q8_0", 16, 11, ABKind::Q8_0, true,  GPUPreparedWeightPoolLayout::SourceNative},
@@ -3898,6 +3902,10 @@ TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNQSAScalarKZeroULPRepla
             };
             const std::vector<QSACase> qsa_cases = {
                 {"SK_QSA_Q8_C8_L8_595",     "Q8_0", 8,  8,  595,   false, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C3_L3_595_EX",  "Q8_0", 3,  3,  595,   false, true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q6_C3_L3_64K_EX",  "Q6_K", 3,  3,  65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q8_C11_L11_64K_EX","Q8_0", 11, 11, 65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
+                {"SK_QSA_Q6_C11_L9_595_EX", "Q6_K", 11, 9,  595,   false, false, GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_QSA_Q8_C8_L5_64K",     "Q8_0", 8,  5,  65400, true,  false, GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_QSA_Q8_C8_L8_64K",     "Q8_0", 8,  8,  65400, true,  true,  GPUPreparedWeightPoolLayout::SourceNative},
                 {"SK_QSA_Q6_C8_L8_64K_PBP", "Q6_K", 8,  8,  65400, true,  true,  GPUPreparedWeightPoolLayout::MigrationReusable},
@@ -4158,14 +4166,14 @@ TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNQSAScalarKZeroULPRepla
                     EXPECT_EQ(std::memcmp(fp_out_1.data(), fp_out_2.data(), static_cast<std::size_t>(c.live_m) * H * sizeof(float)), 0)
                         << c.label << " post det";
 
-                    // Independent non-ScalarK QSAPost1024 oracle (cap=15 when live<=15, or serial M=1 cap=15 live=1 per row!)
-                    DeviceBuf<float> d_s_attn(15u * Qs), d_s_gate(15u * Qs), d_s_out(15u * H);
+                    // Independent serial M=1 QSA Post oracle (row_capacity == 1 -> Compact1 / DenseFAM1Post, distinct from Compact8/16!)
+                    DeviceBuf<float> d_s_attn(1u * Qs), d_s_gate(1u * Qs), d_s_out(1u * H);
                     DeviceBuf<std::int32_t> d_one(1u);
                     d_one.upload(std::vector<std::int32_t>{1}, stream.stream);
-                    const std::size_t s_sc_bytes = vqsa::groupedVerifierQSAPostScratchBytes(15, Qs);
+                    const std::size_t s_sc_bytes = vqsa::groupedVerifierQSAPostScratchBytes(1, Qs);
                     DeviceBuf<std::uint8_t> d_s_sc(s_sc_bytes);
                     vqsa::GroupedVerifierQSAPostInvocation s_inv{};
-                    s_inv.row_capacity = 15; // bypasses both Compact8 (2..8) and Compact16 (16) -> general QSAPost1024Kernel!
+                    s_inv.row_capacity = 1; // serial M=1 oracle, distinct from both Compact8 (2..8) and Compact16 (9..16)
                     s_inv.live_rows = d_one.ptr;
                     s_inv.hidden = H;
                     s_inv.feature_dim = Qs;
@@ -4181,7 +4189,7 @@ TEST(ROCmRetainedPrefillCodebookReplay, GroupedVerifierGDNQSAScalarKZeroULPRepla
 
                     std::vector<float> serial_attn(static_cast<std::size_t>(c.live_m) * Qs);
                     std::vector<float> serial_out(static_cast<std::size_t>(c.live_m) * H);
-                    std::vector<float> row_attn_buf(15u * Qs, 0.0f), row_gate_buf(15u * Qs, 0.0f);
+                    std::vector<float> row_attn_buf(1u * Qs, 0.0f), row_gate_buf(1u * Qs, 0.0f);
                     for (int r = 0; r < c.live_m; ++r)
                     {
                         std::copy_n(h_attn_in.data() + static_cast<std::size_t>(r) * Qs, Qs, row_attn_buf.data());

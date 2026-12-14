@@ -2261,7 +2261,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         }
 
         std::size_t tail_off = 0;
-        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, cap, H, R, tail_off);
+        // Scratch is padded to 8 rows in groupedVerifierGDNScratchBytes() for ExactRows [2..8]
+        // so transposed Scalar-K$ mixed_q8/mixed_meta strides stay fixed at 8 while I/O buffers use `cap`.
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 8, H, R, tail_off);
         std::uint32_t *bar_ptr = hc_sc.bar;
         unsigned barrier_phase = 0u;
 
@@ -2887,7 +2889,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
         // Phase 6b: 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
         //           || parallel OutCB==8 Q6_K LUT init on idle waves 4..7 (eliminates Phase 7 CTA barrier!)
-        const std::size_t m_cap = static_cast<std::size_t>(cap);
+        constexpr std::size_t m_cap = 8u;
         auto *raw_scratch = static_cast<std::uint8_t *>(inv.scratch);
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
         auto *gdn_out_sc = reinterpret_cast<float *>(
@@ -3109,7 +3111,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         }
 
         std::size_t tail_off = 0;
-        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, cap, H, R, tail_off);
+        // Scratch is padded to 16 rows in groupedVerifierGDNScratchBytes() for ExactRows [9..16].
+        const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 16, H, R, tail_off);
         std::uint32_t *bar_ptr = hc_sc.bar;
         unsigned barrier_phase = 0u;
 
@@ -3717,7 +3720,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 
         // Phase 6b: All-60-CTA 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
         //           || parallel OutCB==8 Q6_K LUT init on idle waves 4..7 (eliminates Phase 7 CTA barrier!)
-        const std::size_t m_cap = static_cast<std::size_t>(cap);
+        constexpr std::size_t m_cap = 16u;
         auto *raw_scratch = static_cast<std::uint8_t *>(inv.scratch);
         auto *gdn_out_q8 = reinterpret_cast<std::int8_t *>(raw_scratch + tail_off);
         auto *gdn_out_sc = reinterpret_cast<float *>(

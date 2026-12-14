@@ -615,7 +615,9 @@ namespace llaminar2
                     LMHeadShadowLaunchStatus st = LMHeadShadowLaunchStatus::Error;
 #ifdef HAVE_ROCM
                     if (fused.rocm_fused_peer_push_allgather &&
-                        fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed &&
+                        (fused.shadow_phase == ShadowScreenPhase::ScreenAndSeed ||
+                         fused.shadow_phase == ShadowScreenPhase::DraftScreenAndSeedUnrefined ||
+                         fused.shadow_phase == ShadowScreenPhase::DraftShortlistScreenAndSeed) &&
                         params_.device_id.is_rocm())
                     {
                         auto *rocm_gemm = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(lm_gemm);

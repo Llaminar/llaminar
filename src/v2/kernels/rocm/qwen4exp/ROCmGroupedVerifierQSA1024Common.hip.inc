@@ -1407,19 +1407,21 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         if (__builtin_expect(live > 0, 1))
         {
             std::size_t tail_off = 0;
-            const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
             unsigned barrier_phase = 0u;
             const int q_stride = __builtin_amdgcn_readfirstlane(inv.local_q_heads * 256);
             const int kv_stride = __builtin_amdgcn_readfirstlane(inv.local_kv_heads * 256);
             const int wq_n = __builtin_amdgcn_readfirstlane(inv.wq.n);
             auto *lds_raw = reinterpret_cast<std::uint8_t *>(shared.prefix);
             auto *lds_fold = reinterpret_cast<float *>(lds_raw + kDense1024FoldOffBytes);
+            const bool is_fast_sk8 =
+                (QkvCB == 19 || QkvCB == 8) &&
+                (inv.row_capacity >= 2 && inv.row_capacity <= 8 && wq_n == 3072 && kv_stride == 512 &&
+                 inv.wq.k_partitions == 16 && inv.wk.k_partitions == 16 && inv.wv.k_partitions == 16);
+            const VerifierHCScratch hc_sc =
+                bindHCScratch(inv.scratch, is_fast_sk8 ? 8 : inv.row_capacity, H, R, tail_off);
 
             if constexpr (QkvCB == 19 || QkvCB == 8)
             {
-                const bool is_fast_sk8 =
-                    (inv.row_capacity == 8 && wq_n == 3072 && kv_stride == 512 &&
-                     inv.wq.k_partitions == 16 && inv.wk.k_partitions == 16 && inv.wv.k_partitions == 16);
                 if (__builtin_expect(is_fast_sk8, 1))
                 {
                     // Phases 1-3: Proven 2L/col Pipe=4 Compact8 HC Prefix (idle-CTA HC_Down preload, FP32 Injection
@@ -1851,7 +1853,8 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
         if (__builtin_expect(live > 0, 1))
         {
             std::size_t tail_off = 0;
-            const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, inv.row_capacity, H, R, tail_off);
+            // Scratch is padded to 16 rows in groupedVerifierQSAPreScratchBytes() for ExactRows [9..16].
+            const VerifierHCScratch hc_sc = bindHCScratch(inv.scratch, 16, H, R, tail_off);
             unsigned barrier_phase = 0u;
 
             // Phases 1-3: Silicon-tuned P1_Fast + Prod P2 (FP32/Q8 Injection hidden in waves 12..15) +
@@ -2100,10 +2103,13 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 
         if constexpr (WoCB == 19 || WoCB == 8)
         {
-            if (__builtin_expect(inv.row_capacity == 8 && F == 1536 && inv.wo.k_partitions == 16, 1))
+            if (__builtin_expect(
+                    inv.row_capacity >= 2 && inv.row_capacity <= 8 && F == 1536 && inv.wo.k_partitions == 16, 1))
             {
                 // Phase 1: Vectorized 8-lane DPP sigmoid(fa_gate) * attn + transposed SingleQ8 (`live = 1..8`)
-                auto *attn_sc_T = reinterpret_cast<float *>(attn_meta);
+                // Scratch is padded to 8 rows in groupedVerifierQSAPostScratchBytes() for ExactRows [2..8].
+                auto *attn_sc_T = reinterpret_cast<float *>(
+                    raw + align64(kBarrierBytes) + align64(8u * 1536u * sizeof(std::int8_t)));
                 const int total_blocks = live * 48;
                 const int b0 = __builtin_amdgcn_readfirstlane((bid * total_blocks) / kGrid);
                 const int b1 = __builtin_amdgcn_readfirstlane(((bid + 1) * total_blocks) / kGrid);

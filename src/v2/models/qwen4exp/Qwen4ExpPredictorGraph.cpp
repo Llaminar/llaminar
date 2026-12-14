@@ -303,32 +303,13 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     const auto draft_diet = resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet);
     std::string logits_ready;
     bool terminal_allgather_fused = false;
-    if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
-    {
-        auto phase_a = *fused_shard_argmax;
-        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftShortlistScreenAndSeed;
-        phase_a.draft_shortlist_prefix_cols = computeMTPDraftShardPrefixCols(
-            phase_a.vocab_offset, globals.headRows(), draft_diet.shortlist_size);
-        phase_a.draft_shortlist_min_extra = std::max(0, input.draft_shortlist_min_extra);
-        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
-            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
-            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
-    }
-    else if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::UnrefinedQ4Shadow)
-    {
-        auto phase_a = *fused_shard_argmax;
-        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftScreenAndSeedUnrefined;
-        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
-            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
-            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
-    }
-    else if (use_shadow_screen)
-    {
-        const int gather_offset_floats = static_cast<int>(
-            NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.tokens().capacity()));
-        bool fuse_rocm_pp_ag = false;
+    const int shadow_gather_offset_floats = static_cast<int>(
+        NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.tokens().capacity()));
+    bool fuse_rocm_pp_ag = false;
 #ifdef HAVE_ROCM
-        PeerPushBinding rocm_pp{};
+    PeerPushBinding rocm_pp{};
+    if (use_shadow_screen)
+    {
         const auto *local_tp = dynamic_cast<const ILocalTPContext *>(config_.tp_ctx);
         if (device.is_rocm() &&
             local_tp &&
@@ -341,11 +322,52 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             rocm_pp.layout.blocks >= 1u &&
             rocm_pp.layout.bank_elements >= 2u &&
             rocm_pp.rank == config_.tp_device_idx &&
-            gather_offset_floats >= 2)
+            shadow_gather_offset_floats >= 2)
         {
             fuse_rocm_pp_ag = true;
         }
+    }
 #endif
+    if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::ShortlistQ4Shadow)
+    {
+        auto phase_a = *fused_shard_argmax;
+        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftShortlistScreenAndSeed;
+        phase_a.draft_shortlist_prefix_cols = computeMTPDraftShardPrefixCols(
+            phase_a.vocab_offset, globals.headRows(), draft_diet.shortlist_size);
+        phase_a.draft_shortlist_min_extra = std::max(0, input.draft_shortlist_min_extra);
+#ifdef HAVE_ROCM
+        if (fuse_rocm_pp_ag)
+        {
+            phase_a.rocm_fused_peer_push_allgather = true;
+            phase_a.rocm_peer_push_binding = rocm_pp;
+            phase_a.rocm_fused_allgather_offset_floats = shadow_gather_offset_floats;
+            terminal_allgather_fused = true;
+        }
+#endif
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
+    }
+    else if (use_shadow_screen && draft_diet.head_mode == MTPDraftHeadMode::UnrefinedQ4Shadow)
+    {
+        auto phase_a = *fused_shard_argmax;
+        phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::DraftScreenAndSeedUnrefined;
+#ifdef HAVE_ROCM
+        if (fuse_rocm_pp_ag)
+        {
+            phase_a.rocm_fused_peer_push_allgather = true;
+            phase_a.rocm_peer_push_binding = rocm_pp;
+            phase_a.rocm_fused_allgather_offset_floats = shadow_gather_offset_floats;
+            terminal_allgather_fused = true;
+        }
+#endif
+        logits_ready = Qwen4ExpPredictorBuilder::appendVocabulary(
+            graph, *arena_, context, globals, *prepared_weight_store_, serial_lm_width,
+            head_ready, phase_a, config_.lm_head_shadow_screen_policy);
+    }
+    else if (use_shadow_screen)
+    {
+        const int gather_offset_floats = shadow_gather_offset_floats;
         auto phase_a = *fused_shard_argmax;
         phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
 #ifdef HAVE_ROCM
