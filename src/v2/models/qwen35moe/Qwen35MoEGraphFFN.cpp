@@ -48,6 +48,8 @@ namespace llaminar2
         }
         ++routed_layer_specialization_attempts_;
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         const bool mtp_sidecar_context = identity.workload() == GraphLayerWorkload::MTPDepth;
         const int mtp_depth_idx = identity.predictorDepth().value_or(-1);
         const int effective_top_k = mtp_sidecar_context

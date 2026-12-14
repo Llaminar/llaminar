@@ -5097,46 +5097,49 @@ namespace llaminar2
                         throw std::logic_error(
                             "Qwen35 MoE rooted overlay shared reduction has an incomplete participant contract");
                     }
-                    const auto fwd_in = modelForwardInput();
-                    const bool cuda_mapped_shared_phase_ok =
-                        (!forwardPhaseAllowsDecodeTopology() &&
-                         fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
-                         (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                          fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
-                         fwd_in.seq_len > 1) ||
-                        (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
-                         (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                          fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
-                          fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
-                         fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
-                         !ctx.mapped_intermediate_shards);
-                    const bool rocm_mapped_shared_phase_ok =
-                        ((fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
-                          (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                           fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
-                          fwd_in.seq_len > 1) ||
-                         (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
-                          (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                           fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
-                           fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
-                          fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16)) &&
-                        !ctx.mapped_intermediate_shards;
-                    const bool can_fuse_cuda_mapped_shared =
-                        config_.flash_next &&
-                        ((device.is_cuda() && cuda_mapped_shared_phase_ok) ||
-                         (device.is_rocm() && rocm_mapped_shared_phase_ok)) &&
-                        fwd_in.batch_size == 1 &&
-                        node_local_route_transport ==
-                            MoEOverlayNodeLocalRouteTransport::MappedSparse &&
-                        config_.moe.node_local_route_exchange != nullptr &&
-                        !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
-                        rebalance_sidebands.empty() &&
-                        !current_batch_llep_plan_params.has_value() &&
-                        shared_device == device &&
-                        !shared_ffn_serialized_after_ffn_terminal &&
-                        !captured_overlay_routed_unit_terminal.empty() &&
-                        batch_size == 1 &&
-                        total_tokens >= 1;
+                    bool can_fuse_cuda_mapped_shared = false;
+                    if (config_.flash_next)
+                    {
+                        const auto fwd_in = modelForwardInput();
+                        const bool cuda_mapped_shared_phase_ok =
+                            (!forwardPhaseAllowsDecodeTopology() &&
+                             fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                             fwd_in.seq_len > 1) ||
+                            (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                              fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                             fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
+                             !ctx.mapped_intermediate_shards);
+                        const bool rocm_mapped_shared_phase_ok =
+                            ((fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                              fwd_in.seq_len > 1) ||
+                             (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                               fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                              fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16)) &&
+                            !ctx.mapped_intermediate_shards;
+                        can_fuse_cuda_mapped_shared =
+                            ((device.is_cuda() && cuda_mapped_shared_phase_ok) ||
+                             (device.is_rocm() && rocm_mapped_shared_phase_ok)) &&
+                            fwd_in.batch_size == 1 &&
+                            node_local_route_transport ==
+                                MoEOverlayNodeLocalRouteTransport::MappedSparse &&
+                            config_.moe.node_local_route_exchange != nullptr &&
+                            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                            rebalance_sidebands.empty() &&
+                            !current_batch_llep_plan_params.has_value() &&
+                            shared_device == device &&
+                            !shared_ffn_serialized_after_ffn_terminal &&
+                            !captured_overlay_routed_unit_terminal.empty() &&
+                            batch_size == 1 &&
+                            total_tokens >= 1;
+                    }
                     if (can_fuse_cuda_mapped_shared)
                     {
                         if (auto *ordered_node = graph.getNode(captured_overlay_routed_unit_terminal))

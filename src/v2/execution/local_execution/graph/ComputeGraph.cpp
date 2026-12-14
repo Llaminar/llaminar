@@ -1632,6 +1632,12 @@ namespace llaminar2
             setRetainedParticipantSourcePlan(other.participant_source_plan_);
 
         if(other.isWorkspaceDeclaration())markWorkspaceDeclaration();
+        if (other.compute_node_budget_mode_ ==
+            GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024)
+        {
+            compute_node_budget_mode_ =
+                GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024;
+        }
         if (other.nodes_.empty())
         {
             return *this;

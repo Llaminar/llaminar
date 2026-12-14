@@ -62,6 +62,23 @@ namespace llaminar2
     };
 
     /**
+     * @brief Typed Layer-2 compute-node budget policy for a recorded model graph.
+     *
+     * Every CUDA/HIP graph unconditionally obeys the Layer-1 hard ceiling
+     * (`kGPUGraphComputeNodeHardLimit = 1024`). Models migrated to persistent
+     * per-layer megakernels (default) additionally enforce the Layer-2 per-layer
+     * formula `min(1024, 32 + 8 * L)`. Legacy un-migrated models (such as
+     * non-`flash_next` Qwen35MoE) opt into `LegacyFragmentedModelCeiling1024`,
+     * which still enforces Layer-1 `<= 1024` without applying the megakernel
+     * per-layer formula.
+     */
+    enum class GraphComputeNodeBudgetMode : uint8_t
+    {
+        PersistentMegakernelPerLayer = 0,  ///< Default: enforce Layer-1 (<= 1024) and Layer-2 (min(1024, 32 + 8*L)).
+        LegacyFragmentedModelCeiling1024,  ///< Legacy non-megakernel model: enforce Layer-1 (<= 1024) only.
+    };
+
+    /**
      * @brief Domain-wide identity for one participant-local capture unit.
      *
      * Heterogeneous graphs may legitimately contain different work on sibling
@@ -924,6 +941,18 @@ namespace llaminar2
             return executable_memory_class_;
         }
 
+        /** @brief Declare the Layer-2 compute-node budget policy for this model graph. */
+        void setComputeNodeBudgetMode(GraphComputeNodeBudgetMode mode) noexcept
+        {
+            compute_node_budget_mode_ = mode;
+        }
+
+        /** @return Typed Layer-2 compute-node budget policy for this graph. */
+        [[nodiscard]] GraphComputeNodeBudgetMode computeNodeBudgetMode() const noexcept
+        {
+            return compute_node_budget_mode_;
+        }
+
         /**
          * @brief Get the terminal node name
          *
@@ -984,6 +1013,8 @@ namespace llaminar2
         uint64_t topology_generation_ = 1;               ///< Monotonic captured-topology identity; zero is never published.
         GPUGraphExecutableClass executable_memory_class_ =
             GPUGraphExecutableClass::General; ///< Admission/capture shape, preserved across request reset.
+        GraphComputeNodeBudgetMode compute_node_budget_mode_ =
+            GraphComputeNodeBudgetMode::PersistentMegakernelPerLayer; ///< Default fail-closed Layer-2 budget policy.
         ExecutionPurpose purpose_=ExecutionPurpose::Executable; ///< Monotone non-executable purpose; moves/merges preserve it.
         std::shared_ptr<const IRetainedGraphParticipantSourcePlan> participant_source_plan_;
         std::shared_ptr<IRetainedGraphStorageBoundary> storage_boundary_;

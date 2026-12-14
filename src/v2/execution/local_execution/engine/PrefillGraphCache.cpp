@@ -386,7 +386,8 @@ namespace llaminar2
         GraphCaptureDependencyLedger *dependency_ledger,
         std::unique_ptr<StageTimeline> captured_stage_timeline,
         std::size_t expected_cuda_arrival_sites,
-        std::size_t model_layer_count)
+        std::size_t model_layer_count,
+        bool enforce_per_layer_compute_node_budget)
     {
         auto it = entries_.find(key);
         if (it == entries_.end() ||
@@ -501,22 +502,25 @@ namespace llaminar2
             return false;
         }
 
-        const std::size_t effective_layer_count =
-            model_layer_count > 0u
-                ? model_layer_count
-                : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
-        try
+        if (enforce_per_layer_compute_node_budget)
         {
-            enforceRecordedModelGraphComputeNodeBudget(
-                pending_capture->computeNodeCount(),
-                effective_layer_count,
-                pending_capture->backendName(),
-                "PrefillGraphCache::captureAndInstantiate");
-        }
-        catch (...)
-        {
-            reset_entry_on_capture_failure();
-            throw;
+            const std::size_t effective_layer_count =
+                model_layer_count > 0u
+                    ? model_layer_count
+                    : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
+            try
+            {
+                enforceRecordedModelGraphComputeNodeBudget(
+                    pending_capture->computeNodeCount(),
+                    effective_layer_count,
+                    pending_capture->backendName(),
+                    "PrefillGraphCache::captureAndInstantiate");
+            }
+            catch (...)
+            {
+                reset_entry_on_capture_failure();
+                throw;
+            }
         }
 
         if (!pending_capture->instantiate())

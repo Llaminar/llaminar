@@ -2696,6 +2696,59 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
     }
 
+    // Account for LMHeadStage's SerialGraphFamily control & ROCm mapped-output
+    // redirect scratch (LMHeadStage.cpp:1232-1263) whenever this participant owns
+    // a terminal vocabulary projection (quantized or floating).
+    if (geometry.device.is_gpu() && weightScopeOwnsTerminal(geometry.weight_components))
+    {
+        const bool has_terminal_projection = std::any_of(
+            profile.tensors.begin(), profile.tensors.end(),
+            [&](const TensorSizeInfo& tensor) {
+                return WorkspaceMemoryEstimator::ownsProjectionSource(tensor, profile, geometry) &&
+                       (isTerminalProjectionWeight(tensor.name) ||
+                        workspaceSourceRole(tensor, profile, geometry) == WeightRole::Embedding);
+            });
+        if (has_terminal_projection)
+        {
+            WorkspaceRequirements lm_head_control;
+            lm_head_control.buffers.emplace_back(
+                GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION,
+                sizeof(std::uint32_t),
+                256,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
+            if (geometry.device.is_rocm() && profile.vocab_size > 0)
+            {
+                // Mapped FP32 logits redirect is used for compact single-row
+                // (or MTP-target) decode outputs, never for diagnostic all-row
+                // prefill dumps.
+                const int effective_m = std::max(1, geometry.mtp_target_query_rows);
+                const size_t local_vocab =
+                    geometry.mtp_terminal_logits_layout ==
+                            MTPTerminalLogitsLayout::FullVocabularyPerParticipant
+                        ? static_cast<size_t>(profile.vocab_size)
+                        : shardColumns(static_cast<size_t>(profile.vocab_size),
+                                       geometry.total_shards);
+                const size_t redirect_bytes = checkedMultiply(
+                    checkedMultiply(static_cast<size_t>(effective_m), local_vocab,
+                                    "ROCm LMHead mapped redirect elements"),
+                    sizeof(float),
+                    "ROCm LMHead mapped redirect bytes");
+                lm_head_control.buffers.emplace_back(
+                    GemmWorkspaceBuffers::ROCM_FP32_MAPPED_REDIRECT,
+                    redirect_bytes,
+                    256,
+                    true);
+            }
+            // Reserve rounded-up 256B alignment headroom matching linear arena packing.
+            const size_t aligned_lm_head_bytes =
+                (lm_head_control.total_bytes_with_alignment() + 255u) & ~size_t{255u};
+            bytes = checkedAdd(
+                bytes, aligned_lm_head_bytes, "LMHead control and mapped-redirect workspace");
+        }
+    }
+
     // Terminal storage follows authored ordinary output demand and the existing
     // retained verifier union. Resident rows bound demand; they never imply it.
     // This named scratch is disjoint from the projection's live output bank.

@@ -172,14 +172,24 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_RetainedClosed_ROCm)
     endif()
 
-    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm
+    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm
         COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
-            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeReplay
+            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeIQReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
         MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
-    if(TEST V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
+    if(TEST V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnslothIQ_ROCm)
+    endif()
+
+    add_v2_test(V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
+            --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeQReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
+        ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
+    if(TEST V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnslothQ_ROCm)
     endif()
 
     add_v2_test(V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8IQ3XXSReplay_ROCm

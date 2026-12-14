@@ -520,13 +520,17 @@ TEST_F(Test__ROCmQuantisedGemmKernel_Workspace,
     EXPECT_EQ(preflight_ctr->content_lifetime, WorkspaceContentLifetime::SerialGraphFamily);
     EXPECT_EQ(preflight_ctr->content_lifetime, live_ctr->content_lifetime);
 
-    // Non-ROCm devices (CUDA/CPU) must remain untouched.
+    // CUDA declares the identical 4B/256B SerialGraphFamily completion counter
+    // for fused LMHead argmax; CPU remains untouched.
     LMHeadStage::Params cuda_params = preflight_params;
     cuda_params.device_id = DeviceId::cuda(0);
-    EXPECT_EQ(
-        LMHeadStage(cuda_params).getWorkspaceRequirements(1, 62080, 2560).find(
-            GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION),
-        nullptr);
+    const auto cuda_reqs = LMHeadStage(cuda_params).getWorkspaceRequirements(1, 62080, 2560);
+    const auto *cuda_ctr = cuda_reqs.find(GemmWorkspaceBuffers::ROCM_LM_HEAD_ARGMAX_COMPLETION);
+    ASSERT_NE(cuda_ctr, nullptr);
+    EXPECT_EQ(cuda_ctr->size_bytes, sizeof(std::uint32_t));
+    EXPECT_EQ(cuda_ctr->alignment, 256u);
+    EXPECT_EQ(cuda_ctr->regime, WorkspaceExecutionRegime::Any);
+    EXPECT_EQ(cuda_ctr->content_lifetime, WorkspaceContentLifetime::SerialGraphFamily);
 
     LMHeadStage::Params cpu_params = preflight_params;
     cpu_params.device_id = DeviceId::cpu();

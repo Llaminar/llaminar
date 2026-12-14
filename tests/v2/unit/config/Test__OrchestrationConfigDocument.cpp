@@ -336,13 +336,15 @@ TEST(OrchestrationConfigDocument, EveryRequiredOrExtraObjectFieldIsRejected)
                 const auto field = (path / key).to_string();
                 if (field == "/configuration/ngram_table_policy/gpu_adaptive/local_hot_cache" ||
                     field == "/configuration/automatic_planning/pipeline_stage_widths" ||
-                    field == "/configuration/moe_startup_seeding")
+                    field == "/configuration/moe_startup_seeding" ||
+                    field == "/configuration/mtp_draft_diet")
                 {
                     ASSERT_TRUE(value.is_null());
                     const auto decoded = deserializeOrchestrationConfig(missing.dump());
                     EXPECT_FALSE(decoded.ngram_table_policy.gpu_adaptive.local_hot_cache);
                     EXPECT_FALSE(decoded.automatic_planning.pipeline_stage_widths);
                     EXPECT_FALSE(decoded.moe_startup_seeding);
+                    EXPECT_FALSE(decoded.mtp_draft_diet);
                     EXPECT_EQ(Json::parse(serializeOrchestrationConfig(decoded)), document);
                 }
                 else

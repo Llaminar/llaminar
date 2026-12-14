@@ -26280,13 +26280,13 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
                 --gtest_filter=NativeVocabularyDirectAllGather.ROCm2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm2)
         add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm4
             COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
                 --gtest_filter=NativeVocabularyDirectAllGather.ROCm4
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+            GPU_DEVICES 4 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm4)
     endif()
 
@@ -26314,13 +26314,13 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
                 --gtest_filter=DistributedStochasticSamplerGPU.ROCm2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm2)
         add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm4
             COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
                 --gtest_filter=DistributedStochasticSamplerGPU.ROCm4
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+            GPU_DEVICES 4 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm4)
     endif()
     add_executable(v2_integration_native_reduce_scatter

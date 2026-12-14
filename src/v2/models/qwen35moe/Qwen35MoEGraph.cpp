@@ -876,6 +876,8 @@ namespace llaminar2
         }
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         graph.addNode(
             params.stage_name,
             ComputeStageFactory::createMoEDeviceRebalance(params),
@@ -2616,6 +2618,8 @@ namespace llaminar2
         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, owners, source, layer_idx, stream);
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
         std::string norm;
         if (config_.flash_next)
@@ -2975,6 +2979,8 @@ namespace llaminar2
             predictor ? predictor->weights().fa_block : layerWeightBindingsForGraph(layer_idx);
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
         std::string norm_node;
         if (config_.flash_next)

@@ -142,27 +142,16 @@ INSTANTIATE_TEST_SUITE_P(OriginalSources,FullNativeHCFFNFamily,::testing::Values
     [](const ::testing::TestParamInfo<FullNativeHCFFNFamilyCase>& info){return info.param.name;});
 
 /**
- * @test Specialized CompactFastPath=true (F=160, S=160) Unsloth QFN mixed decode shards keep
- *       exact bit-identical parity against canonical staged execution with zero compat fallbacks.
+ * @brief Shared CompactFastPath=true Unsloth QFN mixed decode replay runner.
  */
-TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
-    struct CompactCase {
-        FullNativeHCFFNFamilyCase recipe;
-        int routed_width;
-        const char* hc_format = nullptr;
-        bool also_check_observed_all = false;
-    };
-    const std::array<CompactCase, 9> cases{{
-        {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
-        {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
-        {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
-        {{0, "Compact_IQ2_XXS_DownQ2_0_SharedQ8_0", "IQ2_XXS", "Q2_0", "Q8_0", nullptr}, 128},
-        {{0, "Compact_IQ4_NL_HC_IQ4_NL_DownIQ4_NL_SharedQ8_0", "IQ4_NL", "IQ4_NL", "Q8_0", nullptr}, 160, "IQ4_NL", true},
-        {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
-        {{0, "Compact_Q4_K_DownQ5_1_SharedQ8_0", "Q4_K", "Q5_1", "Q8_0", nullptr}, 160},
-        {{0, "Compact_Q4_K_DownQ8_0_SharedQ8_0", "Q4_K", "Q8_0", "Q8_0", nullptr}, 160},
-        {{0, "Compact_Q4_K_DownQ4_1_SharedQ8_0", "Q4_K", "Q4_1", "Q8_0", nullptr}, 160},
-    }};
+struct CompactUnslothCase {
+    FullNativeHCFFNFamilyCase recipe;
+    int routed_width;
+    const char* hc_format = nullptr;
+    bool also_check_observed_all = false;
+};
+
+void runCompactUnslothCases(std::span<const CompactUnslothCase> cases) {
     for (const auto& entry : cases) {
         const auto& recipe = entry.recipe;
         const OriginalFFNFixtureGeometry compact_shape{
@@ -214,6 +203,35 @@ TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeReplay) {
             }
         }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
     }
+}
+
+/**
+ * @test Specialized CompactFastPath=true Unsloth IQ-family mixed decode shards keep
+ *       exact bit-identical parity against canonical staged execution within the 120s budget.
+ */
+TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeIQReplay) {
+    const std::array<CompactUnslothCase, 5> cases{{
+        {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
+        {{0, "Compact_IQ2_XXS_DownQ2_0_SharedQ8_0", "IQ2_XXS", "Q2_0", "Q8_0", nullptr}, 128},
+        {{0, "Compact_IQ4_NL_HC_IQ4_NL_DownIQ4_NL_SharedQ8_0", "IQ4_NL", "IQ4_NL", "Q8_0", nullptr}, 160, "IQ4_NL", true},
+    }};
+    runCompactUnslothCases(cases);
+}
+
+/**
+ * @test Specialized CompactFastPath=true Unsloth Q-family mixed decode shards keep
+ *       exact bit-identical parity against canonical staged execution within the 120s budget.
+ */
+TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeQReplay) {
+    const std::array<CompactUnslothCase, 4> cases{{
+        {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ5_1_SharedQ8_0", "Q4_K", "Q5_1", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ8_0_SharedQ8_0", "Q4_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ4_1_SharedQ8_0", "Q4_K", "Q4_1", "Q8_0", nullptr}, 160},
+    }};
+    runCompactUnslothCases(cases);
 }
 } // namespace
 } // namespace llaminar2::test

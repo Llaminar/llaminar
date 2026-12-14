@@ -1538,10 +1538,10 @@ TEST(Test__MemoryPlanner, HybridQ8MainAndMTPUseTheirOwnCacheFamilies)
         const auto main = KVCacheMemoryEstimator::estimateGPULogicalBlock(
             KVCacheFamily::Hybrid, cfg.prefix_cache.block_size,
             profile.n_kv_heads, profile.head_dim, cfg.kv_precision, device);
-        const auto shifted = KVCacheMemoryEstimator::estimateGPULogicalBlock(
+        const auto attention_only = KVCacheMemoryEstimator::estimateGPULogicalBlock(
             KVCacheFamily::AttentionOnly, cfg.prefix_cache.block_size,
             profile.n_kv_heads, profile.head_dim, cfg.kv_precision, device);
-        EXPECT_NE(main.k_bytes, shifted.k_bytes);
+        EXPECT_NE(main.k_bytes, attention_only.k_bytes);
         size_t prefix_bytes = fa_layers * main.totalBytes();
         size_t kv_bytes = KVCacheMemoryEstimator::estimate(KVCacheFamily::Hybrid,
             fa_layers, 1, cfg.max_seq_len, profile.n_kv_heads,
@@ -1554,10 +1554,11 @@ TEST(Test__MemoryPlanner, HybridQ8MainAndMTPUseTheirOwnCacheFamilies)
                 profile.gdn_time_step_rank, profile.gdn_state_size,
                 profile.gdn_inner_size, profile.gdn_conv_kernel_size);
             const size_t recurrent = gdn.deviceSerializedPayloadBytes(48);
-            prefix_bytes += recurrent + shifted.totalBytes() +
+            // Hybrid MTP sidecar layers align with main_kv_family (KVCacheFamily::Hybrid).
+            prefix_bytes += recurrent + main.totalBytes() +
                 (profile.d_model + profile.vocab_size) * sizeof(float);
-            staging_bytes += recurrent + shifted.totalBytes();
-            kv_bytes += KVCacheMemoryEstimator::estimate(KVCacheFamily::AttentionOnly,
+            staging_bytes += recurrent + main.totalBytes();
+            kv_bytes += KVCacheMemoryEstimator::estimate(KVCacheFamily::Hybrid,
                 1, 1, cfg.max_seq_len, profile.n_kv_heads,
                 profile.head_dim, cfg.kv_precision, device);
         }

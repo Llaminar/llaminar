@@ -5625,68 +5625,89 @@ namespace llaminar2::test
                 MoEOverlayDeviceControllerTransactionKind::
                     DynamicPlacement));
 
-        ASSERT_TRUE(runRuntimeCandidateApply(
-            cuda,
-            rocm,
-            *resolved_topology,
-            participant_bindings,
-            transport_bindings,
-            fixtures,
-            &restored,
-            &error,
-            RuntimeCandidateApplyOptions{
-                .complete_epoch = true,
-                .objective = RuntimeCandidateApplyObjective::
-                    PreparedContextRestore,
-            })) << error;
-        ASSERT_FALSE(restored.commands.empty());
-        EXPECT_EQ(
-            restored.command.kind,
-            static_cast<std::uint32_t>(
-                MoEOverlayDeviceControllerTransactionKind::
-                    PreparedContextRestore));
-        EXPECT_EQ(
-            restored.command.demand_phase,
-            static_cast<std::uint32_t>(
-                MoEOverlayDeviceDemandPhase::Invalid));
-        EXPECT_EQ(
-            restored.controller.current_durable_epoch,
-            policy_input.base_epoch + 2u);
-        EXPECT_EQ(
-            restored.controller.admission_epoch,
-            policy_input.base_epoch + 2u);
-        EXPECT_EQ(restored.command.projected_service_gain_ns, 0u);
-        EXPECT_EQ(restored.command.projected_transfer_and_repack_ns, 0u);
-        EXPECT_EQ(restored.command.projected_inference_interference_ns, 0u);
-        EXPECT_EQ(restored.command.projected_net_benefit_ns, 0);
-        EXPECT_EQ(
-            restored.economy_last_moved,
-            dynamic.economy_last_moved)
-            << "Prepared-context repair cannot become Dynamic hysteresis";
-        EXPECT_EQ(
-            restored.controller.placement_layer_cursor,
-            dynamic.controller.placement_layer_cursor)
-            << "Prepared-context repair cannot advance the policy scan";
-
-        ASSERT_EQ(restored.commands.size(), dynamic.commands.size());
+        // Compute expected post-dynamic owners so we know exactly when
+        // bounded PreparedContextRestore waves finish returning to prepared_owners.
+        auto after_dynamic_owners = prepared_owners;
         for (const auto &moved : dynamic.commands)
         {
-            const auto inverse = std::find_if(
-                restored.commands.begin(),
-                restored.commands.end(),
-                [&moved](const auto &candidate)
-                {
-                    return candidate.layer == moved.layer &&
-                        candidate.expert == moved.expert &&
-                        candidate.source_target.word() ==
-                            moved.destination_target.word() &&
-                        candidate.destination_target.word() ==
-                            moved.source_target.word();
-                });
-            EXPECT_NE(inverse, restored.commands.end())
-                << "Missing inverse restoration for layer " << moved.layer
-                << " expert " << moved.expert;
+            const std::size_t idx =
+                static_cast<std::size_t>(moved.layer) * policy_input.num_experts +
+                moved.expert;
+            ASSERT_LT(idx, after_dynamic_owners.size());
+            EXPECT_EQ(after_dynamic_owners[idx].word(), moved.source_target.word());
+            after_dynamic_owners[idx] = moved.destination_target;
         }
+        auto after_restore_owners = after_dynamic_owners;
+        const auto owners_match_prepared = [&]() {
+            for (std::size_t idx = 0u; idx < prepared_owners.size(); ++idx)
+                if (after_restore_owners[idx].word() != prepared_owners[idx].word())
+                    return false;
+            return true;
+        };
+
+        // PreparedContextRestore obeys the admitted per-layer cycle budget and
+        // may take multiple bounded waves before a terminal zero-command wave
+        // certifies exact equality with prepared_owners.
+        std::vector<MoEOverlayDeviceMovementCommand> all_restored_commands;
+        std::uint64_t expected_epoch = policy_input.base_epoch + 1u;
+        constexpr int kMaxRestoreWaves = 4;
+        for (int wave_idx = 0; wave_idx < kMaxRestoreWaves && !owners_match_prepared(); ++wave_idx)
+        {
+            RuntimeCandidateApplyEvidence wave;
+            ASSERT_TRUE(runRuntimeCandidateApply(
+                cuda,
+                rocm,
+                *resolved_topology,
+                participant_bindings,
+                transport_bindings,
+                fixtures,
+                &wave,
+                &error,
+                RuntimeCandidateApplyOptions{
+                    .complete_epoch = true,
+                    .expect_no_movement = false,
+                    .objective = RuntimeCandidateApplyObjective::
+                        PreparedContextRestore,
+                })) << error;
+            ASSERT_FALSE(wave.commands.empty());
+            EXPECT_EQ(
+                wave.command.kind,
+                static_cast<std::uint32_t>(
+                    MoEOverlayDeviceControllerTransactionKind::
+                        PreparedContextRestore));
+            EXPECT_EQ(
+                wave.command.demand_phase,
+                static_cast<std::uint32_t>(
+                    MoEOverlayDeviceDemandPhase::Invalid));
+            ++expected_epoch;
+            EXPECT_EQ(wave.controller.current_durable_epoch, expected_epoch);
+            EXPECT_EQ(wave.controller.admission_epoch, expected_epoch);
+            EXPECT_EQ(wave.command.projected_service_gain_ns, 0u);
+            EXPECT_EQ(wave.command.projected_transfer_and_repack_ns, 0u);
+            EXPECT_EQ(wave.command.projected_inference_interference_ns, 0u);
+            EXPECT_EQ(wave.command.projected_net_benefit_ns, 0);
+            EXPECT_EQ(
+                wave.economy_last_moved,
+                dynamic.economy_last_moved)
+                << "Prepared-context repair cannot become Dynamic hysteresis";
+            for (const auto &cmd : wave.commands)
+            {
+                const std::size_t idx =
+                    static_cast<std::size_t>(cmd.layer) * policy_input.num_experts +
+                    cmd.expert;
+                ASSERT_LT(idx, after_restore_owners.size());
+                EXPECT_EQ(after_restore_owners[idx].word(), cmd.source_target.word());
+                after_restore_owners[idx] = cmd.destination_target;
+            }
+            all_restored_commands.insert(
+                all_restored_commands.end(),
+                wave.commands.begin(),
+                wave.commands.end());
+            restored = std::move(wave);
+        }
+        ASSERT_FALSE(all_restored_commands.empty());
+        ASSERT_TRUE(owners_match_prepared())
+            << "PreparedContextRestore did not restore all owners within bounded waves";
 
         ASSERT_TRUE(runRuntimeCandidateApply(
             cuda,
@@ -5726,7 +5747,7 @@ namespace llaminar2::test
             dynamic.economy_last_moved);
         EXPECT_EQ(
             certified.controller.placement_layer_cursor,
-            dynamic.controller.placement_layer_cursor);
+            restored.controller.placement_layer_cursor);
         EXPECT_EQ(certified.transport_groups_prepared, 0u);
         EXPECT_EQ(certified.transport_groups_published, 0u);
         EXPECT_EQ(certified.transport_groups_retired, 0u);

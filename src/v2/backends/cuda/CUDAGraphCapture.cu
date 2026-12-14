@@ -153,20 +153,26 @@ namespace llaminar2
 
             static Error classify(Node node, detail::GPUGraphNodeCategory *out)
             {
-                cudaGraphNodeType type{};
-                const cudaError_t status = cudaGraphNodeGetType(node, &type);
-                if (status != cudaSuccess)
-                    return status;
-                switch (type)
+                // Use the CUDA Driver API rather than cudaGraphNodeGetType so
+                // driver-only node types (such as CU_GRAPH_NODE_TYPE_BATCH_MEM_OP
+                // emitted by cuStreamWaitValue32/cuStreamWriteValue32) classify
+                // cleanly as NonCompute instead of returning cudaErrorUnknown.
+                CUgraphNodeType cu_type = CU_GRAPH_NODE_TYPE_EMPTY;
+                const CUresult cu_status =
+                    llaminar2::CUDADriverApi::instance().graphNodeGetType(
+                        reinterpret_cast<CUgraphNode>(node), &cu_type);
+                if (cu_status != CUDA_SUCCESS)
+                    return cudaErrorUnknown;
+                switch (cu_type)
                 {
-                case cudaGraphNodeTypeKernel:
+                case CU_GRAPH_NODE_TYPE_KERNEL:
                     *out = detail::GPUGraphNodeCategory::Compute;
                     return cudaSuccess;
-                case cudaGraphNodeTypeGraph:
+                case CU_GRAPH_NODE_TYPE_GRAPH:
                     *out = detail::GPUGraphNodeCategory::ChildGraph;
                     return cudaSuccess;
 #if CUDART_VERSION >= 12030
-                case cudaGraphNodeTypeConditional:
+                case CU_GRAPH_NODE_TYPE_CONDITIONAL:
                     return CudaConditionalNodeRegistry::instance().lookup(node, out, nullptr)
                                ? cudaSuccess
                                : cudaErrorInvalidValue;

@@ -204,6 +204,7 @@ namespace llaminar2
         struct PhaseServiceProfileView
         {
             const MoERoutedTierServiceProfile *profile = nullptr;
+            const MoERoutedExpertPlacementPlan *plan = nullptr;
             int tier_count = 0;
             int layer_count = 0;
             int first_model_layer = 0;
@@ -246,9 +247,12 @@ namespace llaminar2
                 const auto phase = servicePhaseIndex(source);
                 const auto cost =
                     rows.at(offset)->nanoseconds_per_activation[phase];
+                const bool tier_active =
+                    !plan || plan->tierHasFrozenResidencyForLayer(
+                                 static_cast<std::size_t>(tier), layer);
                 if (!profile->production_topology.requiresServiceEvidence(
                         layer, phase) ||
-                    cost == 0u)
+                    (tier_active && cost == 0u))
                 {
                     throw std::logic_error(
                         "MoE service cost is missing for an economy-priced layer phase");
@@ -288,6 +292,7 @@ namespace llaminar2
 
             PhaseServiceProfileView view;
             view.profile = profile;
+            view.plan = &plan;
             view.tier_count = static_cast<int>(plan.routed_tiers.size());
             view.layer_count = metadata.num_layers;
             view.first_model_layer = metadata.first_model_layer;
