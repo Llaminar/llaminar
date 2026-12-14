@@ -35,14 +35,98 @@ union Scratch
     wave::ResidentProjectionScratch shared;
 };
 
+/**
+ * @brief Original ordered attention HC write, published four consecutive columns of one row per thread.
+ *
+ * Arithmetic is cuda_detail::publishHCColumn's, element by element: y_k = post[k] * block, then fmaf over
+ * the old streams in ascending order j = 0..hc-1 with comb[j * hc + k]. Every old lane of the owned
+ * row x columns cells is read before any is published, so trunk/output may alias exactly or be distinct;
+ * the cells of distinct threads are disjoint. Each row is split into ceil(hidden / 4) quads whose live
+ * width never crosses the row, so every original hidden width and hc in [1, 4] keeps its exact extent.
+ *
+ * Vector width comes from the bound views. Host admission (DeepSeekV4PostAttentionLowering) requires
+ * hidden % 32 == 0 with equal attention/read/terminal widths, so every row and stream offset is a 128-byte
+ * multiple; block/trunk/output are arena tensor storage plus a legal byte offset. HCQuadViews derives the
+ * vector property once per thread from the actual bound pointers: for allocation-aligned views each quad is
+ * one 16-byte transaction per stream, and an unaligned legal subview keeps identical arithmetic and extent
+ * through the scalar lane form.
+ */
+struct HCQuadViews
+{
+    static constexpr unsigned kColumns=4;
+    bool vector;
+    __device__ __forceinline__ explicit HCQuadViews(const HCWriteArgs &h)
+        : vector(h.hidden%kColumns==0 && !((reinterpret_cast<std::uintptr_t>(h.block)|
+            reinterpret_cast<std::uintptr_t>(h.trunk)|reinterpret_cast<std::uintptr_t>(h.output))&15u)) {}
+    __device__ __forceinline__ float4 load(const float *p,unsigned live) const
+    {
+        if (vector) return *reinterpret_cast<const float4 *>(p);
+        return {p[0],live>1?p[1]:0.0f,live>2?p[2]:0.0f,live>3?p[3]:0.0f};
+    }
+    __device__ __forceinline__ void store(float *p,unsigned live,float4 v) const
+    {
+        if (vector) { *reinterpret_cast<float4 *>(p)=v; return; }
+        p[0]=v.x; if (live>1) p[1]=v.y; if (live>2) p[2]=v.z; if (live>3) p[3]=v.w;
+    }
+};
+
+__device__ __forceinline__ float4 hcScale(float s,float4 b) { return {s*b.x,s*b.y,s*b.z,s*b.w}; }
+__device__ __forceinline__ float4 hcFma(float c,float4 x,float4 y)
+{
+    return {fmaf(c,x.x,y.x),fmaf(c,x.y,y.y),fmaf(c,x.z,y.z),fmaf(c,x.w,y.w)};
+}
+
+/** @brief Publish every live attention HC cell of the first @p rows rows for a fixed stream count HC. */
+template<int HC>
+__device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,unsigned rows)
+{
+    const HCQuadViews v(h);
+    const auto width=static_cast<unsigned>(h.hidden);
+    const auto stride=static_cast<std::size_t>(width);
+    const auto quads=(width+HCQuadViews::kColumns-1u)/HCQuadViews::kColumns;
+    for (auto q=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x; q<std::size_t(rows)*quads;
+         q+=std::size_t(gridDim.x)*blockDim.x)
+    {
+        const std::size_t r=q/quads;
+        const unsigned d=static_cast<unsigned>(q%quads)*HCQuadViews::kColumns;
+        const auto live=min(width-d,HCQuadViews::kColumns);
+        const auto base=r*HC*stride+d;
+        const float4 block=v.load(h.block+r*stride+d,live);
+        // Read every original lane before publishing any output (exact in-place aliasing).
+        float4 x[HC];
+#pragma unroll
+        for (int j=0;j<HC;++j) x[j]=v.load(h.trunk+base+j*stride,live);
+        const float *post=h.post+r*HC;
+        const float *comb=h.comb+r*HC*HC;
+#pragma unroll
+        for (int k=0;k<HC;++k)
+        {
+            float4 y=hcScale(post[k],block);
+#pragma unroll
+            for (int j=0;j<HC;++j) y=hcFma(comb[j*HC+k],x[j],y);
+            v.store(h.output+base+static_cast<std::size_t>(k)*stride,live,y);
+        }
+    }
+}
+
+/** @brief Dispatch the bound stream count (1..4, as admitted by the original HC write) to its exact form. */
+__device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,unsigned rows)
+{
+    switch (h.hc)
+    {
+    case 4: publishAttentionHCQuads<4>(h,rows); break;
+    case 3: publishAttentionHCQuads<3>(h,rows); break;
+    case 2: publishAttentionHCQuads<2>(h,rows); break;
+    case 1: publishAttentionHCQuads<1>(h,rows); break;
+    default: cuda_detail::invalidDeviceState(); // unreachable: host admission requires 1 <= hc <= 4
+    }
+}
+
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
     scored256::Stage *routerRing)
 {
-    const auto &h=a.attention.trunk;
-    const auto width=static_cast<unsigned>(h.hidden);
-    for (auto col=blockIdx.x*blockDim.x+threadIdx.x; col<rows*width; col+=gridDim.x*blockDim.x)
-        cuda_detail::publishHCColumn(h,col/width,static_cast<int>(col%width),h.block[col]);
+    publishAttentionHCQuads(a.attention.trunk,rows);
     grid.sync();
     if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperBF16)
     {
