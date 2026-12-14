@@ -21,6 +21,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -152,6 +153,16 @@ class AuthoredPanelTests(unittest.TestCase):
                        complete=True, native_retired=True, cases=cases)
         if native:
             receipt['reset_byte_equal'] = True
+            reset_directory = directory / 'reset'
+            reset_directory.mkdir()
+            reset_cases = []
+            for case, item in zip(self.authored['cases'], cases, strict=True):
+                path = reset_directory / (case['id'] + '.f32')
+                self.logits(case, shift).tofile(path)
+                reset_cases.append(dict(history_id=case['id'], logits_file=str(path),
+                                        rows=list(item['rows']), byte_equal=True))
+            receipt['reset_cases'] = reset_cases
+            receipt['reset_case'] = {key: value for key, value in reset_cases[0].items() if key != 'byte_equal'}
         else:
             receipt.update(descriptor_sha256=panel.fingerprint(self.workload),
                            original_source={str(self.source.resolve()): list(identity(self.source))})
@@ -253,6 +264,78 @@ class AuthoredPanelTests(unittest.TestCase):
         self.source.write_bytes(b'another model')
         with self.assertRaises(ValueError):
             run()
+
+    def test_incomplete_or_corrupt_per_history_reset_evidence_is_rejected(self):
+        """Every history needs byte-equal reset rows; the legacy first-case-only shape fails."""
+        reference = self.bank('reference', native=False)
+        control = self.bank('control', native=True)
+        output = self.root / 'reset-score.json'
+
+        def run(candidate):
+            panel.score(self.workload, reference, control, candidate, 'cuda-tp2', output)
+        mutations = dict(
+            legacy=lambda r: r.pop('reset_cases'),
+            missing=lambda r: r.__setitem__('reset_cases', None),
+            empty=lambda r: r.__setitem__('reset_cases', []),
+            fewer=lambda r: r['reset_cases'].pop(),
+            reordered=lambda r: r['reset_cases'].reverse(),
+            renamed=lambda r: r['reset_cases'][1].__setitem__('history_id', 'z'),
+            rows=lambda r: r['reset_cases'][1]['rows'].pop(),
+            not_equal=lambda r: r['reset_cases'][1].__setitem__('byte_equal', False))
+        for label, mutate in mutations.items():
+            candidate = self.bank('bad-' + label, native=True, mutate=mutate)
+            with self.subTest(reset=label), self.assertRaisesRegex(ValueError, 'reset'):
+                run(candidate)
+        for label, corrupt in dict(
+                missing=lambda path: path.unlink(),
+                truncated=lambda path: path.write_bytes(path.read_bytes()[:-4]),
+                flipped=lambda path: path.write_bytes(bytes(reversed(path.read_bytes())))).items():
+            candidate = self.bank('file-' + label, native=True)
+            logits = Path(json.loads(candidate.read_text())['reset_cases'][1]['logits_file'])
+            corrupt(logits)
+            with self.subTest(reset_file=label), self.assertRaisesRegex(ValueError, 'reset'):
+                run(candidate)
+        # The reference bank needs no reset evidence, and complete evidence scores.
+        self.assertEqual(len(list(panel.banks(json.loads(control.read_text()), self.authored, native=True))), 3)
+        panel.score(self.workload, reference, control, control, 'cuda-tp2', output)
+        self.assertEqual(len(json.loads(output.read_text())['rows']), 8)
+
+    def test_reset_evidence_may_not_alias_the_original_bank(self):
+        """A reset record pointing at the original bank (path, hardlink or symlink) is rejected."""
+        reference = self.bank('reference', native=False)
+        control = self.bank('control', native=True)
+        output = self.root / 'alias-score.json'
+
+        def run(candidate):
+            panel.score(self.workload, reference, control, candidate, 'cuda-tp2', output)
+
+        def receipt(name):
+            return json.loads(self.bank(name, native=True).read_text())
+        # Non-first history: its reset record must be a genuinely separate file.
+        alias = receipt('alias-path')
+        alias['reset_cases'][1]['logits_file'] = alias['cases'][1]['logits_file']
+        with (self.root / 'alias-path' / 'receipt.json').open('w') as stream:
+            json.dump(alias, stream)
+        with self.assertRaisesRegex(ValueError, 'alias'):
+            run(self.root / 'alias-path' / 'receipt.json')
+        hard = receipt('alias-hardlink')
+        linked = Path(hard['cases'][1]['logits_file']).parent / 'reset' / 'hardlink-b.f32'
+        os.link(Path(hard['cases'][1]['logits_file']), linked)
+        hard['reset_cases'][1]['logits_file'] = str(linked)
+        with (self.root / 'alias-hardlink' / 'receipt.json').open('w') as stream:
+            json.dump(hard, stream)
+        with self.assertRaisesRegex(ValueError, 'alias'):
+            run(self.root / 'alias-hardlink' / 'receipt.json')
+        symbolic = receipt('alias-symlink')
+        linked = Path(symbolic['cases'][1]['logits_file']).parent / 'reset' / 'symlink-b.f32'
+        os.symlink(Path(symbolic['cases'][1]['logits_file']), linked)
+        symbolic['reset_cases'][1]['logits_file'] = str(linked)
+        with (self.root / 'alias-symlink' / 'receipt.json').open('w') as stream:
+            json.dump(symbolic, stream)
+        with self.assertRaisesRegex(ValueError, 'alias'):
+            run(self.root / 'alias-symlink' / 'receipt.json')
+        # A separate reset bank with identical bytes is still accepted.
+        self.assertEqual(len(list(panel.banks(json.loads(control.read_text()), self.authored, native=True))), 3)
 
     def test_diagnostic_preserves_offsets_without_certifying_a_partial_panel(self):
         scores = self.scores(6.)
@@ -375,6 +458,16 @@ class TopFiveMassDisplacementTests(unittest.TestCase):
                        complete=True, native_retired=True, cases=items)
         if native:
             receipt['reset_byte_equal'] = True
+            reset_directory = directory / 'reset'
+            reset_directory.mkdir()
+            reset_cases = []
+            for case, item in zip(self.authored['cases'], items, strict=True):
+                path = reset_directory / (case['id'] + '.f32')
+                np.asarray(rows, dtype='<f4').tofile(path)
+                reset_cases.append(dict(history_id=case['id'], logits_file=str(path),
+                                        rows=list(item['rows']), byte_equal=True))
+            receipt['reset_cases'] = reset_cases
+            receipt['reset_case'] = {key: value for key, value in reset_cases[0].items() if key != 'byte_equal'}
         else:
             receipt.update(descriptor_sha256=panel.fingerprint(self.workload),
                            original_source={str(self.source.resolve()): list(identity(self.source))})

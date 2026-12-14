@@ -19,7 +19,10 @@ observations for both arms and, in addition, per-row probability-mass
 diagnostics: the reference mass each arm's top-five change displaced from the
 reference top five, the arm mass its top five newly entered, the reference
 winning probability, each arm's probability at that winner, and the paired
-deltas of these quantities. None of them feeds a check. ``gate`` applies the
+deltas of these quantities. None of them feeds a check. Before scoring, a
+native observation must carry one byte-equal reset record per authored history
+(``reset_cases``); missing, misaligned or corrupt reset rows are rejected.
+``gate`` applies the
 authored paired policy
 (``deepseek4_fixed_k_paired_gate.json``) to the receipts of every required
 topology and prints the verdict; it exits nonzero when any check fails.
@@ -38,6 +41,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -185,7 +189,9 @@ def banks(receipt, authored, *, native):
     """Yield (coordinates, FP32 rows) per history after validating one bank receipt.
 
     A native observation must have retired cleanly and reproduced every logit
-    byte after reset. A reference bank must still match its recorded SHA-256.
+    byte after reset, with one reset record per authored history (the legacy
+    first-case-only evidence is no longer accepted). A reference bank must
+    still match its recorded SHA-256.
     """
     import numpy as np
     schema = 'llaminar.deepseek4-frozen-observation.v1' if native else 'llaminar.deepseek4-frozen-reference.v1'
@@ -195,6 +201,7 @@ def banks(receipt, authored, *, native):
         raise ValueError('native reset replay did not reproduce all logits')
     if len(receipt['cases']) != len(authored['cases']):
         raise ValueError('incomplete frozen case list')
+    resets = _reset_records(receipt) if native else None
     for case, bank in zip(authored['cases'], receipt['cases'], strict=True):
         coords = list(coordinates(case, authored['vocabulary']))
         if coords != bank['rows'] or case['id'] != bank['history_id']:
@@ -203,7 +210,55 @@ def banks(receipt, authored, *, native):
         if path.stat().st_size != len(coords) * authored['vocabulary'] * 4 or (
                 not native and fingerprint(path) != bank['sha256']):
             raise ValueError('malformed or changed full-vocabulary bank')
+        if native:
+            _require_reset_bank(resets[case['id']], path, coords, authored['vocabulary'])
         yield coords, np.fromfile(path, dtype='<f4').reshape(len(coords), authored['vocabulary'])
+
+
+def _reset_records(receipt):
+    """Require one complete reset record per case, in case order."""
+    if not isinstance(receipt.get('reset_cases'), list):
+        raise ValueError('native reset evidence is missing its per-history reset rows')
+    records = receipt['reset_cases']
+    if len(records) != len(receipt['cases']):
+        raise ValueError('native reset evidence row count differs from the frozen cases')
+    ordered = {}
+    for record, case in zip(records, receipt['cases'], strict=True):
+        if not isinstance(record, dict) or record.get('history_id') != case['history_id']:
+            raise ValueError('missing, extra, or misaligned reset rows')
+        if record.get('byte_equal') is not True:
+            raise ValueError('reset row did not reproduce original logits bytes')
+        ordered[case['history_id']] = record
+    return ordered
+
+
+def _require_reset_bank(record, original, coords, vocabulary):
+    """Require one history's reset rows to exist, differ from, and reproduce its original bytes."""
+    if not isinstance(record, dict) or record.get('rows') != coords or \
+            not isinstance(record.get('logits_file'), str):
+        raise ValueError('missing, extra, or misaligned reset rows')
+    path = Path(record['logits_file'])
+    try:
+        size = path.stat().st_size
+    except OSError as error:
+        raise ValueError('missing reset logits bank') from error
+    if size != len(coords) * vocabulary * 4:
+        raise ValueError('malformed or changed reset bank')
+    # A reset record must be a genuinely separate observation. The same path,
+    # a symlink or a hardlink to the original bank would trivially "reproduce"
+    # its bytes without replaying anything, so it cannot certify reset.
+    try:
+        if os.path.samefile(original, path):
+            raise ValueError('reset logits bank aliases the original observation')
+    except OSError as error:
+        raise ValueError('missing reset logits bank') from error
+    with original.open('rb') as before, path.open('rb') as after:
+        while True:
+            left, right = before.read(1 << 20), after.read(1 << 20)
+            if left != right:
+                raise ValueError('reset row did not reproduce original logits bytes')
+            if not left:
+                return
 
 
 def uncalibrated_summary(rows):

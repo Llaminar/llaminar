@@ -11,8 +11,11 @@
  * Both use the production host-logit consumer without arithmetic interposition.
  * A DeepSeek-V4 frozen-history descriptor (llaminar.deepseek4-frozen-history.v1)
  * selects a diagnostic paired-panel observer: one local rank, MTP off, prefix
- * cache disabled, a fresh output directory and a byte-equal reset replay of the
- * first history. It shares the forced-trajectory row observer with QFN and
+ * cache disabled, a fresh output directory and a byte-equal reset replay of
+ * every authored history. The first case keeps its legacy replay position and
+ * record; per-history reset records are published for the panel's consumption
+ * (missing or corrupt rows are rejected when the evidence is used). It shares
+ * the forced-trajectory row observer with QFN and
  * leaves the QFN request, its phases and its failure publication unchanged.
  * A chunk-invariance descriptor (llaminar.deepseek4-chunk-invariance.v1)
  * encodes one >4096-token frozen prompt with the production tokenizer, records
@@ -954,12 +957,36 @@ int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &out
             }
         }
         for (const auto &history : histories) result["cases"].push_back(observeFrozenHistory(runner, history, output));
+        // Complete reset evidence: every authored history is re-observed after the
+        // original set and byte-compared, not only the first one. The first history
+        // keeps its legacy replay position and its legacy record (see
+        // reset_case below); the per-history records cover every case so an
+        // external scorer can fail on a missing or corrupt reset row of any
+        // history, and the contract below rejects an incomplete set before
+        // publication.
         const auto replayDirectory = output / "reset";
         if (!std::filesystem::create_directory(replayDirectory)) throw std::runtime_error("Cannot create reset artifact directory");
-        result["reset_case"] = observeFrozenHistory(runner, histories.front(), replayDirectory);
-        if (!qfnResetBytesEqual(result.at("cases").front().at("logits_file").get<std::string>(),
-                                result.at("reset_case").at("logits_file").get<std::string>()))
-            throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes");
+        json reset_cases = json::array();
+        for (const auto &history : histories)
+        {
+            const auto &original = result["cases"].at(reset_cases.size());
+            const auto id = history.at("id").get<std::string>();
+            const auto replay = observeFrozenHistory(runner, history, replayDirectory);
+            if (!qfnResetBytesEqual(original.at("logits_file").get<std::string>(),
+                                    replay.at("logits_file").get<std::string>()))
+                throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes for history " + id);
+            json record = replay;
+            record["byte_equal"] = true;
+            reset_cases.push_back(std::move(record));
+        }
+        result["reset_cases"] = std::move(reset_cases);
+        accuracy::requireDeepSeekV4ResetEvidence(result.at("cases"), result.at("reset_cases"));
+        // Legacy first-case record stays the raw observation (no byte_equal flag).
+        result["reset_case"] = [&] {
+            json value = result.at("reset_cases").front();
+            value.erase("byte_equal");
+            return value;
+        }();
     });
     if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish DeepSeek-V4 production path counters");
     result["complete"] = true;
