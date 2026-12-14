@@ -1396,13 +1396,29 @@ if(HAVE_CUDA)
     endif()
     if(TARGET cuda_deepseek4_hopper_output)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-            add_v2_test(V2_Integration_CUDA_DeepSeekV4GroupedRoutedSmallShapeReplay
-                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-                    --gtest_filter=DeepSeekV4CUDAKernels.GroupedRoutedSmallShapeReplay
-                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression"
-                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4GroupedRoutedSmallShapeReplay)
+            # The shared FP8 workspace is borrowed by two distinct routed entries.
+            # Pin their process-wide selectors; the HC mixer needs model geometry
+            # and must not leak into this small-shape fixture from the caller.
+            foreach(variant IN ITEMS RoutedSmallShape BF16SharedLoan FP8SharedLoan)
+                set(replay V2_Integration_CUDA_DeepSeekV4Grouped${variant}Replay)
+                set(routed grouped-bf16)
+                set(shared_fp8 1)
+                if(variant STREQUAL "RoutedSmallShape")
+                    set(shared_fp8 0)
+                elseif(variant STREQUAL "FP8SharedLoan")
+                    set(routed grouped-fp8)
+                endif()
+                add_v2_test(${replay}
+                    COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                        --gtest_filter=DeepSeekV4CUDAKernels.GroupedRoutedSmallShapeReplay
+                    LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression"
+                    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                        "LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=${shared_fp8}"
+                        "LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=${routed}"
+                        "LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=0"
+                    CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
+                list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${replay})
+            endforeach()
             foreach(shape IN ITEMS SingleRow SmallShape)
                 set(filter SingleRow)
                 if(shape STREQUAL "SmallShape")
@@ -1416,13 +1432,6 @@ if(HAVE_CUDA)
                     CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
                 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${replay})
             endforeach()
-            add_v2_test(V2_Integration_CUDA_DeepSeekV4GroupedFP8SharedLoanReplay
-                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-                    --gtest_filter=DeepSeekV4CUDAKernels.GroupedRoutedSmallShapeReplay
-                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression"
-                ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1;LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-fp8"
-                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4GroupedFP8SharedLoanReplay)
         endif()
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedPrefillSplitOutputReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
