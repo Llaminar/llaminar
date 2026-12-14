@@ -66,6 +66,10 @@ __device__ __forceinline__ void barrierInit(std::uint64_t &barrier,unsigned arri
 {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(sharedAddress(&barrier)),"r"(arrivals):"memory");
 }
+__device__ __forceinline__ void barrierInvalidate(std::uint64_t &barrier)
+{
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(sharedAddress(&barrier)):"memory");
+}
 __device__ __forceinline__ void barrierArrive(std::uint64_t &barrier)
 {
     asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(sharedAddress(&barrier)):"memory");
@@ -316,6 +320,22 @@ __device__ __forceinline__ void project(Bank &bank,const Panel &p,SwiGLU swiglu)
     __syncthreads();
     if (wg==0u) produce<GateUp>(bank,p,active,lane);
     else if (wg<=active) consume<GateUp>(bank,p,wg-1u,lane,swiglu);
-    __syncthreads(); // All wait/arrive and output uses retire before the next panel ticket.
+    // Producer has drained cp.async and each consumer has drained WGMMA,
+    // arrived at its last release, and retired the output epilogue.
+    __syncthreads();
+    if (threadIdx.x==0u)
+    {
+        // The last ready phase was observed by consumers. A release-only
+        // terminal phase needs no wait: all arrivals have returned, and no
+        // thread can arrive again before this object is destroyed/recreated.
+        // A slot that was initialized but never used is invalidated as well.
+        #pragma unroll
+        for (unsigned slot=0;slot<2;++slot)
+        {
+            barrierInvalidate(bank.ready[slot]);
+            barrierInvalidate(bank.release[slot]);
+        }
+    }
+    __syncthreads(); // Publish destruction before reinit or any phase overlay.
 }
 } // namespace llaminar2::grouped_bf16

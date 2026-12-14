@@ -40442,6 +40442,15 @@ if(Python3_FOUND)
     if(TEST V2_Integration_FullVocabularyMetrics)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullVocabularyMetrics)
     endif()
+    # Persistent routed tickets reuse the same four shared barrier words.
+    add_v2_test(V2_Integration_DeepSeek4GroupedBarrierLifetime
+        COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_deepseek4_grouped_barrier_lifetime.py
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Static;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15)
+    if(TEST V2_Integration_DeepSeek4GroupedBarrierLifetime)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeek4GroupedBarrierLifetime)
+    endif()
     # DeepSeek-V4 frozen-history paired panel: the published scorer, gate and
     # policy replay nine retained real verdicts byte for byte from scored-metric
     # fixtures, and reject incomplete or changed evidence on authored logits.
