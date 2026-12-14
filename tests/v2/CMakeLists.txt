@@ -23160,31 +23160,33 @@ if(HAVE_ROCM)
         integration/kernels/rocm/Test__ROCmQKVVerifierTransaction.cpp)
     target_link_libraries(v2_integration_rocm_qkv_verifier_transaction
         llaminar2_core GTest::gtest GTest::gtest_main rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
-    # The full-width dense fixture prepares Q, K and V for each codebook.
+    # The full-width dense and MoE fixtures prepare Q, K and V for each codebook.
     # Keep those same cases in groups of seven within the preflight budget.
-    set(qkv_dense_full_sources Q4_0 IQ4_NL IQ4_XS Q4_1 Q4_K Q5_0 Q5_1
+    set(qkv_full_sources Q4_0 IQ4_NL IQ4_XS Q4_1 Q4_K Q5_0 Q5_1
         Q5_K Q6_K Q3_K Q2_K IQ3_S IQ3_XXS IQ2_S
         IQ2_XS IQ2_XXS IQ1_S IQ1_M Q8_0 Q8_1 Q8_K)
-    foreach(qkv_mode IN ITEMS Replay AutomaticReplay)
-        foreach(qkv_group RANGE 0 2)
-            math(EXPR qkv_group_start "${qkv_group} * 7")
-            list(SUBLIST qkv_dense_full_sources ${qkv_group_start} 7 qkv_group_sources)
-            set(qkv_filters "")
-            foreach(qkv_source IN LISTS qkv_group_sources)
-                list(APPEND qkv_filters
-                    "AllSources/ROCmQKVVerifierTransaction.DenseFull${qkv_mode}/${qkv_source}")
+    foreach(qkv_geometry IN ITEMS DenseFull MoEFull)
+        foreach(qkv_mode IN ITEMS Replay AutomaticReplay)
+            foreach(qkv_group RANGE 0 2)
+                math(EXPR qkv_group_start "${qkv_group} * 7")
+                list(SUBLIST qkv_full_sources ${qkv_group_start} 7 qkv_group_sources)
+                set(qkv_filters "")
+                foreach(qkv_source IN LISTS qkv_group_sources)
+                    list(APPEND qkv_filters
+                        "AllSources/ROCmQKVVerifierTransaction.${qkv_geometry}${qkv_mode}/${qkv_source}")
+                endforeach()
+                list(JOIN qkv_filters ":" qkv_filter)
+                set(qkv_test V2_Integration_ROCmQKVVerifier${qkv_geometry}${qkv_mode}_Group${qkv_group})
+                add_v2_test(${qkv_test}
+                    COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
+                        --gtest_filter=${qkv_filter}
+                    LABELS "V2;Integration;ROCm;gfx1100;HardwareOptional;Devices1;NativeISA-gfx1100;GEMM;MTP;QKV;AllFormats;GraphCapture;ByteExact;Replay;Regression"
+                    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+                list(APPEND _rocm_qkv_full_preflight_tests ${qkv_test})
             endforeach()
-            list(JOIN qkv_filters ":" qkv_filter)
-            set(qkv_test V2_Integration_ROCmQKVVerifierDenseFull${qkv_mode}_Group${qkv_group})
-            add_v2_test(${qkv_test}
-                COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
-                    --gtest_filter=${qkv_filter}
-                LABELS "V2;Integration;ROCm;gfx1100;HardwareOptional;Devices1;NativeISA-gfx1100;GEMM;MTP;QKV;AllFormats;GraphCapture;ByteExact;Replay;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
-            list(APPEND _rocm_qkv_dense_full_preflight_tests ${qkv_test})
         endforeach()
     endforeach()
-    foreach(qkv_geometry DenseLocalTP2 MoEFull MoELocalTP4)
+    foreach(qkv_geometry DenseLocalTP2 MoELocalTP4)
         add_v2_test(V2_Integration_ROCmQKVVerifier${qkv_geometry}Replay
             COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
                 --gtest_filter=AllSources/ROCmQKVVerifierTransaction.${qkv_geometry}Replay/*
@@ -42648,13 +42650,11 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_NativeQuantisedDensePrefillEvidenceIdentity)
 if(HAVE_ROCM)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-        ${_rocm_qkv_dense_full_preflight_tests}
+        ${_rocm_qkv_full_preflight_tests}
         V2_Integration_ROCmQKVVerifierDenseLocalTP2Replay
-        V2_Integration_ROCmQKVVerifierMoEFullReplay
         V2_Integration_ROCmQKVVerifierMoELocalTP4Replay
         V2_Integration_ROCmQKVVerifierMixedBiasReplay
         V2_Integration_ROCmQKVVerifierDenseLocalTP2AutomaticReplay
-        V2_Integration_ROCmQKVVerifierMoEFullAutomaticReplay
         V2_Integration_ROCmQKVVerifierMoELocalTP4AutomaticReplay
         V2_Integration_ROCmQKVVerifierAutomaticExclusionsReplay
         ${_rocm_wo_verifier_preflight_tests}

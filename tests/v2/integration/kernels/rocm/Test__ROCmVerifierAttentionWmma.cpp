@@ -217,6 +217,7 @@ void runVerifierWmmaRingReplay(
                     outputs[path], rows, capacity, heads, kv_heads, width, true, -1,
                     &mpi_ctx, ordinal, head_start, repetition);
         };
+        int split_capacity = 0;
         for (int path = 0; path < 2; ++path)
         {
             rocm::ScopedVerifierAttentionEngine engine(path ? Engine::WmmaLaneExact : Engine::OrderedDot2);
@@ -239,6 +240,8 @@ void runVerifierWmmaRingReplay(
             const int ratio = repetition > 0 ? repetition : heads / kv_heads;
             EXPECT_EQ(producer->grid_x, path ? unsigned(kv_heads * ((ratio - 1) / 4 + 1)) : unsigned(heads));
             EXPECT_GT(producer->grid_y, 0u);
+            if (path == 0) split_capacity = int(producer->grid_y);
+            else EXPECT_EQ(int(producer->grid_y), split_capacity);
             EXPECT_EQ(producer->block_x, path ? 1024u : 256u);
             EXPECT_EQ(producer->grid_z, unsigned(rows));
             if (path) EXPECT_EQ(producer->static_shared_memory_bytes, 27152u);
@@ -337,8 +340,27 @@ void runVerifierWmmaRingReplay(
                     << " ordered=0x" << std::hex << expected[first] << " native=0x" << actual[first];
                 return false;
             };
+            // Path 0 (OrderedDot2) writes O_partial in coalesced Split-Major layout
+            // [(row*heads+h)*split_capacity + s, d], while Path 1 (WmmaLaneExact) writes
+            // Dimension-Major [(row*heads+h)*width + d, s]. Transpose active elements into
+            // Dimension-Major so every active word and every untouched poison byte match bit-for-bit.
+            std::vector<uint32_t> ordered_o_partial_dim_major = partials[0][0];
+            ASSERT_GT(split_capacity, 0);
+            ASSERT_GE(ordered_o_partial_dim_major.size(),
+                      static_cast<size_t>(rows) * static_cast<size_t>(heads) *
+                          static_cast<size_t>(width) * static_cast<size_t>(split_capacity));
+            for (int r = 0; r < rows; ++r)
+                for (int h = 0; h < heads; ++h)
+                    for (int s = 0; s < split_capacity; ++s)
+                        for (int d = 0; d < width; ++d)
+                        {
+                            const size_t head_row = static_cast<size_t>(r) * heads + h;
+                            ordered_o_partial_dim_major[(head_row * width + d) * split_capacity + s] =
+                                partials[0][0][(head_row * split_capacity + s) * width + d];
+                        }
             bool exact = true;
-            for (int bank = 0; bank < 3; ++bank)
+            exact = compare_words(ordered_o_partial_dim_major, partials[1][0], partial_names[0]) && exact;
+            for (int bank = 1; bank < 3; ++bank)
                 exact = compare_words(partials[0][bank], partials[1][bank], partial_names[bank]) && exact;
             exact = compare_words(observed[0], observed[1], "final output") && exact;
             ASSERT_TRUE(exact);

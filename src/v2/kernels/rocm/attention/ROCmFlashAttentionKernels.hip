@@ -2913,7 +2913,8 @@ namespace
                     const int d = lane_id + o_idx * WAVEFRONT_SIZE;
                     if (d >= head_dim)
                         continue;
-                    O_lane[o_idx] = O_lane[o_idx] * scale_old + p * __half2float(Vh[d]);
+                    const float v_prod = p * __half2float(Vh[d]);
+                    O_lane[o_idx] = fmaf(scale_old, O_lane[o_idx], v_prod);
                 }
             }
             else if constexpr (KV_TYPE == KVTypeTag::Q8_1)
@@ -3051,9 +3052,9 @@ namespace
                     {
                         const int d = lane_id + k * WAVEFRONT_SIZE;
                         float sum = ws0 * block_O[0 * 256 + d];
-                        sum += ws1 * block_O[1 * 256 + d];
-                        sum += ws2 * block_O[2 * 256 + d];
-                        sum += ws3 * block_O[3 * 256 + d];
+                        sum = fmaf(ws1, block_O[1 * 256 + d], sum);
+                        sum = fmaf(ws2, block_O[2 * 256 + d], sum);
+                        sum = fmaf(ws3, block_O[3 * 256 + d], sum);
                         O_split_out[d] = sum;
                     }
                 }
@@ -3065,7 +3066,7 @@ namespace
                         const int d = lane_id + k * WAVEFRONT_SIZE;
                         float sum = 0.0f;
                         for (int w = 0; w < num_wavefronts; w++)
-                            sum += wf_scales[w] * block_O[w * 256 + d];
+                            sum = fmaf(wf_scales[w], block_O[w * 256 + d], sum);
                         O_split_out[d] = sum;
                     }
                 }
@@ -4129,7 +4130,10 @@ static int launch_decode(
     }
     const dim3 grid_split(n_heads, num_splits, batch_size);
     constexpr int physical_threads = 256;
-    const bool launched_gqa = rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
+    const bool allow_gqa_decode =
+        llaminar2::rocm::recording_verifier_engine ==
+        llaminar2::rocm::VerifierAttentionEngine::Automatic;
+    const bool launched_gqa = allow_gqa_decode && rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
         Q, K_cache, V_cache,
         O_partial, m_partial, l_partial,
         batch_size, kv_len,
@@ -4377,7 +4381,8 @@ static int launch_grouped_decode(
     }
     else
     {
-        launched_gqa = rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
+        const bool allow_gqa_decode = (requested_engine == VerifierEngine::Automatic);
+        launched_gqa = allow_gqa_decode && rocm_gqa_decode_detail::tryLaunchROCmGQADecode<KV_TYPE>(
             Q, K_cache, V_cache,
             O_partial, m_partial, l_partial,
             row_count, max_kv_len,

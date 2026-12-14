@@ -310,12 +310,25 @@ void proveHC(DeviceId device)
                     const std::string serial_read_node =
                         site == HCQuerySite::Head ? "final_norm" :
                         (site == HCQuerySite::FeedForward ? "layer0_ffn_norm" : "layer0_attn_norm");
-                    const auto &serial_up = serial.getNode(serial_prefix + "read_up")
-                        ? hcQueryStage(serial, serial_prefix + "read_up")
-                        : hcQueryStage(serial, serial_read_node);
-                    ASSERT_TRUE(serial_up.getParams().verifier_row_range);
-                    EXPECT_EQ(serial_up.getParams().verifier_row_range->countOwner(),nullptr);
-                    EXPECT_NE(serial_up.graphCaptureVariantSignature(),signature);
+                    if (serial.getNode(serial_prefix + "read_up"))
+                    {
+                        const auto &serial_up = hcQueryStage(serial, serial_prefix + "read_up");
+                        ASSERT_TRUE(serial_up.getParams().verifier_row_range);
+                        EXPECT_EQ(serial_up.getParams().verifier_row_range->countOwner(), nullptr);
+                        EXPECT_NE(serial_up.graphCaptureVariantSignature(), signature);
+                    }
+                    else
+                    {
+                        const auto *serial_node = serial.getNode(serial_read_node);
+                        ASSERT_NE(serial_node, nullptr) << serial_read_node;
+                        ASSERT_NE(serial_node->stage, nullptr) << serial_read_node;
+                        if (const auto *serial_gemm = dynamic_cast<const GEMMStage *>(serial_node->stage.get()))
+                        {
+                            ASSERT_TRUE(serial_gemm->getParams().verifier_row_range);
+                            EXPECT_EQ(serial_gemm->getParams().verifier_row_range->countOwner(), nullptr);
+                        }
+                        EXPECT_NE(serial_node->stage->graphCaptureVariantSignature(), signature);
+                    }
 
                     auto grouped_config=config;grouped_config.grouped_mtp_verifier=true;
                     grouped_config.mtp.enabled=true;grouped_config.mtp.graph_capacity_draft_tokens=15;
@@ -324,15 +337,32 @@ void proveHC(DeviceId device)
                     auto grouped=input;grouped.device_prefill_chunk.reset();grouped.execution_phase=ForwardExecutionPhase::Decode;
                     grouped.execution_role=ForwardExecutionRole::GroupedMTPVerifier;
                     ComputeGraph verifier;const auto verifier_prefix=grouped_builder->append(verifier,grouped,activation,site);
-                    const auto &verified=hcQueryStage(verifier,verifier_prefix+"read_up");
-                    ASSERT_TRUE(verified.getParams().verifier_row_range);
-                    EXPECT_EQ(verified.getParams().verifier_row_range->countOwner(),input.sequence_lengths_device);
-                    const auto verifier_signature=verified.graphCaptureVariantSignature();
-                    for(const int live:{rows,0,std::min(1,rows),0})
+                    if (verifier.getNode(verifier_prefix + "read_up"))
                     {
-                        query.publish(grouped,live);
-                        EXPECT_EQ(verified.getParams().verifier_row_range->activeRowsFor(live),live);
-                        EXPECT_EQ(verified.graphCaptureVariantSignature(),verifier_signature);
+                        const auto &verified=hcQueryStage(verifier,verifier_prefix+"read_up");
+                        ASSERT_TRUE(verified.getParams().verifier_row_range);
+                        EXPECT_EQ(verified.getParams().verifier_row_range->countOwner(),input.sequence_lengths_device);
+                        const auto verifier_signature=verified.graphCaptureVariantSignature();
+                        for(const int live:{rows,0,std::min(1,rows),0})
+                        {
+                            query.publish(grouped,live);
+                            EXPECT_EQ(verified.getParams().verifier_row_range->activeRowsFor(live),live);
+                            EXPECT_EQ(verified.graphCaptureVariantSignature(),verifier_signature);
+                        }
+                    }
+                    else
+                    {
+                        const auto *verifier_node = verifier.getNode(serial_read_node);
+                        ASSERT_NE(verifier_node, nullptr) << serial_read_node;
+                        ASSERT_NE(verifier_node->stage, nullptr) << serial_read_node;
+                        const auto verifier_signature = verifier_node->stage->graphCaptureVariantSignature();
+                        ASSERT_NE(verifier_signature, 0u);
+                        EXPECT_NE(verifier_signature, signature);
+                        for(const int live:{rows,0,std::min(1,rows),0})
+                        {
+                            query.publish(grouped,live);
+                            EXPECT_EQ(verifier_node->stage->graphCaptureVariantSignature(), verifier_signature);
+                        }
                     }
                     auto unowned_config=grouped_config;unowned_config.grouped_mtp_verifier=false;
                     ASSERT_TRUE(unowned_config.usesMTPGroupedDecodeEquivalentRows());

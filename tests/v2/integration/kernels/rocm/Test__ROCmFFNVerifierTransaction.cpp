@@ -257,12 +257,21 @@ void prove(const QuantizedVerifierFormatCase &format,bool timed,bool mixed=false
                     hipGraphNodeType type;ASSERT_EQ(hipGraphNodeGetType(node,&type),hipSuccess);if(type!=hipGraphNodeTypeKernel)continue;
                     hipKernelNodeParams launch{};ASSERT_EQ(hipGraphKernelNodeGetParams(node,&launch),hipSuccess);
                     const char *symbol=hipKernelNameRefByPtr(launch.func,stream);ASSERT_TRUE(symbol);const std::string_view name(symbol);
-                    if(name.find("quantizeActivationsQ8_blockwise_v4_with_sums_kernel")!=std::string_view::npos){
+                    const bool is_f4_quant = name.find("quantizeActivationsQ8_blockwise_f4_with_sums_kernel")!=std::string_view::npos;
+                    if(is_f4_quant || name.find("quantizeActivationsQ8_blockwise_v4_with_sums_kernel")!=std::string_view::npos){
                         families[path][0].push_back(node);ASSERT_NE(name.find("ILb1E"),std::string_view::npos);ASSERT_EQ(*static_cast<const float **>(launch.kernelParams[0]),input->gpu_data_ptr());
                         ASSERT_EQ(*static_cast<int8_t **>(launch.kernelParams[1]),quant);ASSERT_EQ(*static_cast<float **>(launch.kernelParams[2]),scales);ASSERT_EQ(*static_cast<int32_t **>(launch.kernelParams[3]),sums);
                         ASSERT_EQ(*static_cast<int *>(launch.kernelParams[4]),m);ASSERT_EQ(*static_cast<int *>(launch.kernelParams[5]),hidden);ASSERT_EQ(*static_cast<int *>(launch.kernelParams[6]),hidden/32);
-                        ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[7])->captureIdentity(),rows.captureIdentity());
-                        ASSERT_EQ(launch.gridDim.x,unsigned(m*(hidden/32)));ASSERT_EQ(launch.gridDim.y,1u);ASSERT_EQ(launch.gridDim.z,1u);ASSERT_EQ(launch.blockDim.x,32u);
+                        const int total_blocks = m * (hidden / 32);
+                        if (is_f4_quant) {
+                            ASSERT_EQ(*static_cast<int *>(launch.kernelParams[7]),total_blocks);
+                            ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[8])->captureIdentity(),rows.captureIdentity());
+                            ASSERT_EQ(launch.gridDim.x,unsigned((total_blocks+31)/32));ASSERT_EQ(launch.blockDim.x,256u);
+                        } else {
+                            ASSERT_EQ(static_cast<const DeviceRowRange *>(launch.kernelParams[7])->captureIdentity(),rows.captureIdentity());
+                            ASSERT_EQ(launch.gridDim.x,unsigned(total_blocks));ASSERT_EQ(launch.blockDim.x,32u);
+                        }
+                        ASSERT_EQ(launch.gridDim.y,1u);ASSERT_EQ(launch.gridDim.z,1u);
                     }
                     if(name.find("rocm_fused_swiglu_quantize_blockwise_kernel")!=std::string_view::npos){
                         families[path][1].push_back(node);ASSERT_NE(name.find("ILb1E"),std::string_view::npos);ASSERT_EQ(*static_cast<const float **>(launch.kernelParams[0]),outputs[path][0]->gpu_data_ptr());ASSERT_EQ(*static_cast<const float **>(launch.kernelParams[1]),outputs[path][1]->gpu_data_ptr());

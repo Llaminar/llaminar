@@ -1114,18 +1114,25 @@ TEST(NativeQ8SerialGeometry, WideNQ6KSlabAndSmallMVerifierBitExactReplay)
                 const bool is_gfx906 =
                     (hw.isa_target == "gfx906" || hw.isa_target.starts_with("gfx906:")) &&
                     hw.native_wave_width == 64;
-                bool saw_spi_1w_gemv = false;
+                bool saw_q8_64col_gemv = false;
+                const uint32_t tiles64 = static_cast<uint32_t>((n + 63) / 64);
+                const uint32_t persistent_tiles64 =
+                    hw.compute_units > 0 ? std::min(tiles64, static_cast<uint32_t>(hw.compute_units)) : tiles64;
                 for (const auto &node : nodes)
                 {
                     EXPECT_EQ(node.local_memory_bytes_per_thread, 0u);
-                    if (is_gfx906 && node.block_x == 64u &&
-                        node.grid_x == static_cast<uint32_t>((n + 63) / 64))
+                    if (is_gfx906 &&
+                        ((node.block_x == 64u && node.grid_x == tiles64 &&
+                          node.name.find("64x1_fused_kb_kernel_t") != std::string::npos) ||
+                         (m >= 4 && node.block_x == 1024u && node.grid_x == persistent_tiles64 &&
+                          node.name.find("64x16w_kb_kernel_t") != std::string::npos)))
                     {
-                        saw_spi_1w_gemv = true;
+                        saw_q8_64col_gemv = true;
                     }
                 }
                 if (is_gfx906)
-                    EXPECT_TRUE(saw_spi_1w_gemv) << "Expected 1-wave SPI 64x1 grid=(" << ((n + 63) / 64) << ",64) for M=" << m;
+                    EXPECT_TRUE(saw_q8_64col_gemv)
+                        << "Expected gfx906 Q8 64-col fused-KB kernel (64x1 or 64x16w) for M=" << m;
 
                 ASSERT_TRUE(graph.instantiate());
                 ASSERT_TRUE(graph.launch());

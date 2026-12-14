@@ -130,10 +130,10 @@ void proveDirectProducerRows(DeviceId device,DirectProducer kind,int m,int k,int
    if(swiglu)family="fused_swiglu_quantize_blockwise_kernel";
    else if(device.is_cuda())family="quantize_activations_blockwise_kernel";
    else if(block!=32)family="quantizeActivationsQ8_blockwise_generic_kernel";
-   else if(withSums)family=m>16?"quantizeActivationsQ8_register_blocks_kernel":"quantizeActivationsQ8_blockwise_v4_with_sums_kernel";
+   else if(withSums)family=m>16?"quantizeActivationsQ8_register_blocks_kernel":(m>=2&&(k&31)==0&&!unaligned?"quantizeActivationsQ8_blockwise_f4_with_sums_kernel":"quantizeActivationsQ8_blockwise_v4_with_sums_kernel");
    else {
     const int actual=variant?variant:(m<=1?4:m<=16?2:6);
-    family=actual==6?"quantizeActivationsQ8_register_blocks_kernel":actual==1?"quantizeActivationsQ8_blockwise_kernel":"quantizeActivationsQ8_blockwise_v"+std::to_string(actual)+"_kernel";
+    family=actual==6?"quantizeActivationsQ8_register_blocks_kernel":actual==1?"quantizeActivationsQ8_blockwise_kernel":(actual==4&&(k&31)==0&&m*bpr>=2?"quantizeActivationsQ8_blockwise_v4_wave64_kernel":"quantizeActivationsQ8_blockwise_v"+std::to_string(actual)+"_kernel");
    }
    EXPECT_NE(nodes[0].name.find(family),std::string::npos)<<nodes[0].name;
   };

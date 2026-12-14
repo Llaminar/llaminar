@@ -104,6 +104,7 @@ TEST(GPUPrefixCacheAccounting, NativeLayoutMatchesAdmittedSlab)
         profile.vocab_size = 128;
         profile.max_seq_len = 64;
         HybridKVCacheConfig hybrid;
+        hybrid.retain_distinct_full_bank = false;
         if (hybrid_model)
         {
             profile.full_attention_interval = 2;
