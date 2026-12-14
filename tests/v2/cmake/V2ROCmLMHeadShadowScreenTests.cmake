@@ -11,12 +11,9 @@ if(TARGET v2_unit_lmhead_shadow_admission)
         PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     add_v2_test(V2_Unit_LMHeadShadowAdmission
         COMMAND $<TARGET_FILE:v2_unit_lmhead_shadow_admission>
-        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;Planning;Memory;LMHead;Regression"
+        LABELS "V2;Unit;DeviceFree;Planning;Memory;LMHead;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Unit_LMHeadShadowAdmission)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_LMHeadShadowAdmission)
-    endif()
 endif()
 
 if(HAVE_ROCM)
@@ -31,7 +28,7 @@ if(HAVE_ROCM)
         add_v2_test(V2_Integration_ROCmLMHeadShadowScreenReplay
             COMMAND $<TARGET_FILE:v2_integration_rocm_lmhead_shadow_screen_replay>
             LABELS "V2;Integration;ProductionTestPreflight;ROCm;LMHead;NativeQuantised;Q8_0;Q6_K;GraphCapture;Replay;ByteExact;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_ROCmLMHeadShadowScreenReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmLMHeadShadowScreenReplay)

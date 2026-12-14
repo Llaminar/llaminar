@@ -17,12 +17,9 @@ if(HAVE_CUDA)
             PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
         add_v2_test(V2_Unit_CUDARetainedGDNCodebookDispatch
             COMMAND $<TARGET_FILE:v2_unit_cuda_retained_gdn_codebook_dispatch>
-            LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;CUDA;GDN;NativeQuantised;Prefill;Regression"
+            LABELS "V2;Unit;DeviceFree;CUDA;GDN;NativeQuantised;Prefill;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-        if(TEST V2_Unit_CUDARetainedGDNCodebookDispatch)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_CUDARetainedGDNCodebookDispatch)
-        endif()
     endif()
 
     add_executable(v2_integration_cuda_retained_gdn_codebook_replay
@@ -34,7 +31,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDARetainedGDNCodebookReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_retained_gdn_codebook_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;GDN;NativeQuantised;Prefill;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDARetainedGDNCodebookReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDARetainedGDNCodebookReplay)
@@ -50,7 +47,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDARetainedHCFFNRouterAndCodebookReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_retained_hcffn_router_and_codebook_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;NativeQuantised;Prefill;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDARetainedHCFFNRouterAndCodebookReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDARetainedHCFFNRouterAndCodebookReplay)
@@ -66,7 +63,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_grouped_verifier_hcffn_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;NativeQuantised;MTP;GroupedVerifierRows;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedGroupedVerifierHCFFNReplay)
@@ -82,7 +79,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_overlay_prefill_hcffn_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;ExpertOverlay;NativeQuantised;Prefill;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay)
@@ -98,7 +95,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDALMHeadShadowScreenReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_lmhead_shadow_screen_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;LMHead;NativeQuantised;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDALMHeadShadowScreenReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDALMHeadShadowScreenReplay)
@@ -114,7 +111,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDARetainedPrefillGDNQSAReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_retained_prefill_gdn_qsa_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;GDN;QSA;NativeQuantised;Prefill;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 240
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDARetainedPrefillGDNQSAReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDARetainedPrefillGDNQSAReplay)
@@ -130,7 +127,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDAGroupedVerifierHCFFNRooflineReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_grouped_verifier_hcffn_roofline_replay>
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;NativeQuantised;MTP;GroupedVerifierRows;Replay;Regression;Devices1"
-            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 240
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDAGroupedVerifierHCFFNRooflineReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAGroupedVerifierHCFFNRooflineReplay)

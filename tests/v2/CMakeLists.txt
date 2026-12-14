@@ -2785,16 +2785,13 @@ if(TARGET v2_test_general_compat_dispatch_warning)
     )
     add_v2_test(V2_Unit_GeneralCompatDispatchWarning
         COMMAND $<TARGET_FILE:v2_test_general_compat_dispatch_warning>
-        LABELS "V2;Unit;ProductionTestPreflight;Kernels;Logging;GeneralCompat;DeviceFree;Regression"
+        LABELS "V2;Unit;Kernels;Logging;GeneralCompat;DeviceFree;Regression"
         MPI_PROCS 1
         NO_MODELS
         NO_MPI
         TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1"
     )
-    if(TEST V2_Unit_GeneralCompatDispatchWarning)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_GeneralCompatDispatchWarning)
-    endif()
 endif()
 
 # Prefill task ownership is a pure geometry policy, independent of ISA or devices.
@@ -17603,10 +17600,9 @@ target_include_directories(v2_test_mtp_draft_diet PRIVATE
 )
 add_v2_test(V2_Unit_MTPDraftDiet
     COMMAND $<TARGET_FILE:v2_test_mtp_draft_diet>
-    LABELS "V2;Unit;MTP;SpecDecode;DietDraft;DeviceFree;ProductionTestPreflight"
-    MPI_PROCS 1
+    LABELS "V2;Unit;MTP;SpecDecode;DietDraft;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_MTPDraftDiet)
 
 # Test: vLLM-style MTP spec-decode transaction metadata
 add_executable(v2_test_mtp_spec_decode_transaction unit/mtp/Test__MTPSpecDecodeTransaction.cpp)
@@ -26274,7 +26270,7 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
                 --gtest_filter=NativeVocabularyDirectAllGather.CUDA2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_CUDA2)
     endif()
     if(HAVE_ROCM)
@@ -26282,13 +26278,13 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
                 --gtest_filter=NativeVocabularyDirectAllGather.ROCm2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm2)
         add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm4
             COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
                 --gtest_filter=NativeVocabularyDirectAllGather.ROCm4
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm4)
     endif()
 
@@ -26308,7 +26304,7 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
                 --gtest_filter=DistributedStochasticSamplerGPU.CUDA2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;Sampling;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_CUDA2)
     endif()
     if(HAVE_ROCM)
@@ -26316,13 +26312,13 @@ if(HAVE_CUDA OR HAVE_ROCM)
             COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
                 --gtest_filter=DistributedStochasticSamplerGPU.ROCm2
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm2)
         add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm4
             COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
                 --gtest_filter=DistributedStochasticSamplerGPU.ROCm4
             LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
-            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 180 NO_MODELS)
+            GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm4)
     endif()
     add_executable(v2_integration_native_reduce_scatter
@@ -35697,7 +35693,7 @@ foreach(QSA_OBSERVATION_BACKEND IN ITEMS CUDA ROCm)
             COMMAND $<TARGET_FILE:v2_test_${QSA_OBSERVATION_DIR}_qwen_sparse_attention>
                 --gtest_filter=${QSA_OBSERVATION_BACKEND}QwenSparseAttention.Track76DecodeZeroQueryErrorParityAndWitnesses
             LABELS "V2;Integration;ProductionTestPreflight;${QSA_OBSERVATION_BACKEND};Qwen4Exp;Capture;ByteExact;Replay;Regression"
-            ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 180
+            ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 120
             RESOURCE_LOCK ${QSA_OBSERVATION_DIR}_gpu_0)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
             V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseObservationNeutrality
@@ -40335,7 +40331,7 @@ if(NOT V2_PERF_TESTS_ONLY AND TARGET v2_integration_rocm_native_quantised_gemv)
         COMMAND $<TARGET_FILE:v2_integration_rocm_native_quantised_gemv>
             --gtest_filter=NativeQ8SerialGeometry.CapturedTailsAndEmptyPartitionsAreByteExact:NativeQ8SerialGeometry.WideSlabCapturedReplayMatchesSerialAcrossPartitionsAndOddN:NativeQ8SerialGeometry.FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTiesAndCodebooks:NativeQ8SerialGeometry.WideNQ6KSlabAndSmallMVerifierBitExactReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;NativeQuantised;Q8_0;Q6_K;SerialM1;GraphCapture;CompilerResources;ByteExact;Regression"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 240)
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCmNativeQ8SerialGeometry)
 endif()

@@ -51,12 +51,9 @@ if(TARGET v2_unit_rocm_fast_hcffn_codebook_dispatch)
     target_link_libraries(v2_unit_rocm_fast_hcffn_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     add_v2_test(V2_Unit_ROCmFastHCFFNCodebookDispatch
         COMMAND $<TARGET_FILE:v2_unit_rocm_fast_hcffn_codebook_dispatch>
-        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;Regression"
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Unit_ROCmFastHCFFNCodebookDispatch)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmFastHCFFNCodebookDispatch)
-    endif()
 endif()
 
 add_executable(v2_unit_rocm_grouped_verifier_codebook_dispatch
@@ -65,12 +62,9 @@ if(TARGET v2_unit_rocm_grouped_verifier_codebook_dispatch)
     target_link_libraries(v2_unit_rocm_grouped_verifier_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     add_v2_test(V2_Unit_ROCmGroupedVerifierCodebookDispatch
         COMMAND $<TARGET_FILE:v2_unit_rocm_grouped_verifier_codebook_dispatch>
-        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Regression"
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Unit_ROCmGroupedVerifierCodebookDispatch)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmGroupedVerifierCodebookDispatch)
-    endif()
 endif()
 
 add_executable(v2_unit_rocm_retained_prefill_codebook_dispatch
@@ -79,12 +73,9 @@ if(TARGET v2_unit_rocm_retained_prefill_codebook_dispatch)
     target_link_libraries(v2_unit_rocm_retained_prefill_codebook_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     add_v2_test(V2_Unit_ROCmRetainedPrefillCodebookDispatch
         COMMAND $<TARGET_FILE:v2_unit_rocm_retained_prefill_codebook_dispatch>
-        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;Prefill;Regression"
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;Prefill;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Unit_ROCmRetainedPrefillCodebookDispatch)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmRetainedPrefillCodebookDispatch)
-    endif()
 endif()
 
 add_executable(v2_integration_rocm_retained_prefill_codebook_replay
@@ -95,7 +86,7 @@ if(TARGET v2_integration_rocm_retained_prefill_codebook_replay)
     add_v2_test(V2_Integration_ROCmRetainedPrefillCodebookReplay
         COMMAND $<TARGET_FILE:v2_integration_rocm_retained_prefill_codebook_replay>
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;Prefill;Replay;Regression;Devices1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 240
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
     if(TEST V2_Integration_ROCmRetainedPrefillCodebookReplay)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmRetainedPrefillCodebookReplay)
@@ -108,12 +99,9 @@ if(TARGET v2_unit_rocm_tiered_overlay_megakernel_dispatch)
     target_link_libraries(v2_unit_rocm_tiered_overlay_megakernel_dispatch PRIVATE llaminar2_core GTest::gtest GTest::gtest_main)
     add_v2_test(V2_Unit_ROCmTieredOverlayMegakernelDispatch
         COMMAND $<TARGET_FILE:v2_unit_rocm_tiered_overlay_megakernel_dispatch>
-        LABELS "V2;Unit;ProductionTestPreflight;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Prefill;Regression"
+        LABELS "V2;Unit;DeviceFree;ROCm;MoE;NativeQuantised;MTP;Prefill;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    if(TEST V2_Unit_ROCmTieredOverlayMegakernelDispatch)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Unit_ROCmTieredOverlayMegakernelDispatch)
-    endif()
 endif()
 
 add_executable(v2_integration_rocm_tiered_overlay_megakernel_replay
@@ -124,7 +112,7 @@ if(TARGET v2_integration_rocm_tiered_overlay_megakernel_replay)
     add_v2_test(V2_Integration_ROCmTieredOverlayMegakernelReplay
         COMMAND $<TARGET_FILE:v2_integration_rocm_tiered_overlay_megakernel_replay>
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;NativeQuantised;MTP;Prefill;Replay;Regression;Devices1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 180
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0;LLAMINAR_PERF_STATS_SUMMARY=1")
     if(TEST V2_Integration_ROCmTieredOverlayMegakernelReplay)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmTieredOverlayMegakernelReplay)
@@ -188,7 +176,7 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
             --gtest_filter=FullNativeHCFFN.ROCmCompactUnslothDecodeReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906;DemandedOutputs"
-        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 180
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
     if(TEST V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_CompactUnsloth_ROCm)
@@ -208,7 +196,7 @@ if(TARGET v2_integration_moe_intermediate_ffn_finalization)
         COMMAND $<TARGET_FILE:v2_integration_moe_intermediate_ffn_finalization>
             --gtest_filter=FullNativeHCFFN.ROCmGroupedVerifierCompact8UDQuantSweepReplay
         LABELS "V2;Integration;ProductionTestPreflight;ROCm;MoE;Hyperconnection;GraphCapture;Replay;ByteExact;GeneratedSource;Regression;Devices1;HardwareOptional;NativeISA-gfx906"
-        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 180
+        MPI_PROCS ${V2_TEST_SOCKETS} NO_MODELS TIMEOUT 120
         ENVIRONMENT "LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16")
     if(TEST V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_FullNativeHCFFN_GroupedVerifierCompact8UDQuantSweepReplay_ROCm)
