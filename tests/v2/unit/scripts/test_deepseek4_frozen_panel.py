@@ -254,6 +254,21 @@ class AuthoredPanelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run()
 
+    def test_diagnostic_preserves_offsets_without_certifying_a_partial_panel(self):
+        scores = self.scores(6.)
+        report = panel.diagnose(self.policy, scores[0])
+        self.assertNotIn('passed', report)
+        self.assertEqual(report['missing_topologies'], [scores[1]['topology']])
+        checks = [c for c in panel.gate(self.policy, scores)['checks'] if c['topology'] == scores[0]['topology']]
+        self.assertEqual(report['check_count'], len(checks))
+        self.assertEqual(report['violations'], [c for c in checks if not c['passed']])
+        for offset in ('1', 'all'):
+            partial = dict(scores[0], summary=[v for v in scores[0]['summary'] if v['decode_offset'] != offset])
+            with self.assertRaisesRegex(ValueError, 'observed offsets'):
+                panel.diagnose(self.policy, partial)
+            with self.assertRaisesRegex(ValueError, 'observed offsets'):
+                panel.gate(self.policy, [partial, scores[1]])
+
     def test_descriptor_and_gate_inventory_are_closed(self):
         for mutate in (lambda d: d.__setitem__('vocabulary', 4), lambda d: d['cases'].pop(),
                        lambda d: d['cases'][1].__setitem__('id', 'a'),

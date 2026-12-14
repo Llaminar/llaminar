@@ -266,6 +266,12 @@ def gate(policy, scores):
             len({s['descriptor_sha256'] for s in scores}) != 1 or
             any(s['schema'] != SCORE_SCHEMA for s in scores)):
         raise ValueError('exact required topology/descriptor inventory not covered')
+    checks = _checks(policy, scores)
+    return dict(schema=policy['schema'], passed=bool(checks) and all(c['passed'] for c in checks), checks=checks)
+
+
+def _checks(policy, scores):
+    """Use identical arithmetic for diagnostics and the complete paired gate."""
     checks = []
     for s in scores:
         topology = s['topology']
@@ -273,7 +279,14 @@ def gate(policy, scores):
         def add(identity, observed, limit):
             checks.append(dict(topology=topology, identity=identity, observed=observed, limit=limit,
                                passed=observed <= limit))
+        # Dropping both arms of a decode offset leaves a paired but incomplete
+        # summary. Reconstruct the expected groups from the observed histories.
+        expected = set()
         for r in s['rows']:
+            offset = '-1' if r['phase'] == 'prefill' else str(r['decode_offset'])
+            expected.add((r['context_group'], r['phase'], offset))
+            if r['phase'] == 'decode':
+                expected.add((r['context_group'], 'decode', 'all'))
             add(r['row_id'] + '/kl_increase', r['paired_kl_nats'], policy['maximum_row_kl_increase_nats'])
             add(r['row_id'] + '/tv_increase', r['candidate']['total_variation'] - r['control']['total_variation'],
                 policy['maximum_row_total_variation_increase'])
@@ -284,6 +297,8 @@ def gate(policy, scores):
             if arm in paired.setdefault(key, {}):
                 raise ValueError(f'duplicate summary row: {key}/{arm}')
             paired[key][arm] = v
+        if set(paired) != expected:
+            raise ValueError('summary groups do not cover the observed offsets exactly')
         for key, pairs in paired.items():
             if set(pairs) != {'candidate', 'control'}:
                 raise ValueError(f'unpaired summary group: {key}')
@@ -297,7 +312,19 @@ def gate(policy, scores):
                 policy['maximum_group_mean_top5_overlap_decrease'])
             add(prefix + '/mean_top1_decrease', b['mean_top1_same'] - c['mean_top1_same'],
                 policy['maximum_group_mean_top1_agreement_decrease'])
-    return dict(schema=policy['schema'], passed=bool(checks) and all(c['passed'] for c in checks), checks=checks)
+    return checks
+
+
+def diagnose(policy, score):
+    """Report one topology's violations without issuing a qualification verdict."""
+    if (policy['schema'] != GATE_SCHEMA or score['schema'] != SCORE_SCHEMA or
+            score['topology'] not in policy['required_topologies'] or not score['rows']):
+        raise ValueError('expected a nonempty score for a required topology')
+    checks = _checks(policy, [score])
+    return dict(schema='llaminar.deepseek4.paired-diagnostic.v1', topology=score['topology'],
+                descriptor_sha256=score['descriptor_sha256'], check_count=len(checks),
+                violations=[c for c in checks if not c['passed']],
+                missing_topologies=sorted(set(policy['required_topologies']) - {score['topology']}))
 
 
 def verdict_text(verdict):
@@ -318,6 +345,9 @@ def main(argv=None):
         run.add_argument(name, type=Path)
     run.add_argument('topology')
     run.add_argument('output', type=Path)
+    diagnostic = commands.add_parser('diagnose', help='report single-topology violations, not certification')
+    diagnostic.add_argument('policy', type=Path)
+    diagnostic.add_argument('score', type=Path)
     decide = commands.add_parser('gate', help='apply the paired policy to all required topologies')
     decide.add_argument('policy', type=Path)
     decide.add_argument('scores', type=Path, nargs='+')
@@ -328,6 +358,10 @@ def main(argv=None):
     if args.command == 'score':
         score(args.workload, args.reference, args.control, args.candidate, args.topology, args.output)
         return 0
+    if args.command == 'diagnose':
+        report = diagnose(json.loads(args.policy.read_text()), json.loads(args.score.read_text()))
+        print(json.dumps(report, indent=2))
+        return 1 if report['violations'] else 0
     verdict = gate(json.loads(args.policy.read_text()), [json.loads(p.read_text()) for p in args.scores])
     print(verdict_text(verdict), end='')
     return 0 if verdict['passed'] else 1
