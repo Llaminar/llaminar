@@ -6807,7 +6807,9 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPDepthTraceTerminalReadbackHasSingleO
     EXPECT_NE(body.find("mtpDepthTransactionTraceBytes(records)"), std::string::npos);
     EXPECT_NE(body.find("mtp_depth_transaction_trace_dev_,bytes,state_.device_id.gpu_ordinal(),result_stream)"),
         std::string::npos);
-    EXPECT_EQ(countOccurrences(body, "deviceToHostOnStream("), 1u);
+    EXPECT_NE(body.find("sizeof(sampling_math::MTP2CalibrationTail),state_.device_id.gpu_ordinal(),result_stream)"),
+        std::string::npos);
+    EXPECT_EQ(countOccurrences(body, "deviceToHostOnStream("), 2u);
     EXPECT_EQ(countOccurrences(body, "recordEvent("), 1u);
     EXPECT_EQ(countOccurrences(body, "waitForEvent("), 1u);
     for (const auto *forbidden : {"hostToDevice", "createStream(", "synchronizeStream(", "backend->allocate("})

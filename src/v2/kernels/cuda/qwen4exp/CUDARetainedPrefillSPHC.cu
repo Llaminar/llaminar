@@ -3,6 +3,7 @@
  * @brief Fast Q8_0 IMMA persistent cooperative CUDA SP-HC megakernel, WriteOnly kernel,
  *        and host dispatcher (0-ULP, 0B spills).
  */
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cuh"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
@@ -81,11 +82,18 @@ namespace
         if (prev_dev != device_ordinal && cudaSetDevice(device_ordinal) != cudaSuccess)
             return 0;
 
-        cudaDeviceProp prop{};
+        int sm_count = 0;
+        try
+        {
+            sm_count = llaminar2::cudaHardwareMetadata().at(device_ordinal).sm_count;
+        }
+        catch (...)
+        {
+            sm_count = 0;
+        }
         int blocks_per_sm = 0;
         const bool ok =
-            (cudaGetDeviceProperties(&prop, device_ordinal) == cudaSuccess) &&
-            (prop.multiProcessorCount > 0) &&
+            (sm_count > 0) &&
             (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel_fn, 256, 0) == cudaSuccess) &&
             (blocks_per_sm > 0);
         if (had_prev && prev_dev != device_ordinal)
@@ -95,9 +103,9 @@ namespace
 
         // Match NativeCoResidencyReservation::reserveProcessors(sm_count > 16 ? 2 : 0)
         // used by CUDARetainedPrefill{GDN,QSA,HCFFN} (e.g. 80 * 2 = 160 on RTX 3090).
-        const int usable_sms = (prop.multiProcessorCount > 16)
-            ? (prop.multiProcessorCount - 2)
-            : prop.multiProcessorCount;
+        const int usable_sms = (sm_count > 16)
+            ? (sm_count - 2)
+            : sm_count;
         return usable_sms * blocks_per_sm;
     }
 

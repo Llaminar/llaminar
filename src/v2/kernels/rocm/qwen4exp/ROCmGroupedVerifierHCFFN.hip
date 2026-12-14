@@ -2,6 +2,7 @@
  * @file ROCmGroupedVerifierHCFFN.hip
  * @brief Host dispatch and admission for the persistent ROCm Grouped MTP Verifier HC+FFN+MoE megakernel.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.h"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
@@ -304,11 +305,18 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     int cu_count = 0;
     int warp_size = 0;
     int arch_major = 0;
-    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        cu_count = hw.compute_units;
+        warp_size = hw.native_wave_width;
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
+        st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
+    }
+    catch (...)
+    {
+        st = hipErrorInvalidDevice;
+    }
 
     bool needs_iq = false;
     bool uses_compat = false;

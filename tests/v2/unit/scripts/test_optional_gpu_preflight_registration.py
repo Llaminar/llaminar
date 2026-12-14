@@ -97,9 +97,18 @@ set(Python3_EXECUTABLE "{sys.executable}")
         end = source.index('\n)', start) + len('\n)')
         inventory = source[start:end]
         for backend in ('CUDA', 'ROCM'):
-            start = source.index(f'if(HAVE_{backend})\n    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS', end)
-            end = source.index('\nendif()', start) + len('\nendif()')
-            inventory += '\n' + source[start:end]
+            marker = f'if(HAVE_{backend})\n    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS'
+            pos = end
+            found = False
+            while True:
+                block_start = source.find(marker, pos)
+                if block_start == -1:
+                    break
+                block_end = source.index('\nendif()', block_start) + len('\nendif()')
+                inventory += '\n' + source[block_start:block_end]
+                pos = block_end
+                found = True
+            self.assertTrue(found, f'missing {marker}')
 
         cuda_tests = {'V2_Integration_CUDADensePrefillDirtyReplay'}
         rocm_tests = {

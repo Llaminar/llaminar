@@ -2,6 +2,7 @@
  * @file ROCmGroupedVerifierQSA.hip
  * @brief Host dispatch and admission for persistent ROCm Grouped MTP Verifier QSA Pre/Post megakernels.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
@@ -129,14 +130,15 @@ bool supportsROCm60CUWave64GFX9InlinePeerPush(int device_ordinal) noexcept
 {
     if (device_ordinal < 0)
         return false;
-    int cu_count = 0, warp_size = 0, arch_major = 0;
-    if (hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal) != hipSuccess ||
-        hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal) != hipSuccess ||
-        hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal) != hipSuccess)
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        return llaminar2::rocmHardwareArchMajor(hw) == 9 && hw.native_wave_width == 64 && hw.compute_units == 60;
+    }
+    catch (...)
     {
         return false;
     }
-    return arch_major == 9 && warp_size == 64 && cu_count == 60;
 }
 
 hipError_t prepareROCmGroupedVerifierQSAPre(
@@ -190,11 +192,18 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     int cu_count = 0;
     int warp_size = 0;
     int arch_major = 0;
-    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        cu_count = hw.compute_units;
+        warp_size = hw.native_wave_width;
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
+        st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
+    }
+    catch (...)
+    {
+        st = hipErrorInvalidDevice;
+    }
 
     bool uses_gen = (fn == detail::getQSAPreVerifierKernelGen());
     GroupedVerifierQSAPreInvocation bound = invocation;
@@ -444,11 +453,18 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     int cu_count = 0;
     int warp_size = 0;
     int arch_major = 0;
-    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        cu_count = hw.compute_units;
+        warp_size = hw.native_wave_width;
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
+        st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
+    }
+    catch (...)
+    {
+        st = hipErrorInvalidDevice;
+    }
 
     if (st == hipSuccess && !uses_gen && arch_major == 9 && warp_size == 64 && cu_count == 60 &&
         invocation.row_capacity >= 9 && invocation.row_capacity <= 16 &&

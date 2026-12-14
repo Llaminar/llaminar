@@ -43,6 +43,10 @@ endif()
 # The build type flags are picked up by the compiler setup during project()
 project(llaminar2 LANGUAGES C CXX)
 
+# Always export the complete compilation database so build-contract and SDK-binding
+# tests audit every C/CXX/CUDA/HIP and secondary-envelope command reliably.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # Repository checkout root: the single authority for repository-relative paths
 # (external/ dependencies and test sources) in this directory and tests/v2, in
 # every backend configuration.

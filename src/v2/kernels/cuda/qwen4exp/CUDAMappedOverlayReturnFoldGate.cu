@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
 #include "kernels/common/MoEOverlayActivationPacketDevice.inl"
 #include "kernels/common/MoEOverlayNativeInvocationDevice.inl"
@@ -4021,10 +4022,17 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             if (cudaSetDevice(ordinal) != cudaSuccess)
                 return 0u;
             int sm_count = 0;
+            try
+            {
+                sm_count = llaminar2::cudaHardwareMetadata().at(ordinal).sm_count;
+            }
+            catch (...)
+            {
+                return 0u;
+            }
             int max_blocks_per_sm = 0;
             int max_peer_blocks_per_sm = 0;
-            if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess ||
-                sm_count <= 0)
+            if (sm_count <= 0)
                 return 0u;
             if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                     &max_blocks_per_sm,

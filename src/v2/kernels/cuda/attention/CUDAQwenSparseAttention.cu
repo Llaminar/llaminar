@@ -5,6 +5,7 @@
  * This boundary rejects default streams and surfaces native launch failures.
  * Dynamic shape/state diagnostics remain device-owned inside captured kernels.
  */
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
 #include "../../qwen4exp/QwenSparseReplay.h"
 #include "CUDAQwenSparseAttention.h"
@@ -35,46 +36,36 @@ void checkLaunch()
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("CUDA Qwen sparse launch: ") + cudaGetErrorString(status));
 }
-/** @brief Capture-safe cached query for SM80+ Tensor Core support on the active CUDA device. */
+/** @brief Capture-safe authority lookup for SM80+ Tensor Core support on the active CUDA device. */
 bool currentDeviceSupportsSm80()
 {
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
         return false;
-    // 0 = unknown, 1 = unsupported (< sm_80), 2 = supported (>= sm_80).
-    static std::array<std::atomic<int>, 32> cache{};
-    if (dev < static_cast<int>(cache.size()))
+    try
     {
-        const int cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
-        if (cached != 0)
-            return cached == 2;
+        return llaminar2::cudaHardwareMetadata().at(dev).sm_major >= 8;
     }
-    int major = 0;
-    const bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) &&
-                    (major >= 8);
-    if (dev < static_cast<int>(cache.size()))
-        cache[static_cast<std::size_t>(dev)].store(ok ? 2 : 1, std::memory_order_relaxed);
-    return ok;
+    catch (...)
+    {
+        return false;
+    }
 }
-/** @brief Capture-safe cached query for active CUDA device multiprocessor count. */
+/** @brief Capture-safe authority lookup for active CUDA device multiprocessor count. */
 int currentDeviceSmCount()
 {
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
         return 0;
-    static std::array<std::atomic<int>, 32> cache{};
-    if (dev < static_cast<int>(cache.size()))
+    try
     {
-        const int cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_relaxed);
-        if (cached != 0)
-            return cached;
+        const int sms = llaminar2::cudaHardwareMetadata().at(dev).sm_count;
+        return sms > 0 ? sms : 0;
     }
-    int sms = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0)
-        sms = 0;
-    if (dev < static_cast<int>(cache.size()) && sms > 0)
-        cache[static_cast<std::size_t>(dev)].store(sms, std::memory_order_relaxed);
-    return sms;
+    catch (...)
+    {
+        return 0;
+    }
 }
 /**
  * @brief One-time per-device cached `cudaSharedmemCarveoutMaxShared` setup for one kernel symbol.

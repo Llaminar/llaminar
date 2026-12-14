@@ -1909,5 +1909,5 @@ TEST_F(ComputeStagesTest, RetainedLoweringAndKernelAuditContracts)
     const std::string cuda_gv_qsa = readRepoSource("src/v2/kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cuh");
     ASSERT_FALSE(cuda_gv_qsa.empty());
     EXPECT_NE(cuda_gv_qsa.find("if (!(isfinite(denom) && denom > 0.0f))"), std::string::npos);
-    EXPECT_NE(cuda_gv_qsa.find("(pd == 0.0f) ? 0.0f : pbase[p].weighted[tid]"), std::string::npos);
+    EXPECT_NE(cuda_gv_qsa.find("(pd == 0.0f) ? 0.0f : __ldg(&pbase[p].weighted[tid])"), std::string::npos);
 }

@@ -3,6 +3,7 @@
  * @brief Persistent 60x1024 cooperative ROCm terminal HC Head megakernel (TwoTermQ8 + SingleQ8)
  *        plus complete 19-codebook generic fallback for M = 1..16 live rows.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.h"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Prefix.cuh"
@@ -1098,11 +1099,18 @@ hipError_t prepareROCmGroupedVerifierHCHead(
     int cu_count = 0;
     int arch_major = 0;
     int warp_size = 0;
-    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        cu_count = hw.compute_units;
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
+        warp_size = hw.native_wave_width;
+        st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
+    }
+    catch (...)
+    {
+        st = hipErrorInvalidDevice;
+    }
 
     const int down_cb = invocation.hc.hc_down.quantised.codebook_id;
     const int up_cb = invocation.hc.hc_up.quantised.codebook_id;

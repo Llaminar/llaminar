@@ -4,6 +4,7 @@
  *        `norm_embedding` + `concat` + `fc` across `4*live` rows) with `Q8_0` fast path
  *        and complete 19-codebook general entry point.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.h"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifier1024Prefix.cuh"
@@ -785,11 +786,18 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     int cu_count = 0;
     int arch_major = 0;
     int warp_size = 0;
-    st = hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_ordinal);
-    if (st == hipSuccess)
-        st = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_ordinal);
+    try
+    {
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        cu_count = hw.compute_units;
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
+        warp_size = hw.native_wave_width;
+        st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
+    }
+    catch (...)
+    {
+        st = hipErrorInvalidDevice;
+    }
 
     const bool fast_q8 = (invocation.fc.quantised.codebook_id == 19) && (invocation.hidden == 2560);
     const bool try_m1_1024 =

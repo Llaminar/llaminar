@@ -17,6 +17,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "kernels/common/FloatingProjectionRows.h"
 #include "kernels/rocm/gemm/ROCmFP32ProjectionLoadPolicy.h"
@@ -625,30 +626,21 @@ namespace
 
     inline CachedGfx9DeviceProps query_gfx9_device_props(int device_id) noexcept
     {
-        constexpr int kMaxCachedDevices = 64;
-        static std::atomic<int> cached_cu[kMaxCachedDevices]{};
-        static std::atomic<int> cached_flags[kMaxCachedDevices]{}; // 0=unset, 1=other, 2=gfx9_wave64
-        if (device_id >= 0 && device_id < kMaxCachedDevices)
+        if (device_id < 0)
+            return {};
+        try
         {
-            const int f = cached_flags[device_id].load(std::memory_order_acquire);
-            if (f != 0)
-                return {true, f == 2, cached_cu[device_id].load(std::memory_order_relaxed)};
+            const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
+            const int cu = hw.compute_units;
+            if (cu <= 0)
+                return {};
+            const bool ok = (llaminar2::rocmHardwareArchMajor(hw) == 9) && (hw.native_wave_width == 64);
+            return {true, ok, cu};
         }
-        int cu = 0, arch_major = 0, warp_size = 0;
-        if (hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, device_id) != hipSuccess ||
-            hipDeviceGetAttribute(&arch_major, hipDeviceAttributeComputeCapabilityMajor, device_id) != hipSuccess ||
-            hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, device_id) != hipSuccess ||
-            cu <= 0)
+        catch (...)
         {
             return {};
         }
-        const bool ok = (arch_major == 9) && (warp_size == 64);
-        if (device_id >= 0 && device_id < kMaxCachedDevices)
-        {
-            cached_cu[device_id].store(cu, std::memory_order_relaxed);
-            cached_flags[device_id].store(ok ? 2 : 1, std::memory_order_release);
-        }
-        return {true, ok, cu};
     }
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
