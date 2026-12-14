@@ -6,6 +6,7 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 
 namespace llaminar2
 {
@@ -2617,7 +2618,8 @@ namespace llaminar2
         if (const auto &block = plan_.dspark_block)
         {
             auto *native = dynamic_cast<DeviceGraphOrchestrator *>(runner_.get());
-            if (!native || !native->hasAdmittedDSparkCPURequest() ||
+            const bool cuda = primaryDeviceId().is_gpu();
+            if (!native || (cuda ? !native->hasAdmittedDSparkCUDARequest() : !native->hasAdmittedDSparkCPURequest()) ||
                 (decode_step_token_budget_ > 0 && !decode_step_boundary_))
             {
                 result.error = "DeepSeek-V4 DSpark decode requires its original admitted request and an explicit publication boundary";
@@ -2642,22 +2644,42 @@ namespace llaminar2
                 const auto budget = !decode_step_boundary_ ? DecodeStepBudget::window(block->comparisons() + 1)
                     : (*decode_step_boundary_ == DecodeStepBudgetBoundary::RequestHardLimit
                         ? DecodeStepBudget::hardLimit(decode_step_token_budget_) : DecodeStepBudget::window(decode_step_token_budget_));
-                const auto window = native->decodeDSparkCPUWindow(budget);
-                result.tokens.assign(window.tokens.begin(), window.tokens.end());
+                std::span<const std::int32_t> tokens;
+                int transactions, attempted, accepted, rejectedTransactions, verifierRows, lastDepth, lastEmitted;
+                bool paused, stopped, contextExhausted;
+                if (cuda)
+                {
+                    const auto window = native->decodeDSparkCUDAWindow(budget);
+                    tokens = window.tokens;
+                    transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
+                    rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
+                    lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
+                    paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
+                }
+                else
+                {
+                    const auto window = native->decodeDSparkCPUWindow(budget);
+                    tokens = window.tokens;
+                    transactions = window.transactions; attempted = window.attempted; accepted = window.accepted;
+                    rejectedTransactions = window.rejectedTransactions; verifierRows = window.verifierRows;
+                    lastDepth = window.lastDepth; lastEmitted = window.lastEmitted;
+                    paused = window.paused; stopped = window.stopped; contextExhausted = window.contextExhausted;
+                }
+                result.tokens.assign(tokens.begin(), tokens.end());
                 // A context boundary must not hide a real last token: public
                 // clients interpret a non-empty completed step as a stop ID.
-                result.is_complete = window.stopped || (window.contextExhausted && window.tokens.empty());
-                prefill_logits_ready_ = window.paused;
+                result.is_complete = stopped || (contextExhausted && result.tokens.empty());
+                prefill_logits_ready_ = paused;
                 if (!result.tokens.empty()) last_token_ = result.tokens.back();
-                mtp_stats_.verifier_runs += window.transactions;
-                mtp_stats_.draft_steps += window.attempted;
-                mtp_stats_.accepted_tokens += window.accepted;
-                mtp_stats_.rejected_tokens += window.rejectedTransactions;
-                mtp_stats_.verifier_token_count += window.verifierRows;
-                mtp_stats_.transaction_commits += window.transactions;
-                mtp_stats_.last_transaction_draft_depth = window.lastDepth;
-                mtp_stats_.last_transaction_emitted_token_count = window.lastEmitted;
-                mtp_stats_.current_depth = window.lastDepth;
+                mtp_stats_.verifier_runs += transactions;
+                mtp_stats_.draft_steps += attempted;
+                mtp_stats_.accepted_tokens += accepted;
+                mtp_stats_.rejected_tokens += rejectedTransactions;
+                mtp_stats_.verifier_token_count += verifierRows;
+                mtp_stats_.transaction_commits += transactions;
+                mtp_stats_.last_transaction_draft_depth = lastDepth;
+                mtp_stats_.last_transaction_emitted_token_count = lastEmitted;
+                mtp_stats_.current_depth = lastDepth;
             }
             catch (const std::exception &error)
             {

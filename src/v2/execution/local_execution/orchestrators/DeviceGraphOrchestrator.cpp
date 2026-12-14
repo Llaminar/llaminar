@@ -6,6 +6,8 @@
 #include "memory/DeviceArgmaxArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 
 namespace llaminar2
 {
@@ -1002,6 +1004,7 @@ namespace llaminar2
           physical_memory_authority_(
               std::move(deps.physical_memory_authority)),
           dspark_cpu_cold_(std::move(deps.dspark_cpu)),
+          dspark_cuda_cold_(std::move(deps.dspark_cuda)),
           memory_authority_mode_(memory_authority_mode)
     {
         if (!injected_model_ctx_)
@@ -2960,6 +2963,15 @@ namespace llaminar2
                 PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original admitted rank and NUMA arena");
             paired->arena().registerIn(*arena_);
+        }
+        if (const auto &paired = dspark_cuda_cold_)
+        {
+            if (!physical_memory_authority_ || paired->participant() !=
+                PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original admitted rank and device arena");
+            for (const auto &entry : paired->activationEntries())
+                if (!arena_->registerBuffer(entry.id, entry.descriptor))
+                    throw std::logic_error("DeepSeek-V4 DSpark CUDA arena registration failed: " + entry.descriptor.name);
         }
 
         // =====================================================================

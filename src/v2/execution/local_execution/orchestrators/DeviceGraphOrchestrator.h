@@ -117,6 +117,10 @@ namespace llaminar2
         struct DSparkCPUGenerationRequest;
         struct DSparkCPUWindowResult;
         enum class DSparkCPUForcedOutput;
+        class DeepSeekV4DSparkCUDAColdRequirements;
+        class DeepSeekV4DSparkCUDAGeneration;
+        struct DSparkCUDAGenerationRequest;
+        struct DSparkCUDAWindowResult;
     }
     class PipelineForwardGraphEdges;
     class PipelineMaintenanceAdmission;
@@ -828,6 +832,8 @@ namespace llaminar2
                 physical_memory_authority;
             /** Original paired cold BOM; absent unless this factory owns both CPU sources. */
             std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+            /** Original paired CUDA cold BOM; absent unless this factory owns the CUDA pair. */
+            std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
         };
 
         // =========================================================================
@@ -1364,6 +1370,16 @@ namespace llaminar2
         [[nodiscard]] deepseek4::DSparkCPUWindowResult decodeDSparkCPUWindow(DecodeStepBudget budget);
         /** @brief Publish an authored token through the paired CPU program, not the ordinary sampler. */
         [[nodiscard]] deepseek4::DSparkCPUForcedOutput forceDSparkCPUWindowToken(int token);
+        /** @brief Seal the already admitted paired CUDA arena, prepared sidecar and serial workspace at startup. */
+        void prepareDSparkCUDAProgram();
+        /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
+        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
+        /** @return Whether the program borrows the current request's immutable stop and sample policy. */
+        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept;
+        /** @brief Bind the current request after its original prefill has retired. */
+        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request);
+        /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
+        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget);
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -9757,6 +9773,14 @@ namespace llaminar2
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority_;
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_cold_; ///< Quoted by this exact runner's rank plan.
         std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
+        std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        /** @brief Reset only paired request data on the original controller timeline. */
+        void resetDSparkCUDARequest() noexcept;
+        /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
+        void retireDSparkCUDAProgram() noexcept;
+        /** @return The sealed continuation with one live CUDA request position and stable workspace. */
+        deepseek4::DeepSeekV4DSparkCUDAGeneration &requireDSparkCUDAContinuation() const;
         /** @brief Reset only paired request data on the original controller timeline. */
         void resetDSparkCPURequest() noexcept;
         /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */

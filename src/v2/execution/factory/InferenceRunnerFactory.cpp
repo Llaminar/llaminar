@@ -27,6 +27,7 @@
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -3123,6 +3124,16 @@ namespace llaminar2
                 loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original single continuation and active pair");
         }
+        if (const auto &paired = config.dspark_cuda)
+        {
+            const auto &loader = model_ctx->concreteLoader();
+            if (!device.is_gpu() || paired->participant().device != device || !mpi_ctx || mpi_ctx->world_size() != 1 ||
+                config.batch_size != 1 || config.pp_stage_config || config.tp_ctx ||
+                config.moe_routed_expert_plan || config.moe_rebalance.mode != MoERebalanceRuntimeMode::Off ||
+                retainsMTPGraphCapacity(config.mtp) || loader.dsparkManifest() != &paired->weights().manifest() ||
+                loader.predictorMaterialization() != SharedPredictorMaterialization::Active)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original single continuation and active pair");
+        }
         if (config.pp_stage_config)
             config.pp_stage_config->requireValidForModel(*model_ctx);
 
@@ -3566,6 +3577,7 @@ namespace llaminar2
                 physicalMemoryAuthorityForModel(model_ctx);
             deps.weight_manager = weight_mgr;
             deps.dspark_cpu = config.dspark_cpu;
+            deps.dspark_cuda = config.dspark_cuda;
             orchestrator = std::make_unique<DeviceGraphOrchestrator>(
                 std::move(deps));
         }
@@ -3841,6 +3853,7 @@ namespace llaminar2
         prepareParticipantImmutableRowTable(model_ctx, graph_config);
 
         if (config.dspark_cpu) orchestrator->prepareDSparkCPUProgram();
+        if (config.dspark_cuda) orchestrator->prepareDSparkCUDAProgram();
         if (!materializeIndependentFactoryGraphFamily(
                 *orchestrator, config, graph_config, architecture))
             return nullptr;

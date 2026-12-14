@@ -47,6 +47,7 @@
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
@@ -1382,6 +1383,12 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one original rank-local compute owner");
             cfg.dspark_cpu->requireOriginal(profile, cfg);
         }
+        if (cfg.dspark_cuda)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires one original rank-local compute owner");
+            cfg.dspark_cuda->requireOriginal(profile, cfg);
+        }
         // CPU source windows have only host backing and were authenticated
         // above against the original common source declaration. GPU upload rings
         // retain their paired device/pinned-host contract.
@@ -2362,6 +2369,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
                     "DeepSeek-V4 DSpark CPU canonical activation roots");
             }
+            if (const auto &paired = cfg.dspark_cuda)
+                activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
+                    "DeepSeek-V4 DSpark CUDA canonical activation roots");
 
             /*
              * A continuation endpoint may also own routed experts. Its compact
@@ -2897,6 +2907,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         {
             // Price the entire original pair before any fit decision. Only
             // loader staging is serial; both prepared sets remain live.
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+        }
+        if (const auto &paired = cfg.dspark_cuda)
+        {
             PhysicalMemoryPlanBuilder graph_bom;
             graph_bom.add(owned_bom);
             const auto admitted = paired->extendColdPlan(graph_bom.build()).build();

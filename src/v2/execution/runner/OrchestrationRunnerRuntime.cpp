@@ -6,6 +6,7 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 
 namespace llaminar2
 {
@@ -1550,18 +1551,21 @@ namespace llaminar2
     {
         if (!plan_.dspark_block) return false;
         const auto *native = dynamic_cast<const DeviceGraphOrchestrator *>(runner_.get());
-        return native && native->hasAdmittedDSparkCPURequest();
+        return native && primaryDeviceId().is_cpu() && native->hasAdmittedDSparkCPURequest();
     }
 
     void OrchestrationRunner::requireDSparkRequestSampling(const SamplingParams &sampling) const
     {
-        if (!plan_.dspark_block || !dspark_cpu_requirements_)
+        if (!plan_.dspark_block || (!dspark_cpu_requirements_ && !dspark_cuda_requirements_))
             throw std::logic_error("DeepSeek-V4 DSpark sampling requires the original admitted pair");
+        const int targetSupport = dspark_cpu_requirements_
+            ? dspark_cpu_requirements_->arena().targetSupport()
+            : std::clamp(sampling.top_k, 1, dspark_cuda_requirements_->weights().manifest().block().vocab);
         if (!std::isfinite(sampling.temperature) || sampling.temperature < 0.f ||
             !(sampling.top_p > 0.f && sampling.top_p <= 1.f) || sampling.has_penalties() || sampling.top_k < 0 ||
             (!sampling.is_greedy() && (plan_.dspark_block->verification() != MTPVerifyMode::SpeculativeSampling ||
-                sampling.top_k == 0 || sampling.top_k > dspark_cpu_requirements_->arena().targetSupport())))
-            throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires greedy or admitted compact top-k/top-p sampling without penalties");
+                sampling.top_k == 0 || sampling.top_k > targetSupport)))
+            throw std::invalid_argument("DeepSeek-V4 DSpark requires greedy or admitted compact top-k/top-p sampling without penalties");
     }
 
     void OrchestrationRunner::setSamplingParams(const SamplingParams &params)

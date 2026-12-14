@@ -1,0 +1,126 @@
+/**
+ * @file DeepSeekV4DSparkCUDAColdRequirements.cpp
+ * @brief Converge paired CUDA graph, runtime workspace and native weight requirements before rank admission.
+ */
+#include "DeepSeekV4DSparkCUDAColdRequirements.h"
+
+#include "DeepSeekV4BufferLayout.h"
+#include "DeepSeekV4Config.h"
+#include "DeepSeekV4DSparkCUDACommittedContext.h"
+#include "DeepSeekV4DSparkCUDADraftGraph.h"
+#include "DeepSeekV4DSparkCUDAQKVWave.h"
+#include "DeepSeekV4DSparkCUDADraftPost.h"
+#include "DeepSeekV4DSparkCUDAMarkovStage.h"
+#include "DeepSeekV4Graph.h"
+#include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/common/EmbeddingWorkspaceContract.h"
+#include "loaders/ModelLoader.h"
+#include "planning/MemoryPlanner.h"
+#include "planning/PlanningModelMetadata.h"
+
+namespace llaminar2
+{
+namespace deepseek4
+{
+std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDAColdRequirements::declare(
+    ModelLoader &loader, const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
+    int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact)
+{
+    target.requireOriginalDSparkPair(loader);
+    const DeepSeekV4Config model(loader.getModel());
+    if (participant.world_rank < 0 || !participant.device.is_cuda() || target.mainLayerCount() != model.layers())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires the original whole CUDA continuation and MPI rank");
+    const auto &manifest = *loader.dsparkManifest();
+    if (contextLimit <= 0 || contextLimit > manifest.contextLimit() || targetRows <= 0)
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA context or retained width exceeds the authenticated pair");
+
+    std::vector<GraphArenaStorageEntry> activations;
+    const auto append = [&](const auto &inventory) {
+        for (const auto &entry : inventory)
+            if (std::none_of(activations.begin(), activations.end(),
+                    [&](const GraphArenaStorageEntry &other) { return other.id == entry.id; }))
+                activations.push_back(entry);
+    };
+    // The original target HC tape and the packed draft ring are dedicated roots.
+    append(std::array{DeepSeekV4Graph::declareCUDAPrefillHCTape(manifest, participant.device)});
+    append(std::array{DSparkCUDACommittedContext::declareRing(manifest, participant.device)});
+    // The fixed draft graph owns its ingress, wave, attention, post and Markov roots.
+    append(DSparkCUDADraftGraph::declareActivations(manifest, participant.device, compact.proposalSupport));
+    // Exact target verification shares the original target geometry and retained width.
+    const DeepSeekV4VerifierWorkspace verifier(
+        deepSeekV4ArchiveGeometry(model, contextLimit),
+        DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, model.heads(), model.headDim(),
+            model.indexerTopK()});
+    append(DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier));
+    // The draft anchor and generation controller are dedicated single-word roots.
+    constexpr auto control = BufferTensorType::INT32;
+    activations.push_back({BufferId::MTP_CONDITION_TOKEN, {.name = "dspark_condition_token", .role = BufferRole::INPUT,
+        .shape = {1u, 1u}, .tensor_type = control, .device = participant.device}});
+    activations.push_back({BufferId::MTP_GENERATION_CONTROL, {.name = "dspark_generation_control", .role = BufferRole::INOUT,
+        .shape = {1u, static_cast<std::size_t>(sampling_math::kDeviceGenerationControlCount)}, .tensor_type = control,
+        .device = participant.device}});
+    activations.push_back({BufferId::MTP_GENERATION_RESPONSE_TOKENS,
+        {.name = "dspark_generation_response_tokens", .role = BufferRole::INOUT,
+         .shape = {1u, static_cast<std::size_t>(contextLimit)}, .tensor_type = control, .device = participant.device}});
+
+    std::size_t activationBytes = 0;
+    for (const auto &entry : activations) activationBytes += entry.descriptor.sizeBytes();
+
+    // One serial workspace family covers the draft waves, context projection and Markov head.
+    std::vector<WorkspaceRequirements> participants;
+    for (std::size_t layer = 0; layer < manifest.stages(); ++layer)
+    {
+        participants.push_back(DSparkCUDAQKVWave::quoteWorkspace(manifest, layer));
+        participants.push_back(DSparkCUDADraftPost::quoteWorkspace(manifest, layer));
+    }
+    participants.push_back(cuda::floating_gemm_workspace::projectionRequirements(manifest.blockSize(), manifest.block().vocab));
+    participants.push_back(DSparkCUDAMarkovStage::quoteWorkspace(manifest));
+    participants.push_back(DSparkCUDACommittedContext::quoteWorkspace(manifest, participant.device, contextLimit));
+    participants.push_back(embedding_workspace::requirements({.graph_rows = manifest.blockSize()}));
+    const auto workspace = DeviceWorkspaceManager::planSerialFamily(participants);
+    if (!workspace.valid())
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA workspace family: " + workspace.error);
+
+    auto weights = DSparkPairedWeightRequirements::declare(loader, participant.device);
+    return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace)));
+}
+
+DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
+    PhysicalMemoryAllocatorIdentity participant, DSparkPairedWeightRequirements weights,
+    std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
+    llaminar2::SerialWorkspaceFamilyPlan workspace)
+    : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
+      activation_bytes_(activationBytes), workspace_(std::move(workspace))
+{}
+
+void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,
+    const DevicePlanConfig &input) const
+{
+    if (participant_ != PhysicalMemoryAllocatorIdentity{input.world_rank, input.device} ||
+        input.execution_role != DeviceExecutionMemoryRole::ContinuationGraph || input.first_layer != 0 ||
+        (input.last_layer >= 0 && input.last_layer != profile.mainLayerCount() - 1) ||
+        !input.owns_embedding || input.ordinary_terminal_projection.hasExplicitRows() ||
+        input.batch_size != 1 || input.total_shards != 1 || input.concurrent_workspace_owners != 1 ||
+        input.cpu_serial_expert_storage || input.weight_residency.selectsRoutedExperts() ||
+        input.routed_expert_compact_buffer_lifetime != RoutedExpertCompactBufferLifetime::PerLayerGraphOwned ||
+        input.mtp_enabled)
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA cold plan does not match the original whole continuation");
+}
+
+PhysicalMemoryPlanBuilder DeepSeekV4DSparkCUDAColdRequirements::extendColdPlan(
+    const PhysicalMemoryPlan &admittedGraphBOM) const
+{
+    const auto *owner = admittedGraphBOM.find(participant_);
+    if (!owner || owner->bytes(PhysicalMemoryOwner::ActivationArena) < activation_bytes_ ||
+        owner->bytes(PhysicalMemoryOwner::ExecutionWorkspace) == 0)
+        throw std::invalid_argument("DeepSeek-V4 DSpark CUDA graph contributions are missing from the rank BOM");
+    const auto host = PhysicalMemoryAllocatorIdentity{participant_.world_rank, DeviceId::cpu()};
+    PhysicalMemoryPlanBuilder builder = weights_.extendColdPlan(admittedGraphBOM, participant_, host);
+    // Add the shared serial workspace on top of the ordinary execution workspace.
+    builder.add(owner->resource(), PhysicalMemoryOwner::ExecutionWorkspace,
+        workspace_.totalPhysicalBytes());
+    return builder;
+}
+} // namespace deepseek4
+} // namespace llaminar2

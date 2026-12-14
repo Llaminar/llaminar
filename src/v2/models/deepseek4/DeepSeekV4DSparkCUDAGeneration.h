@@ -1,0 +1,115 @@
+/**
+ * @file DeepSeekV4DSparkCUDAGeneration.h
+ * @brief Participant-local native CUDA DSpark generation using one device-controlled parent.
+ *
+ * The original runner owns that frontier and request lifetime. The exact retained
+ * target, draft and accepted-state members share its serial workspace and do not
+ * introduce another execution participant or response authority.
+ */
+#pragma once
+
+#include "DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "DeepSeekV4DSparkCPUProposalGraph.h"
+#include "execution/config/DecodeStepBudget.h"
+#include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
+
+#include <optional>
+#include <vector>
+
+namespace llaminar2
+{
+class BufferArena;
+class DeepSeekV4Graph;
+class IKVCache;
+class FrozenModelWeightSet;
+class DeviceGraphExecutor;
+class IDeviceContext;
+struct WorkspaceGraphParticipant;
+}
+
+namespace llaminar2::deepseek4
+{
+/** @brief Target policy that never reads draft probabilities or a random seed for greedy decisions. */
+struct DSparkCUDAGreedyRequest {};
+
+/** @brief Explicit compact target law, independent of the authored compact draft law. */
+struct DSparkCUDACompactRequest { int topK; float topP, temperature; };
+
+/** @brief The immutable CUDA request law and explicit fixed retained comparison cap. */
+struct DSparkCUDAGenerationRequest
+{
+    std::variant<DSparkCUDAGreedyRequest, DSparkCUDACompactRequest> sampling;
+    int comparisons;
+    std::uint64_t seed;
+    std::span<const std::int32_t> stops; ///< Same borrowed immutable stop IDs as the owning request.
+};
+
+/** @brief Retired work for one native CUDA publication, excluding future retained capacity. */
+struct DSparkCUDAWindowResult
+{
+    std::span<const std::int32_t> tokens; ///< New response bytes only; valid until the next publication/reset.
+    int committed; ///< Newly visible target and draft input rows, which need not equal outputs.
+    int transactions, attempted, accepted, rejectedTransactions, verifierRows;
+    int lastDepth, lastEmitted;
+    bool paused, stopped, contextExhausted;
+};
+
+/** @brief All retained CUDA graph members and the one subordinate request controller. */
+class DeepSeekV4DSparkCUDAGeneration final
+{
+public:
+    /**
+     * @brief Prepare the exact family once on the ordinary target's original owners.
+     * @param cold Original admitted CUDA cold declaration.
+     * @param original Ordinary paired target and arena; no forwards may yet have been built.
+     * @param cache Original committed cache owned by the runner.
+     * @param targetWeights Same prepared native target freeze used by that runner.
+     * @param sidecar Sole prepared draft owner of the exact paired source.
+     * @param memory Exact rank PMA already installed on the original arena and weights.
+     */
+    DeepSeekV4DSparkCUDAGeneration(const DeepSeekV4DSparkCUDAColdRequirements &cold, DeepSeekV4Graph &original,
+        IKVCache &cache, const FrozenModelWeightSet &targetWeights,
+        std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar,
+        DSparkDraftHeadPolicy authoredDraft, std::shared_ptr<PhysicalMemoryAuthority> memory);
+    DeepSeekV4DSparkCUDAGeneration(const DeepSeekV4DSparkCUDAGeneration &) = delete;
+    DeepSeekV4DSparkCUDAGeneration &operator=(const DeepSeekV4DSparkCUDAGeneration &) = delete;
+
+    /** @brief Declare actual existing graph consumers for the original serial workspace binding. */
+    void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
+    /** @brief Admit one explicit native request law after retirement and before starting its output. */
+    void admit(DSparkCUDAGenerationRequest request);
+    /** @return Whether this program still owns the admitted request law and stop view. */
+    [[nodiscard]] bool hasAdmittedRequest() const noexcept { return active_.has_value(); }
+    /** @brief Retire only the controller data; every admitted graph and physical root remains stable. */
+    void reset() noexcept;
+
+    /**
+     * @brief Execute the positive caller budget; only joined state may advance the original frontier.
+     * @param executor Original CUDA graph execution authority.
+     * @param context Original exact CUDA execution context.
+     * @param frontier Owning runner's only next uncommitted position, borrowed for this call.
+     * @param budget Authored window vs hard limit, never inferred from its count.
+     * @return Immutable retired response observation and actual native work.
+     */
+    [[nodiscard]] DSparkCUDAWindowResult decode(DeviceGraphExecutor &executor, IDeviceContext &context,
+        std::int32_t &frontier, DecodeStepBudget budget);
+
+private:
+    /** @brief Request-owned sampler law and typed depth cap, not a second live response ledger. */
+    struct Active
+    {
+        bool compactLaw;
+        DSparkCUDACompactRequest compact;
+        int comparisons;
+        std::span<const std::int32_t> stops;
+    };
+    /** @return True only from the cleared not-yet-started canonical request. */
+    [[nodiscard]] bool fresh() const noexcept;
+
+    BufferArena &arena_;
+    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar_;
+    const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_;
+    const DeviceId device_;
+    std::optional<Active> active_;
+};
+} // namespace llaminar2::deepseek4

@@ -119,6 +119,8 @@ namespace llaminar2
         int activation_seq_len = 0;
         /** Original admitted paired CPU plan for the concrete single-participant factory. */
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+        /** Original admitted paired CUDA plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
         /// Exact frozen CPU endpoint/worker root declarations retained with admission.
         std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         /// Immutable admitted participant programs, copied into both factory paths.

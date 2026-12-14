@@ -6,6 +6,7 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 
 namespace llaminar2
 {
@@ -700,13 +701,26 @@ namespace llaminar2
                 {
                     auto &native = dynamic_cast<DeviceGraphOrchestrator &>(*runner_);
                     const auto &sampling = active_sampling_params_;
-                    deepseek4::DSparkCPUGenerationRequest request{.sampling = deepseek4::DSparkCPUGreedyRequest{},
-                        .comparisons = block->comparisons(),
-                        .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
-                        .stops = stop_tokens_};
-                    if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCPUCompactRequest{
-                        sampling.top_k, sampling.top_p, sampling.temperature};
-                    native.admitDSparkCPURequest(request);
+                    if (runner_->primaryDeviceId().is_cpu())
+                    {
+                        deepseek4::DSparkCPUGenerationRequest request{.sampling = deepseek4::DSparkCPUGreedyRequest{},
+                            .comparisons = block->comparisons(),
+                            .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
+                            .stops = stop_tokens_};
+                        if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCPUCompactRequest{
+                            sampling.top_k, sampling.top_p, sampling.temperature};
+                        native.admitDSparkCPURequest(request);
+                    }
+                    else
+                    {
+                        deepseek4::DSparkCUDAGenerationRequest request{.sampling = deepseek4::DSparkCUDAGreedyRequest{},
+                            .comparisons = block->comparisons(),
+                            .seed = sampling.is_greedy() ? 0 : resolveRequestBatchedStochasticSeed(sampling, 0),
+                            .stops = stop_tokens_};
+                        if (!sampling.is_greedy()) request.sampling = deepseek4::DSparkCUDACompactRequest{
+                            sampling.top_k, sampling.top_p, sampling.temperature};
+                        native.admitDSparkCUDARequest(request);
+                    }
                 }
                 catch (const std::exception &error)
                 {

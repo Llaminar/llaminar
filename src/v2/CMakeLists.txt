@@ -1970,6 +1970,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2283,6 +2284,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
     models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.cpp
     models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
     models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
     models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
     models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp

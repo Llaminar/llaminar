@@ -1596,6 +1596,7 @@ namespace llaminar2
         std::optional<PlanningModelMetadata> planning_model_metadata_;
         /** Original prepared-source and graph BOM, retired before the model loader it borrows. */
         std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_requirements_;
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_requirements_;
 
         // Dependencies (injected or created)
         std::unique_ptr<IExecutionPlanBuilder> plan_builder_;
