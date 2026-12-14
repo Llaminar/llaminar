@@ -23,12 +23,6 @@ LAUNCHER_SUFFIXES = (".cu", ".hip", ".cpp", ".inc")
 # Pure kernel-definition TUs (no host launcher) are excluded by filename pattern.
 PURE_KERNEL_DEF_RE = re.compile(r"(ShardCompat\.cu|ShardGen\.hip)$")
 
-# Narrow, named allowlist ONLY for files under active concurrent branch edits.
-# Remove once ROCmGroupedVerifierQSA.hip is harmonized after Wave-12 QSA lands.
-TEMPORARY_ALLOWLIST: frozenset[str] = frozenset({
-    "src/v2/kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip",
-})
-
 # Signals that a file contains a host prepare/launch admission function.
 HOST_LAUNCHER_RE = re.compile(
     r"\b(?:prepare[A-Z]\w*|launch[A-Z]\w*|NativeCooperativeKernelBoundary\s*<|"
@@ -93,8 +87,6 @@ def scan_repo(repo_root: Path) -> list[str]:
                 continue
 
             rel = path.relative_to(repo_root).as_posix()
-            if rel in TEMPORARY_ALLOWLIST:
-                continue
 
             raw = path.read_text(encoding="utf-8", errors="replace")
             code = strip_comments(raw)

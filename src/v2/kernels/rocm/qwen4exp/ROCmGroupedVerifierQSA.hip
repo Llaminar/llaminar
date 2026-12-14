@@ -3,6 +3,7 @@
  * @brief Host dispatch and admission for persistent ROCm Grouped MTP Verifier QSA Pre/Post megakernels.
  */
 #include "kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -322,19 +323,16 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
 
     if (uses_gen)
     {
-        static std::atomic<bool> warned_qsa_pre_compat{false};
-        if (!warned_qsa_pre_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN(
-                "ROCmGroupedVerifierQSA: entering guarded ShardGen Pre-Attention compatibility path "
-                "(hc_down/hc_up/wq/wk/wv=" +
-                std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
-                std::to_string(invocation.hc.hc_up.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wq.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wk.quantised.codebook_id) + "/" +
-                std::to_string(invocation.wv.quantised.codebook_id) +
-                "). Add a specialized grouped verifier QSA Pre shard for production performance.");
-        }
+        const std::string cb_sig =
+            std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
+            std::to_string(invocation.hc.hc_up.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wq.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wk.quantised.codebook_id) + "/" +
+            std::to_string(invocation.wv.quantised.codebook_id);
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierQSAPre",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            "hc_down/hc_up/wq/wk/wv=" + cb_sig);
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("codebooks",
             std::to_string(invocation.hc.hc_down.quantised.codebook_id) + "/" +
@@ -427,14 +425,10 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     const bool uses_gen = (fn == detail::getQSAPostVerifierKernelGen());
     if (uses_gen)
     {
-        static std::atomic<bool> warned_qsa_post_compat{false};
-        if (!warned_qsa_post_compat.exchange(true, std::memory_order_relaxed))
-        {
-            LOG_WARN(
-                "ROCmGroupedVerifierQSA: entering guarded ShardGen Post-Attention compatibility path "
-                "(wo=" + std::to_string(invocation.wo.quantised.codebook_id) +
-                "). Add a specialized grouped verifier QSA Post shard for production performance.");
-        }
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmGroupedVerifierQSAPost",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device_ordinal),
+            "wo=" + std::to_string(invocation.wo.quantised.codebook_id));
         llaminar2::PerfStatsCollector::Tags tags;
         tags.emplace("codebook", std::to_string(invocation.wo.quantised.codebook_id));
         llaminar2::PerfStatsCollector::addCounter(
