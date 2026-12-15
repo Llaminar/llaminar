@@ -129,6 +129,16 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
         "selector root or target input rows do not match the admitted width");
     const int stopCapacity = kSpeculativeBatchMaxStopTokens;
     const int responseCapacity = static_cast<int>(arena_.getCols(B::MTP_GENERATION_RESPONSE_TOKENS));
+    backend_ = &backend;
+    controlDevice_ = control;
+    selectorDevice_ = selector;
+    anchorDevice_ = anchor;
+    responseDevice_ = response;
+    stopsDevice_ = const_cast<std::int32_t *>(stops);
+    responseCapacity_ = responseCapacity;
+    vocab_ = vocab;
+    selectorStaging_.assign(layout.words(), 0);
+    observed_.response.assign(static_cast<std::size_t>(responseCapacity), 0);
 
     // One schedule view feeds the pre-draft gate and the post-draft selector.
     const DSparkCUDAVerificationDepthArgs depth{.mode = DSparkVerificationDepthMode::Fixed,
@@ -209,6 +219,24 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
             {control, response, anchor, responseCapacity, vocab}, stream);
     });
 
+    // The first condition of a fresh request is the ordinary prefill's greedy winner.
+    // It is a separate executable: it runs once per request, before the parent.
+    {
+        const auto *logits = static_cast<const float *>(arena_.getDevicePtr(B::LOGITS, device_));
+        require(logits && arena_.getRows(B::LOGITS) * arena_.getCols(B::LOGITS) == static_cast<std::size_t>(vocab),
+            "ordinary prefill did not bind one native vocabulary row");
+        const auto rows = arena_.getCols(B::DSPARK_VERIFY_GREEDY_IDS);
+        auto *ids = static_cast<std::int32_t *>(root(B::DSPARK_VERIFY_GREEDY_IDS));
+        auto *scores = static_cast<float *>(root(B::DSPARK_VERIFY_GREEDY_VALUES));
+        auto native = worker.createGraphCapture(stream);
+        require(native && native->beginCapture(), "could not begin the first-condition capture");
+        const bool recorded = backend.enqueueArgmaxF32BatchedRowsDevice(logits, 1, vocab, device_.ordinal, stream,
+            scores, anchor, scores + rows, ids + rows, static_cast<int>(rows));
+        if (!native->endCapture() || !recorded || !native->instantiate())
+            throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not record its first-condition argmax");
+        first_ = std::move(native);
+    }
+
     // One device-controlled WHILE over the original controller row.
     auto parent = worker.createGraphCapture(stream);
     require(parent != nullptr, "original worker cannot create the generation parent");
@@ -222,40 +250,136 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
 
 void DeepSeekV4DSparkCUDAGeneration::admit(DSparkCUDAGenerationRequest request)
 {
-    require(!active_.has_value() && fresh() && request.comparisons >= 0,
-        "request must retire before admission changes, and use an admitted cap");
-    const auto *compact = std::get_if<DSparkCUDACompactRequest>(&request.sampling);
-    require(!compact || compact->topK <= targetSupport_, "requested target law exceeds its admitted compact support");
-    Active active;
-    active.compactLaw = compact != nullptr;
-    if (compact) active.compact = DSparkCUDACompactRequest{compact->topK, compact->topP, compact->temperature};
-    active.comparisons = request.comparisons;
-    active.stops = request.stops;
-    active_.emplace(std::move(active));
+    require(parent_ && first_ && !active_.has_value(), "request must retire before admission changes");
+    // Only the greedy target law is captured. A compact law has no native leaf
+    // yet, so it is rejected instead of running some other policy.
+    require(std::holds_alternative<DSparkCUDAGreedyRequest>(request.sampling),
+        "compact (stochastic) target law is not implemented on CUDA; use greedy sampling");
+    require(request.comparisons >= 0 && request.comparisons < width_ && request.comparisons <= blockRows_,
+        "comparison cap exceeds the admitted retained target width");
+    require(request.stops.size() <= static_cast<std::size_t>(kSpeculativeBatchMaxStopTokens) &&
+        std::ranges::all_of(request.stops, [&](int t) { return t >= 0 && t < vocab_; }),
+        "stop IDs exceed the admitted stop root or vocabulary");
+    active_.emplace(Active{request.comparisons, request.stops});
 }
 
 void DeepSeekV4DSparkCUDAGeneration::reset() noexcept
 {
+    // Device words are fully republished by the next admission; only host request data retires here.
     active_.reset();
+    observed_.control.fill(0);
+    observed_.anchor = -1;
 }
 
 bool DeepSeekV4DSparkCUDAGeneration::fresh() const noexcept
 {
-    return !active_.has_value();
+    return !active_.has_value() || !active_->started;
+}
+
+DSparkResponsePublication DeepSeekV4DSparkCUDAGeneration::observedView() noexcept
+{
+    return {observed_.control.data(), observed_.response.data(), &observed_.anchor, responseCapacity_, vocab_};
+}
+
+void DeepSeekV4DSparkCUDAGeneration::publishFreshWindow(int budget)
+{
+    const auto &request = *active_;
+    // Controller: healthy, budgeted, nothing emitted, no carried output.
+    controlStaging_.fill(0);
+    controlStaging_[kDeviceGenerationControlOk] = 1;
+    controlStaging_[kDeviceGenerationControlRemainingTokenCount] = budget;
+    // Selector: one live request, its stop extent and a one-band schedule at its cap.
+    std::fill(selectorStaging_.begin(), selectorStaging_.end(), 0);
+    const DSparkCUDAControlLayout layout(width_, kDSparkCUDADepthBandCapacity);
+    selectorStaging_[DSparkCUDAControlLayout::kActiveRequests] = 1;
+    selectorStaging_[DSparkCUDAControlLayout::kActiveStopCount] = static_cast<std::int32_t>(request.stops.size());
+    *layout.bands(selectorStaging_.data()) = DSparkDepthBand{1, 1, request.comparisons};
+    stopStaging_.fill(-1);
+    std::ranges::copy(request.stops, stopStaging_.begin());
+    const int ordinal = device_.ordinal;
+    if (!backend_->hostToDeviceOnStream(controlDevice_, controlStaging_.data(), sizeof(controlStaging_), ordinal, stream_) ||
+        !backend_->hostToDeviceOnStream(selectorDevice_, selectorStaging_.data(),
+            selectorStaging_.size() * sizeof(std::int32_t), ordinal, stream_) ||
+        !backend_->hostToDeviceOnStream(stopsDevice_, stopStaging_.data(), sizeof(stopStaging_), ordinal, stream_))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not publish its request admission");
+    // Order the first condition after the ordinary prefill's logits producer.
+    if (!arena_.prepareForRead(B::LOGITS, device_, stream_) || !first_->launch())
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not publish its first condition");
+}
+
+void DeepSeekV4DSparkCUDAGeneration::publishResumedWindow(int budget)
+{
+    // The observation authenticates the pause; the device row is only rearmed.
+    require(resumeDSparkPublicationWindow(observedView(), budget), "step cannot follow a terminal or unretired publication");
+    // Words [Remaining, ModelStopped, RequestComplete] are contiguous and now authenticated.
+    static_assert(kDeviceGenerationControlModelStopped == kDeviceGenerationControlRemainingTokenCount + 1 &&
+        kDeviceGenerationControlRequestComplete == kDeviceGenerationControlRemainingTokenCount + 2);
+    std::copy_n(observed_.control.data() + kDeviceGenerationControlRemainingTokenCount, 3,
+        controlStaging_.data() + kDeviceGenerationControlRemainingTokenCount);
+    if (!backend_->hostToDeviceOnStream(controlDevice_ + kDeviceGenerationControlRemainingTokenCount,
+            controlStaging_.data() + kDeviceGenerationControlRemainingTokenCount, 3 * sizeof(std::int32_t),
+            device_.ordinal, stream_))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not rearm its paused window");
+}
+
+void DeepSeekV4DSparkCUDAGeneration::observeTerminal(int first)
+{
+    // The only host boundary: the fixed controller row and anchor, then the new response interval.
+    const int ordinal = device_.ordinal;
+    if (!backend_->deviceToHostOnStream(observed_.control.data(), controlDevice_, sizeof(observed_.control), ordinal, stream_) ||
+        !backend_->deviceToHostOnStream(&observed_.anchor, anchorDevice_, sizeof(std::int32_t), ordinal, stream_) ||
+        !backend_->synchronizeStream(stream_, ordinal))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not observe its terminal controller");
+    const int last = observed_.control[kDeviceGenerationControlResponseTokenCount];
+    if (observed_.control[kDeviceGenerationControlOk] != 1 || observed_.control[kDeviceGenerationControlRequestComplete] != 1 ||
+        last < first || last > responseCapacity_)
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA did not retire an authenticated window (error " +
+            std::to_string(observed_.control[kDeviceGenerationControlErrorCode]) + ")");
+    if (last > first &&
+        (!backend_->deviceToHostOnStream(observed_.response.data() + first, responseDevice_ + first,
+             static_cast<std::size_t>(last - first) * sizeof(std::int32_t), ordinal, stream_) ||
+         !backend_->synchronizeStream(stream_, ordinal)))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not observe its response interval");
 }
 
 DSparkCUDAWindowResult DeepSeekV4DSparkCUDAGeneration::decode(DeviceGraphExecutor &executor, IDeviceContext &context,
     std::int32_t &frontier, DecodeStepBudget budget)
 {
-    require(active_.has_value() && executor.arena() == &arena_ && context.deviceId() == device_,
+    require(active_.has_value() && parent_ && executor.arena() == &arena_ && context.deviceId() == device_,
         "unadmitted request or foreign execution actor");
-    (void)budget;
+    const auto &c = observed_.control;
+    const bool starting = !active_->started;
+    const int first = starting ? 0 : c[kDeviceGenerationControlResponseTokenCount];
+    const int initialFrontier = frontier;
+    require(initialFrontier > 0 && initialFrontier < contextLimit_ && first >= 0 && first < responseCapacity_,
+        "step exceeds original prefill frontier or response capacity");
+    // The end of the admitted response root is terminal even for a publication window.
+    const int responseRoom = responseCapacity_ - first;
+    if (budget.tokens() >= responseRoom) budget = DecodeStepBudget::hardLimit(responseRoom);
+    const auto before = starting ? decltype(observed_.control){} : observed_.control;
+    if (starting) publishFreshWindow(budget.tokens());
+    else publishResumedWindow(budget.tokens());
+    active_->started = true;
+    // One launch; the device controller iterates until pause or terminal.
+    if (!parent_->launch()) throw std::runtime_error("DeepSeek-V4 DSpark CUDA generation parent launch failed");
+    observeTerminal(first);
+    const auto delta = [&](int index) { return c[index] - before[index]; };
+    // The device cache owns the frontier; its committed rows are the controller's state count.
+    frontier = initialFrontier + delta(kDeviceGenerationControlPublishedStateCommitCount);
+    const int last = c[kDeviceGenerationControlResponseTokenCount];
     DSparkCUDAWindowResult result{};
-    result.tokens = {};
-    result.committed = 0;
-    result.transactions = result.attempted = result.accepted = result.rejectedTransactions = result.verifierRows = 0;
-    result.lastDepth = result.lastEmitted = 0;
-    result.paused = result.stopped = result.contextExhausted = false;
+    result.tokens = {observed_.response.data() + first, static_cast<std::size_t>(last - first)};
+    result.committed = frontier - initialFrontier;
+    result.transactions = delta(kDeviceGenerationControlTransactionCount);
+    result.attempted = delta(kDeviceGenerationControlAttemptedDraftTokenCount);
+    result.accepted = delta(kDeviceGenerationControlAcceptedSpeculativeTokenCount);
+    result.rejectedTransactions = delta(kDeviceGenerationControlRejectedTransactionCount);
+    result.verifierRows = delta(kDeviceGenerationControlVerifierTokenCount);
+    result.lastDepth = c[kDeviceGenerationControlLastTransactionDraftDepth];
+    result.lastEmitted = c[kDeviceGenerationControlLastTransactionEmittedTokenCount];
+    result.paused = dsparkPublicationWindowCanContinue(observedView());
+    result.stopped = c[kDeviceGenerationControlModelStopped] != 0;
+    result.contextExhausted = frontier == contextLimit_;
     return result;
 }
 } // namespace llaminar2::deepseek4

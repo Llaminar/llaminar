@@ -14,6 +14,9 @@
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 
+#include "kernels/common/SamplingMath.h"
+#include "kernels/deepseek4/DeepSeekV4DSparkStatePublication.h"
+#include <array>
 #include <optional>
 #include <vector>
 
@@ -122,11 +125,29 @@ private:
     /** @brief Request-owned sampler law and typed depth cap, not a second live response ledger. */
     struct Active
     {
-        bool compactLaw;
-        DSparkCUDACompactRequest compact;
         int comparisons;
         std::span<const std::int32_t> stops;
+        bool started = false; ///< A window has launched; the device controller now owns the request.
     };
+    /**
+     * @brief Terminal observation of the device controller after the last retired window.
+     * @details Read only at a window boundary; it never decides device state and
+     * is used solely to authenticate the next resume and report retired work.
+     */
+    struct Observation
+    {
+        std::array<std::int32_t, sampling_math::kDeviceGenerationControlCount> control{};
+        std::int32_t anchor = -1;
+        std::vector<std::int32_t> response; ///< Response prefix copied from the device, never written back.
+    };
+    /** @brief Publish the fresh request controller, selector words and first condition on the original stream. */
+    void publishFreshWindow(int budget);
+    /** @brief Rearm a paused request from its authenticated terminal observation. */
+    void publishResumedWindow(int budget);
+    /** @brief Copy the terminal controller and the new response interval after the parent retires. */
+    void observeTerminal(int first);
+    /** @return Current observation as a publication view (host words only). */
+    [[nodiscard]] DSparkResponsePublication observedView() noexcept;
     /** @return True only from the cleared not-yet-started canonical request. */
     [[nodiscard]] bool fresh() const noexcept;
 
@@ -142,6 +163,17 @@ private:
     /// Every retained child definition; each must outlive the parent importing it.
     std::vector<std::unique_ptr<IGPUGraphCapture>> children_;
     std::unique_ptr<IGPUGraphCapture> parent_;
+    std::unique_ptr<IGPUGraphCapture> first_; ///< Executable greedy first condition over ordinary prefill logits.
+    IBackend *backend_ = nullptr;             ///< Original participant backend bound by prepare().
+    // Stable device roots bound by prepare(); storage is owned by the original arena.
+    std::int32_t *controlDevice_ = nullptr, *selectorDevice_ = nullptr, *anchorDevice_ = nullptr;
+    std::int32_t *responseDevice_ = nullptr, *stopsDevice_ = nullptr;
+    int responseCapacity_ = 0, vocab_ = 0;
+    // Admission staging; each copy is retired by the window-boundary stream join before reuse.
+    std::array<std::int32_t, sampling_math::kDeviceGenerationControlCount> controlStaging_{};
+    std::vector<std::int32_t> selectorStaging_;
+    std::array<std::int32_t, sampling_math::kSpeculativeBatchMaxStopTokens> stopStaging_{};
+    Observation observed_;
     const FrozenModelWeightSet *targetWeights_;
     DeepSeekV4Graph &graph_;
     IKVCache &cache_;
