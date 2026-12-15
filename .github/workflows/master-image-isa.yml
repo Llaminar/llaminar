@@ -104,11 +104,12 @@ jobs:
           - { id: cuda-1, kind: cuda, index: 1, count: 4 }
           - { id: cuda-2, kind: cuda, index: 2, count: 4 }
           - { id: cuda-3, kind: cuda, index: 3, count: 4 }
-          - { id: rocm-0, kind: rocm, index: 0, count: 4 }
-          - { id: rocm-1, kind: rocm, index: 1, count: 4 }
-          - { id: rocm-2, kind: rocm, index: 2, count: 4 }
-          - { id: rocm-3, kind: rocm, index: 3, count: 4 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 1 }
+          - { id: rocm-0, kind: rocm, index: 0, count: 3 }
+          - { id: rocm-1, kind: rocm, index: 1, count: 3 }
+          - { id: rocm-2, kind: rocm, index: 2, count: 3 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 3 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 3 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 3 }
     steps:
       - *checkout
       - *prepare-vm
@@ -241,7 +242,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:4,rocm:4,cpp:1" \
+            --expected "cuda:4,rocm:3,cpp:3" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
