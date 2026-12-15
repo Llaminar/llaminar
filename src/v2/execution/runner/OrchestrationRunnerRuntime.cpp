@@ -338,8 +338,10 @@ namespace llaminar2
             clearBatchedDecodeState();
             request_state_clean_ = !is_coordinated_worker;
         }
-        // Host-only budget state; reset even when the clean-state skip applies.
-        setDecodeStepTokenBudget(0);
+        // The DSpark publication boundary is request state: drop it even when
+        // the clean-state skip applies. The token budget keeps its caller-owned
+        // lifetime (callers set and clear it around each request).
+        decode_step_boundary_.reset();
         sampler_ = Sampler(active_sampling_params_.seed);
         mtp_bypassed_ = false;
         mtp_bypass_recorded_for_request_ = false;
