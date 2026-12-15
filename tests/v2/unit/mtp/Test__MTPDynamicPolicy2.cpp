@@ -454,4 +454,105 @@ namespace llaminar2::test
         EXPECT_EQ(tail.hop_bin_counts[4][15], 1u);
         EXPECT_EQ(tail.hop_bin_counts[13][15], 2u); // hops 13 and 14 pooled into row 13
     }
+
+    /**
+     * @test Replay regression for Regime B (CUDA per-hop Dynamic MTP 2.0): a
+     *       prompt-suffix bypass transaction (`mtp2_issued == 0`, `current == 15`)
+     *       must stay in Regime B and consume its window so a subsequent early-stop
+     *       transaction (`current == 3`) never trips `InvalidDepthPolicy` (`error=10`).
+     */
+    TEST(MTPDynamicPolicy2, RegimeBPromptSuffixBypassFollowedByEarlyStopReplay)
+    {
+        MTPDepthPolicyConfig cfg{};
+        cfg.mode = MTPDepthPolicyMode::Dynamic;
+        cfg.backend = MTPDepthPolicyBackend::CUDA;
+        cfg.model_class = MTPDepthPolicyModelClass::MoE;
+        cfg.initial_depth = 15;
+        cfg.min_depth = 1;
+        cfg.max_depth = 15;
+        cfg.window_size = 16;
+        cfg.min_samples = 4;
+        cfg.use_generated_policy = true;
+        cfg.scope.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::DynamicDeviceEnvelope;
+        cfg.scope.tp_width = 2;
+        cfg.scope.pp_stages = 1;
+        cfg.scope.retained_depth = 15;
+        cfg.scope.hidden_dim = 2560;
+        cfg.scope.main_layers = 48;
+        cfg.scope.expert_count = 512;
+        cfg.scope.experts_per_token = 10;
+        cfg.scope.compute_capability_major = 8;
+        cfg.scope.compute_capability_minor = 6;
+        DeviceGenerationPolicy dev_policy;
+        dev_policy.mode = DeviceGenerationPolicyMode::Dynamic;
+        dev_policy.minimum_depth = 1;
+        dev_policy.maximum_depth = 15;
+        dev_policy.initial_depth = 15;
+        dev_policy.enable_per_hop_stopping = true;
+        dev_policy.learned = {
+            .enabled = true,
+            .backend = cfg.backend,
+            .model_class = cfg.model_class,
+            .verify_mode = MTPVerifyMode::Greedy,
+            .scope = cfg.scope,
+        };
+
+        std::array<int, kDeviceGenerationControlCount> ctrl{};
+        ASSERT_TRUE(initialize_device_generation_control(
+            /*max_new_tokens=*/256,
+            /*response_capacity=*/256,
+            dev_policy,
+            ctrl.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse,
+            DeviceGenerationInitialization{}));
+        ASSERT_EQ(ctrl[kDeviceGenerationControlMtp2PerHopStopEnabled], 1);
+
+        auto commitTx = [&](int accepted, bool budget_limited) {
+            MTPPublicationWitness pub{};
+            ASSERT_TRUE(MTPPublicationWitness::fromEmitted(
+                /*emitted=*/static_cast<uint32_t>(accepted + 1),
+                /*incoming_debt=*/false,
+                /*outgoing_debt=*/false,
+                /*model_stopped=*/false,
+                &pub));
+            ctrl[kDeviceGenerationControlLastTransactionEmittedTokenCount] = accepted + 1;
+            ASSERT_TRUE(record_device_generation_depth_observation(
+                accepted, /*rollback=*/false, budget_limited, ctrl.data(), pub));
+            EXPECT_EQ(ctrl[kDeviceGenerationControlOk], 1);
+            EXPECT_EQ(ctrl[kDeviceGenerationControlErrorCode], 0);
+            EXPECT_EQ(ctrl[kDeviceGenerationControlDepthWindowVerifierRuns], 0);
+            EXPECT_EQ(ctrl[kDeviceGenerationControlDepthWindowAttemptedTokens], 0);
+            EXPECT_EQ(ctrl[kDeviceGenerationControlCurrentDraftDepth], 15);
+            EXPECT_EQ(ctrl[kDeviceGenerationControlActiveVerifierRowCount], 16);
+        };
+
+        // Tx 1: Normal per-hop early stop at depth 3.
+        ASSERT_FALSE(mtp2_after_draft_hop_device(0, 0.99f, ctrl.data()) &&
+                     mtp2_after_draft_hop_device(1, 0.99f, ctrl.data()) &&
+                     mtp2_after_draft_hop_device(2, 0.01f, ctrl.data()));
+        const int tx1_depth = ctrl[kDeviceGenerationControlCurrentDraftDepth];
+        ASSERT_GE(tx1_depth, 1);
+        ASSERT_LE(tx1_depth, 3);
+        commitTx(/*accepted=*/std::min(tx1_depth, 2), /*budget_limited=*/false);
+
+        // Tx 2: Prompt-suffix bypass (neural draft skipped -> mtp2_issued == 0, current == 15).
+        ASSERT_EQ(ctrl[kDeviceGenerationControlMtp2IssuedDraftCount], 0);
+        ASSERT_EQ(ctrl[kDeviceGenerationControlCurrentDraftDepth], 15);
+        commitTx(/*accepted=*/15, /*budget_limited=*/false);
+        EXPECT_EQ(ctrl[kDeviceGenerationControlDepthLastRecommendedDepth], 15);
+        EXPECT_EQ(ctrl[kDeviceGenerationControlDepthEvaluatedWindows], 2);
+
+        // Tx 3: Subsequent per-hop early stop at depth 1..3 (previously crashed with error=10!).
+        (void)mtp2_after_draft_hop_device(0, 0.01f, ctrl.data());
+        const int tx3_depth = ctrl[kDeviceGenerationControlCurrentDraftDepth];
+        ASSERT_LT(tx3_depth, 15);
+        commitTx(/*accepted=*/0, /*budget_limited=*/false);
+        EXPECT_EQ(ctrl[kDeviceGenerationControlDepthLastRecommendedDepth], tx3_depth);
+        EXPECT_EQ(ctrl[kDeviceGenerationControlDepthEvaluatedWindows], 3);
+
+        // Tx 4: Budget-limited non-terminal early stop still restores full envelope cap.
+        (void)mtp2_after_draft_hop_device(0, 0.01f, ctrl.data());
+        ASSERT_LT(ctrl[kDeviceGenerationControlCurrentDraftDepth], 15);
+        commitTx(/*accepted=*/0, /*budget_limited=*/true);
+    }
 } // namespace llaminar2::test

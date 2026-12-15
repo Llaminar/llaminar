@@ -2137,6 +2137,13 @@ namespace llaminar2::sampling_math
             control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
             control[kDeviceGenerationControlMtp2PerHopContinueFlag] = 1;
             control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
+            if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
+                control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0 &&
+                !publication.modelStopped())
+            {
+                control[kDeviceGenerationControlCurrentDraftDepth] = maximum;
+                control[kDeviceGenerationControlActiveVerifierRowCount] = maximum + 1;
+            }
             return true;
         }
 
@@ -2189,14 +2196,14 @@ namespace llaminar2::sampling_math
         control[kDeviceGenerationControlMtp2PerHopContinueFlag] = 1;
         control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
 
-        // When per-hop Dynamic MTP 2.0 drove this transaction (Regime B: CUDA
-        // native conditional loop), record transaction telemetry, consume the
-        // per-transaction window so DeviceGenerationContract runs < window_size
-        // holds strictly, and reset CurrentDraftDepth to the admitted envelope
-        // cap for the next transaction's hop-0 entry.
+        // When per-hop Dynamic MTP 2.0 owns this lane (Regime B: CUDA native
+        // conditional loop), every eligible transaction — including prompt-suffix
+        // bypass transactions where neural drafting was skipped (`mtp2_issued == 0`,
+        // `played_depth == current`) — must stay in Regime B and consume the window
+        // so stale `runs * current != attempted` state can never leak into the next
+        // early-stopped transaction and fail with InvalidDepthPolicy.
         if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
-            control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0 &&
-            mtp2_issued > 0)
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0)
         {
             const int prev_rec = control[kDeviceGenerationControlDepthLastRecommendedDepth];
             ++control[kDeviceGenerationControlDepthEvaluatedWindows];

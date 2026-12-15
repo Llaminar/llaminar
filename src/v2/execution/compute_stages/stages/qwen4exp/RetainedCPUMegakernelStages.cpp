@@ -354,12 +354,9 @@ namespace
             active_q8 = local_q8;
         }
         const ISALevel isa = activeISALevel();
-        // Every native ISA (AVX2/AVX-512, AArch64 NEON/DotProd/I8MM) executes the
-        // production in-team native entries; only the explicit scalar ISA runs the
-        // scalar reference below.
-        if (isa != ISALevel::Scalar)
-        {
 #if defined(__AVX2__)
+        if (isa >= ISALevel::AVX2)
+        {
             // For 1..8 symmetric Q8_0 full-K projections where 64-column chunks leave tail
             // imbalance across workers (e.g. ssm_out/wo 40 chunks -> 80 32-col half-chunks,
             // gdn_2_qkvz 128 -> 512 sub-chunks, qsa_2_qkv_key 104 -> 416), flatten into one
@@ -469,7 +466,6 @@ namespace
                     return;
                 }
             }
-#endif
             if (num_descs == 1 && descs[0].bias == nullptr &&
                 (descs[0].policy_n == 0 || descs[0].policy_n == descs[0].N))
             {
@@ -481,6 +477,23 @@ namespace
                 active_q8, descs, partials, num_descs);
             return;
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (isa >= ISALevel::NEON)
+        {
+            if (num_descs == 1 && descs[0].bias == nullptr &&
+                (descs[0].policy_n == 0 || descs[0].policy_n == descs[0].N))
+            {
+                cpu::native_quantised::gemv_native_quantised_preq(
+                    *descs[0].packed, active_q8, descs[0].output, partials);
+                return;
+            }
+            cpu::native_quantised::gemv_native_quantised_fused_preq(
+                active_q8, descs, partials, num_descs);
+            return;
+        }
+#else
+        (void)isa;
+#endif
 
         // Scalar ISA fallback: exact ordered K-partition scalar reference across all 18 codebooks.
         const int workers = std::max(1, omp_get_num_threads());
@@ -2224,7 +2237,8 @@ namespace
                                 const auto &qkv_packed = projs_[0].native_engine->packedWeights();
                                 const auto qkv_bpr = static_cast<size_t>(qkv_packed.blocks_per_row);
 #if defined(__aarch64__) && defined(__ARM_NEON)
-                                const auto q8_isa = cpu::native_quantised::neon_execution::instruction(ISAPath::AUTO);
+                                const auto q8_isa = cpu::native_quantised::neon_execution::instruction(
+                                    cpu::native_quantised::ISAPath::AUTO);
 #else
                                 const bool q8_isa = (r.isa >= ISALevel::AVX512);
 #endif

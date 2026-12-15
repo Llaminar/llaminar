@@ -685,12 +685,22 @@ class ImageGateTests(unittest.TestCase):
             "group": "llaminar-master-images", "cancel-in-progress": "true"})
         reusable_path = ROOT / job["uses"]
         reusable = yaml.load(reusable_path.read_text(), Loader=yaml.BaseLoader)["jobs"]
-        preparation, runtime = reusable["toolchain"], reusable["runtime"]
-        self.assertEqual(runtime["needs"], "toolchain")
-        for phase, expected_timeout in ((preparation, "240"), (runtime, "360")):
+        preparation, shards, runtime = reusable["toolchain"], reusable["compile-shards"], reusable["runtime"]
+        self.assertEqual(shards["needs"], "toolchain")
+        self.assertEqual(runtime["needs"], ["toolchain", "compile-shards"])
+        for phase, expected_timeout in ((preparation, "240"), (shards, "120"), (runtime, "360")):
             self.assertEqual(phase["runs-on"], "ubuntu-24.04")
             self.assertEqual(phase["timeout-minutes"], expected_timeout)
             self.assertEqual(phase["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        shard_matrix = shards["strategy"]["matrix"]["shard"]
+        self.assertEqual([entry["id"] for entry in shard_matrix], [
+            "cuda-0", "cuda-1", "cuda-2", "cuda-3",
+            "rocm-0", "rocm-1", "rocm-2",
+            "cpp-0", "cpp-1", "cpp-2",
+        ])
+        shard_steps = shards["steps"]
+        self.assertTrue(any("exec python3 scripts/ci/run_compile_shard.py" in step.get("run", "") for step in shard_steps))
+        self.assertTrue(any(step.get("uses") == "actions/upload-artifact@v4" and "master-shard-" in step.get("with", {}).get("name", "") for step in shard_steps))
         prepare_steps, steps = preparation["steps"], runtime["steps"]
         buildx = next(step for step in steps if step.get("uses") == "docker/setup-buildx-action@v4")
         self.assertEqual(buildx["with"]["driver"], "docker-container")
@@ -718,26 +728,42 @@ class ImageGateTests(unittest.TestCase):
             "key": "${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}",
         })
         verify = next(step for step in steps if "toolchain_cache.py verify" in step.get("run", ""))
+        download_shards = next(step for step in steps if step.get("uses") == "actions/download-artifact@v4")
+        merge_shards = next(step for step in steps if "merge_ccache_shards.py" in step.get("run", ""))
         seed_ccache = next(step for step in steps if "transfer_buildkit_ccache.sh restore" in step.get("run", ""))
         staging = next(step for step in steps if "--stage" in step.get("run", ""))
         export_ccache = next(step for step in steps if "transfer_buildkit_ccache.sh save" in step.get("run", ""))
+        self.assertNotIn("if", seed_ccache)
         self.assertLess(steps.index(restore), steps.index(verify))
         self.assertLess(steps.index(verify), steps.index(ccache_restore))
-        self.assertLess(steps.index(ccache_restore), steps.index(seed_ccache))
+        self.assertLess(steps.index(ccache_restore), steps.index(download_shards))
+        self.assertLess(steps.index(download_shards), steps.index(merge_shards))
+        self.assertLess(steps.index(merge_shards), steps.index(seed_ccache))
         self.assertLess(steps.index(seed_ccache), steps.index(staging))
         self.assertLess(steps.index(staging), steps.index(export_ccache))
         self.assertLess(steps.index(export_ccache), steps.index(ccache_save))
         self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
+        self.assertIn('--expected "cuda:4,rocm:3,cpp:3"', merge_shards["run"])
         self.assertIn("exec python3 scripts/ci/run_image_gate.py", staging["run"])
         self.assertIn("--build-only", staging["run"])
         self.assertEqual(staging["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "read-write")
-        self.assertEqual(staging["env"]["LLAMINAR_DOCKER_CCACHE_MAXSIZE"], "4G")
+        self.assertEqual(staging["env"]["LLAMINAR_DOCKER_CCACHE_MAXSIZE"], "5G")
         self.assertIn(':build-cache-master"', staging["run"])
         self.assertIn('--cpu-isa "$CPU_ISA"', staging["run"])
         self.assertIn("kernel.core_pattern=/proc/llaminar-core-disabled", reusable_path.read_text())
-        arm64_steps = policy["jobs"]["master-arm64"]["steps"]
+        arm64_toolchain = policy["jobs"]["master-arm64-toolchain"]
+        arm64_shards = policy["jobs"]["master-arm64-shards"]
+        arm64_runtime = policy["jobs"]["master-arm64"]
+        self.assertEqual(arm64_toolchain["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(arm64_shards["needs"], "master-arm64-toolchain")
+        self.assertEqual([entry["id"] for entry in arm64_shards["strategy"]["matrix"]["shard"]], [
+            "cuda-0", "cuda-1", "cpp-0", "cpp-1",
+        ])
+        self.assertEqual(arm64_runtime["needs"], ["master-arm64-toolchain", "master-arm64-shards"])
+        arm64_steps = arm64_runtime["steps"]
         self.assertTrue(any("kernel.core_pattern=/proc/llaminar-core-disabled" in step.get("run", "") for step in arm64_steps))
-        self.assertTrue(any("transfer_arm64_ccache.sh restore" in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("merge_ccache_shards.py" in step.get("run", "") and '--expected "cuda:2,cpp:2"' in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("transfer_arm64_ccache.sh restore" in step.get("run", "") and "if" not in step for step in arm64_steps))
         self.assertTrue(any("transfer_arm64_ccache.sh save" in step.get("run", "") for step in arm64_steps))
         self.assertTrue(any("LLAMINAR_BUILD_JOBS=2" in step.get("run", "") for step in arm64_steps))
         publisher = policy["jobs"]["publish"]

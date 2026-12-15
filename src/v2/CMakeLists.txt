@@ -2537,7 +2537,12 @@ llaminar2_embed_jinja_template(
     SOURCE_URL  "https://huggingface.co/froggeric/Qwen3.5-35B-A3B-Uncensored-FernflowerAI-MLX-8bit/resolve/main/chat_template.jinja"
     LICENSE     "MIT"
 )
-target_sources(llaminar2_core PRIVATE "${QWEN35_JINJA_HDR}")
+# Keep template header generation in an independent zero-dependency custom target
+# so CMake's Ninja generator does not attach llaminar2_core's link dependencies
+# (libcuda_backend.a, librocm_backend.a) as order-only prerequisites of the header
+# and serialize all C++ object compilation behind GPU backend builds.
+add_custom_target(llaminar2_jinja_templates DEPENDS "${QWEN35_JINJA_HDR}")
+add_dependencies(llaminar2_core llaminar2_jinja_templates)
 target_include_directories(llaminar2_core PRIVATE "${LLAMINAR2_JINJA_GEN_DIR}")
 
 target_include_directories(llaminar2_core PUBLIC 

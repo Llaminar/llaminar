@@ -16,18 +16,18 @@
 #include <cstring>
 #include <stdexcept>
 
-#if defined(__AVX512F__)
-#include <immintrin.h>
-#include "../utils/Logger.h"
-#endif
-
-#if defined(__AVX2__)
-#include <immintrin.h>
 #include "../utils/Logger.h"
 #include "SIMDHelpers.h"
 #include "FP16Utils.h"
 #include <algorithm>
 #include <cmath>
+
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+#if defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 namespace llaminar2

@@ -356,6 +356,7 @@ bool CPUNativeQuantisedGemmKernel::prepareMoERows(std::span<const BatchedPrequan
             return false;
         const bool nibble = weights.usesNibbleLUT();
         const bool needs_lut = nibble && nibbleDecodeKind(weights.codebook_id) == NibbleDecodeKind::LUT;
+        (void)needs_lut;
         plan.weights = &weights;
         plan.input = member.input_q8;
         plan.output = member.output;

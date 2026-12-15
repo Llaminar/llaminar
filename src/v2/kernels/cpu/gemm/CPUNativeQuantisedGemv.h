@@ -71,6 +71,8 @@
 
 #pragma once
 
+#include "CPUNativeQuantisedTileConfig.h"
+
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include "CPUNativeNEONGemv.h"
 #else
@@ -104,7 +106,6 @@
 #include "CPUNativeOrderedKTile.h"
 #include "CPUNativeQuantisedWeightPacker.h"
 #include "CPUNativeQuantisedScalarReference.h"
-#include "CPUNativeQuantisedTileConfig.h"
 #include "CPUNativeQuantisedPrefillSchedule.h"
 #include "CPUNativeQuantisedExecutionExactPolicy.h"
 #include "CPUNativeQuantisedExecutionExactGenerated.inc"
