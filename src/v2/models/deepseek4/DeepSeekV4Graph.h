@@ -9,12 +9,16 @@
  * the block read/write pairing and the terminal head read reuse the
  * QwenGraphBase residual-trunk hooks introduced for Qwen4Exp. Projections use
  * ordinary prepared GEMM stages; DeepSeek-V4 arithmetic and position-indexed
- * state banks use DeepSeekV4PrimitiveStage. Raw kv is also appended to the
- * canonical KV cache so the request frontier, positions and reset lifecycle are
- * owned by the same authority as every other model.
+ * state banks use DeepSeekV4PrimitiveStage. Attention state lives in
+ * model-owned banks; the canonical cache carries no KV payload and owns only the
+ * request frontier, positions and reset lifecycle, as for every other model.
  *
- * Scope of this first implementation: one participant (CPU or CUDA), one
- * request per graph, no prefix-cache state archive and no MTP/DSpark drafter.
+ * Scope: one request per graph. The continuation is one CPU or CUDA
+ * participant (routed experts may live on ExpertOverlay tiers) or a rank-local
+ * CUDA tensor-parallel domain; see DeepSeekV4TopologySupport.h. Model-owned
+ * banks are archived through DeepSeekV4AuxiliaryState. A DSpark sidecar runs
+ * only on one CPU continuation; learned MTP and pipeline parallelism are not
+ * admitted.
  */
 #pragma once
 

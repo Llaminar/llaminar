@@ -59,10 +59,13 @@ struct Qwen4ExpPLEProjectionTestPeer
                           std::string input_boundary, std::string attention_terminal)
     {
         QwenGraphBase::ForwardInputConstructionScope invocation(owner, input);
+        // Qwen4Exp lowers from the attention join; the FFN terminal is not read.
+        const std::string ffn_terminal = attention_terminal;
         const QwenGraphBase::LayerComposition composition{
             .layer = layer, .device = device,
             .input_boundary = std::move(input_boundary),
-            .attention_terminal = std::move(attention_terminal)};
+            .attention_terminal = std::move(attention_terminal),
+            .ffn_terminal = ffn_terminal};
         owner.postLayerComposition(graph, composition);
     }
 };

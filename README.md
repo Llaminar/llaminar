@@ -1818,32 +1818,29 @@ ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
 
 **DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
-Leave these switches unset for exact arithmetic, including mixed CPU/GPU runs.
-The measured two-H100 NVL TP2 experiment used these process-start settings:
+Leave these process-start switches unset for the default arithmetic, which is
+required for any topology with a CPU participant:
 
 ```sh
 export LLAMINAR_DSV4_FP8_INDEXER=1
 export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
-export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16
+export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # or grouped-fp8; default exact-q8
 export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
-export LLAMINAR_DSV4_PREFILL_R4_K64=1
-export LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096
 ```
 
-Use `--moe-overlay-prefill-segment-rows 4096` **without** the max-bucket
-option above. K64 targets eligible fused R4 layers, not the standalone
-terminal layer. The mixer requires grouped BF16 and shared FP8. Routed
-prefill (`exact-q8` by default) does not change routed decode, but shared
-FP8 also changes decode. Arithmetic choices participate in graph and prefix
-identity.
+Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
+The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
+`LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
+fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
+segment option, without the max-bucket option). Arithmetic choices participate
+in graph and prefix identity.
 
-Cold uncached 32K prefill took 4.343 s median across four combined runs
-(4.338–4.361 s), versus 7.200 s for the published exact baseline and
-2.033 s for vLLM. This is not a general bucket-ladder result. The combined
-recipe exceeded 7 of 47 paired TP2 checks against same-build exact controls
-and a frozen CPU/FP32 reference. The mixer experiment without K64 exceeded
-two per-offset top-five limits. These are diagnostic results, not full
-multi-topology certification or evidence attributing drift to K64 alone.
+On two H100 NVL with TP2, cold uncached 32K prefill took 4.372 s (median of
+five) with the four switches and about 7.2 s with the default arithmetic; the
+2.033 s target is vLLM's time on the same cards. The four-switch profile fails
+2 of 47 paired TP2 accuracy checks, so it is a diagnostic, not a certified
+mode. Details: `docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md` and
+`DEEPSEEK_V4_ACCURACY.md`.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

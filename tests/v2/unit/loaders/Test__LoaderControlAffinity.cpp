@@ -158,6 +158,7 @@ struct WeightJob {
     const void *host_raw_data = nullptr;
     std::string name = "authored";
     RepackFormat format = RepackFormat::Q4_0; ///< Non-MXFP4: authored bytes are not E8M0 blocks.
+    bool require_routed_e4m3_exponents = false; ///< Only MXFP4 routed jobs request the E4M3 check.
 };
 /** @brief Renderer/model collaborators are unused operands, not alternate loading implementations. */
 struct WeightLoadProgress {
