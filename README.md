@@ -1,8 +1,10 @@
 # 🚿 Llaminar
 
 Llaminar runs large language models on CPUs, NVIDIA GPUs, AMD GPUs, or a mix of
-all three. It is written in C++ and includes its own kernels for quantised models.
-You can serve a model from one machine or share the work across a cluster.
+all three. Written in C++, it pairs a **persistent cooperative per-layer
+megakernel architecture** (for both prefill and decode) with its own
+NativeQuantised kernels, device-resident captured GPU graphs, and automatic
+multi-GPU / cluster placement.
 
 Give Llaminar a GGUF model and a context size, and its auto planner chooses how
 to use your hardware. You can start serving immediately, or save the plan to
@@ -12,6 +14,7 @@ placement let you make use of additional GPUs and CPU memory as your needs grow.
 Llaminar is in **alpha**. Expect rough edges while development continues.
 
 [Latest release & Docker images](#latest-release--docker-images) · [Supported models](#supported-models) ·
+[Megakernel architecture](#persistent-cooperative-megakernel-architecture) ·
 [Quickstart](#quickstart) · [Documentation](https://llaminar.github.io/llaminar/) ·
 [Tested configurations](#tested-auto-recipes) · [Planning and topology](#planning-and-topology) ·
 [Run a benchmark](#benchmarks) · [Development](#development) · [Architecture](#llaminar-architecture)
@@ -1730,9 +1733,49 @@ source tree or Docker build context.
 
 ## Llaminar Architecture
 
-Llaminar builds a compute graph for each model, assigns its work to the chosen
-devices, and coordinates communication between them. The same runtime supports
-one device, multiple GPUs, CPU sockets, and clusters of machines.
+### Persistent Cooperative Megakernel Architecture
+
+Rather than dispatching fragmented per-operator kernel chains for every norm,
+projection, activation, router, and residual add, Llaminar's execution engine is
+built around **persistent cooperative per-layer megakernels** for both
+**prefill** and **decode**.
+
+Between mandatory graph boundaries (cross-device collectives, standalone
+attention/KV-cache stages, or declared heterogeneous boundaries), each layer
+collapses participant-local compute into resident cooperative launches backed by
+an arena-owned overlaid scratch bank — eliminating inter-op kernel launch
+overhead and intermediate global-memory round-trips:
+
+* **Decode megakernels:** Each layer splits cleanly across two resident
+  cooperative launches around the attention/collective boundary:
+  1. **Pre-attention megakernel** — norms, residual/hyperconnection
+     projections, Q/K/V/gate projections, and self-contained linear/recurrent
+     state updates (e.g. GDN).
+  2. **Post-attention / FFN / MoE megakernel** — residual write, norm/HC read,
+     router + top-k + active-expert dispatch, shared and routed
+     Gate/Up/SwiGLU/Down projections, and deterministic fixed-order route fold
+     and gated combine — including grouped MTP verification with serial-row byte
+     equivalence.
+* **Prefill megakernels:** Apply the same persistent cooperative structure
+  across chunked live rows using tensor cores / matrix instructions where
+  supported. Self-contained recurrent/linear layers fuse pre-attention through
+  output projection into a single resident launch, while attention layers fuse
+  cleanly around sparse/flash attention and preserve linear long-context scaling
+  (64K+).
+* **Complete codebook coverage & zero register spills:** Every megakernel
+  supports all NativeQuantised codebooks (plus floating weight encodings) with
+  compile-time specializations for hot codebook pairs backed by a complete
+  general entry point — never an automatic fallback to unfused stages — and is
+  enforced to compile with **zero register spills** across shipping GPU targets.
+* **Capture-safe, live-work, and backend-symmetric:** Megakernels execute inside
+  complete captured CUDA/HIP graphs on explicit non-null streams with pre-bound
+  persistent workspaces, device-read live row counts, fixed-order deterministic
+  reductions, and symmetric execution across CUDA, ROCm, and NUMA/SIMD-aware
+  CPU backends.
+
+Llaminar pairs this megakernel engine with a declarative compute graph that
+assigns work across one device, multiple GPUs, CPU sockets, or clusters of
+machines.
 
 <details>
 <summary>How model graphs, MPI, collectives, and GPU capture fit together</summary>
