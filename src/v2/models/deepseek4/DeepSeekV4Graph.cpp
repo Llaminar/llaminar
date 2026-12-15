@@ -1288,10 +1288,13 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExpertsFamily(DeviceId device) c
 {
     // Family part: config-only conditions, identical to the launch
     // predicate below minus the forward input and the per-forward role gate.
+    // Dense TP is excluded through the same authority postAttentionBoundaryFamily
+    // uses (the retained TP partition), not only through the communicator, so the
+    // two families stay disjoint whichever is bound first.
 #ifdef HAVE_CUDA
     if (!device.is_cuda() || config_.moe.routed_expert_plan ||
         config_.pp_layer_offset != 0 || !config_.pp_contexts.empty() ||
-        (config_.tp_ctx && config_.tp_ctx->degree() != 1) || config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers())
+        (config_.tp_ctx && config_.tp_ctx->degree() != 1) || hasDenseAttentionTP() || config_.moe.owner_participant_count > 1 || !config_.deepseek_v4 || config_.n_layers != config_.deepseek_v4->layers())
         return false;
     return deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp).has_value() ||
         config_.deepseek_v4_verifier != nullptr;
