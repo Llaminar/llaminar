@@ -17,14 +17,15 @@
 #include <stdexcept>
 #include "../utils/Logger.h"
 
+#include <algorithm>
+#include <cmath>
+
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
 #if defined(__AVX512F__)
 #include <immintrin.h>
-#include <algorithm>
-#include <cmath>
 #endif
 
 namespace llaminar2

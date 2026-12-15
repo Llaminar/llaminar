@@ -21,11 +21,12 @@
 #include <limits>
 #include "../utils/Logger.h"
 
-#if defined(__AVX2__) || defined(__AVX512F__)
-#include <immintrin.h>
 #include "FP16Utils.h"
 #include <algorithm>
 #include <cmath>
+
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
 #endif
 
 namespace llaminar2
