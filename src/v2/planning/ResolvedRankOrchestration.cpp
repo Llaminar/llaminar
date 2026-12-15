@@ -18,6 +18,7 @@
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/ModelCapabilities.h"
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/global/NamedDomainGraphBuilder.h"
@@ -537,9 +538,21 @@ namespace llaminar2
         auto config = requested;
         std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark;
         if (const auto &pair = model.dsparkPair())
-            dspark = config.device_for_this_rank && config.device_for_this_rank->isGPU()
-                ? resolveCUDADSparkBlock(config, *pair, inventory.world_size)
-                : resolveCPUDSparkBlock(config, *pair, inventory.world_size);
+        {
+            // The capability record is the sole DSpark backend authority; the
+            // continuation's backend selects which admitted resolver compiles it.
+            const auto support = modelCapabilitiesOf(model.memoryProfile().architecture).dspark;
+            const auto backend = config.device_for_this_rank ? config.device_for_this_rank->device_type : DeviceType::CPU;
+            const bool admitted = backend == DeviceType::CUDA ? support.cuda
+                : backend == DeviceType::ROCm                 ? support.rocm
+                : backend == DeviceType::CPU                  ? support.cpu
+                                                              : false;
+            if (!admitted)
+                throw std::invalid_argument(std::string(
+                    modelCapabilitiesOf(model.memoryProfile().architecture).learned_mtp_message));
+            dspark = backend == DeviceType::CUDA ? resolveCUDADSparkBlock(config, *pair, inventory.world_size)
+                                                 : resolveCPUDSparkBlock(config, *pair, inventory.world_size);
+        }
         else
             resolveMTPStartupPolicy(config, model.memoryProfile());
         resolveModelCollectiveStartupPolicy(config, model.memoryProfile());

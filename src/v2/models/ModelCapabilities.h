@@ -183,9 +183,11 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.learned_mtp = false;
         caps.learned_mtp_message =
             "DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one "
-            "CPU continuation only";
+            "CPU continuation or one explicit CUDA continuation (CUDA: greedy, fixed depth)";
         caps.predictor_pairing = ModelPredictorPairing::DSparkBlock;
-        caps.dspark = {.cpu = true, .cuda = false, .rocm = false};
+        // CUDA runs the device-controlled greedy parent; the stochastic law and
+        // dynamic depth are rejected at its request and resolver admission.
+        caps.dspark = {.cpu = true, .cuda = true, .rocm = false};
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};

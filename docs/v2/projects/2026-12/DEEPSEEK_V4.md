@@ -44,8 +44,8 @@ builds tiny random checkpoints that carry every structural feature, and
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
-| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation only`. |
-| DSpark sidecar (`--mtp-model`) | CPU: sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA: the draft, verifier and speculative-bank components are built and covered by replay tests but unqualified; serving rejects a CUDA DSpark placement at admission. |
+| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation or one explicit CUDA continuation (CUDA: greedy, fixed depth)`. |
+| DSpark sidecar (`--mtp-model`) | CPU: sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA: greedy fixed-depth generation on one explicit `--device cuda:N` continuation (no TP, PP, overlay or automatic planning) through one device-controlled captured parent. Stochastic sampling is rejected at request admission and dynamic depth at the resolver. `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` proves byte equivalence with serial greedy decode, including accepted multi-row windows and a request reset, on the tiny pair named by `LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY` (`make_tiny_checkpoint.py --dspark --dspark-markov-chain`); the preflight entry fails when that pair is absent. |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
@@ -262,9 +262,9 @@ The two-H100 TP2 lane is covered in the prefill and accuracy notes.
   with routed experts spread across the GPUs. Dense TP is authored (command above). The follow-up must
   generate only `DenseCUDADomain`-valid proposals, because one non-capacity rejection aborts the whole
   planning run; it belongs with the standalone graph work.
-- ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark serving
-  (components tested, admission and runner wiring pending a byte-equivalence replay against serial decode),
-  multi-rank image requests and an eight-image GPU-tower workspace.
+- ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
+  sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an
+  eight-image GPU-tower workspace.
 - Image follow-ups after prefix restore (above) and partial-stem prefix reuse.
 - Nonfinite FFN-norm snapshot words in layers 39–42 were seen in an early CUDA checkpoint diagnostic; a CPU
   stage dump of the same layers found none. Not re-checked on CUDA (last checked 2026-12-02).
