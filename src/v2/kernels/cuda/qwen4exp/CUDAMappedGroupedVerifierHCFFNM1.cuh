@@ -1548,7 +1548,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
      *        Continuation Region-1 HC+MoE FFN megakernel (strict 0-ULP!).
      */
     template <PrefillHCFFNCodebookShard Shard>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __global__ __launch_bounds__(256, 3)
+#else
+    __global__ __launch_bounds__(256, 2)
+#endif
     void cudaMappedGroupedVerifierHCFFNM1Kernel(
         const __grid_constant__ MappedGroupedVerifierHCFFNInvocation inv)
     {

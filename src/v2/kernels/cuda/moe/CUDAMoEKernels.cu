@@ -148,7 +148,7 @@ namespace
             up_partials[partial_index] = up;
             return;
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         // Q4_K, Q5_K and Q8_0 share one activation traversal while retaining
         // each role's independent ordered FP32 accumulation.
         if constexpr (!FixedQFN && kQFNDecodeGateUpCodebook<CodebookId>)
@@ -326,7 +326,7 @@ namespace
         {
             const auto *codes = activation_codes + static_cast<size_t>(route) * K;
             const auto *scales = activation_scales + static_cast<size_t>(route) * blocks;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (FixedShortPitch)
                 sum = native_quantised_moe_fixed_down<CodebookId, kWideVerifierDownK, kTileN>(
                     descriptors[expert], column, codes, scales);

@@ -36,7 +36,7 @@
 
 namespace
 {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     struct CompactPrefillIQ1Grid
     {
         uint16_t words[sizeof(::llaminar2::iq1s_ternary_grid) / sizeof(uint16_t)];
@@ -819,7 +819,7 @@ namespace llaminar2::cuda::retained_prefill
                     p ^= (p >> 1);
                     signs = lo7 | ((p & 1u) << 7);
                 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 900
                 constexpr uint32_t kPos = 0x002b1908u;
                 constexpr uint32_t kNeg = 0x00d5e7f8u;
                 uint32_t mag = 0u;
@@ -848,7 +848,7 @@ namespace llaminar2::cuda::retained_prefill
                 constexpr int kShiftStep = (CodebookId == 16) ? 3 : 4;
                 const int idx = static_cast<int>(payload[group]) |
                                 (static_cast<int>((qh >> (kShiftStep * group)) & 0x7u) << 8);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 900
                 const uint32_t tern = __ldg(compact_prefill_iq1_grid.words + idx);
                 const auto exp_iq1 = [](uint32_t byte) __attribute__((always_inline)) -> uint32_t {
                     const uint32_t b = byte & 0xffu;
@@ -2385,7 +2385,7 @@ namespace llaminar2::cuda::retained_prefill
                                     par ^= (par >> 1);
                                     signs = lo7 | ((par & 1u) << 7);
                                 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 900
                                 constexpr uint32_t kPos = 0x002b1908u;
                                 constexpr uint32_t kNeg = 0x00d5e7f8u;
                                 uint32_t mag = 0u;
@@ -2415,7 +2415,7 @@ namespace llaminar2::cuda::retained_prefill
                                 constexpr int kShiftStep = (kCB == 16) ? 3 : 4;
                                 const int idx = static_cast<int>((rlo >> (group * 8)) & 0xffu) |
                                                 (static_cast<int>((rhi >> (kShiftStep * group)) & 0x7u) << 8);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ != 900
                                 const uint32_t tern = __ldg(compact_prefill_iq1_grid.words + idx);
                                 const auto exp_iq1 = [](uint32_t byte) __attribute__((always_inline)) -> uint32_t {
                                     const uint32_t b = byte & 0xffu;

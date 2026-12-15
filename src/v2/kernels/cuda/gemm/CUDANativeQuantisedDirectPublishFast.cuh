@@ -388,7 +388,11 @@ namespace llaminar2::cuda_native_quantised_dp_fast
      * - Superblock `sb_d` cached across 8-block runs (`8x` fewer superblock scale loads/conversions).
      */
     template <class Rows = ::llaminar2::DeviceRowRange>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(128, 6) void nativeQuantisedGemvDirectPublishQ6M1Coalesced(
+#else
     __global__ __launch_bounds__(128, 8) void nativeQuantisedGemvDirectPublishQ6M1Coalesced(
+#endif
         const int8_t *__restrict__ d_A_int8,
         const uint8_t *__restrict__ d_payload,
         ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
@@ -623,7 +627,11 @@ namespace llaminar2::cuda_native_quantised_dp_fast
      * `660 -> ~375 us` M16) with 0B spills and 100% bitwise parity to serial M=1!
      */
     template <class Rows = ::llaminar2::DeviceRowRange>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    __global__ __launch_bounds__(128, 3) void nativeQuantisedGemvDirectPublishQ6Dp4a(
+#else
     __global__ __launch_bounds__(128, 4) void nativeQuantisedGemvDirectPublishQ6Dp4a(
+#endif
         const int8_t *__restrict__ d_A_int8,
         const uint8_t *__restrict__ d_payload,
         ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,

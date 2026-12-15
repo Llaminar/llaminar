@@ -274,9 +274,15 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 (Shard == PrefillHCFFNCodebookShard::ShardIQb) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardIQd && SubMode == 1) ||
                 (Shard == PrefillHCFFNCodebookShard::ShardQ6);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+            // Hopper SASS is ~3-5% larger than Ampere; keep specialized shards within
+            // the 624 KB L1I budget by routing M>=256 shared Q8_0 through the exact BM=32 IMMA path.
+            constexpr bool kAllowSharedQ8BM64 = false;
+#else
             constexpr bool kAllowSharedQ8BM64 =
                 (Shard != PrefillHCFFNCodebookShard::ShardQ6) &&
                 !(Shard == PrefillHCFFNCodebookShard::ShardIQ2 && SubMode == 1);
+#endif
             const bool use_q6_fast = kAllowSharedQ6Fast && (M >= 32) &&
                 (w_gate.codebook_id == 8u) && (w_up.codebook_id == 8u) && ((w_gate.n & 31) == 0);
             const bool use_q8_bm64 = kAllowSharedQ8BM64 && (M >= 256) &&
@@ -425,7 +431,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
      * mixed gate!=up layers + arbitrary positive TP/EP topologies with 0B register spills!
      */
     template <PrefillHCFFNCodebookShard Shard, int IQ2SubMode = 0>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 1200)
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Shard == PrefillHCFFNCodebookShard::GeneralCompat ? 1 : 2)
+#endif
     void cudaRetainedPrefillHCFFNKernel(const __grid_constant__ PrefillHCFFNInvocation inv)
     {
         constexpr bool kCompat = (Shard == PrefillHCFFNCodebookShard::GeneralCompat);
@@ -980,7 +990,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         v[i] = val;
                         rmax = fmaxf(rmax, val);
                     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int m = 16; m > 0; m >>= 1)
                         rmax = fmaxf(rmax, retained_prefill::ptxShflBflyF32(rmax, m));
                     float rsum = 0.0f;
@@ -991,7 +1005,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         v[i] = (e < n_exp) ? expf(v[i] - rmax) : 0.0f;
                         rsum += v[i];
                     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int m = 16; m > 0; m >>= 1)
                         rsum += retained_prefill::ptxShflBflyF32(rsum, m);
                     const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
@@ -1017,7 +1035,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 bi = e;
                             }
                         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (int m = 16; m > 0; m >>= 1)
                         {
                             const float ov = retained_prefill::ptxShflBflyF32(bv, m);
@@ -1074,13 +1096,21 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                     float rmax = -INFINITY;
                     for (int e = tid; e < inv.num_experts; e += 256)
                         rmax = fmaxf(rmax, logits[e]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int m = 16; m > 0; m >>= 1)
                         rmax = fmaxf(rmax, retained_prefill::ptxShflBflyF32(rmax, m));
                     if (lane == 0u) sh.router.warp_max[warp] = rmax;
                     __syncthreads();
                     float max_val = sh.router.warp_max[0];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
                     __syncthreads();
 
@@ -1091,13 +1121,21 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         logits[e] = p;
                         rsum += p;
                     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int m = 16; m > 0; m >>= 1)
                         rsum += retained_prefill::ptxShflBflyF32(rsum, m);
                     if (lane == 0u) sh.router.warp_max[warp] = rsum;
                     __syncthreads();
                     float gs = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
                     const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
                     for (int e = tid; e < inv.num_experts; e += 256)
@@ -1113,7 +1151,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                             const float v = logits[e];
                             if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
                         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (int m = 16; m > 0; m >>= 1)
                         {
                             const float ov = retained_prefill::ptxShflBflyF32(bv, m);
@@ -1125,6 +1167,9 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         if (tid == 0)
                         {
                             float gv = -1.0f; int32_t gi = inv.num_experts;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#endif
                             for (int w = 0; w < 8; ++w)
                             {
                                 if (sh.router.warp_max[w] > gv || (sh.router.warp_max[w] == gv && sh.router.warp_idx[w] < gi))
@@ -1312,7 +1357,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
             auto *warp_tot = reinterpret_cast<std::uint32_t *>(sh.imma.smem_a);
             auto scan_u32 = [&](std::uint32_t val, int ch, std::uint32_t &chunk_total) -> std::uint32_t {
                 std::uint32_t inc = val;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int off = 1; off < 32; off <<= 1)
                 {
                     const std::uint32_t up = retained_prefill::ptxShflUp32(inc, off);
@@ -1321,11 +1370,19 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 if (lane == 31) warp_tot[ch * 8 + warp] = inc;
                 __syncthreads();
                 std::uint32_t w_base = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int w = 0; w < 8; ++w)
                     if (w < warp) w_base += warp_tot[ch * 8 + w];
                 std::uint32_t tot = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int w = 0; w < 8; ++w) tot += warp_tot[ch * 8 + w];
                 chunk_total = tot;
                 __syncthreads();
@@ -2408,7 +2465,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 const std::size_t r_slot_base = static_cast<std::size_t>(row) * inv.top_k;
                 if constexpr (!kCompat)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+                    if (false)
+#else
                     if (inv.top_k == 10)
+#endif
                     {
                         // 5-way MLP prefetching in 2 exact half-waves (0..4 then 5..9), preserving exact ascending FP32 fold order!
 #pragma unroll 1

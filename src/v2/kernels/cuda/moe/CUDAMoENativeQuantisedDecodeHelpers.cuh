@@ -57,7 +57,7 @@ namespace
         llaminar2::CUDAMoEBatchInvariantPolicy::gate_up_k_partitions * 32 == kWideVerifierGateK);
     static_assert(kWideVerifierDownN % 4 == 0);
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /** @brief Read-only IQ1 grid with eight two-bit symbols stored per entry. */
     struct CompactMoEIQ1Grid
     {
@@ -104,7 +104,7 @@ namespace
     __device__ const CompactMoEIQ1Grid compact_moe_iq1_grid = make_compact_moe_iq1_grid();
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /** @brief Eight nibble selectors for positive IQ2 magnitudes in each grid entry. */
     template <size_t Entries>
     struct MoEIQ2SelectorGrid
@@ -208,7 +208,7 @@ namespace
     }
 #endif
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /**
      * @brief Apply one IQ3 sign per byte using a packed mask and carry-free addition.
      * @param grid Four nonzero positive int8 magnitudes from a canonical grid.
@@ -263,7 +263,7 @@ namespace
         ClampedFunnelAndIndependentProducts,
     };
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /**
      * @brief Deposit eight source sign bits directly into the PRMT sign selectors.
      * @param signs Original byte of IQ2 signs.
@@ -330,7 +330,7 @@ namespace
     __device__ __forceinline__ void decode_moe_native_quantised_packet(
         const uint8_t *payload, int32_t (&groups)[8], const uint32_t *iq3_table = nullptr)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const auto negative_bytes = [](uint32_t bits, uint32_t mask) {
             const uint32_t low_bits = ((bits & 0x0fu) * 0x00204081u) & 0x01010101u;
             // Each selected byte starts at one, so scaling never carries
@@ -623,7 +623,7 @@ namespace
         static_assert(!SplitIQ1SDot || (CodebookId == native_formats::IQ1_S.codebook_id &&
                                       Order == NativeMoEDotOrder::VerifierWideGrid));
         const auto sum_quantised_word = [](int32_t packed) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             // The signed dot against four ones is the exact byte sum for every int32_t.
             return __dp4a(packed, 0x01010101, 0);
 #else
@@ -631,7 +631,7 @@ namespace
 #endif
         };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (SplitIQ1SDot)
         {
             constexpr int32_t ones = 0x01010101;
@@ -709,7 +709,7 @@ namespace
                 dot_hi = __dp4a(a_vals[group + 4], packed_groups[group + 4], dot_hi);
                 if constexpr (Traits::is_dual_scale_asym)
                 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     sum_lo = __dp4a(a_vals[group], 0x01010101, sum_lo);
                     sum_hi = __dp4a(a_vals[group + 4], 0x01010101, sum_hi);
 #else
@@ -778,7 +778,7 @@ namespace
                 dot = __dp4a(a_vals[group], packed_groups[group], dot);
                 if constexpr (Traits::is_asymmetric)
                 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     sum_a = __dp4a(a_vals[group], 0x01010101, sum_a);
 #else
                     sum_a += sum_quantised_word(a_vals[group]);
@@ -1012,7 +1012,7 @@ namespace
              block_idx < (FixedBlocks > 0 ? FixedBlocks : b_end); ++block_idx)
         {
             const int32_t *a4 = reinterpret_cast<const int32_t *>(A_int8 + block_idx * 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             // Original Q8 rows and their K32 packets are 16-byte aligned.
             // Materialize both halves via 128-bit vector loads for all codebooks.
             int32_t activation_words[8];
@@ -1096,7 +1096,7 @@ namespace
                 return native_quantised_dot_admitted_range<4, Order>(
                     desc, n, A_int8, scales_A_blockwise, N, b_start, b_end);
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (Order == NativeMoEDotOrder::DecodeK32 &&
                       CodebookId == native_formats::Q5_1.codebook_id)
         {
@@ -1481,7 +1481,7 @@ namespace
     }
 
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /** @brief Packed activation bytes in the two contiguous IQ4 nibble groups. */
     struct alignas(16) MoEIQ4InterleavedActivation
     {
@@ -1687,7 +1687,7 @@ namespace
     }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     /**
      * @brief Read a complete SM86 Down tile with a fixed weight pitch.
      *

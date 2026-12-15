@@ -383,7 +383,11 @@
     /**
      * @brief Find the next canonical cycle using compressed SMEM minimum-edge DFS.
      */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __device__ __noinline__ std::uint32_t findCompressedDynamicCycle(
+#else
     __device__ __forceinline__ std::uint32_t findCompressedDynamicCycle(
+#endif
         std::uint32_t target_count,
         std::uint32_t expert_count,
         std::uint32_t search_first,
@@ -479,7 +483,11 @@
      * `s_expert_counts`) when `!working_load_saturated`, falling back to exact
      * full rescan via `scoreDynamicLayer` only on 64-bit load saturation.
      */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __device__ __noinline__ DynamicPlacementScore computeCandidateLayerScoreSmem(
+#else
     __device__ __forceinline__ DynamicPlacementScore computeCandidateLayerScoreSmem(
+#endif
         DynamicPolicyScratch &scratch,
         const DynamicPlacementScore &working_score,
         bool working_load_saturated,

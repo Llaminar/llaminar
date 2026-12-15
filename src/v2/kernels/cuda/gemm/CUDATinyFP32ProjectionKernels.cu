@@ -492,7 +492,13 @@ namespace
      */
     template <int WeightDtype, bool HalfActivation, int MaxRows, class Rows = llaminar2::FloatingProjectionPrefixRows,
               int ColsPerCta = 6>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows == 8 ? 2 : 1)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(TINY_FP32_BLOCK, 2)
+#else
     __global__ __launch_bounds__(TINY_FP32_BLOCK, MaxRows == 8 ? 3 : 2)
+#endif
     void floating_tiny_block_multirow_projection_kernel(
         const float *const *d_A_array, const float *const *d_B_array,
         float *const *d_C_array, int M, int N, int K,

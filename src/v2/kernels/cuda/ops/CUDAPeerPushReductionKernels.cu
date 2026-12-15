@@ -569,7 +569,11 @@ namespace llaminar2
         }
 
         /** @brief Pipelined chain Bulk128 32-bit broadcast for P > 2 multi-chunk payloads (1x per-link egress). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+        __global__ __launch_bounds__(PeerPushLayout::threads, 4)
+#else
         __global__ __launch_bounds__(PeerPushLayout::threads, 5)
+#endif
         void cudaPeerPushBroadcastChainFP32Kernel(PeerPushBinding binding, const float *input,
             float *output, int root, std::size_t total_elements)
         {

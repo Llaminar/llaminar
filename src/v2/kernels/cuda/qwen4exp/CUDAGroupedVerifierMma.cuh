@@ -304,7 +304,7 @@ namespace llaminar2::cuda::grouped_verifier
             out_scale.s_lo = __half2float(__ushort_as_half(ldGlobalCsU16(static_cast<const uint16_t *>(w.scales) + elem)));
             return;
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         else if constexpr (Traits::is_iq1_grid)
         {
             const auto *p16 = reinterpret_cast<const uint16_t *>(payload);
@@ -1110,7 +1110,7 @@ namespace llaminar2::cuda::grouped_verifier
         }
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     /**
      * @brief Zero-SMEM 1-block-ahead software-pipelined DP4A for Gathered MoE `IQ2_XXS/IQ2_XS/IQ2_S` (`r_cnt = 1..4`, 56 regs, 0-ULP!).
      *
@@ -2052,7 +2052,7 @@ namespace llaminar2::cuda::grouped_verifier
             }
         }
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         constexpr bool kGatheredTmma =
             AllowMma && Gathered && !SplitQGate && !Row1Only &&
             (CB == 15u || CB == 14u || CB == 13u || CB == 16u || CB == 17u ||
@@ -2222,7 +2222,7 @@ namespace llaminar2::cuda::grouped_verifier
         const unsigned bps_eff = PartitionedBps ? max(1u, bps) : 1u;
         (void)bps_eff;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         // FAST PATH A: Q2_0 (CB=26) reading pre-quantized Q8 directly via __ldg (ZERO __syncthreads()!).
         // - r_cnt == 1: zero-SMEM 2-block-ahead ld.global.cs DP4A (256 cols/CTA).
         // - r_cnt >= 2: all-32-lane coalesced ld.global.cs.v2.u32 IMMA (32 cols/warp), shared xb across
@@ -2729,7 +2729,7 @@ namespace llaminar2::cuda::grouped_verifier
         const auto meta_planes = ::llaminar2::native_quantised_scale::metadataPlanes(w);
         withVerifierMetadataForm<CB, PrimaryOnly>(meta_planes, [&](auto form_tag) __attribute__((always_inline)) {
             constexpr auto kForm = form_tag.value;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             constexpr bool kDownLargeQuant = (CB == 19u || CB == 8u || CB == 7u || CB == 6u || CB == 4u);
             constexpr bool kDownTmma = AllowMma && (CB == 16u || CB == 17u || kDownLargeQuant);
             if constexpr (kDownTmma)
@@ -3178,7 +3178,7 @@ namespace llaminar2::cuda::grouped_verifier
                     }
                     return evalReducedTermsPreDecoded<CB>(dl, dh, sh.shared_act.scales[r_idx][b], ws, s0, s1, s2, s3);
                 };
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 if constexpr (AllowMma && CB == 26u)
                 {
                     // 47-reg 1-block-ahead software-pipelined Q2_0 DP4A for r_cnt = 1..4 (and fallback r0+=4 if !act_is_pre_q8!)
@@ -4261,7 +4261,7 @@ namespace llaminar2::cuda::grouped_verifier
         }
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __device__ __forceinline__ uint32_t ldGlobalCsU8(const uint8_t *p) noexcept
     {
         uint32_t v;

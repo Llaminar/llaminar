@@ -267,6 +267,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
             const auto& down_desc = args.selected[e_idx].down;
             if constexpr (kDynamic)
             {
+#pragma unroll 1
                 for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                 {
                     const int b_start = p * blocks_per_part;
@@ -334,6 +335,7 @@ namespace llaminar2::cuda::moe::retained_suffix_detail
                 const int active_parts = (blocks + blocks_per_part - 1) / blocks_per_part;
                 if constexpr (kDynamic)
                 {
+#pragma unroll 1
                     for (int p = static_cast<int>(half_warp); p < active_parts; p += 10)
                     {
                         const int b_start = p * blocks_per_part;

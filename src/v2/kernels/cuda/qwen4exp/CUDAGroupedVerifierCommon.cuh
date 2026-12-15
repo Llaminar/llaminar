@@ -39,7 +39,7 @@
 
 namespace
 {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     /** @brief Compact 4 KiB ternary IQ1 grid (8 x 2-bit symbols per entry, exact match to iq1s_grid). */
     struct CompactVerifierIQ1Grid
     {
@@ -197,7 +197,7 @@ namespace llaminar2::cuda::grouped_verifier
     /** @brief Stage the 1 KiB IQ2_XXS magnitude selector table into CTA SMEM without barrier (caller syncs). */
     __device__ __forceinline__ void stageVerifierIq2XxsLutNoSync(uint32_t *__restrict__ dst_lut256, unsigned tid)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         dst_lut256[tid] = __ldg(verifier_iq2_xxs_selectors.words + tid);
 #else
         (void)dst_lut256;
@@ -208,7 +208,7 @@ namespace llaminar2::cuda::grouped_verifier
     /** @brief Stage the 2 KiB IQ2_XS magnitude selector table into CTA SMEM without barrier (2 LDGs/thread). */
     __device__ __forceinline__ void stageVerifierIq2XsLutNoSync(uint32_t *__restrict__ dst_lut512, unsigned tid)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         dst_lut512[tid]        = __ldg(verifier_iq2_xs_selectors.words + tid);
         dst_lut512[tid + 256u] = __ldg(verifier_iq2_xs_selectors.words + tid + 256u);
 #else
@@ -220,7 +220,7 @@ namespace llaminar2::cuda::grouped_verifier
     /** @brief Stage the 4 KiB IQ2_S magnitude selector table into CTA SMEM without barrier (4 LDGs/thread). */
     __device__ __forceinline__ void stageVerifierIq2SLutNoSync(uint32_t *__restrict__ dst_lut1024, unsigned tid)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         dst_lut1024[tid]        = __ldg(verifier_iq2_s_selectors.words + tid);
         dst_lut1024[tid + 256u] = __ldg(verifier_iq2_s_selectors.words + tid + 256u);
         dst_lut1024[tid + 512u] = __ldg(verifier_iq2_s_selectors.words + tid + 512u);
@@ -234,7 +234,7 @@ namespace llaminar2::cuda::grouped_verifier
     /** @brief Stage the 1 KiB IQ2_XXS magnitude selector table into CTA SMEM once (256 threads = 1 LDG/thread). */
     __device__ __forceinline__ void stageVerifierIq2XxsLut(uint32_t *__restrict__ dst_lut256, unsigned tid)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         stageVerifierIq2XxsLutNoSync(dst_lut256, tid);
         __syncthreads();
 #else
@@ -1126,7 +1126,7 @@ namespace llaminar2::cuda::grouped_verifier
             ? (d_payload + (static_cast<std::size_t>(block) * N + col) * kPayloadBytes)
             : nullptr;
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
         if constexpr (CodebookId == 16 || CodebookId == 17)
         {
             uint64_t grid8 = 0u;
@@ -2556,7 +2556,7 @@ namespace llaminar2::cuda::grouped_verifier
             out_scale.s_lo = __half2float(__ushort_as_half(static_cast<const uint16_t *>(w.scales)[elem]));
             return;
         }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         else if constexpr (Traits::is_iq1_grid)
         {
             const auto *p16 = reinterpret_cast<const uint16_t *>(payload);
