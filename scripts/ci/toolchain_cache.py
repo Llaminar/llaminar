@@ -31,7 +31,8 @@ SCHEMA = 1
 # This is the complete available context, not merely a cache-key approximation.
 # Add dependencies here when adding a toolchain COPY outside these roots.
 INPUTS = ("Dockerfile", ".dockerignore", "requirements.txt", "scripts/docker",
-          "scripts/build", "scripts/ci/toolchain_cache.py",
+          "scripts/build", "cmake/CPUInstructionSet.cmake", "cmake/OneDNNBuild.cmake",
+          "scripts/ci/toolchain_cache.py",
           ".github/actions/cache-toolchain/action.yml")
 INPUT_LABEL = "org.llaminar.toolchain_inputs"
 ISA_LABEL = "org.llaminar.toolchain_isa"

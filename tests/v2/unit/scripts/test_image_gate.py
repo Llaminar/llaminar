@@ -687,9 +687,9 @@ class ImageGateTests(unittest.TestCase):
         reusable = yaml.load(reusable_path.read_text(), Loader=yaml.BaseLoader)["jobs"]
         preparation, runtime = reusable["toolchain"], reusable["runtime"]
         self.assertEqual(runtime["needs"], "toolchain")
-        for phase in (preparation, runtime):
+        for phase, expected_timeout in ((preparation, "240"), (runtime, "360")):
             self.assertEqual(phase["runs-on"], "ubuntu-24.04")
-            self.assertEqual(phase["timeout-minutes"], "240")
+            self.assertEqual(phase["timeout-minutes"], expected_timeout)
             self.assertEqual(phase["steps"][0]["with"]["ref"], "${{ github.sha }}")
         prepare_steps, steps = preparation["steps"], runtime["steps"]
         buildx = next(step for step in steps if step.get("uses") == "docker/setup-buildx-action@v4")

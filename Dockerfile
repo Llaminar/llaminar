@@ -344,15 +344,15 @@ RUN rm -rf /tmp/install-scripts
 # ---------------------------------------------------------------------------
 ARG LLAMINAR_CPU_ISA
 ARG ONEDNN_GIT_REF=v3.11.3
+COPY cmake/CPUInstructionSet.cmake cmake/OneDNNBuild.cmake /tmp/onednn-cmake/
+COPY scripts/docker/onednn-toolchain-seal/CMakeLists.txt /tmp/onednn-seal/CMakeLists.txt
 RUN set -e; \
-    # ARM64 builds oneDNN through its native CMake ISA/build receipt owner
-    # during application configuration.
-    if [ "${TARGETARCH}" = "arm64" ]; then exit 0; fi; \
     onednn_started_epoch="$(date +%s)"; \
     case "${LLAMINAR_CPU_ISA}" in \
-        AVX512) ONEDNN_ISA_SUFFIX=avx512; ONEDNN_CPU_FLAGS="-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni" ;; \
-        AVX2) ONEDNN_ISA_SUFFIX=avx2; ONEDNN_CPU_FLAGS="-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt" ;; \
-        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512 or AVX2." >&2; exit 1 ;; \
+        AVX512) ONEDNN_ISA_SUFFIX=avx512 ;; \
+        AVX2) ONEDNN_ISA_SUFFIX=avx2 ;; \
+        NEON) ONEDNN_ISA_SUFFIX=neon ;; \
+        *) echo "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512, AVX2, or NEON." >&2; exit 1 ;; \
     esac; \
     ONEDNN_BUILD_DIR="/src/external/onednn/build-${ONEDNN_ISA_SUFFIX}"; \
     mkdir -p /src/external; \
@@ -375,21 +375,19 @@ RUN set -e; \
     done; \
     rm -f /tmp/onednn.tar.gz; \
     printf '%s\n' "${ONEDNN_GIT_REF}" > /src/external/onednn/.llaminar-onednn-source-ref; \
-    cmake -B "${ONEDNN_BUILD_DIR}" -S /src/external/onednn \
-        -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${ONEDNN_BUILD_DIR}" \
-        -DDNNL_CPU_RUNTIME=OMP \
-        -DDNNL_BUILD_TESTS=OFF \
-        -DDNNL_BUILD_EXAMPLES=OFF \
-        -DDNNL_EXPERIMENTAL_UKERNEL=ON \
-        -DCMAKE_CXX_FLAGS="${ONEDNN_CPU_FLAGS}" \
-        -DCMAKE_C_FLAGS="${ONEDNN_CPU_FLAGS}"; \
-    cmake --build "${ONEDNN_BUILD_DIR}" --parallel --target install; \
-    printf '%s\n' "${ONEDNN_GIT_REF};isa=${LLAMINAR_CPU_ISA}" \
-        > "${ONEDNN_BUILD_DIR}/.llaminar-onednn-commit"; \
-    # Drop OneDNN's intermediate .o / .d files but keep the installed lib +
-    # headers + source ref marker used by CMake cache validation.
+    # Build and seal oneDNN through the exact same OneDNNBuild.cmake + CPUInstructionSet.cmake
+    # authority that src/v2/CMakeLists.txt validates so builder reuses it in <1s instead of
+    # rebuilding oneDNN from scratch on every runtime build.
+    mkdir -p /tmp/onednn-ccache; \
+    CCACHE_DIR=/tmp/onednn-ccache cmake -S /tmp/onednn-seal -B /tmp/onednn-seal/build -G Ninja \
+        -DCMAKE_MAKE_PROGRAM:FILEPATH="$(command -v ninja)" \
+        -DLLAMINAR_CPU_ISA="${LLAMINAR_CPU_ISA}" \
+        -DLLAMINAR_ONEDNN_CMAKE_DIR=/tmp/onednn-cmake \
+        -DLLAMINAR_ONEDNN_SOURCE_DIR=/src/external/onednn \
+        -DONEDNN_GIT_REF="${ONEDNN_GIT_REF}"; \
+    rm -rf /tmp/onednn-seal /tmp/onednn-ccache /tmp/onednn-cmake; \
+    # Drop OneDNN's intermediate .o / .d files while preserving installed libs,
+    # headers, install_manifest.txt, and schema=3 authentication receipts.
     find "${ONEDNN_BUILD_DIR}" \
         \( -name '*.o' -o -name '*.d' -o -name CMakeFiles \) \
         -prune -exec rm -rf {} +; \

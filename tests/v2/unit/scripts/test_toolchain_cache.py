@@ -82,7 +82,10 @@ class ToolchainCacheTests(unittest.TestCase):
         self.git("init", "-q")
         for name, data in {"Dockerfile": "FROM scratch AS toolchain\n", ".dockerignore": ".git\n",
                            "requirements.txt": "dependency==1\n", "scripts/docker/seed": "SDK1\n",
-                           "scripts/build/guard.py": "policy = 1\n", "src/source.cpp": "version1\n",
+                           "scripts/build/guard.py": "policy = 1\n",
+                           "cmake/CPUInstructionSet.cmake": "# isa\n",
+                           "cmake/OneDNNBuild.cmake": "# onednn\n",
+                           "src/source.cpp": "version1\n",
                            "scripts/ci/toolchain_cache.py": "schema = 1\n",
                            ".github/actions/cache-toolchain/action.yml": "name: policy\n"}.items():
             path = self.repo / name
@@ -162,6 +165,7 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertEqual(cache.identity(tree, "AVX512"), before)
         self.assertNotEqual(cache.identity(tree, "AVX2")["fingerprint"], before["fingerprint"])
         for name in ("Dockerfile", ".dockerignore", "requirements.txt", "scripts/docker/seed", "scripts/build/guard.py",
+                     "cmake/CPUInstructionSet.cmake", "cmake/OneDNNBuild.cmake",
                      "scripts/ci/toolchain_cache.py", ".github/actions/cache-toolchain/action.yml"):
             previous = cache.identity(tree, "AVX512")
             with (self.repo / name).open("a") as stream:

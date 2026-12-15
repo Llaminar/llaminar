@@ -631,11 +631,16 @@ def main(argv: list[str] | None = None) -> int:
             functions, diagnostic = allocation_evidence(raw_stdout)
             sys.stdout.write(diagnostic)
             # The YAML above owns frame evidence. Suppress only its duplicate
-            # human-readable remark; unrelated compiler warnings remain visible.
-            sys.stderr.write(re.sub(
+            # human-readable remarks (both direct cc1 and Clang 24 device-LTO
+            # Function: layout headers); unrelated compiler warnings remain visible.
+            cleaned_stderr = re.sub(
                 r"[^\n]*: remark: \nFunction: .*?\[-Rpass-analysis=stack-frame-layout\]\n"
                 r"(?:[ \t]*(?:[0-9]+[ \t]+)?\|[^\n]*\n)*",
-                "", result.stderr or "", flags=re.S))
+                "", result.stderr or "", flags=re.S)
+            cleaned_stderr = re.sub(
+                r"^[^\n]+:[0-9]+:[0-9]+:[ \t]*\nFunction: [^\n]+\n",
+                "", cleaned_stderr, flags=re.M)
+            sys.stderr.write(cleaned_stderr)
             receipt_root = _receipt_cache_root(command)
             text_audit_out_raw = os.environ.get(HIP_TEXT_AUDIT_OUT_ENV, "").strip()
             text_audit_out = Path(text_audit_out_raw) if text_audit_out_raw else None
