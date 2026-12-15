@@ -132,10 +132,14 @@ jobs:
           - { id: rocm-0, kind: rocm, index: 0, count: 3 }
           - { id: rocm-1, kind: rocm, index: 1, count: 3 }
           - { id: rocm-2, kind: rocm, index: 2, count: 3 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 4 }
-          - { id: cpp-1, kind: cpp, index: 1, count: 4 }
-          - { id: cpp-2, kind: cpp, index: 2, count: 4 }
-          - { id: cpp-3, kind: cpp, index: 3, count: 4 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number }}-shard-${{ matrix.cpu_isa }}-${{ matrix.shard.id }}
       cancel-in-progress: true
@@ -288,7 +292,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:4,rocm:3,cpp:4" \
+            --expected "cuda:4,rocm:3,cpp:8" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
