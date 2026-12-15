@@ -57,6 +57,9 @@ def main():
     ap.add_argument("--moe-inter", type=int, default=128,
                     help="expert width; use 256 so K-quant/IQ2 recipes (256-element super-blocks) apply to ffn_down")
     ap.add_argument("--dspark", action="store_true", help="include the Vision-Exp DSpark tensors")
+    ap.add_argument("--dspark-markov-chain", default="",
+                    help="comma-separated token chain t0,t1,...: the draft's Markov head proposes t[i+1] after "
+                         "t[i], so a chain equal to the target's greedy output yields accepted proposals")
     ap.add_argument("--bf16-dense", action="store_true",
                     help="emit dense projections as BF16 while retaining native MXFP4 routed experts")
     a = ap.parse_args()
@@ -83,6 +86,8 @@ def main():
         })
         if not 0 <= cfg["dspark_noise_token_id"] < cfg["vocab_size"]:
             ap.error("DSpark noise token is outside the reference vocabulary")
+    elif a.dspark_markov_chain:
+        ap.error("--dspark-markov-chain requires --dspark")
     else:
         for k in ("n_mtp_layers", "dspark_block_size", "dspark_noise_token_id",
                   "dspark_target_layer_ids", "dspark_markov_rank"):
@@ -195,6 +200,22 @@ def main():
         hc_head(head)
         t[head + "markov_head.markov_w1.weight"] = bf(rn(V, rank))
         t[head + "markov_head.markov_w2.weight"] = bf(lin(V, rank))
+        if a.dspark_markov_chain:
+            chain = [int(x) for x in a.dspark_markov_chain.split(",")]
+            pairs = dict(zip(chain, chain[1:]))
+            if len(chain) < 2 or len(pairs) != len(chain) - 1 or len(pairs) > rank or \
+                    not all(0 <= x < V for x in chain):
+                ap.error("--dspark-markov-chain needs >=2 in-vocabulary tokens, distinct predecessors, <= rank links")
+            # Each link owns one rank column: bias[next] = scale^2 after prev, zero elsewhere,
+            # far above the O(1) base logits. Drawn after the random tensors so the RNG stream,
+            # the target and every other draft tensor stay unchanged.
+            w1, w2, scale = t[head + "markov_head.markov_w1.weight"], t[head + "markov_head.markov_w2.weight"], 16.0
+            for column, (prev, nxt) in enumerate(pairs.items()):
+                w1[:, column] = 0
+                w2[:, column] = 0
+                w1[prev, :] = 0
+                w1[prev, column] = scale
+                w2[nxt, column] = scale
         t[head + "confidence_head.proj.weight"] = bf(lin(1, D + rank))
 
     os.makedirs(a.out, exist_ok=True)

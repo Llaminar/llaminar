@@ -11198,33 +11198,29 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
 endif()
 
 set(LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY "" CACHE PATH
-    "Directory with the authenticated tiny native target.gguf and its DSpark draft.gguf for native CUDA generation")
+    "Directory with the authenticated tiny native target.gguf and its agreeing DSpark draft.gguf (make_tiny_checkpoint.py --dspark-markov-chain) for native CUDA generation")
 if(HAVE_CUDA AND LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY)
     add_executable(v2_test_cuda_deepseek4_dspark_generation
         integration/models/deepseek4/Test__CUDADeepSeekV4DSparkGeneration.cpp
         e2e/parity/gtest_mpi_main.cpp)
     target_link_libraries(v2_test_cuda_deepseek4_dspark_generation PRIVATE llaminar2_core CUDA::cudart GTest::gtest)
-    set(_dspark_cuda_reference "${CMAKE_CURRENT_BINARY_DIR}/dspark-cuda-serial-reference.txt")
-    set(_dspark_cuda_env "LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY=${LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY};LLAMINAR_DSPARK_SERIAL_REFERENCE=${_dspark_cuda_reference};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
-    # One process owns one physical authority: the serial reference is its own test.
+    set(_dspark_cuda_env "LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY=${LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    # One process owns one physical authority: serial and paired runners are separate
+    # tests, both checked against the pinned serial chain.
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_generation>
             --gtest_filter=CUDADeepSeekV4DSparkGenerationReplay.SerialGreedyReference
-        LABELS "V2;Integration;CUDA;DeepSeekV4;MTP;PMA;Replay"
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay"
         ENVIRONMENT "${_dspark_cuda_env}"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
     add_v2_test(V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay
         COMMAND $<TARGET_FILE:v2_test_cuda_deepseek4_dspark_generation>
             --gtest_filter=CUDADeepSeekV4DSparkGenerationReplay.GreedyWindowsMatchSerialDecodeAcrossReset
-        LABELS "V2;Integration;CUDA;DeepSeekV4;MTP;PMA;Replay;ByteExact"
+        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;MTP;PMA;Replay;ByteExact"
         ENVIRONMENT "${_dspark_cuda_env}"
         MPI_PROCS 1 NO_MPI NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 300)
-    if(TEST V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay)
-        set_tests_properties(V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference
-            PROPERTIES FIXTURES_SETUP DSparkCUDASerialReference)
-        set_tests_properties(V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay
-            PROPERTIES FIXTURES_REQUIRED DSparkCUDASerialReference)
-    endif()
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference
+        V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay)
 endif()
 
 set(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY "" CACHE PATH
