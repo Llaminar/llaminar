@@ -143,16 +143,13 @@ workflow reference while the default checkout still tests the caller's PR
 merge ref. Both workflows grant only Contents read access and pass no secrets.
 The called job admits only same-repository pull requests targeting `master`.
 
-The AVX2 job targets `llaminar-develop-avx2` on the organization CI
-host; the AVX512 job targets the repository runner label `llaminar-avx512`.
-Custom-label routing accommodates both runner scopes. The AVX2 host retains
-its runner-group restrictions on the protected reusable workflow.
-The matrix allows two parallel jobs and disables fail-fast, so one ISA failure
-does not cancel the other. Each PR/ISA job has its own
-`llaminar-pr-<number>-<ISA>` concurrency group with
-`cancel-in-progress: true`, so a new commit cancels obsolete work for that
-same PR and ISA without serializing its two hosts.
-Each host serializes its own PR jobs.
+Both the AVX2 (`CUDA+ROCm`) and AVX512 (`none`) x86 PR jobs target
+`llaminar-xeon-host`, serialized via `llaminar-xeon-gpu-gate` (`max-parallel: 1`,
+`cancel-in-progress: false`) so PR hardware preflight and release certification
+never collide on the single Xeon host's GPUs. The build step unsets
+`LLAMINAR_DOCKER_BUILD_CACHE_ROOT` before configuring `import-only` registry
+caching via `LLAMINAR_DOCKER_BUILD_CACHE_IMAGE`, reusing the host's persistent
+`llaminar-ci` BuildKit worker.
 Each job calls `run_image_gate.py --cpu-isa <ISA>` without publication.
 An AVX2-only test job defaults to `--pr-gpus CUDA+ROCm`, including when the protected caller supplies only the ISA. AVX512 defaults to `none`.
 Before toolchain preparation, CPU admission checks every visible CPU against
