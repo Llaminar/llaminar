@@ -86,6 +86,24 @@ namespace llaminar2::deepseek4
         return sm_major == 9 && sm_minor == 0;
     }
 
+    /** @brief Admission diagnostic for a Hopper device in a binary without the sm_90a members. */
+    inline constexpr std::string_view kDeepSeekV4HopperSplitMissing =
+        "DeepSeek V4: compute capability 9.0 needs the sm_90a Hopper prefill members, which this binary "
+        "lacks; rebuild with an sm_90 CUDA target, CUDA >= 13.0 and CUTLASS >= 3.6";
+
+    /**
+     * @brief Whether a CUDA device of capability @p sm_major.@p sm_minor may run DeepSeek-V4.
+     *
+     * The published Hopper policy includes the sm_90a members. A binary without
+     * them (old toolchain, or an architecture list without 90 that would reach
+     * the device through PTX JIT) would run a different arithmetic family, so
+     * admission rejects the device instead of substituting the original chain.
+     */
+    constexpr bool deepSeekV4DeviceAdmittedByBuild(bool hopper_split_compiled, int sm_major, int sm_minor)
+    {
+        return hopper_split_compiled || !deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
+    }
+
     /** @brief Output role rule, as evaluated by the prefill output tiles. */
     constexpr bool deepSeekV4OutputFixedKSelected(bool count_present, int sm_major, int sm_minor)
     {

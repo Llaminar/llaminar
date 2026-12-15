@@ -2638,7 +2638,7 @@ if(HAVE_CUDA)
     # This requirement is specific to the split objects, not generic CUTLASS GEMM.
     set(_dsv4_cutlass_minimum "3.6.0")
     set(_dsv4_cutlass_version "unknown")
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND LLAMINAR_HAVE_CUTLASS)
+    if(LLAMINAR_HAVE_CUTLASS)
         set(_cutlass_version_header "${CUTLASS_DIR}/include/cutlass/version.h")
         if(EXISTS "${_cutlass_version_header}")
             file(STRINGS "${_cutlass_version_header}" _cutlass_version_lines
@@ -2654,10 +2654,37 @@ if(HAVE_CUDA)
                 list(JOIN _cutlass_version_parts "." _dsv4_cutlass_version)
             endif()
         endif()
-        if(_dsv4_cutlass_version STREQUAL "unknown" OR
-           _dsv4_cutlass_version VERSION_LESS _dsv4_cutlass_minimum)
-            message(STATUS "V2: DeepSeek-V4 Hopper split prefill disabled: CUTLASS ${_dsv4_cutlass_version} at ${CUTLASS_DIR}; requires CUTLASS >= ${_dsv4_cutlass_minimum}")
+    endif()
+    set(_dsv4_hopper_toolchain OFF)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+       NOT _dsv4_cutlass_version STREQUAL "unknown" AND
+       _dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
+        set(_dsv4_hopper_toolchain ON)
+    endif()
+    # The published DeepSeek-V4 Hopper policy includes the sm_90a members. A
+    # build that targets sm_90 must contain them; silently dropping them would
+    # ship a different arithmetic family. Builds without an sm_90 target still
+    # configure; DeepSeek-V4 admission then rejects capability 9.0 devices.
+    set(_dsv4_targets_hopper OFF)
+    if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90a?(-real|-virtual)?(;|$)" OR
+       CMAKE_CUDA_ARCHITECTURES MATCHES "^all(-major)?$")
+        set(_dsv4_targets_hopper ON)
+    endif()
+    if(_dsv4_targets_hopper AND NOT _dsv4_hopper_toolchain)
+        if(NOT LLAMINAR_HAVE_CUTLASS)
+            set(_dsv4_cutlass_found "no CUTLASS headers at CUTLASS_DIR=${CUTLASS_DIR}")
+        else()
+            set(_dsv4_cutlass_found "CUTLASS ${_dsv4_cutlass_version} at CUTLASS_DIR=${CUTLASS_DIR}")
         endif()
+        message(FATAL_ERROR
+            "V2: CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} targets sm_90, which requires "
+            "CUDA >= 13.0 and CUTLASS >= ${_dsv4_cutlass_minimum} for the DeepSeek-V4 sm_90a members; "
+            "found CUDA ${CUDAToolkit_VERSION} and ${_dsv4_cutlass_found}. Point the CUTLASS_DIR environment variable at "
+            "CUTLASS >= ${_dsv4_cutlass_minimum} (scripts/docker/install-cutlass.sh) and use CUDA 13, "
+            "or remove 90 from the architecture list.")
+    elseif(NOT _dsv4_hopper_toolchain)
+        message(STATUS "V2: DeepSeek-V4 sm_90a members not built (no sm_90 target and CUDA ${CUDAToolkit_VERSION}, "
+            "CUTLASS ${_dsv4_cutlass_version}); DeepSeek-V4 admission rejects capability 9.0 devices")
     endif()
 
     # Only the owning TU needs this compile-time capability. Host lowering and
@@ -2671,7 +2698,7 @@ if(HAVE_CUDA)
 
     # The object set is the authority for the build's arithmetic family. Export
     # the same fact to host admission and public fingerprint/test consumers.
-    if(_dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
+    if(_dsv4_hopper_toolchain)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu

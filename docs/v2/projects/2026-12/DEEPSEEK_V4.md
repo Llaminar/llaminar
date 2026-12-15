@@ -39,7 +39,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | Placement | Status |
 |---|---|
 | One CPU participant (`--device cpu:0`) | Supported. |
-| One CUDA participant (`--device cuda:N`) | Supported. |
+| One CUDA participant (`--device cuda:N`) | Supported. On H100 (capability 9.0) the binary must contain the sm_90a members (sm_90 target, CUDA >= 13, CUTLASS >= 3.6); otherwise admission rejects the device: `DeepSeek V4: compute capability 9.0 needs the sm_90a Hopper prefill members, which this binary lacks; …`. |
 | ExpertOverlay: one dense continuation (CPU or CUDA) plus routed-expert tiers on GPUs and/or CPU, static or dynamic residency | Supported. Expert-only tiers may span any number of participants, for example two NUMA endpoints. |
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
@@ -258,7 +258,10 @@ The two-H100 TP2 lane is covered in the prefill and accuracy notes.
   in `QwenGraphBase*.cpp` and `Qwen35MoEGraph*.cpp`, the DSpark committed-Q8 projection in
   `CUDANativeQuantisedPrefillShard7.cu` and the builder dispatch in `QwenStandardGraphConfigBuilder.cpp` move
   with a standalone DeepSeek-V4 graph, which consumes `ModelCapabilities` unchanged.
-- Automatic planning does not yet propose dense TP.
+- Automatic planning does not propose DeepSeek-V4 dense TP; on 2×H100 it selects a single-GPU continuation
+  with routed experts spread across the GPUs. Dense TP is authored (command above). The follow-up must
+  generate only `DenseCUDADomain`-valid proposals, because one non-capacity rejection aborts the whole
+  planning run; it belongs with the standalone graph work.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark serving
   (components tested, admission and runner wiring pending a byte-equivalence replay against serial decode),
   multi-rank image requests and an eight-image GPU-tower workspace.

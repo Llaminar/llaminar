@@ -547,3 +547,90 @@ TEST(DeepSeekV4TopologyAdmission, DenseCollectivePrecisionComesFromTheCapability
     resolveModelCollectiveStartupPolicy(other, qwen);
     EXPECT_TRUE(other.tp_allreduce_precision_override.empty());
 }
+
+namespace
+{
+/** @return @p cluster with every rank-0 CUDA card observed at compute capability @p major.@p minor. */
+ClusterInventory withCUDACapability(ClusterInventory cluster, int major, int minor)
+{
+    for (auto &gpu : cluster.ranks.front().gpus)
+        if (gpu.type == DeviceType::CUDA)
+        {
+            gpu.compute_capability_major = major;
+            gpu.compute_capability_minor = minor;
+        }
+    return cluster;
+}
+} // namespace
+
+/**
+ * @test A Hopper (9.0) CUDA participant is admitted only by a binary that
+ * contains the sm_90a members; otherwise admission rejects it with the build
+ * diagnostic instead of running the original chain. Ampere stays admitted,
+ * and a model without the requirement is unaffected (negative control).
+ */
+TEST(DeepSeekV4TopologyAdmission, HopperDeviceRequiresCompiledSplitMembers)
+{
+    using deepseek4::deepSeekV4DeviceAdmittedByBuild;
+    static_assert(!deepSeekV4DeviceAdmittedByBuild(false, 9, 0));
+    static_assert(deepSeekV4DeviceAdmittedByBuild(true, 9, 0));
+    static_assert(deepSeekV4DeviceAdmittedByBuild(false, 8, 6));
+    static_assert(deepSeekV4DeviceAdmittedByBuild(false, 12, 1));
+    static_assert(modelCapabilitiesOf("qwen35moe").admitsCUDACapability(9, 0));
+
+    const std::string expected = deepseek4::kDeepSeekV4HopperSplitMissing.data();
+    ExecutionPlanBuilder builder;
+    const std::vector<std::vector<std::string>> cases{
+        {"--no-mtp", "--device", "cuda:0"},
+        {"--no-mtp", "--expert-tier", "continuation=cpu:7;priority=0", "--expert-tier", "gpu=cuda:0;priority=10"},
+    };
+    for (const auto &arguments : cases)
+    {
+        std::string label;
+        for (const auto &argument : arguments) label += argument + " ";
+        SCOPED_TRACE(label);
+        const auto config = parse(arguments);
+        const auto hopper = withCUDACapability(inventory(1, 1), 9, 0);
+        const auto ampere = withCUDACapability(inventory(1, 1), 8, 6);
+        const auto verdict = rejection([&] {
+            (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(), hopper, builder, 0);
+        });
+        if (deepseek4::kDeepSeekV4HopperSplitCompiled)
+            EXPECT_NE(verdict, expected);
+        else
+            EXPECT_EQ(verdict, expected);
+        EXPECT_NE(rejection([&] { (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(), ampere, builder, 0); }),
+            expected);
+        EXPECT_NE(rejection([&] { (void)ResolvedRankOrchestration::resolve(config, deepSeekV4Metadata(false), hopper, builder, 0); }),
+            expected);
+    }
+}
+
+/** @test Automatic search never proposes a Hopper card this binary cannot serve for DeepSeek-V4. */
+TEST(DeepSeekV4TopologyAdmission, AutomaticCandidatesExcludeUnservableHopperCards)
+{
+    const auto cluster = withCUDACapability(inventory(1, 1), 9, 0);
+    OrchestrationConfig request;
+    request.mtp.enabled = false;
+    request.automatic_planning.only_backends = std::vector<DeviceType>{DeviceType::CUDA, DeviceType::CPU};
+    request.automatic_planning.only_strategies = std::vector<OrchestrationStrategy>{
+        OrchestrationStrategy::SingleDevice, OrchestrationStrategy::ExpertOverlay};
+    const auto usesCUDA = [](const OrchestrationConfig &config) {
+        auto text = serializeOrchestrationConfig(config);
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text.find("cuda") != std::string::npos;
+    };
+    std::size_t control = 0, deepseek = 0, deepseekCUDA = 0;
+    visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(false), cluster,
+        [&](auto candidate) { control += usesCUDA(candidate.config); });
+    visitAutomaticOrchestrationCandidates(request, deepSeekV4Metadata(), cluster, [&](auto candidate) {
+        ++deepseek;
+        deepseekCUDA += usesCUDA(candidate.config);
+    });
+    EXPECT_GT(control, 0u) << "control: the search space contains CUDA placements";
+    EXPECT_GT(deepseek, 0u);
+    if (deepseek4::kDeepSeekV4HopperSplitCompiled)
+        EXPECT_GT(deepseekCUDA, 0u);
+    else
+        EXPECT_EQ(deepseekCUDA, 0u);
+}

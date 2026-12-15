@@ -718,13 +718,14 @@ namespace llaminar2
          * @brief Build observed CPU pools and homogeneous rank-local GPU subsets.
          * @param inventory Authenticated discovery records.
          * @param policy Hard backend constraints; no performance hints.
-         * @param compute Backends the model declares for its compute roles.
+         * @param caps Model capability record: declared backends and the CUDA
+         *        capabilities this binary can serve for the model.
          * @return Pools retaining physical identity and exact discovery ownership.
          * @throws std::invalid_argument for missing/duplicate physical endpoint identity.
          */
         std::vector<Pool> endpointPools(const ClusterInventory &inventory,
                                       const AutomaticOrchestrationRequest &policy,
-                                      const ModelBackendSupport &compute)
+                                      const ModelCapabilities &caps)
         {
             std::vector<Pool> pools;
             const bool needs_domains = policy.allows(OrchestrationStrategy::TensorParallel) ||
@@ -734,7 +735,7 @@ namespace llaminar2
             for (const auto &rank : inventory.ranks)
             {
                 if (rank.hostname.empty()) throw std::invalid_argument("Automatic planning requires observed hostnames");
-                if (policy.allows(DeviceType::CPU) && compute.cpu)
+                if (policy.allows(DeviceType::CPU) && caps.compute.cpu)
                 {
                     std::set<int> numa_nodes;
                     if (rank.cpu.numa_node >= 0) numa_nodes.insert(rank.cpu.numa_node);
@@ -755,7 +756,7 @@ namespace llaminar2
                 }
                 for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
                 {
-                    if (!policy.allows(backend) || !compute.admits(backend)) continue;
+                    if (!policy.allows(backend) || !caps.compute.admits(backend)) continue;
                     Pool devices;
                     std::set<int> ordinals;
                     std::set<std::string> uuids;
@@ -767,6 +768,10 @@ namespace llaminar2
                             throw std::invalid_argument("Automatic planning requires unique observed GPU ordinals and UUIDs");
                         // Discovery remains complete; only NUMA-local ranks may execute this GPU.
                         if (!rankOwnsGPUDevice(rank, gpu)) continue;
+                        // Never propose a card admission rejects for this binary.
+                        if (backend == DeviceType::CUDA &&
+                            !caps.admitsCUDACapability(gpu.compute_capability_major, gpu.compute_capability_minor))
+                            continue;
                         devices.push_back({rank.rank, rank.node_id,
                             GlobalDeviceAddress::fromLocalDeviceId(DeviceId(backend, gpu.local_device_id),
                                 rank.hostname, gpu.numa_node),
@@ -1028,7 +1033,18 @@ namespace llaminar2
         if (excluded_endpoints > 0)
             LOG_INFO("[Planning] " << model.memoryProfile().architecture << ": " << excluded_endpoints
                      << " observed compute endpoint(s) excluded (" << caps.unsupported_backend_message << ")");
-        const auto pools = endpointPools(inventory, *policy, caps.compute);
+        // CUDA cards of a capability this binary cannot serve for the model
+        // (endpointPools skips them) are likewise logged, never substituted.
+        std::size_t unservable_cuda = 0;
+        for (const auto &rank : inventory.ranks)
+            for (const auto &gpu : rank.gpus)
+                unservable_cuda += gpu.type == DeviceType::CUDA && policy->allows(DeviceType::CUDA) &&
+                    caps.compute.cuda && rankOwnsGPUDevice(rank, gpu) &&
+                    !caps.admitsCUDACapability(gpu.compute_capability_major, gpu.compute_capability_minor);
+        if (unservable_cuda > 0)
+            LOG_INFO("[Planning] " << model.memoryProfile().architecture << ": " << unservable_cuda
+                     << " observed CUDA endpoint(s) excluded (" << caps.cuda_build_message << ")");
+        const auto pools = endpointPools(inventory, *policy, caps);
         for (const auto &pool : pools)
         {
             const auto strategy = pool.size() == 1 ? OrchestrationStrategy::SingleDevice : OrchestrationStrategy::TensorParallel;
@@ -1374,6 +1390,8 @@ namespace llaminar2
         rejectUnsliceableExactRequest();
         if (!emitted && excluded_endpoints > 0)
             throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        if (!emitted && unservable_cuda > 0)
+            throw std::invalid_argument(std::string(caps.cuda_build_message));
     }
 
     namespace

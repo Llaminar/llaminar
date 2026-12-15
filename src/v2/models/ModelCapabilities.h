@@ -24,6 +24,7 @@
 #include "AttentionStateOwner.h"
 #include "backends/DeviceType.h"
 #include "deepseek4/DeepSeekV4TopologySupport.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 
 #include <cstdint>
 #include <string_view>
@@ -93,6 +94,13 @@ enum class ModelDiagnosticArithmetic : std::uint8_t
     DeepSeekV4, ///< LLAMINAR_DSV4_* switches (config/DeepSeekV4FastArithmeticAdmission.h).
 };
 
+/** @brief Architecture-specific CUDA objects a model needs in this binary. */
+enum class ModelCUDABuildRequirement : std::uint8_t
+{
+    None,                  ///< Every CUDA capability runs the general kernels.
+    DeepSeekV4HopperSplit, ///< Capability 9.0 requires the sm_90a members (LLAMINAR_CUDA_DSV4_HOPPER_SPLIT).
+};
+
 /** @brief Capabilities of one model architecture. */
 struct ModelCapabilities
 {
@@ -106,6 +114,10 @@ struct ModelCapabilities
     ModelBackendSupport compute{};
     /** @brief Admission diagnostic for a compute role on an unsupported backend. */
     std::string_view unsupported_backend_message = "Model architecture does not support this compute backend";
+    /** @brief CUDA objects this binary must contain for a given device capability. */
+    ModelCUDABuildRequirement cuda_build_requirement = ModelCUDABuildRequirement::None;
+    /** @brief Admission diagnostic for a CUDA device this binary cannot serve. */
+    std::string_view cuda_build_message{};
     /** @brief Whether the main layers may be split into pipeline stages (and planned as such). */
     bool pipeline_parallel = true;
     /** @brief Admission diagnostic for a rejected pipeline split. */
@@ -126,6 +138,16 @@ struct ModelCapabilities
     std::string_view prompt_images_message = "--mmproj is implemented for DeepSeek-V4 vision checkpoints only";
     /** @brief Diagnostic arithmetic switches honoured by this model. */
     ModelDiagnosticArithmetic diagnostic_arithmetic = ModelDiagnosticArithmetic::None;
+
+    /**
+     * @return Whether this binary may run the model on a CUDA device of
+     * capability @p major.@p minor. Admission and automatic planning share it.
+     */
+    [[nodiscard]] constexpr bool admitsCUDACapability(int major, int minor) const noexcept
+    {
+        return cuda_build_requirement != ModelCUDABuildRequirement::DeepSeekV4HopperSplit ||
+            deepseek4::deepSeekV4DeviceAdmittedByBuild(deepseek4::kDeepSeekV4HopperSplitCompiled, major, minor);
+    }
 
     /** @return Whether dense TP collectives must run in FP32. */
     [[nodiscard]] constexpr bool requiresFP32DenseCollectives() const noexcept
@@ -151,6 +173,10 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // tiers included. Flip `rocm` when the native ROCm series is qualified.
         caps.compute = {.cpu = true, .cuda = true, .rocm = false};
         caps.unsupported_backend_message = "DeepSeek V4: ROCm unimplemented";
+        // The published Hopper policy includes the sm_90a members; a binary
+        // without them must not serve capability 9.0 with the original chain.
+        caps.cuda_build_requirement = ModelCUDABuildRequirement::DeepSeekV4HopperSplit;
+        caps.cuda_build_message = deepseek4::kDeepSeekV4HopperSplitMissing;
         caps.pipeline_parallel = false;
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;

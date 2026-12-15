@@ -543,6 +543,19 @@ namespace llaminar2
                     std::ranges::any_of(plan.local_pp_devices, unsupported);
             }))
             throw std::invalid_argument(std::string(caps.prompt_images_message));
+        // A CUDA participant must be servable by the objects in this binary;
+        // capability comes from the observed card the address names.
+        if (caps.cuda_build_requirement != ModelCUDABuildRequirement::None && any_device([&](const GlobalDeviceAddress &device) {
+                if (device.device_type != DeviceType::CUDA) return false;
+                return std::ranges::any_of(cluster_inventory.ranks, [&](const RankInventory &rank) {
+                    if (!device.isLocal() && rank.hostname != device.hostname) return false;
+                    return std::ranges::any_of(rank.gpus, [&](const DeviceInfo &gpu) {
+                        return gpu.type == DeviceType::CUDA && gpu.local_device_id == device.device_ordinal &&
+                            !caps.admitsCUDACapability(gpu.compute_capability_major, gpu.compute_capability_minor);
+                    });
+                });
+            }))
+            throw std::invalid_argument(std::string(caps.cuda_build_message));
 
         if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
         {
