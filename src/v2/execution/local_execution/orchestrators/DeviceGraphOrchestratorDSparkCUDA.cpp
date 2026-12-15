@@ -43,12 +43,16 @@ void DeviceGraphOrchestrator::prepareDSparkCUDAProgram()
     dspark_cuda_program_ = std::make_unique<deepseek4::DeepSeekV4DSparkCUDAGeneration>(*cold, *graph,
         *state_.kv_cache, *frozen, std::move(sidecar),
         deepseek4::DSparkDraftHeadPolicy{.topK = cold->weights().manifest().block().vocab, .topP = 1.f, .temperature = 1.f}, pma);
-    if (!materializeForwardGraphForShape(1, 1))
-        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not seal its original serial workspace family");
     auto &worker = permit.worker();
     auto *backend = getBackendFor(state_.device_id);
     if (!backend) throw std::logic_error("DeepSeek-V4 DSpark CUDA has no owning backend");
-    dspark_cuda_program_->prepare(executor_, *getDeviceContext(state_.device_id), *worker, worker->defaultStream(), *backend);
+    // Members are declared first so the serial workspace family covers them;
+    // capture follows only after that family is sealed on the same stream.
+    void *const stream = worker->defaultStream();
+    dspark_cuda_program_->build(stream);
+    if (!materializeForwardGraphForShape(1, 1))
+        throw std::runtime_error("DeepSeek-V4 DSpark CUDA could not seal its original serial workspace family");
+    dspark_cuda_program_->prepare(executor_, *getDeviceContext(state_.device_id), *worker, stream, *backend);
 }
 
 bool DeviceGraphOrchestrator::hasPreparedDSparkCUDAProgram() const noexcept

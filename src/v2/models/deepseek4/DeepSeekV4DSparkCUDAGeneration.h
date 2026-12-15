@@ -11,6 +11,7 @@
 #include "DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "DeepSeekV4DSparkCPUProposalGraph.h"
 #include "execution/config/DecodeStepBudget.h"
+#include "execution/local_execution/graph/ComputeGraph.h"
 #include "models/deepseek4/DeepSeekV4DSparkPreparedSidecar.h"
 
 #include <optional>
@@ -74,17 +75,29 @@ public:
         IKVCache &cache, const FrozenModelWeightSet &targetWeights,
         std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar,
         DSparkDraftHeadPolicy authoredDraft, std::shared_ptr<PhysicalMemoryAuthority> memory);
+    ~DeepSeekV4DSparkCUDAGeneration();
     DeepSeekV4DSparkCUDAGeneration(const DeepSeekV4DSparkCUDAGeneration &) = delete;
     DeepSeekV4DSparkCUDAGeneration &operator=(const DeepSeekV4DSparkCUDAGeneration &) = delete;
 
+    /**
+     * @brief Build every declarative member graph before the serial workspace family is sealed.
+     * @param stream Exact non-null original stream that every member records on.
+     * @details Builds the fixed draft, each exact target width, the accepted-bank
+     * publisher and the accepted draft-context stage. Nothing is captured here,
+     * so the original orchestrator can size the shared serial workspace from them.
+     */
+    void build(void *stream);
     /** @brief Declare actual existing graph consumers for the original serial workspace binding. */
     void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
+    /** @return Largest exact target width including its anchor; the serial family's compact row bound. */
+    [[nodiscard]] int retainedRows() const noexcept { return width_; }
     /**
      * @brief Compose and capture the device-controlled generation parent on the original owners.
      * @param executor Original CUDA graph execution authority.
      * @param context Original exact CUDA execution context.
      * @param worker Original admitted CUDA worker owning the capture stream.
-     * @param stream Exact non-null original capture stream.
+     * @param stream Exact non-null original capture stream, identical to build().
+     * @param backend Original participant backend recording the greedy target suffix.
      */
     void prepare(DeviceGraphExecutor &executor, IDeviceContext &context, IWorkerGPUContext &worker, void *stream, IBackend &backend);
     /** @brief Admit one explicit native request law after retirement and before starting its output. */
@@ -121,8 +134,14 @@ private:
     const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> sidecar_;
     const int contextLimit_, draftLimit_, blockRows_, width_, targetSupport_;
     const DeviceId device_;
-    std::unique_ptr<IGPUGraphCapture> parent_;
     std::shared_ptr<const DeepSeekV4VerifierWorkspace> verifier_;
+    std::unique_ptr<DeepSeekV4Graph> verifierBuilder_; ///< Exact verifier sharing the original arena and weights.
+    void *stream_ = nullptr;                           ///< Original stream bound by build().
+    ComputeGraph draft_, banks_, draftCommit_;
+    std::vector<ComputeGraph> targets_;                ///< Indexed by exact width minus one.
+    /// Every retained child definition; each must outlive the parent importing it.
+    std::vector<std::unique_ptr<IGPUGraphCapture>> children_;
+    std::unique_ptr<IGPUGraphCapture> parent_;
     const FrozenModelWeightSet *targetWeights_;
     DeepSeekV4Graph &graph_;
     IKVCache &cache_;

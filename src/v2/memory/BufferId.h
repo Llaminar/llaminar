@@ -318,6 +318,7 @@ namespace llaminar2
         DSPARK_VERIFY_DECISION_RECEIPT, ///< Transient native decision consumed after frontier publication.
         DSPARK_VERIFY_GREEDY_IDS, ///< Target winner IDs and disjoint argmax partials.
         DSPARK_VERIFY_GREEDY_VALUES, ///< Target winner scores and disjoint argmax partials.
+        DSPARK_CUDA_CONTROL, ///< CUDA DSpark selector words, native predicates and admitted depth bands.
         _COUNT ///< Sentinel – must be last
     };
 
@@ -731,6 +732,7 @@ namespace llaminar2
         case BufferId::DSPARK_VERIFY_DECISION_RECEIPT: return "DSPARK_VERIFY_DECISION_RECEIPT";
         case BufferId::DSPARK_VERIFY_GREEDY_IDS: return "DSPARK_VERIFY_GREEDY_IDS";
         case BufferId::DSPARK_VERIFY_GREEDY_VALUES: return "DSPARK_VERIFY_GREEDY_VALUES";
+        case BufferId::DSPARK_CUDA_CONTROL: return "DSPARK_CUDA_CONTROL";
         case BufferId::_COUNT:
             return "_COUNT";
         }

@@ -6,6 +6,7 @@
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 
 namespace llaminar2
 {
@@ -1641,6 +1642,16 @@ namespace llaminar2
             hints.serial_family_max_compact_rows = dspark_cpu_cold_->workspace()->targetWidth();
             paired_participants = exact_serial_participants;
             dspark_cpu_program_->appendWorkspaceParticipants(paired_participants);
+            participants = &paired_participants;
+        }
+        else if (dspark_cuda_program_ && !forward_workspace_family_materialized_)
+        {
+            // The CUDA pair shares the original serial family the same way.
+            if (graph_family_policy != WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant)
+                throw std::logic_error("DSpark CUDA workspace must seal before the original serial continuation executes");
+            hints.serial_family_max_compact_rows = dspark_cuda_program_->retainedRows();
+            paired_participants = exact_serial_participants;
+            dspark_cuda_program_->appendWorkspaceParticipants(paired_participants);
             participants = &paired_participants;
         }
         WorkspaceBudgetConfig workspace_budget;

@@ -7,6 +7,7 @@
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4DSparkCUDACommittedContext.h"
+#include "DeepSeekV4DSparkCUDAControl.h"
 #include "DeepSeekV4DSparkCUDADraftGraph.h"
 #include "DeepSeekV4DSparkCUDAQKVWave.h"
 #include "DeepSeekV4DSparkCUDADraftPost.h"
@@ -14,6 +15,7 @@
 #include "DeepSeekV4Graph.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "kernels/common/EmbeddingWorkspaceContract.h"
+#include "kernels/common/SamplingMath.h"
 #include "loaders/ModelLoader.h"
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
@@ -62,6 +64,14 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
     activations.push_back({BufferId::MTP_GENERATION_RESPONSE_TOKENS,
         {.name = "dspark_generation_response_tokens", .role = BufferRole::INOUT,
          .shape = {1u, static_cast<std::size_t>(contextLimit)}, .tensor_type = control, .device = participant.device}});
+    // Request stop IDs use the canonical fixed-width speculative stop root.
+    activations.push_back({BufferId::MTP_VERIFIER_STOP_TOKENS, {.name = "dspark_stop_tokens", .role = BufferRole::INPUT,
+        .shape = {1u, static_cast<std::size_t>(sampling_math::kSpeculativeBatchMaxStopTokens)}, .tensor_type = control,
+        .device = participant.device}});
+    // Selector words, native predicates and the depth schedule share one typed root.
+    const DSparkCUDAControlLayout selector(targetRows, kDSparkCUDADepthBandCapacity);
+    activations.push_back({BufferId::DSPARK_CUDA_CONTROL, {.name = "dspark_cuda_control", .role = BufferRole::INOUT,
+        .shape = {1u, selector.words()}, .tensor_type = control, .device = participant.device}});
 
     std::size_t activationBytes = 0;
     for (const auto &entry : activations) activationBytes += entry.descriptor.sizeBytes();
