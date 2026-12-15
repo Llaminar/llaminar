@@ -2187,8 +2187,19 @@ namespace llaminar2
                 return runner && runner->primaryDeviceId().is_cuda();
             }))
         {
+            // The persistent participant workers are bound lazily by the first
+            // participant operation (as in forward/MTP); a harvest may be first.
+            if (!tp_worker_pool_)
+            {
+                tp_worker_pool_ = makeParticipantWorkerPool(device_runners_);
+                if (tp_ctx_)
+                    tp_worker_pool_->setFailureCallback([this] {
+                        LOG_WARN("[TPWorkerPool] Prefix harvest worker failure detected - aborting collective backend");
+                        tp_ctx_->requestAbort();
+                    });
+            }
             if (last_device_prefix_hits_.size() != device_runners_.size() ||
-                !tp_worker_pool_ || tp_worker_pool_->numWorkers() != device_runners_.size())
+                tp_worker_pool_->numWorkers() != device_runners_.size())
             {
                 LOG_ERROR("[RankOrchestrator] Prefix harvest lacks matching TP workers and admissions");
                 return false;
