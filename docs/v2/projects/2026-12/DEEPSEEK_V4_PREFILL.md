@@ -53,7 +53,7 @@ the prefix-cache unit suites.
 
 Build capability: CUDA ≥ 13 with an `sm_90` target compiles the decoded sparse path; CUTLASS at or above the
 project minimum additionally builds the `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output, K64,
-split ingress, FP8 indexer, grouped BF16 and FP8 post). Without them, Hopper TP keeps the fixed-K FP64
+split ingress, FP8 indexer, grouped BF16 post). Without them, Hopper TP keeps the fixed-K FP64
 members and reserves no split banks. Non-Hopper devices keep the original FP32 members. An invalid binding
 fails admission; there is no runtime switch between forms.
 
@@ -145,10 +145,34 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
   member was removed.
 - A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.
 
-## Open work
+## Default policy for the merge
 
-Further performance work is paused until DeepSeek-V4 support is merged; the items below are the measured
-state to resume from.
+With no diagnostic switch set, H100 TP2 runs the published default: the original indexer scorer, shared
+expert and exact-Q8 routed prefill, the ordered FP32 HC mixer, the original sparse recipe and FP32 TP
+sums, together with the Hopper BF16-RN role families listed under Arithmetic. It is not an all-FP32
+implementation and is not exact. `Test__PrefixCacheFingerprint.DeepSeekV4NoSwitchProcessSelectsPublishedTP2Policy`
+pins that a no-switch process resolves to it.
+
+Its 47/47 paired-panel result is historical (published builds before the master merge). It is neither a
+fresh qualification of this branch nor evidence of answer parity with vLLM; release validation of the
+merged tree is open (Preflight runs in CI).
+
+## Post-merge plan
+
+Further performance work is paused until DeepSeek-V4 support is merged. In order:
+
+1. First speed candidate: the 4.37 s profile (FP8 indexer, shared FP8, grouped BF16 routed prefill, BF16
+   HC mixer). Its two TP2 misses are top-5 tail swaps with unchanged winners, but they are misses; it
+   needs a passing panel before it can become a default.
+2. In the next authorized performance round, panel the subsets that were never panelled: FP8 indexer
+   plus shared FP8, shared FP8 only, FP8 indexer only and grouped BF16 routed only. All are switches of
+   one binary; each needs one native frozen-history TP2 observation and two cold 32K runs.
+3. Do not reintroduce grouped FP8 routed prefill and do not adopt R4 K64.
+4. Promoting a member makes it the typed default selection for counted Hopper TP, adds a Preflight replay,
+   updates this note and the accuracy note, and retires its switch. The remaining switches stay opt-in
+   diagnostics behind DebugEnv.
+
+## Open work
 
 - Reach the target: post-attention routed experts (about 2.3 s per card) and attention (about 1.1 s) dominate.
 - Qualify any byte-changing step against both the paired gate and a cumulative accuracy budget for the tip,

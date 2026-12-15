@@ -21,6 +21,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "DeepSeekV4PrefillK64Layout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
 using namespace llaminar2;
@@ -1718,4 +1719,50 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherF
     // QFN material check: zero deepseek4_prefill_* fields.
     EXPECT_EQ(std::count_if(fields.begin(), fields.end(), [](const auto &field) {
         return field.name.rfind("deepseek4_prefill_", 0) == 0; }), 0);
+}
+
+/**
+ * @test The published DeepSeek-V4 TP2 policy is what a process with no
+ * diagnostic switch resolves. Every opt-in resolves to its default member,
+ * admission accepts any topology, and a counted Hopper TP2 roster keys no
+ * diagnostic field: original indexer scorer, original shared expert, exact-Q8
+ * routed prefill, ordered FP32 HC mixer and the original sparse recipe. The
+ * Hopper BF16-RN role families stay as pinned by the M15 cases above.
+ * Fails if a switch default changes or the CTest environment sets one.
+ */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4NoSwitchProcessSelectsPublishedTP2Policy)
+{
+    using namespace deepseek4;
+    const auto &env = debugEnv().deepseek4;
+    EXPECT_EQ(env.fp8_indexer, "0");
+    EXPECT_EQ(env.shared_fp8, "0");
+    EXPECT_EQ(env.routed_prefill, "exact-q8");
+    EXPECT_EQ(env.hc_mixer_bf16, "0");
+    EXPECT_EQ(env.r4_k64, "0");
+
+    EXPECT_EQ(prefillIndexerArithmetic(), IndexerArithmetic::Exact);
+    EXPECT_FALSE(sharedFP8DiagnosticRequested());
+    EXPECT_EQ(startupCountedRoutedArithmetic(), CountedRoutedArithmetic::ExactQ8);
+    EXPECT_EQ(startupPrefillHCMixerArithmetic(), PrefillHCMixerArithmetic::OrderedFP32);
+    EXPECT_EQ(requestedCountedSparseRecipe(), CountedSparseRecipe::Original);
+    EXPECT_NO_THROW(requireFastArithmeticTopology(FastArithmeticTopology::IncludesCPU));
+    EXPECT_NO_THROW(requireFastIndexerTopology(false));
+
+    const auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
+    const std::array tp{hopper, hopper};
+    EXPECT_EQ(hopper.routed_arithmetic, CountedRoutedArithmetic::ExactQ8);
+    // Only a grouped routed member emits a routed field; the default emits none.
+    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(tp).has_value());
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::HopperInlineExactQ8);
+#else
+    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::Original);
+#endif
+    EXPECT_TRUE(prefillHCMixerFingerprintValue(startupPrefillHCMixerArithmetic()).empty());
+    constexpr std::uint64_t key = 0x0123456789abcdefull;
+    EXPECT_EQ(mixPrefillHCMixerIdentity(key, startupPrefillHCMixerArithmetic()), key);
+    EXPECT_EQ(mixIndexerCaptureArithmetic(key, prefillIndexerArithmetic()), key);
+    std::vector<PrefixFingerprintField> indexer;
+    appendIndexerArithmeticFingerprint(indexer, prefillIndexerArithmetic());
+    EXPECT_TRUE(indexer.empty());
 }
