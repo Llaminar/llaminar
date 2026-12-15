@@ -253,6 +253,21 @@ namespace llaminar2
             },
         });
 
+        // Only the single-shot chat mode stages --image rows. Serving takes
+        // images from request content; other modes would silently drop them.
+        v.addRule({
+            .id = "image-single-shot-chat-only",
+            .description = "--image attaches images only to single-shot chat",
+            .fix_hint = "Use --chat-single with --image, or send image_url content parts to the server",
+            .applies = [](const OrchestrationConfig &c) { return !c.image_paths.empty(); },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                if (!c.single_shot_chat || c.chat_mode || c.serve_mode || c.benchmark_mode)
+                    return "--image is only used by single-shot chat (--chat-single); it is not consumed by serve, benchmark, interactive chat or completion";
+                return std::nullopt;
+            },
+        });
+
         v.addRule({
             .id = "ngram-storage-policy",
             .description = "Requested ngram storage/distribution and local/shared cache arms have checked independent bounded policies",

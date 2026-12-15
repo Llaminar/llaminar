@@ -42,6 +42,8 @@ Use a GGUF file from one of these supported model families:
 * Qwen 3 (dense)
 * Qwen 3.5/3.6 (dense and MoE), including Qwen 3.8 dense GGUFs
 * Qwen Flash Next (MoE)
+* DeepSeek-V4-Flash and Flash-Vision-Exp (MoE; CPU and CUDA, see
+  `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements)
 
 The tested examples below include Qwen 3.8 27B, Qwen 3.6 MoE 35B,
 Ornith 1.5 MoE 35B, and Qwen 3.5 MoE 122B.
@@ -223,6 +225,7 @@ You can add these options to the command when you need them:
 | Require multi-token prediction (MTP) | Add `--mtp`; the GGUF must include complete MTP weights |
 | Disable MTP on a GGUF with MTP weights | Add `--no-mtp` |
 | Connect from another machine | Change to `--host 0.0.0.0` and use the server's IP address |
+| Accept images (vision checkpoints) | Add `--mmproj <projector GGUF>`; send OpenAI `image_url` parts with `data:` URLs. Single-shot chat (`--chat-single`) attaches files with `--image <file>` (repeatable) |
 
 QFN can explicitly partition its original native table by head with
 `--ngram-storage vram --ngram-distribution fixed-head-sharded`. This requires
