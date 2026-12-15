@@ -292,7 +292,8 @@ class ImageGateTests(unittest.TestCase):
                              Loader=yaml.BaseLoader)
         self.assertEqual(workflow["on"]["pull_request"], {
             "branches": ["master"],
-            "types": ["opened", "synchronize", "reopened", "ready_for_review"]})
+            "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+            "paths-ignore": ["README.md"]})
         job = workflow["jobs"]["arm64"]
         self.assertIn(job["name"], ruleset.MASTER_REQUIRED_CHECKS)
         self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
@@ -791,6 +792,21 @@ esac
             logs = root / "failed-job-logs"
             self.assertEqual([p.name for p in logs.iterdir()], ["AVX512-13.log"])
             self.assertEqual((logs / "AVX512-13.log").read_text(), "https://cache.example/blob?[redacted]\nexit code 137\n")
+
+    def test_readme_only_updates_do_not_trigger_cicd(self):
+        """Every push/PR workflow targeting master ignores root README.md-only changes."""
+        workflows = ROOT / ".github/workflows"
+        for name, event in (
+            ("ci.yml", "push"),
+            ("pr.yml", "pull_request"),
+            ("pr-arm64.yml", "pull_request"),
+            ("auto-merge.yml", "pull_request_target"),
+        ):
+            with self.subTest(workflow=name, event=event):
+                policy = yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
+                self.assertIn("README.md", policy["on"][event].get("paths-ignore", []))
+        docs = yaml.load((workflows / "docs.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertNotIn("README.md", docs["on"]["push"].get("paths", []))
 
     def test_pr_runs_both_isas_on_separate_dedicated_runners(self):
         """Exercise the real PR command, not a separately invented argument set."""

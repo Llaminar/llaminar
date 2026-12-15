@@ -6,6 +6,8 @@ on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - README.md
 
 permissions:
   contents: read
