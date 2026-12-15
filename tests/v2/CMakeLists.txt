@@ -11199,7 +11199,9 @@ endif()
 
 set(LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY "" CACHE PATH
     "Directory with the authenticated tiny native target.gguf and its agreeing DSpark draft.gguf (make_tiny_checkpoint.py --dspark-markov-chain) for native CUDA generation")
-if(HAVE_CUDA AND LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY)
+# Registered unconditionally with CUDA: an unconfigured or invalid pair fails the
+# preflight loudly instead of silently removing the DSpark generation proof.
+if(HAVE_CUDA)
     add_executable(v2_test_cuda_deepseek4_dspark_generation
         integration/models/deepseek4/Test__CUDADeepSeekV4DSparkGeneration.cpp
         e2e/parity/gtest_mpi_main.cpp)
