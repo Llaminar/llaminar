@@ -146,6 +146,9 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
 
 ## Open work
 
+Further performance work is paused until DeepSeek-V4 support is merged; the items below are the measured
+state to resume from.
+
 - Reach the target: post-attention routed experts (about 2.3 s per card) and attention (about 1.1 s) dominate.
 - Qualify any byte-changing step against both the paired gate and a cumulative accuracy budget for the tip,
   and establish independently graded answer quality against vLLM.

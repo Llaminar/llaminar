@@ -44,8 +44,8 @@ builds tiny random checkpoints that carry every structural feature, and
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, `fp32` collective precision, no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected: `DeepSeek V4: ROCm unimplemented` (graph and vision tower). ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
-| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: MTP/DSpark speculative decoding unimplemented; omit --mtp`. |
-| DSpark sidecar (`--mtp-model`) | Sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA DSpark serving is not qualified. |
+| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation only`. |
+| DSpark sidecar (`--mtp-model`) | CPU: sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA: the draft, verifier and speculative-bank components are built and covered by replay tests but unqualified; serving rejects a CUDA DSpark placement at admission. |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
@@ -232,7 +232,8 @@ The two-H100 TP2 lane is covered in the prefill and accuracy notes.
 
 ## Open items
 
-- ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark serving,
+- ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark serving
+  (components tested, admission and runner wiring pending a byte-equivalence replay against serial decode),
   multi-rank image requests and an eight-image GPU-tower workspace.
 - Image follow-ups after prefix restore (above) and partial-stem prefix reuse.
 - Nonfinite FFN-norm snapshot words in layers 39–42 were seen in an early CUDA checkpoint diagnostic; a CPU
