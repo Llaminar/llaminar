@@ -1372,6 +1372,8 @@ namespace llaminar2
         [[nodiscard]] deepseek4::DSparkCPUForcedOutput forceDSparkCPUWindowToken(int token);
         /** @brief Seal the already admitted paired CUDA arena, prepared sidecar and serial workspace at startup. */
         void prepareDSparkCUDAProgram();
+        /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
+        void captureDSparkCUDAProgram();
         /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
         [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
         /** @return Whether the program borrows the current request's immutable stop and sample policy. */
@@ -3697,6 +3699,7 @@ namespace llaminar2
                 }
             }
             resetDSparkCPURequest();
+            resetDSparkCUDARequest();
             const char *reset_reason = request.reason ? request.reason : "request-boundary";
             const bool preserve_replay_safe_graphs = request.preserve_replay_safe_graphs;
             void *const reset_stream =

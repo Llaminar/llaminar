@@ -20,6 +20,9 @@
 #include "planning/MemoryPlanner.h"
 #include "planning/PlanningModelMetadata.h"
 
+#include <algorithm>
+#include <array>
+
 namespace llaminar2
 {
 namespace deepseek4
@@ -53,17 +56,23 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
         deepSeekV4ArchiveGeometry(model, contextLimit),
         DeepSeekV4VerifierWorkspaceGeometry{participant.device, targetRows, model.heads(), model.headDim(),
             model.indexerTopK()});
-    append(DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier));
-    // The draft anchor and generation controller are dedicated single-word roots.
+    // The verifier family executes serially on the original participant arena,
+    // whose ordinary MoE scratch already covers every retained verifier row
+    // (the activation arena admits at least the retained width). Those roots are
+    // ordinary graph storage, not additional DSpark roots.
+    constexpr std::array ordinaryScratch{BufferId::MOE_EXPERT_INDICES, BufferId::MOE_EXPERT_WEIGHTS,
+        BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT};
+    auto verifierRoots = DeepSeekV4Graph::declareCUDAExactVerifierActivations(model, verifier);
+    std::erase_if(verifierRoots, [&](const GraphArenaStorageEntry &entry) {
+        return std::ranges::find(ordinaryScratch, entry.id) != ordinaryScratch.end();
+    });
+    append(verifierRoots);
+    // The draft anchor is a dedicated single-word root.
     constexpr auto control = BufferTensorType::INT32;
     activations.push_back({BufferId::MTP_CONDITION_TOKEN, {.name = "dspark_condition_token", .role = BufferRole::INPUT,
         .shape = {1u, 1u}, .tensor_type = control, .device = participant.device}});
-    activations.push_back({BufferId::MTP_GENERATION_CONTROL, {.name = "dspark_generation_control", .role = BufferRole::INOUT,
-        .shape = {1u, static_cast<std::size_t>(sampling_math::kDeviceGenerationControlCount)}, .tensor_type = control,
-        .device = participant.device}});
-    activations.push_back({BufferId::MTP_GENERATION_RESPONSE_TOKENS,
-        {.name = "dspark_generation_response_tokens", .role = BufferRole::INOUT,
-         .shape = {1u, static_cast<std::size_t>(contextLimit)}, .tensor_type = control, .device = participant.device}});
+    // The generation controller row and response ledger are the ordinary GPU
+    // runner's persistent request state; DSpark publishes through those roots.
     // Request stop IDs use the canonical fixed-width speculative stop root.
     activations.push_back({BufferId::MTP_VERIFIER_STOP_TOKENS, {.name = "dspark_stop_tokens", .role = BufferRole::INPUT,
         .shape = {1u, static_cast<std::size_t>(sampling_math::kSpeculativeBatchMaxStopTokens)}, .tensor_type = control,
@@ -93,15 +102,16 @@ std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> DeepSeekV4DSparkCUDA
 
     auto weights = DSparkPairedWeightRequirements::declare(loader, participant.device);
     return std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements>(new DeepSeekV4DSparkCUDAColdRequirements(
-        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier)));
+        participant, std::move(weights), std::move(activations), activationBytes, std::move(workspace), std::move(verifier), contextLimit));
 }
 
 DeepSeekV4DSparkCUDAColdRequirements::DeepSeekV4DSparkCUDAColdRequirements(
     PhysicalMemoryAllocatorIdentity participant, DSparkPairedWeightRequirements weights,
     std::vector<GraphArenaStorageEntry> activations, std::size_t activationBytes,
-    llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier)
+    llaminar2::SerialWorkspaceFamilyPlan workspace, DeepSeekV4VerifierWorkspace verifier, int contextLimit)
     : participant_(participant), weights_(std::move(weights)), activations_(std::move(activations)),
-      activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier))
+      activation_bytes_(activationBytes), workspace_(std::move(workspace)), verifier_(std::move(verifier)),
+      context_limit_(contextLimit)
 {}
 
 void DeepSeekV4DSparkCUDAColdRequirements::requireOriginal(const ModelMemoryProfile &profile,

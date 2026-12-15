@@ -222,6 +222,8 @@ public:
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
     /** @return A sealed root/workspace/stream image can record. */
     bool isGraphCapturable() const override { return stream_ != nullptr; }
+    /** @return Cold prefill preflight precedes the capture that seals the stream and workspace. */
+    bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
     /** @return Only this participant's CUDA timeline may record the stage. */
     bool supportsBackend(ComputeBackendType b) const override { return b == ComputeBackendType::GPU_CUDA; }
     /** @return This is context preparation, never a frontier/public response stage. */

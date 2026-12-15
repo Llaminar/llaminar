@@ -2912,14 +2912,27 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
             owned_bom = *admitted.find(paired->participant());
         }
+        std::optional<PhysicalMemoryBOM> dspark_cuda_host_bom;
         if (const auto &paired = cfg.dspark_cuda)
         {
+            // The draft loads through rank-local host staging; that serial peak
+            // belongs to the original CPU allocator beside the CUDA participant.
+            if (!cfg.associated_host_memory || !cfg.associated_host_memory->valid() ||
+                !cfg.associated_host_memory->device.is_cpu() || cfg.associated_host_memory->world_rank != cfg.world_rank)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA quote requires its original rank-local host observation");
+            const auto host = cfg.native_context_preparation
+                ? cfg.native_context_preparation->originalResource(DeviceId::cpu()) : *cfg.associated_host_memory;
             PhysicalMemoryPlanBuilder graph_bom;
             graph_bom.add(owned_bom);
+            graph_bom.add(host, PhysicalMemoryOwner::WeightLoadStaging, 0u);
             const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
             owned_bom = *admitted.find(paired->participant());
+            if (const auto *staging = admitted.find(PhysicalMemoryAllocatorIdentity{cfg.world_rank, DeviceId::cpu()}))
+                dspark_cuda_host_bom = *staging;
         }
         appendPhysicalPlan(result, DeviceMemoryPlan(owned_bom, max_seq, activation_seq));
+        if (dspark_cuda_host_bom)
+            appendPhysicalPlan(result, DeviceMemoryPlan(*dspark_cuda_host_bom, max_seq, activation_seq));
         // Fold the complete source-certified host/device contribution through
         // the existing physical merger before any optional capacity is sized.
         // ParentTerminal is test infrastructure and is deliberately absent.

@@ -12,8 +12,9 @@
  *   [1]                  live active requests (always 1 for this continuation)
  *   [2]                  live stop-ID count, bounded by the admitted stop root
  *   [3]                  draft predicate (nonzero: run the fixed draft block)
- *   [4, 4 + R)           one exact-width predicate per retained target leaf
- *   [4 + R, 4 + R + 3B)  B contiguous DSparkDepthBand rows
+ *   [4]                  window boundary (DSparkBudgetBoundary in its low byte)
+ *   [5, 5 + R)           one exact-width predicate per retained target leaf
+ *   [5 + R, 5 + R + 3B)  B contiguous DSparkDepthBand rows
  *
  * Every word is 32 bits, so the predicate and band views need no stronger
  * alignment than the root itself. The layout is quoted by cold admission and
@@ -47,7 +48,8 @@ public:
     static constexpr int kActiveRequests = 1;
     static constexpr int kActiveStopCount = 2;
     static constexpr int kDraftPredicate = 3;
-    static constexpr int kWidthPredicates = 4;
+    static constexpr int kBudgetBoundary = 4;
+    static constexpr int kWidthPredicates = 5;
 
     /**
      * @param retainedRows Largest exact target leaf including its anchor.
@@ -80,6 +82,12 @@ public:
     [[nodiscard]] static std::uint32_t *draftPredicate(std::int32_t *root) noexcept
     {
         return reinterpret_cast<std::uint32_t *>(root + kDraftPredicate);
+    }
+    /** @return Window boundary view; the INT32 word holds the enum in its little-endian low byte. */
+    [[nodiscard]] static const DSparkBudgetBoundary *budgetBoundary(const std::int32_t *root) noexcept
+    {
+        static_assert(sizeof(DSparkBudgetBoundary) == 1);
+        return reinterpret_cast<const DSparkBudgetBoundary *>(root + kBudgetBoundary);
     }
     /** @return Depth band view inside an admitted root. */
     [[nodiscard]] DSparkDepthBand *bands(std::int32_t *root) const noexcept

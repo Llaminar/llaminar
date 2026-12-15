@@ -92,6 +92,8 @@ public:
     void build(void *stream);
     /** @brief Declare actual existing graph consumers for the original serial workspace binding. */
     void appendWorkspaceParticipants(std::vector<WorkspaceGraphParticipant> &family);
+    /** @return Whether prepare() captured and instantiated the generation parent. */
+    [[nodiscard]] bool captured() const noexcept { return parent_ != nullptr; }
     /** @return Largest exact target width including its anchor; the serial family's compact row bound. */
     [[nodiscard]] int retainedRows() const noexcept { return width_; }
     /**
@@ -141,9 +143,9 @@ private:
         std::vector<std::int32_t> response; ///< Response prefix copied from the device, never written back.
     };
     /** @brief Publish the fresh request controller, selector words and first condition on the original stream. */
-    void publishFreshWindow(int budget);
+    void publishFreshWindow(int budget, DSparkBudgetBoundary boundary);
     /** @brief Rearm a paused request from its authenticated terminal observation. */
-    void publishResumedWindow(int budget);
+    void publishResumedWindow(int budget, DSparkBudgetBoundary boundary);
     /** @brief Copy the terminal controller and the new response interval after the parent retires. */
     void observeTerminal(int first);
     /** @return Current observation as a publication view (host words only). */
@@ -159,6 +161,7 @@ private:
     std::unique_ptr<DeepSeekV4Graph> verifierBuilder_; ///< Exact verifier sharing the original arena and weights.
     void *stream_ = nullptr;                           ///< Original stream bound by build().
     ComputeGraph draft_, banks_, draftCommit_;
+    ComputeGraph prefillContext_; ///< Workspace declaration of the ordinary prefill's counted context stage.
     std::vector<ComputeGraph> targets_;                ///< Indexed by exact width minus one.
     /// Every retained child definition; each must outlive the parent importing it.
     std::vector<std::unique_ptr<IGPUGraphCapture>> children_;

@@ -1448,6 +1448,7 @@ namespace llaminar2
             // All ordinary prefill borrowers and paired program leaves retire
             // before their original arena or physical source can disappear.
             retireDSparkCPUProgram();
+            retireDSparkCUDAProgram();
 
             mtp_sidecar_depth0_cache_.invalidate();
             mtp_sidecar_depth0_device_token_cache_.invalidate();
@@ -2969,9 +2970,15 @@ namespace llaminar2
             if (!physical_memory_authority_ || paired->participant() !=
                 PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
                 throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original admitted rank and device arena");
+            // Every paired root is a device-only accounted activation: the DSpark
+            // stages authenticate the PMA lease and reject host shadows.
             for (const auto &entry : paired->activationEntries())
-                if (!arena_->registerBuffer(entry.id, entry.descriptor))
+            {
+                auto descriptor = entry.descriptor;
+                descriptor.storage = BufferDescriptor::StoragePolicy::DeviceOnly;
+                if (!arena_->registerBuffer(entry.id, descriptor))
                     throw std::logic_error("DeepSeek-V4 DSpark CUDA arena registration failed: " + entry.descriptor.name);
+            }
         }
 
         // =====================================================================
@@ -3368,6 +3375,12 @@ namespace llaminar2
                         .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
                     throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
+            // A CUDA DSpark pair declares these four exact-width roots in its own cold
+            // inventory, registered before this point; they are not re-registered here.
+            const auto pairedRoot = [&](BufferId id) {
+                return dspark_cuda_cold_ && std::ranges::any_of(dspark_cuda_cold_->activationEntries(),
+                    [&](const auto &entry) { return entry.id == id; });
+            };
             if (!arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
@@ -3408,7 +3421,7 @@ namespace llaminar2
                                         static_cast<size_t>(stochastic_draft_row_capacity_),
                                         "FP32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_CONDITION_TOKEN,
+                (!pairedRoot(BufferId::MTP_CONDITION_TOKEN) && !arena_->registerBuffer(BufferId::MTP_CONDITION_TOKEN,
                                         1,
                                         static_cast<size_t>(
                                             mtp_sidecar_condition_token_slot_width_) *
@@ -3416,24 +3429,24 @@ namespace llaminar2
                                                 mtp_sidecar_capture_layout_
                                                     .conditionTokenSlotCount()),
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::MTP_POSITION_IDS,
                                         1,
                                         static_cast<size_t>(
                                             mtp_sidecar_condition_token_slot_width_),
                                         "INT32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_VERIFIER_INPUT_TOKENS,
+                (!pairedRoot(BufferId::MTP_VERIFIER_INPUT_TOKENS) && !arena_->registerBuffer(BufferId::MTP_VERIFIER_INPUT_TOKENS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         "INT32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::MTP_VERIFIER_STOP_TOKENS) && !arena_->registerBuffer(
                     BufferId::MTP_VERIFIER_STOP_TOKENS,
                     1,
                     sampling_math::kSpeculativeBatchMaxStopTokens,
                     "INT32",
-                    state_.device_id) ||
+                    state_.device_id)) ||
                 !arena_->registerBuffer(
                     BufferId::MTP_GREEDY_PENALTY_POLICY,
                     1,
@@ -3454,11 +3467,11 @@ namespace llaminar2
                     GenerationRequestSeedGeometry::words_per_request,
                     "INT32",
                     state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_VERIFIER_POSITION_IDS,
+                (!pairedRoot(BufferId::MTP_VERIFIER_POSITION_IDS) && !arena_->registerBuffer(BufferId::MTP_VERIFIER_POSITION_IDS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(
                     BufferId::MTP_VERIFIER_REQUEST_LENGTHS,
                     1,
