@@ -24,15 +24,16 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "FP16Utils.h"
+#include <algorithm>
+#include <cmath>
+
 #ifdef __AVX512F__
 #include <immintrin.h>
 #endif
 
 #ifdef __AVX2__
 #include <immintrin.h>
-#include "FP16Utils.h"
-#include <algorithm>
-#include <cmath>
 #endif
 
 namespace llaminar2
