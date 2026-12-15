@@ -355,7 +355,7 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
             // M1 RetainedCUDAGDN + RetainedCUDAQSAAttention retain compact ~64 KB banks.
             requirements.buffers.emplace_back(
                 "qfn_cuda_retained_m1_scratch", 256u * 1024u, 256, true);
-            return requirements.total_bytes_with_alignment();
+            return requirements;
         }
 #endif
         requirements = MoEWorkspaceBuffers::cudaMoE(
