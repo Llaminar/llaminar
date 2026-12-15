@@ -374,6 +374,12 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # controller, then copy only the populated transaction trace. This one
         # additional terminal wait never belongs to generation or dispatch.
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeMTPDepthTransactionTraceTerminal", "backend_event", 1),
+        # DeepSeek-V4 CUDA DSpark: the one terminal host boundary per decode
+        # window, after the device-controlled WHILE parent retired. The first
+        # wait reads the fixed controller row and anchor; only an authenticated
+        # retirement admits the second, which reads exactly the new response
+        # interval [first, last). Nothing inside the window waits on the host.
+        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTerminal", "worker_stream", 2),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchFromLastDraftAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "sampleGreedyCandidateFromTensor", "backend_sync_compute", 2),
