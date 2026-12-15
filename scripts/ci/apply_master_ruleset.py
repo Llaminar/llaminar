@@ -33,12 +33,11 @@ MASTER_REQUIRED_CHECKS = (
     "ARM64 build and Unit + host",
 )
 RELEASE_CERTIFICATION_PHASES = (
-    "Admit master release source",
-    "Full production preflight (AVX512 and AVX2)",
-    "PyTorch accuracy panels (AVX512 and AVX2)",
-    "OpenCode stress (six five-phase sessions)",
-    "Published benchmarks (AVX512 and AVX2)",
-    "Master release eligibility",
+    "Admit RC master commit and wait for published images",
+    "Parallel QFN Xeon certification (4xMI50 || 2xRTX 3090)",
+    "Tag vetted GHCR images, publish full release, and untag RC",
+    "Publish release documentation and certificates",
+    "Update README with latest release and Docker images",
 )
 RELEASE_DEPLOY_KEY_TITLE = "llaminar-release-evidence"
 RELEASE_DEPLOY_KEY_BYPASS = [{"actor_id": None, "actor_type": "DeployKey",

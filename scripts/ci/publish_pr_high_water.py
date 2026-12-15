@@ -20,6 +20,7 @@ import tempfile
 
 from production_artifacts import digest, ratchet, write_json
 import publish_master_release as release
+import rc_release_contract as rc_contract
 import run_published_image_suite as suite
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +38,15 @@ def git_file(revision: str, path: str) -> bytes:
     return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT)
 
 
-def proposed_payloads(evidence: dict, baseline: dict, master_tip: str, tip_baseline: dict) -> dict[str, bytes]:
+def proposed_payloads(
+    evidence: dict,
+    baseline: dict,
+    master_tip: str,
+    tip_baseline: dict,
+    *,
+    release_tag: str | None = None,
+    published_date: str | None = None,
+) -> dict[str, bytes]:
     """Recompute one cross-ISA ratchet from the certified source baseline."""
     if any(report["baseline_digest"] != digest(baseline)
            for report in evidence["benchmarks"].values()):
@@ -54,6 +63,18 @@ def proposed_payloads(evidence: dict, baseline: dict, master_tip: str, tip_basel
     result = evidence["result"]
     readme = suite.readme_with_results(
         git_file(master_tip, "README.md").decode(), result)
+    if (release_tag is not None
+            and rc_contract.README_RELEASE_BEGIN in readme
+            and rc_contract.README_RELEASE_END in readme):
+        source = evidence["pair"]["source"]["revision"]
+        repo = evidence["pair"]["repository"]
+        block = rc_contract.render_readme_latest_release(
+            release_tag=release_tag,
+            revision=source,
+            published_date=published_date or "",
+            repository=repo,
+        )
+        readme = rc_contract.readme_with_latest_release(readme, block)
     return {
         HIGH_WATER: (json.dumps(proposed, indent=2, sort_keys=True) + "\n").encode(),
         str(suite.REPORT_DIRECTORY / "results.json"):
@@ -102,7 +123,24 @@ def publish(repository: str, master_sha: str, output: Path,
     current = git('rev-parse', 'FETCH_HEAD')
     baseline = json.loads(git_file(source, HIGH_WATER))
     latest = json.loads(git_file(current, HIGH_WATER))
-    payloads = proposed_payloads(evidence, baseline, current, latest)
+    release_tag = None
+    published_date = None
+    try:
+        rel_rows = release.github_json(f"repos/{repository}/releases", "per_page=100")
+        matched = next(
+            (r for r in rel_rows if not r.get("draft") and r.get("target_commitish") == master_sha
+             and rc_contract.is_final_release_tag(r.get("tag_name", ""))),
+            None,
+        )
+        if matched is not None:
+            release_tag = matched["tag_name"]
+            published_date = str(matched.get("published_at") or "")[:10]
+    except Exception:
+        pass
+    payloads = proposed_payloads(
+        evidence, baseline, current, latest,
+        release_tag=release_tag, published_date=published_date,
+    )
     if all(git_file(current, path) == content for path, content in payloads.items()):
         return dict(schema=2, master_sha=master_sha, head_sha=current, source_sha=source, reused=True)
     committed = commit_payloads(current, payloads, source)

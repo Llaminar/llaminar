@@ -146,9 +146,9 @@ def original_source(model, tokenizer_path, shared_predictor=None):
     parser = model.weights.parser
     paths = sorted([parser.file_path] + [child.file_path for child in parser._split_parsers])
     vocabulary = model.hf_model.config.vocab_size
-    if (len(paths) != 4 or len({str(Path(p).resolve()) for p in paths}) != 4 or
+    if (not (1 <= len(paths) <= 16) or len({str(Path(p).resolve()) for p in paths}) != len(paths) or
             parser.metadata.get('general.architecture') != 'qwen4exp' or vocabulary != 248320):
-        raise ValueError('Original four-shard QFN vocabulary/source required')
+        raise ValueError('Original 1..16-shard QFN vocabulary/source required')
     shards = []
     for path in paths:
         stat = _file_identity(path)
