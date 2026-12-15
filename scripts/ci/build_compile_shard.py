@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -47,10 +48,16 @@ def classify_object_target(target: str) -> str | None:
     return None
 
 
-def discover_llaminar2_objects(build_dir: Path, target: str = "llaminar2") -> dict[str, list[str]]:
-    """Query Ninja for every transitive compiled object required by @p target."""
+def discover_llaminar2_objects(
+    build_dir: Path,
+    target: str = "llaminar2",
+    *,
+    targets: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, list[str]]:
+    """Query Ninja for every transitive compiled object required by @p target(s)."""
+    selected = list(targets) if targets else [target]
     output = subprocess.check_output(
-        ["ninja", "-C", str(build_dir), "-t", "inputs", target],
+        ["ninja", "-C", str(build_dir), "-t", "inputs", *selected],
         text=True,
     )
     grouped: dict[str, set[str]] = {kind: set() for kind in VALID_KINDS}
@@ -363,8 +370,13 @@ def export_ccache_delta(
     return len(delta_files), new_guard_receipts, delta_bytes
 
 
-def configure_release_build(args: argparse.Namespace) -> None:
-    """Run the exact canonical Release CMake configure matching Dockerfile."""
+def configure_release_build(
+    args: argparse.Namespace,
+    *,
+    build_type: str | None = None,
+    build_dir: str | Path | None = None,
+) -> None:
+    """Run the exact canonical Release or Integration CMake configure matching Dockerfile."""
     env = os.environ.copy()
     if args.ccache_maxsize:
         env["CCACHE_MAXSIZE"] = args.ccache_maxsize
@@ -379,21 +391,31 @@ def configure_release_build(args: argparse.Namespace) -> None:
             env=env,
         ).strip()
 
+    effective_type = build_type or args.build_type
+    effective_dir = str(build_dir or args.build_dir)
+    is_integration = effective_type == "Integration"
     cmake_cmd = [
         "cmake",
-        "-B", str(args.build_dir),
+        "-B", effective_dir,
         "-S", str(args.source_dir),
         "-G", "Ninja",
         f"-DCMAKE_MAKE_PROGRAM:FILEPATH={subprocess.check_output(['sh', '-c', 'command -v ninja'], text=True).strip()}",
-        f"-DCMAKE_BUILD_TYPE={args.build_type}",
+        f"-DCMAKE_BUILD_TYPE={effective_type}",
+    ]
+    if is_integration:
+        cmake_cmd.append("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+    cmake_cmd.extend([
         f"-DHAVE_CUDA={args.enable_cuda}",
         f"-DHAVE_ROCM={args.enable_rocm}",
         f"-DLLAMINAR_CPU_ISA={args.cpu_isa}",
         "-DLLAMINAR_SHARED_CORE=ON",
-        "-DLLAMINAR_BUILD_TESTS=OFF",
+    ])
+    if not is_integration:
+        cmake_cmd.append("-DLLAMINAR_BUILD_TESTS=OFF")
+    cmake_cmd.extend([
         f"-DCMAKE_CUDA_ARCHITECTURES={args.cuda_archs}",
         f"-DCMAKE_HIP_ARCHITECTURES={rocm_gpu_targets}",
-    ]
+    ])
     if args.enable_rocm == "ON":
         cmake_cmd.extend([
             "-DRCCL_PROTOCOL_BUILD_DIR=/src/external/rccl/build",
@@ -405,8 +427,55 @@ def configure_release_build(args: argparse.Namespace) -> None:
     if args.target_arch == "arm64":
         cmake_cmd.append("-DUSE_ONNX_HEURISTIC=OFF")
 
-    print(f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] cmake configure", flush=True)
+    print(
+        f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
+        f"cmake configure ({effective_type} -> {effective_dir})",
+        flush=True,
+    )
     subprocess.run(cmake_cmd, check=True, env=env)
+
+
+def _compile_single_phase(
+    args: argparse.Namespace,
+    *,
+    build_type: str,
+    build_dir: Path,
+    cmake_targets: list[str],
+    env: dict[str, str],
+) -> tuple[int, int]:
+    """Configure (unless skipped), partition, and compile one build phase."""
+    if not args.skip_configure:
+        configure_release_build(args, build_type=build_type, build_dir=build_dir)
+
+    grouped = discover_llaminar2_objects(build_dir, targets=cmake_targets)
+    kind_targets = grouped[args.kind]
+    if args.kind == "cpp":
+        kind_targets, skipped_cpp = filter_independent_cpp_targets(build_dir, kind_targets)
+        if skipped_cpp:
+            print(
+                f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
+                f"({build_type}) deferred {len(skipped_cpp)} GPU-linked wrapper object(s): {skipped_cpp[:5]}",
+                flush=True,
+            )
+    weights = estimate_target_weights(kind_targets, Path(args.source_dir), build_dir)
+    shards = partition_targets_lpt(kind_targets, args.shard_count, weights=weights)
+    my_targets = shards[args.shard_index]
+    verify_shard_isolation(build_dir, args.kind, my_targets)
+
+    print(
+        f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] ({build_type}) "
+        f"selected {len(my_targets)}/{len(kind_targets)} {args.kind} object(s) "
+        f"(cuda={len(grouped['cuda'])}, rocm={len(grouped['rocm'])}, cpp={len(grouped['cpp'])})",
+        flush=True,
+    )
+
+    if my_targets:
+        ninja_cmd = ["ninja", "-C", str(build_dir)]
+        if args.build_jobs:
+            ninja_cmd.extend(["-j", str(args.build_jobs)])
+        ninja_cmd.extend(my_targets)
+        subprocess.run(ninja_cmd, check=True, env=env)
+    return len(my_targets), len(kind_targets)
 
 
 def run_shard(args: argparse.Namespace) -> dict:
@@ -417,44 +486,36 @@ def run_shard(args: argparse.Namespace) -> dict:
     export_dir = Path(args.export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    if not args.skip_configure:
-        configure_release_build(args)
-
-    grouped = discover_llaminar2_objects(Path(args.build_dir), target=args.cmake_target)
-    kind_targets = grouped[args.kind]
-    skipped_cpp: list[str] = []
-    if args.kind == "cpp":
-        kind_targets, skipped_cpp = filter_independent_cpp_targets(Path(args.build_dir), kind_targets)
-        if skipped_cpp:
-            print(
-                f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
-                f"deferred {len(skipped_cpp)} GPU-linked wrapper object(s) to runtime: {skipped_cpp[:5]}",
-                flush=True,
-            )
-    weights = estimate_target_weights(kind_targets, Path(args.source_dir), Path(args.build_dir))
-    shards = partition_targets_lpt(kind_targets, args.shard_count, weights=weights)
-    my_targets = shards[args.shard_index]
-    verify_shard_isolation(Path(args.build_dir), args.kind, my_targets)
-
-    print(
-        f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
-        f"selected {len(my_targets)}/{len(kind_targets)} {args.kind} object(s) "
-        f"(cuda={len(grouped['cuda'])}, rocm={len(grouped['rocm'])}, cpp={len(grouped['cpp'])})",
-        flush=True,
-    )
-
     before_files = snapshot_ccache_files(ccache_dir)
     env = os.environ.copy()
     env["CCACHE_DIR"] = str(ccache_dir)
     if args.ccache_maxsize:
         env["CCACHE_MAXSIZE"] = args.ccache_maxsize
 
-    if my_targets:
-        ninja_cmd = ["ninja", "-C", str(args.build_dir)]
-        if args.build_jobs:
-            ninja_cmd.extend(["-j", str(args.build_jobs)])
-        ninja_cmd.extend(my_targets)
-        subprocess.run(ninja_cmd, check=True, env=env)
+    cmake_targets = [tok for tok in str(args.cmake_target).split() if tok]
+    if args.build_type == "Integration+Release":
+        phases = [
+            ("Integration", Path("build_v2_integration"), cmake_targets),
+            ("Release", Path("build_v2_release"), ["llaminar2"]),
+        ]
+    else:
+        phases = [(args.build_type, Path(args.build_dir), cmake_targets)]
+
+    total_selected = 0
+    total_kind = 0
+    for phase_idx, (phase_type, phase_dir, phase_targets) in enumerate(phases):
+        selected_count, kind_count = _compile_single_phase(
+            args,
+            build_type=phase_type,
+            build_dir=phase_dir,
+            cmake_targets=phase_targets,
+            env=env,
+        )
+        total_selected += selected_count
+        total_kind += kind_count
+        # Reclaim intermediate build objects before a second phase on tight cloud VMs.
+        if phase_idx + 1 < len(phases) and not args.skip_configure and phase_dir.exists():
+            shutil.rmtree(phase_dir)
 
     print(f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] ccache stats", flush=True)
     subprocess.run(["ccache", "-s"], check=False, env=env)
@@ -471,8 +532,8 @@ def run_shard(args: argparse.Namespace) -> dict:
         "kind": args.kind,
         "shard_index": args.shard_index,
         "shard_count": args.shard_count,
-        "target_count": len(my_targets),
-        "total_kind_targets": len(kind_targets),
+        "target_count": total_selected,
+        "total_kind_targets": total_kind,
         "new_ccache_files": new_files,
         "new_guard_receipts": new_guard_receipts,
         "delta_bytes": delta_bytes,

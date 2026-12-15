@@ -14,13 +14,14 @@ The ARM64 check uses the CMake-owned ARM64PR subset of Unit and host preflight.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from enum import Enum
 import json
 import os
 from pathlib import Path
 import platform
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 from prebuilt_test_image import InstalledTestScope, validate
@@ -49,6 +50,32 @@ class PRTestScope(str, Enum):
     def backends(self) -> str:
         """Expose accelerators only in the explicitly selected GPU container."""
         return "CPU" if self is PRTestScope.HOST else "CUDA+ROCm"
+
+
+def partition_tests(tests: tuple[str, ...], shard_index: int, shard_count: int) -> tuple[str, ...]:
+    """Deterministically partition sorted test names into disjoint balanced slices."""
+    if shard_count <= 0 or not (0 <= shard_index < shard_count):
+        raise ValueError(f"invalid PR test shard {shard_index}/{shard_count}")
+    ordered = sorted(tests)
+    if len(ordered) != len(set(ordered)):
+        raise ValueError("duplicate test names in PR test inventory")
+    return tuple(ordered[shard_index::shard_count])
+
+
+@contextmanager
+def _inventory_index_selection(inventory: dict, names: tuple[str, ...]):
+    """Emit a portable CTest -I selection file using 1-based inventory positions."""
+    if not names or len(set(names)) != len(names):
+        raise ValueError("CTest index selector requires nonempty unique test names")
+    by_name = {row["name"]: idx for idx, row in enumerate(inventory.get("tests", ()), start=1)}
+    try:
+        indices = sorted(by_name[name] for name in names)
+    except KeyError as error:
+        raise ValueError(f"test name absent from CTest inventory: {error}") from error
+    with tempfile.TemporaryDirectory(prefix="llaminar-pr-indices-") as directory:
+        selector = Path(directory) / "selection.txt"
+        selector.write_text("1,0,1," + ",".join(str(i) for i in indices) + "\n", encoding="utf-8")
+        yield selector
 
 
 def hardware_preflight_plan(registrations: tuple[PreflightRegistration, ...],
@@ -119,7 +146,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scope", type=PRTestScope, choices=[scope.value for scope in PRTestScope],
                         default=PRTestScope.HOST)
+    parser.add_argument("--shard-index", type=int, default=0,
+                        help="zero-based host/unit shard index (unit-and-host scope only)")
+    parser.add_argument("--shard-count", type=int, default=1,
+                        help="total host/unit shard count (unit-and-host scope only)")
+    parser.add_argument("--observe-only", action="store_true",
+                        help="hardware-preflight only: observe CUDA+ROCm qualification, emit qualification.json, exit")
+    parser.add_argument("--qualification-file", type=Path, default=None,
+                        help="hardware-preflight only: reuse frozen qualification.json emitted by --observe-only")
+    parser.add_argument("--gpu-lanes", default="",
+                        help="hardware-preflight only: comma-separated subset of cuda,rocm,exclusive")
     args = parser.parse_args(argv)
+    if args.shard_count <= 0 or not (0 <= args.shard_index < args.shard_count):
+        parser.error("invalid --shard-index / --shard-count")
+    if args.scope is PRTestScope.GPU and args.shard_count != 1:
+        parser.error("--shard-count is supported only with --scope unit-and-host")
+    if args.scope is PRTestScope.HOST and (args.observe_only or args.qualification_file or args.gpu_lanes):
+        parser.error("--observe-only, --qualification-file, and --gpu-lanes require --scope hardware-preflight")
+    selected_gpu_lanes: tuple[str, ...] = PRTestScope.GPU.lanes
+    if args.gpu_lanes:
+        parts = tuple(p.strip() for p in args.gpu_lanes.split(",") if p.strip())
+        if not parts or len(set(parts)) != len(parts) or any(p not in PRTestScope.GPU.lanes for p in parts):
+            parser.error(f"invalid --gpu-lanes {args.gpu_lanes!r}; expected subset of cuda,rocm,exclusive")
+        selected_gpu_lanes = parts
     build = args.build_dir.resolve(strict=True)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -140,28 +189,56 @@ def main(argv: list[str] | None = None) -> int:
         check=True, capture_output=True, text=True).stdout)
     session_bases = owned_session_bases(inventory)
     qualification = None
+    total_inventory = None
     if args.scope is PRTestScope.HOST:
-        units = discover_production_parity_unit_tests(build, scope_label=scope_label)
-        hosts = preflight_execution_plan(registrations)[PreflightExecutionLane.HOST]
-        if not units or not hosts:
+        all_units = discover_production_parity_unit_tests(build, scope_label=scope_label)
+        all_hosts = preflight_execution_plan(registrations)[PreflightExecutionLane.HOST]
+        if not all_units or not all_hosts:
             raise ValueError("PR gate requires nonempty Unit and host preflight inventories")
+        total_inventory = {"unit": len(all_units), "host": len(all_hosts)}
+        units = partition_tests(all_units, args.shard_index, args.shard_count) if args.shard_count > 1 else all_units
+        hosts = partition_tests(all_hosts, args.shard_index, args.shard_count) if args.shard_count > 1 else all_hosts
         lanes = (("unit", units, len(os.sched_getaffinity(0))), ("host", hosts, 1))
     else:
-        plan, qualification = hardware_preflight_plan(
-            registrations, observe_preflight_hardware(build, None, shared_capacity=True))
-        lanes = tuple((lane, tests, 1) for lane, tests in plan.items())
+        if args.qualification_file is not None:
+            frozen = json.loads(args.qualification_file.resolve(strict=True).read_text(encoding="utf-8"))
+            qualification = frozen["qualification"]
+            selected = set(qualification["selected"])
+            plan_raw = preflight_execution_plan(row for row in registrations if row.name in selected)
+            plan = {
+                "cuda": plan_raw[PreflightExecutionLane.CUDA_SOCKET],
+                "rocm": plan_raw[PreflightExecutionLane.ROCM_SOCKET],
+                "exclusive": plan_raw[PreflightExecutionLane.EXCLUSIVE],
+            }
+        else:
+            plan, qualification = hardware_preflight_plan(
+                registrations, observe_preflight_hardware(build, None, shared_capacity=True))
+        if args.observe_only:
+            write_hardware_skips(output / "hardware-skips.xml", qualification)
+            write_json(output / "qualification.json", {
+                "schema": 1,
+                "qualification": qualification,
+                "plan": {k: list(v) for k, v in plan.items()},
+            })
+            return 0
+        lanes = tuple((lane, plan[lane], 1) for lane in selected_gpu_lanes)
     report_scope = "arm64-unit-and-host" if args.arm64 else args.scope.value
     report = {"schema": 1, "scope": report_scope, "complete": False,
               "return_code": None, "lanes": {}}
+    if args.scope is PRTestScope.HOST and args.shard_count > 1:
+        report["shard"] = {"index": args.shard_index, "count": args.shard_count}
+        report["total_inventory"] = total_inventory
     if qualification is not None:
         report["qualification"] = qualification
-        write_hardware_skips(output / "hardware-skips.xml", qualification)
+        if args.qualification_file is None:
+            write_hardware_skips(output / "hardware-skips.xml", qualification)
     path = output / "pr-tests.json"
     write_json(path, report)
     # Unit keeps unrestricted parallelism. Host follows the production lane's
     # serial resource ownership; each test retains its own CMake worker budget.
     # The AVX2 runner has one CPU package and one GPU of each vendor. Keep GPU
-    # lanes sequential so their MPI/OpenMP placement never competes with itself.
+    # lanes sequential within one invocation; parallel CUDA || ROCm uses separate
+    # single-vendor containers bound to the same frozen qualification.json.
     unit_selection = ["-L", "^Unit$"]
     if scope_label is not None:
         unit_selection.extend(("-L", f"^{scope_label}$"))
@@ -175,9 +252,14 @@ def main(argv: list[str] | None = None) -> int:
         with ExitStack() as selectors:
             selectors.enter_context(retirement_scope(
                 session_bases[name] for name in tests if name in session_bases))
-            selection = (unit_selection if lane == "unit" else
-                         ["-I", str(selectors.enter_context(
-                             _preflight_index_selection(build, registrations, tests)))])
+            if lane == "unit" and args.shard_count == 1:
+                selection = unit_selection
+            elif lane == "unit":
+                selection = ["-I", str(selectors.enter_context(
+                    _inventory_index_selection(inventory, tests)))]
+            else:
+                selection = ["-I", str(selectors.enter_context(
+                    _preflight_index_selection(build, registrations, tests)))]
             result = subprocess.run([
                 "ctest", "--test-dir", str(build), "--output-on-failure", "--parallel",
                 str(parallel), "--no-tests=error", *selection,

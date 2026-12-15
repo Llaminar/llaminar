@@ -37,8 +37,15 @@ def build_command(args: argparse.Namespace, source_tree: str, toolchain_args: li
         command.extend(["--network", args.network])
     if args.platform:
         command.extend(["--platform", args.platform])
+    build_dir = args.build_dir or (
+        "build_v2_integration"
+        if args.build_type in ("Integration", "Integration+Release")
+        else "build_v2_release"
+    )
     command.extend([
         "--build-arg", f"LLAMINAR_BUILD_TYPE={args.build_type}",
+        "--build-arg", f"LLAMINAR_BUILD_DIR={build_dir}",
+        "--build-arg", f"LLAMINAR_CMAKE_TARGETS={args.cmake_targets}",
         "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
         "--build-arg", f"LLAMINAR_CUDA_ARCHS={args.cuda_archs}",
         "--build-arg", f"LLAMINAR_ENABLE_CUDA={args.enable_cuda}",
@@ -89,6 +96,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--shard-count", type=int, required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--build-type", default="Release")
+    parser.add_argument("--build-dir", default="")
+    parser.add_argument("--cmake-targets", default="llaminar2")
     parser.add_argument("--cuda-archs", default="80;86;89;90")
     parser.add_argument("--enable-cuda", choices=("ON", "OFF"), default="ON")
     parser.add_argument("--enable-rocm", choices=("ON", "OFF"), default="ON")

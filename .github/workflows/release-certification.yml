@@ -103,7 +103,7 @@ jobs:
     name: Parallel QFN Xeon certification (4xMI50 || 2xRTX 3090)
     needs: [source]
     runs-on:
-      - llaminar-xeon-host
+      - llaminar-xeon
     timeout-minutes: 720
     concurrency:
       group: llaminar-xeon-gpu-gate

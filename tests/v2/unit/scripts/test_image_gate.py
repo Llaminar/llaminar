@@ -656,7 +656,11 @@ class ImageGateTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         driver = "python3 scripts/ci/run_image_gate.py"
         for workflow, job in (
-            ("pr-tests.yml", "unit"),
+            ("pr-tests.yml", "build-test-runner"),
+            ("pr-tests.yml", "avx2-host-shards"),
+            ("pr-tests.yml", "avx2-gpu-preflight"),
+            ("pr-tests.yml", "unit-avx2"),
+            ("pr-tests.yml", "unit-avx512"),
             ("master-image-isa.yml", "runtime"),
             ("ci.yml", "publish"),
         ):
@@ -834,128 +838,305 @@ esac
         docs = yaml.load((workflows / "docs.yml").read_text(), Loader=yaml.BaseLoader)
         self.assertNotIn("README.md", docs["on"]["push"].get("paths", []))
 
-    def test_pr_runs_both_isas_on_separate_dedicated_runners(self):
-        """Exercise the real PR command, not a separately invented argument set."""
+    def test_pr_fans_out_cloud_compilation_host_shards_and_parallel_gpu_preflight(self):
+        """Cloud builds stage both ISAs; AVX2 host fans out on cloud; GPU + AVX512 pull pre-built images."""
         workflow = yaml.load((ROOT / ".github/workflows/pr.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow["on"]), {"pull_request"})
         self.assertEqual(workflow["on"]["pull_request"]["branches"], ["master"])
         self.assertEqual(set(workflow["on"]["pull_request"]["types"]),
                          {"opened", "synchronize", "reopened", "ready_for_review"})
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(workflow["permissions"], {"contents": "read", "packages": "write"})
         self.assertNotIn("concurrency", workflow)
         self.assertEqual(set(workflow["jobs"]), {"unit", "failed-job-logs"})
-        job = workflow["jobs"]["unit"]
-        self.assertEqual(job["uses"],
+        caller = workflow["jobs"]["unit"]
+        self.assertEqual(caller["uses"],
                          "Llaminar/llaminar/.github/workflows/pr-tests.yml@master")
         # Drafts allocate no runner, while ready_for_review enters this gate.
-        self.assertEqual(job["if"],
+        self.assertEqual(caller["if"],
                          "github.event.pull_request.head.repo.full_name == github.repository && "
                          "!github.event.pull_request.draft")
+
         reusable = yaml.load((ROOT / ".github/workflows/pr-tests.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(set(reusable["on"]), {"workflow_call"})
-        self.assertEqual(reusable["permissions"], {"contents": "read"})
-        caller = job
-        job = reusable["jobs"]["unit"]
-        self.assertEqual(job["concurrency"], {
-            "group": "llaminar-pr-${{ github.event.pull_request.number }}-${{ matrix.cpu_isa }}",
-            "cancel-in-progress": "true"})
-        self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
-        self.assertEqual(job["strategy"], {"fail-fast": "false", "max-parallel": "2",
-            "matrix": {"cpu_isa": ["AVX2", "AVX512"], "include": [
-                {"cpu_isa": "AVX2", "runner": "llaminar-develop-avx2", "pr_gpus": "CUDA+ROCm",
-                 "check_name": "Unit + hardware preflight (AVX2)"},
-                {"cpu_isa": "AVX512", "runner": "llaminar-avx512", "pr_gpus": "none",
-                 "check_name": "Unit + host (AVX512)"}]}})
-        self.assertEqual(len({row["runner"] for row in job["strategy"]["matrix"]["include"]}), 2)
-        self.assertEqual(f"{caller['name']} / {job['name']}",
-                         "PR / ${{ matrix.check_name }}")
-        self.assertIn("github.event_name == 'pull_request'", job["if"])
-        self.assertIn("github.base_ref == 'master'", job["if"])
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
-        self.assertIn("!github.event.pull_request.draft", job["if"])
-        steps = job["steps"]
-        actions = {step["uses"] for step in steps if "uses" in step}
-        self.assertEqual(actions, {"actions/checkout@v6", "docker/setup-buildx-action@v4",
-                                   "actions/upload-artifact@v4",
-                                   "./.github/actions/cache-toolchain"})
-        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v6")
-        self.assertEqual(checkout["with"], {
-            "submodules": "false", "lfs": "false", "persist-credentials": "false"})
-        buildx = next(step for step in steps if step.get("uses") == "docker/setup-buildx-action@v4")
-        for key, value in {"driver": "docker-container", "cache-binary": "false"}.items():
-            self.assertEqual(buildx["with"][key], value)
-        commands = [step["run"] for step in steps if "run" in step]
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(buildx["with"]["keep-state"], "true")
-        self.assertEqual(buildx["with"]["name"], "llaminar-master")
-        self.assertNotIn("cleanup", buildx["with"])
-        self.assertNotIn("sudo", "\n".join(commands))
-        build_step = next(step for step in steps if "exec python3" in step.get("run", ""))
-        self.assertEqual(build_step["env"], {"CPU_ISA": "${{ matrix.cpu_isa }}",
-                                            "PR_GPUS": "${{ matrix.pr_gpus }}",
-                                            "LLAMINAR_DOCKER_BUILD_CACHE_ACCESS": "import-only"})
-        self.assertIn("LLAMINAR_DOCKER_BUILD_CACHE_IMAGE", commands[-1])
-        artifact = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
-        self.assertIn("${{ matrix.cpu_isa }}", artifact["with"]["name"])
-        self.assertIn("/*/pr-tests/**", artifact["with"]["path"])
-        for isa in job["strategy"]["matrix"]["cpu_isa"]:
-            command = shlex.split(commands[-1].split("exec ", 1)[1].replace("\\\n", ""))
-            self.assertEqual(command[:2], ["python3", "scripts/ci/run_image_gate.py"])
-            arguments = command[2:]
-            arguments[arguments.index("--cpu-isa") + 1] = isa
-            gpu_policy = next(row["pr_gpus"] for row in job["strategy"]["matrix"]["include"]
-                              if row["cpu_isa"] == isa)
-            arguments[arguments.index("--pr-gpus") + 1] = gpu_policy
-            policy = gate.parse_arguments(arguments)
-            self.assertEqual(policy.pr_gpus.value, gpu_policy)
-            protected = gate.parse_arguments(["--cpu-isa", isa, "--output", "/unused"])
-            self.assertIs(protected.pr_gpus, policy.pr_gpus)
-            self.assertEqual(policy.cpu_isas, [isa])
-            self.assertFalse(policy.publish)
-            self.assertIsNone(policy.image)
+        self.assertEqual(reusable["permissions"], {"contents": "read", "packages": "write"})
+        jobs = reusable["jobs"]
+        self.assertEqual(set(jobs), {
+            "toolchain", "compile-shards", "build-test-runner",
+            "avx2-host-shards", "avx2-gpu-preflight", "unit-avx2", "unit-avx512",
+        })
+        # Every job enforces the same-repo non-draft master PR guard and never touches xeon release host.
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertIn("github.event_name == 'pull_request'", job["if"])
+                self.assertIn("github.base_ref == 'master'", job["if"])
+                self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+                self.assertIn("!github.event.pull_request.draft", job["if"])
+                self.assertNotIn(job["runs-on"], ("llaminar-xeon", ["llaminar-xeon"], "llaminar-xeon-host", ["llaminar-xeon-host"]))
 
-            source = {"revision": "a" * 40, "tree": "merge-tree", "dirty": False}
-            events = []
-            with tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / "output"
-                arguments[arguments.index("--output") + 1] = str(output)
+        # Cloud compilation & staging for both ISAs.
+        self.assertEqual(jobs["toolchain"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["toolchain"]["strategy"]["matrix"]["cpu_isa"], ["AVX2", "AVX512"])
+        self.assertEqual(jobs["compile-shards"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["compile-shards"]["needs"], "toolchain")
+        self.assertEqual(jobs["compile-shards"]["strategy"]["matrix"]["cpu_isa"], ["AVX2", "AVX512"])
+        self.assertEqual([s["id"] for s in jobs["compile-shards"]["strategy"]["matrix"]["shard"]], [
+            "cuda-0", "cuda-1", "cuda-2", "cuda-3",
+            "rocm-0", "rocm-1", "rocm-2",
+            "cpp-0", "cpp-1", "cpp-2", "cpp-3",
+        ])
+        shard_run = next(s["run"] for s in jobs["compile-shards"]["steps"]
+                         if "run_compile_shard.py" in s.get("run", ""))
+        self.assertIn("--build-type Integration+Release", shard_run)
+        self.assertIn('--cmake-targets "v2_unit_gate v2_production_test_preflight_gate"', shard_run)
 
-                def build(args, admitted, directory, *, roles, test_inventory):
-                    self.assertEqual(admitted, source)
-                    self.assertEqual(test_inventory, gate.TestRunnerInventory.MODEL_FREE)
-                    self.assertEqual(roles, (gate.ImageRole.TEST_RUNNER,))
-                    events.append(("build", args.cpu_isa))
-                    return images(args.cpu_isa)
+        self.assertEqual(jobs["build-test-runner"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["build-test-runner"]["needs"], ["toolchain", "compile-shards"])
+        stage_run = next(s["run"] for s in jobs["build-test-runner"]["steps"]
+                         if "run_image_gate.py" in s.get("run", ""))
+        self.assertIn("--stage-test-runner", stage_run)
+        merge_run = next(s["run"] for s in jobs["build-test-runner"]["steps"]
+                         if "merge_ccache_shards.py" in s.get("run", ""))
+        self.assertIn('--expected "cuda:4,rocm:3,cpp:4"', merge_run)
 
-                def unit_tests(built, directory, gpu_coverage):
-                    events.append(("unit", built["test-runner"]["id"]))
-                    self.assertEqual(gpu_coverage.value, gpu_policy)
-                    report = pr_report()
-                    report["scope"] = gpu_coverage.validation
-                    if gpu_coverage is gate.PRGPUCoverage.CUDA_ROCM:
-                        report["lanes"].update(pr_report(pr_runner.PRTestScope.GPU)["lanes"])
-                    return report
+        # AVX2 host shards run in parallel on GitHub cloud; GPU preflight + AVX512 host pull staged images on develop runner.
+        self.assertEqual(jobs["avx2-host-shards"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["avx2-host-shards"]["needs"], "build-test-runner")
+        self.assertEqual(jobs["avx2-host-shards"]["strategy"]["matrix"]["shard"], ["0", "1", "2", "3"])
+        host_shard_run = next(s["run"] for s in jobs["avx2-host-shards"]["steps"]
+                              if "run_image_gate.py" in s.get("run", ""))
+        self.assertIn("--test-staged-image", host_shard_run)
+        self.assertIn("--pr-scope host", host_shard_run)
+        self.assertIn("--shard-count 4", host_shard_run)
 
-                with patch.object(gate, "require_host_cpu_isa") as cpu_admission, \
-                     patch.object(gate, "source_identity", return_value=source), \
-                     patch.object(gate, "build", side_effect=build), \
-                     patch.object(gate, "require_image"), \
-                     patch.object(gate, "run_pr_tests", side_effect=unit_tests), \
-                     patch.object(gate, "publish_runtime") as publish:
-                    self.assertEqual(gate.main(arguments), 0)
-                publish.assert_not_called()
-                cpu_admission.assert_called_once_with(isa)
-                self.assertEqual(events, [("build", isa),
-                                         ("unit", f"test-runner-{isa.lower()}")])
-                receipt = json.loads((output / "image-gate.json").read_text())
-                self.assertTrue(receipt["complete"])
-                self.assertFalse(receipt["published"])
-                self.assertEqual(set(receipt["variants"]), {isa})
-                self.assertEqual(receipt["validation"], policy.pr_gpus.validation)
-                self.assertEqual(receipt["variants"][isa]["unit_test_count"], 1)
-                self.assertEqual(receipt["variants"][isa]["host_test_count"], 1)
+        self.assertEqual(jobs["avx2-gpu-preflight"]["runs-on"], "llaminar-develop-avx2")
+        self.assertEqual(jobs["avx2-gpu-preflight"]["needs"], "build-test-runner")
+        gpu_run = next(s["run"] for s in jobs["avx2-gpu-preflight"]["steps"]
+                       if "run_image_gate.py" in s.get("run", ""))
+        self.assertIn("--test-staged-image", gpu_run)
+        self.assertIn("--pr-scope gpu", gpu_run)
+        self.assertIn("--pr-gpus CUDA+ROCm", gpu_run)
+        self.assertIn("--parallel-gpu-vendors", gpu_run)
+        self.assertNotIn("setup-buildx", str(jobs["avx2-gpu-preflight"]))
+
+        self.assertEqual(jobs["unit-avx512"]["runs-on"], "llaminar-develop-avx2")
+        self.assertEqual(jobs["unit-avx512"]["needs"], "build-test-runner")
+        self.assertEqual(f"{caller['name']} / {jobs['unit-avx512']['name']}",
+                         "PR / Unit + host (AVX512)")
+        self.assertIn("PR / Unit + host (AVX512)", ruleset.MASTER_REQUIRED_CHECKS)
+        avx512_run = next(s["run"] for s in jobs["unit-avx512"]["steps"]
+                          if "run_image_gate.py" in s.get("run", ""))
+        self.assertIn("--test-staged-image", avx512_run)
+        self.assertIn("--pr-scope host", avx512_run)
+        self.assertIn("--pr-gpus none", avx512_run)
+        self.assertNotIn("setup-buildx", str(jobs["unit-avx512"]))
+
+        self.assertEqual(jobs["unit-avx2"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["unit-avx2"]["needs"],
+                         ["build-test-runner", "avx2-host-shards", "avx2-gpu-preflight"])
+        self.assertEqual(f"{caller['name']} / {jobs['unit-avx2']['name']}",
+                         "PR / Unit + hardware preflight (AVX2)")
+        self.assertIn("PR / Unit + hardware preflight (AVX2)", ruleset.MASTER_REQUIRED_CHECKS)
+        agg_run = next(s["run"] for s in jobs["unit-avx2"]["steps"]
+                       if "run_image_gate.py" in s.get("run", ""))
+        self.assertIn("--aggregate-pr-shards", agg_run)
+        self.assertIn("--expected-host-shards 4", agg_run)
+        self.assertIn("--pr-gpus CUDA+ROCm", agg_run)
+
+    def test_pr_host_sharding_is_disjoint_complete_and_deterministic(self):
+        """Partitioning Unit + host across 4 shards executes every test exactly once."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            build = root / "build"
+            build.mkdir()
+            registrations = []
+            for idx in range(10):
+                registrations += [
+                    f'add_test(V2_Unit_Case{idx:02d} "{sys.executable}" "-c" "pass")',
+                    f'set_tests_properties(V2_Unit_Case{idx:02d} PROPERTIES LABELS "Unit" TIMEOUT 30)',
+                ]
+            for idx in range(7):
+                registrations += [
+                    f'add_test(V2_Integration_Host{idx:02d} "{sys.executable}" "-c" "pass")',
+                    f'set_tests_properties(V2_Integration_Host{idx:02d} PROPERTIES '
+                    'LABELS "Integration;ProductionTestPreflight" TIMEOUT 30)',
+                ]
+            (build / "CTestTestfile.cmake").write_text("\n".join(registrations) + "\n")
+            seen_units, seen_hosts = [], []
+            for shard_idx in range(4):
+                out = root / f"shard-{shard_idx}"
+                with patch.object(pr_runner, "validate"):
+                    rc = pr_runner.main([
+                        "--build-dir", str(build),
+                        "--installed-build-receipt", str(root / "receipt"),
+                        "--output", str(out),
+                        "--shard-index", str(shard_idx),
+                        "--shard-count", "4",
+                    ])
+                self.assertEqual(rc, 0)
+                report = json.loads((out / "pr-tests.json").read_text())
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["shard"], {"index": shard_idx, "count": 4})
+                self.assertEqual(report["total_inventory"], {"unit": 10, "host": 7})
+                seen_units.extend(report["lanes"]["unit"]["tests"])
+                seen_hosts.extend(report["lanes"]["host"]["tests"])
+            self.assertEqual(sorted(seen_units), [f"V2_Unit_Case{i:02d}" for i in range(10)])
+            self.assertEqual(sorted(seen_hosts), [f"V2_Integration_Host{i:02d}" for i in range(7)])
+            self.assertEqual(len(seen_units), len(set(seen_units)))
+            self.assertEqual(len(seen_hosts), len(set(seen_hosts)))
+
+    def test_parallel_gpu_preflight_runs_cuda_and_rocm_concurrently_before_exclusive(self):
+        """Observe CUDA+ROCm once, run CUDA || ROCm concurrently, then exclusive."""
+        import threading
+        source_qual = {
+            "schema": 1,
+            "registered": ["V2_host_Contract", "V2_cuda_Contract", "V2_rocm_Contract", "V2_exclusive_Contract"],
+            "selected": ["V2_host_Contract", "V2_cuda_Contract", "V2_rocm_Contract", "V2_exclusive_Contract"],
+            "requirements": {},
+            "hardware": None,
+            "unqualified": {},
+        }
+        barrier = threading.Barrier(2, timeout=5)
+        events = []
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+
+            def fake_run_scope(imgs, out_dir, scope, *, backends_override=None,
+                               prefix_override=None, extra_pr_args=(), expected_lanes=None,
+                               expect_report=True, **_):
+                if "--observe-only" in extra_pr_args:
+                    self.assertEqual(backends_override, "CUDA+ROCm")
+                    events.append("observe")
+                    gate.write_json(out_dir / prefix_override / "qualification.json", {
+                        "schema": 1, "qualification": source_qual,
+                        "plan": {"cuda": ["V2_cuda_Contract"], "rocm": ["V2_rocm_Contract"],
+                                 "exclusive": ["V2_exclusive_Contract"]},
+                    })
+                    (out_dir / prefix_override / "hardware-skips.xml").write_text("<testsuite skipped='0'/>")
+                    return {}
+                lane = extra_pr_args[extra_pr_args.index("--gpu-lanes") + 1]
+                if lane in ("cuda", "rocm"):
+                    self.assertEqual(backends_override, "CUDA" if lane == "cuda" else "ROCm")
+                    # Both single-vendor containers MUST overlap concurrently.
+                    barrier.wait()
+                    events.append(lane)
+                else:
+                    self.assertEqual(lane, "exclusive")
+                    self.assertEqual(backends_override, "CUDA+ROCm")
+                    self.assertEqual(set(events), {"observe", "cuda", "rocm"})
+                    events.append("exclusive")
+                return {
+                    "schema": 1, "scope": "hardware-preflight", "complete": True, "return_code": 0,
+                    "lanes": {lane: {"complete": True, "return_code": 0,
+                                     "tests": [f"V2_{lane}_Contract"], "test_count": 1}},
+                }
+
+            with patch.object(gate, "_run_pr_scope", side_effect=fake_run_scope):
+                merged = gate.run_parallel_gpu_preflight(images("AVX2"), directory)
+            self.assertEqual(events[0], "observe")
+            self.assertEqual(set(events[1:3]), {"cuda", "rocm"})
+            self.assertEqual(events[3], "exclusive")
+            self.assertTrue(merged["complete"])
+            self.assertTrue(merged["parallel_gpu_vendors"])
+            self.assertEqual(set(merged["lanes"]), {"cuda", "rocm", "exclusive"})
+            self.assertTrue((directory / "pr-tests/gpu/hardware-skips.xml").is_file())
+            self.assertTrue((directory / "pr-tests/gpu/pr-tests.json").is_file())
+
+    def test_stage_test_runner_skips_host_cpu_admission_and_records_staged_ref(self):
+        """Cloud ubuntu-24.04 can build and stage AVX512 test-runner without native AVX512."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        base = "ghcr.io/llaminar/llaminar:pr-91"
+        img_id = "sha256:" + "3" * 64
+        manifest = "sha256:" + "4" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stage"
+            with patch.object(gate, "source_identity", return_value=source), \
+                 patch.object(gate, "build", return_value={"test-runner": {"id": img_id}}) as build, \
+                 patch.object(gate, "require_image"), \
+                 patch.object(gate, "require_host_cpu_isa") as cpu, \
+                 patch.object(gate, "stage_runtime", return_value=manifest):
+                self.assertEqual(gate.main([
+                    "--stage-test-runner", "--cpu-isa", "AVX512",
+                    "--image", base, "--output", str(output),
+                ]), 0)
+            cpu.assert_not_called()
+            self.assertEqual(build.call_args.kwargs["roles"], (gate.ImageRole.TEST_RUNNER,))
+            self.assertEqual(build.call_args.kwargs["test_inventory"], gate.TestRunnerInventory.MODEL_FREE)
+            receipt = json.loads((output / "image-gate.json").read_text())
+            self.assertTrue(receipt["complete"])
+            self.assertEqual(receipt["variants"]["AVX512"]["staged_ref"],
+                             f"ghcr.io/llaminar/llaminar@{manifest}")
+            self.assertEqual(receipt["variants"]["AVX512"]["test_runner_image"], img_id)
+
+    def test_aggregate_pr_shards_proves_completeness_and_rejects_defects(self):
+        """Aggregator proves exact disjoint union across host shards + GPU preflight."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        img_id = "sha256:" + "5" * 64
+        for defect in (None, "missing-shard", "duplicate-test", "missing-test", "image-mismatch", "gpu-mismatch"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                shards = root / "shards"
+                for idx in range(2):
+                    if defect == "missing-shard" and idx == 1:
+                        continue
+                    sdir = shards / f"host-shard-{idx}"
+                    gate.write_json(sdir / "image-gate.json", {
+                        "schema": 1, "source": source, "complete": True, "published": False,
+                        "variants": {"AVX2": {
+                            "test_runner_image": ("sha256:" + "9" * 64) if (defect == "image-mismatch" and idx == 1) else img_id,
+                        }},
+                    })
+                    u_tests = [f"V2_Unit_{idx}"]
+                    if defect == "duplicate-test" and idx == 1:
+                        u_tests = ["V2_Unit_0"]
+                    h_tests = [f"V2_Host_{idx}"]
+                    if defect == "missing-test" and idx == 1:
+                        h_tests = []
+                    gate.write_json(sdir / "avx2/pr-tests/pr-tests.json", {
+                        "schema": 1, "scope": "unit-and-host", "complete": True, "return_code": 0,
+                        "shard": {"index": idx, "count": 2},
+                        "total_inventory": {"unit": 2, "host": 2},
+                        "lanes": {
+                            "unit": {"complete": True, "return_code": 0, "tests": u_tests, "test_count": len(u_tests)},
+                            "host": {"complete": True, "return_code": 0, "tests": h_tests, "test_count": len(h_tests)},
+                        },
+                    })
+                gdir = shards / "gpu"
+                gate.write_json(gdir / "image-gate.json", {
+                    "schema": 1, "source": source, "complete": True, "published": False,
+                    "variants": {"AVX2": {"test_runner_image": img_id}},
+                })
+                selected = ["V2_Host_0", "V2_Host_1", "V2_CUDA_0", "V2_ROCm_0", "V2_Exc_0"]
+                if defect == "gpu-mismatch":
+                    selected = [*selected, "V2_Missing_GPU"]
+                gate.write_json(gdir / "avx2/pr-tests/gpu/pr-tests.json", {
+                    "schema": 1, "scope": "hardware-preflight", "complete": True, "return_code": 0,
+                    "qualification": {"schema": 1, "registered": selected, "selected": selected,
+                                      "requirements": {}, "hardware": None, "unqualified": {}},
+                    "lanes": {
+                        "cuda": {"complete": True, "return_code": 0, "tests": ["V2_CUDA_0"], "test_count": 1},
+                        "rocm": {"complete": True, "return_code": 0, "tests": ["V2_ROCm_0"], "test_count": 1},
+                        "exclusive": {"complete": True, "return_code": 0, "tests": ["V2_Exc_0"], "test_count": 1},
+                    },
+                })
+                out = root / "out"
+                with patch.object(gate, "source_identity", return_value=source):
+                    args = ["--cpu-isa", "AVX2", "--pr-gpus", "CUDA+ROCm",
+                            "--aggregate-pr-shards", str(shards),
+                            "--expected-host-shards", "2", "--output", str(out)]
+                    if defect is None:
+                        self.assertEqual(gate.main(args), 0)
+                        rec = json.loads((out / "image-gate.json").read_text())
+                        self.assertTrue(rec["complete"])
+                        self.assertEqual(rec["variants"]["AVX2"]["unit_test_count"], 2)
+                        self.assertEqual(rec["variants"]["AVX2"]["host_test_count"], 2)
+                        self.assertEqual(rec["variants"]["AVX2"]["gpu_test_counts"],
+                                         {"cuda": 1, "rocm": 1, "exclusive": 1})
+                    else:
+                        with self.assertRaises(ValueError):
+                            gate.main(args)
 
     def test_auto_merge_waits_for_protected_pr_gate(self):
         """Only trusted, non-draft PRs arm native auto-merge; no PR code runs."""
@@ -1044,7 +1225,7 @@ esac
         for path in (ROOT / ".github/workflows").glob("*.yml"):
             workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
             for name, job in workflow.get("jobs", {}).items():
-                if job.get("runs-on") not in (["llaminar-xeon-host"], "self-hosted"):
+                if job.get("runs-on") not in (["llaminar-xeon"], "self-hosted"):
                     continue
                 admitted.append(f"{path.name}:{name}")
                 self.assertEqual(job.get("concurrency", workflow.get("concurrency")),

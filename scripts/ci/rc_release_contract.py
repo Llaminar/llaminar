@@ -587,7 +587,7 @@ def render_readme_latest_release(
         cert_link = f" ([certification run]({run_url}))" if run_url else ""
         lines.extend([
             "",
-            f"Certified in parallel on `llaminar-xeon-host`{cert_link} across `4xMI50` (ROCm TP=4) "
+            f"Certified in parallel on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4) "
             "and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production "
             "benchmarks, and 5-phase OpenCode stress:",
             "",

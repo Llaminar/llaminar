@@ -11,6 +11,8 @@ FROM toolchain AS shard
 
 ARG TARGETARCH
 ARG LLAMINAR_BUILD_TYPE=Release
+ARG LLAMINAR_BUILD_DIR=build_v2_release
+ARG LLAMINAR_CMAKE_TARGETS="llaminar2"
 ARG LLAMINAR_CPU_ISA=AVX512
 ARG LLAMINAR_CUDA_ARCHS="80;86;89;90"
 ARG LLAMINAR_ENABLE_CUDA=ON
@@ -25,6 +27,15 @@ ARG LLAMINAR_SHARD_COUNT="1"
 ARG LLAMINAR_SHARD_NONCE=""
 
 WORKDIR /src
+
+# Integration test targets include ROCTX annotations from the ROCm test-deps
+# closure (matching Dockerfile's builder-integration-operation stage).
+COPY scripts/docker/install-rocm-test-deps.sh /tmp/install-rocm-test-deps.sh
+COPY scripts/docker/rocm-release.env /tmp/rocm-release.env
+RUN case "${LLAMINAR_BUILD_TYPE}:${LLAMINAR_ENABLE_ROCM}" in \
+        Integration:ON|Integration+Release:ON) bash /tmp/install-rocm-test-deps.sh ;; \
+    esac \
+ && rm -f /tmp/install-rocm-test-deps.sh /tmp/rocm-release.env
 
 # Match the canonical builder COPY layout verbatim so all source and include
 # paths under /src produce identical ccache and GPU guard-receipt keys.
@@ -47,8 +58,9 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
     set -eu; \
     test -n "${LLAMINAR_SHARD_NONCE}" || true; \
     python3 scripts/ci/build_compile_shard.py \
-        --build-dir build_v2_release \
+        --build-dir "${LLAMINAR_BUILD_DIR}" \
         --source-dir src/v2 \
+        --cmake-target "${LLAMINAR_CMAKE_TARGETS}" \
         --build-type "${LLAMINAR_BUILD_TYPE}" \
         --cpu-isa "${LLAMINAR_CPU_ISA}" \
         --target-arch "${TARGETARCH}" \
@@ -63,7 +75,7 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
         --shard-index "${LLAMINAR_SHARD_INDEX}" \
         --shard-count "${LLAMINAR_SHARD_COUNT}" \
         --export-dir /shard-export \
-    && rm -rf build_v2_release
+    && rm -rf "${LLAMINAR_BUILD_DIR}" build_v2_integration build_v2_release
 
 FROM scratch AS export
 COPY --from=shard /shard-export/ /

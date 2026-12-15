@@ -3,7 +3,7 @@
 # @brief Run parallel QFN 4xMI50 and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
 """Run parallel QFN 4xMI50 and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
 
-Executes inside a single self-hosted Xeon runner job (``llaminar-xeon-host``)
+Executes inside a single self-hosted Xeon runner job (``llaminar-xeon``)
 against the exact already-published immutable GHCR ``AVX512`` runtime image
 for the tagged protected ``master`` commit, while authenticating the matching
 ``AVX2`` and ``ARM64`` GHCR runtime images for zero-rebuild promotion:

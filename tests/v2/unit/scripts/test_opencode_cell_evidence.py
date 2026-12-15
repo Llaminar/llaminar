@@ -343,7 +343,7 @@ class CodingEvidenceTests(unittest.TestCase):
         self.assertEqual(set(workflow['on']), {'push', 'workflow_dispatch'})
         jobs = workflow['jobs']
         self.assertEqual(jobs['certify']['needs'], ['source'])
-        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon-host'])
+        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon'])
         self.assertEqual(jobs['certify']['concurrency']['group'], 'llaminar-xeon-gpu-gate')
         self.assertEqual(jobs['promote']['needs'], ['source', 'certify'])
         from apply_master_ruleset import RELEASE_CERTIFICATION_PHASES
