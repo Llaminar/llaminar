@@ -32,7 +32,7 @@ SCHEMA = 1
 # Add dependencies here when adding a toolchain COPY outside these roots.
 INPUTS = ("Dockerfile", ".dockerignore", "requirements.txt", "scripts/docker",
           "scripts/build", "scripts/ci/toolchain_cache.py",
-          ".github/actions/cache-develop-toolchain/action.yml")
+          ".github/actions/cache-toolchain/action.yml")
 INPUT_LABEL = "org.llaminar.toolchain_inputs"
 ISA_LABEL = "org.llaminar.toolchain_isa"
 INDEX_TYPE = "application/vnd.oci.image.index.v1+json"

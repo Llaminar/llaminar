@@ -670,8 +670,8 @@ GEMM got faster. When the kernel is at the register ceiling, only **register-neu
 ## Step 6: Record the result
 
 - Production high-water marks live in `benchmarks/production/high_water.json`.
-  The certified RC release workflow publishes upward-only marks to `develop`
-  after the RC squash merge into `master`. Follow `llaminar-testing` for the
+  The certified release workflow publishes upward-only marks directly to
+  `master` after a vetted release tag is published. Follow `llaminar-testing` for the
   complete preflight, blessed frozen-history numerical panels, OpenCode stress
   and benchmark gates. Standalone HTTP suites are optional diagnostics; the
   release serving proof comes from OpenCode. Broader mathematical campaigns

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-## @file run_develop_image_gate.py
-# @brief Build the develop images and exercise the PR test inventories in scoped containers.
-"""Build and optionally validate/publish both develop runtime images.
+## @file run_image_gate.py
+# @brief Build the master runtime images and exercise the PR test inventories in scoped containers.
+"""Build and optionally validate/publish both master runtime images.
 
 This intentionally small gate is distinct from the full production
-certification pipeline. The develop push selects build-only publication of
+certification pipeline. A push to master selects build-only publication of
 AVX512 and AVX2 full-backend runtimes without compiling or running test images.
 Hosted jobs stage one verified image each. A final job publishes both by digest.
 The separate PR gate runs the complete CMake-owned Unit inventory and the
 canonical host preflight lane inside a device-free container. AVX2 PRs also
 require every hardware-qualified production preflight test in a separate GPU container.
-Neither policy discovers models, stages a
-corpus, launches a server, runs mathematical parity, E2E, remote MPI, or a
-benchmark, and it never calls an image a certified release artifact.
+Neither policy discovers models, stages a corpus, launches a server, runs
+mathematical parity, E2E, remote MPI, or a benchmark, and it never calls an
+image a certified release artifact.
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ import sys
 import uuid
 
 import docker_paths
-from run_develop_pr_tests import PRTestScope
+from run_pr_tests import PRTestScope
 from production_artifacts import CPUISA, digest, image_identity, write_json, validate_preflight_qualification
 from run_production_cross_host_e2e import CPU_ISA_FEATURES
 from run_production_pipeline import (
@@ -71,16 +71,16 @@ def require_host_cpu_isa(isa: str) -> None:
 def runtime_tag(base: str, isa: str) -> str:
     """Return the public tag for one explicitly named shipping ISA."""
     if isa not in SHIPPING_ISAS:
-        raise ValueError("develop publication requires an explicit shipping ISA")
+        raise ValueError("image publication requires an explicit shipping ISA")
     if not isinstance(base, str) or not base or any(character.isspace() for character in base):
-        raise ValueError("develop image tag must be a nonempty Docker reference without whitespace")
+        raise ValueError("image tag must be a nonempty Docker reference without whitespace")
     return base + ("-avx2" if isa == "AVX2" else "")
 
 
 def revision_tag(base: str, isa: str, revision: str) -> str:
     """Name one source-pinned sibling without changing the public ISA grammar."""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("develop publication requires a full Git revision")
+        raise ValueError("image publication requires a full Git revision")
     return runtime_tag(f"{base}-{revision}", isa)
 
 
@@ -109,7 +109,7 @@ def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
 
     The test runner already contains its immutable model-free executable inventory
     and installed receipt.  Bind only the evidence directory; attaching models
-    or a corpus would make this deliberately model-free develop gate depend on
+    or a corpus would make this deliberately model-free PR gate depend on
     a second, undocumented input surface.
     """
     image = images[ImageRole.TEST_RUNNER.value]["id"]
@@ -117,13 +117,10 @@ def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
         "org.opencontainers.image.revision", "")
     if not (len(image_revision) == 40 and
             all(c in "0123456789abcdef" for c in image_revision)):
-        # Reviewer-93 item 3: source binding needs the exact 40-lower-hex label;
-        # an unlabelled runner image cannot bind, so the revision is omitted
-        # and the diagnostic records the run as UNBOUND.
         image_revision = ""
     prefix = "pr-tests" if scope is PRTestScope.HOST else "pr-tests/gpu"
-    name = "llaminar-develop-" + prefix.replace("/", "-") + "-" + uuid.uuid4().hex
-    command = ["python3", "scripts/ci/run_develop_pr_tests.py",
+    name = "llaminar-" + prefix.replace("/", "-") + "-" + uuid.uuid4().hex
+    command = ["python3", "scripts/ci/run_pr_tests.py",
                "--build-dir", "build_v2_integration",
                "--installed-build-receipt", "/src/installed-tests.json",
                "--output", f"/ci-results/{prefix}"]
@@ -199,11 +196,11 @@ def publish_runtime(images: dict, isa: str, base: str, revision: str,
     pinned = revision_tag(base, isa, revision)
     existing = remote_image_id(pinned)
     if existing is not None and existing != runtime["id"]:
-        raise ValueError("source-pinned develop tag already names different image bytes")
+        raise ValueError("source-pinned master tag already names different image bytes")
     for alias in (pinned, tag):
         run(["docker", "tag", runtime["id"], alias], directory / "publish.log")
         if image_identity(alias)["id"] != runtime["id"]:
-            raise ValueError("develop publication tag no longer names its admitted runtime image")
+            raise ValueError("master publication tag no longer names its admitted runtime image")
         if alias != pinned or existing is None:
             run(["docker", "push", alias], directory / "publish.log")
     return {"tag": tag, "ref_tag": pinned, "image": runtime["id"]}
@@ -218,29 +215,29 @@ def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
         ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Manifest.Digest}}", tag],
         text=True))
     if not isinstance(manifest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest):
-        raise ValueError("develop staging tag has no immutable manifest digest")
+        raise ValueError("master staging tag has no immutable manifest digest")
     if remote_image_id(f"{base.rsplit(':', 1)[0]}@{manifest}") != runtime:
         raise ValueError("staged manifest does not contain the admitted runtime")
     return manifest
 
 
 def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path) -> dict:
-    """Admit both immutable registry images before writing any public develop alias."""
+    """Admit both immutable registry images before writing any public master alias."""
     images = {}
     repository = base.rsplit(":", 1)[0]
     log = directory / "publish.log"
     for isa in SHIPPING_ISAS:
-        lane = json.loads((staging / f"develop-stage-{isa}" / "develop-image-gate.json").read_text())
+        lane = json.loads((staging / f"master-stage-{isa}" / "image-gate.json").read_text())
         variants = lane.get("variants", {})
         if (lane.get("schema") != 1 or lane.get("source") != source or lane.get("image") != base
                 or lane.get("validation") != "build-only" or lane.get("complete") is not True
                 or lane.get("published") is not False or set(variants) != {isa}):
-            raise ValueError(f"invalid develop staging receipt for {isa}")
+            raise ValueError(f"invalid master staging receipt for {isa}")
         variant = variants[isa]
         runtime, manifest = (variant.get(key) for key in ("runtime_image", "staged_manifest"))
         if not all(isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value)
                    for value in (runtime, manifest)):
-            raise ValueError(f"invalid develop staging digest for {isa}")
+            raise ValueError(f"invalid master staging digest for {isa}")
         ref = f"{repository}@{manifest}"
         if remote_image_id(ref) != runtime:
             raise ValueError(f"staged manifest does not contain the admitted {isa} runtime")
@@ -251,16 +248,16 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path)
         pinned = revision_tag(base, isa, source["revision"])
         present = remote_image_id(pinned)
         if present is not None and present != runtime:
-            raise ValueError("source-pinned develop tag already names different image bytes")
+            raise ValueError("source-pinned master tag already names different image bytes")
         images[isa] = (ref, runtime, pinned, present)
     if source_identity() != source:
-        raise ValueError("source changed before develop image publication")
+        raise ValueError("source changed before master image publication")
 
     # Keep the original single-platform manifest when copying a registry tag.
     def copy(ref: str, alias: str, runtime: str) -> None:
         run(["docker", "buildx", "imagetools", "create", "--prefer-index=false", "-t", alias, ref], log)
         if remote_image_id(alias) != runtime:
-            raise ValueError(f"develop publication tag {alias} names unexpected image bytes")
+            raise ValueError(f"master publication tag {alias} names unexpected image bytes")
 
     for ref, runtime, pinned, present in images.values():
         if present is None:
@@ -275,11 +272,11 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path)
 
 
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
-    """Parse only the small explicit surface supported by the develop gate."""
+    """Parse only the small explicit surface supported by the image gate."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True,
                         help="new ignored directory for build or required PR scope evidence")
-    parser.add_argument("--image", help="AVX512 develop runtime tag; AVX2 appends -avx2")
+    parser.add_argument("--image", help="AVX512 master runtime tag; AVX2 appends -avx2")
     parser.add_argument("--build-only", action="store_true",
                         help="build runtime images without compiling or executing Unit/preflight tests")
     publication = parser.add_mutually_exclusive_group()
@@ -325,21 +322,21 @@ def main(argv: list[str] | None = None) -> int:
         for isa in args.cpu_isas:
             require_host_cpu_isa(isa)
     if args.output.exists():
-        raise ValueError("develop image gate output already exists; preserve prior evidence and choose a new directory")
+        raise ValueError("image gate output already exists; preserve prior evidence and choose a new directory")
     args.output.mkdir(parents=True)
     source = source_identity()
     receipt = {"schema": 1, "source": source, "complete": False, "published": False,
                "variants": {}, "image": args.image,
                "validation": "build-only" if args.build_only or args.publish_staged else args.pr_gpus.validation}
-    write_json(args.output / "develop-image-gate.json", receipt)
+    write_json(args.output / "image-gate.json", receipt)
     if args.publish_staged:
         receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output)
         receipt["complete"] = receipt["published"] = True
-        write_json(args.output / "develop-image-gate.json", receipt)
+        write_json(args.output / "image-gate.json", receipt)
         return 0
     for isa in args.cpu_isas:
         if source_identity() != source:
-            raise ValueError("source changed after develop image gate admission")
+            raise ValueError("source changed after image gate admission")
         directory = args.output / isa.lower()
         directory.mkdir()
         build_args = argparse.Namespace(cpu_isa=isa)
@@ -369,9 +366,9 @@ def main(argv: list[str] | None = None) -> int:
                 variant["gpu_test_counts"] = {
                     lane: pr_tests["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes}
         receipt["variants"][isa] = variant
-        write_json(args.output / "develop-image-gate.json", receipt)
+        write_json(args.output / "image-gate.json", receipt)
     if source_identity() != source:
-        raise ValueError("source changed before develop image gate completion")
+        raise ValueError("source changed before image gate completion")
     receipt["complete"] = True
     if args.publish:
         # Both builds and any explicitly selected tests must finish before
@@ -380,9 +377,9 @@ def main(argv: list[str] | None = None) -> int:
             images = {ImageRole.RUNTIME.value: {"id": receipt["variants"][isa]["runtime_image"]}}
             receipt["variants"][isa]["publication"] = publish_runtime(
                 images, isa, args.image, source["revision"], args.output / isa.lower())
-            write_json(args.output / "develop-image-gate.json", receipt)
+            write_json(args.output / "image-gate.json", receipt)
         receipt["published"] = True
-    write_json(args.output / "develop-image-gate.json", receipt)
+    write_json(args.output / "image-gate.json", receipt)
     return 0
 
 
@@ -390,5 +387,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (ValueError, OSError, subprocess.SubprocessError) as error:
-        print(f"[develop-image-gate] ERROR {error}", file=sys.stderr)
+        print(f"[image-gate] ERROR {error}", file=sys.stderr)
         raise SystemExit(1)

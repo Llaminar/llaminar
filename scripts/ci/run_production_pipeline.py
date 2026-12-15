@@ -104,7 +104,7 @@ class TestRunnerInventory(str, Enum):
     """Explicit compiled-test inventories for otherwise identical test runners.
 
     The full production pipeline needs the typed matrix executables for
-    generation and HTTP E2E discovery. The develop image gate instead builds
+    generation and HTTP E2E discovery. The image gate instead builds
     and runs either device-free Unit tests or the complete model-free
     Unit/preflight contract without compiling diagnostic parity matrices.
     """
@@ -958,7 +958,7 @@ def publish(source: dict, directory: Path, finals: dict) -> None:
     branch = os.environ.get("GITHUB_REF", "")
     if (source["dirty"] or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
-            or branch not in ("refs/heads/develop", "refs/heads/master")
+            or branch != "refs/heads/master"
             or os.environ.get("GITHUB_SHA") != source["revision"]):
         raise ValueError("result commit/publication requires an official clean protected-branch CI run")
     remote_head = subprocess.check_output(["git", "ls-remote", "origin", branch], cwd=ROOT, text=True).split()[0]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-## @file test_develop_image_gate.py
-#  @brief Exercise PR and image publication commands, hardware scope and failure evidence.
-"""Device-free contracts for model-free develop PR and image-publication gates.
+## @file test_image_gate.py
+#  @brief Exercise PR and master image publication commands, hardware scope and failure evidence.
+"""Device-free contracts for model-free PR and master image-publication gates.
 
 The x86 PR workflow consumes the shared image driver in independent ISA jobs.
 The native ARM64 PR workflow uses the same CTest execution and evidence
@@ -29,9 +29,9 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 
 import apply_master_ruleset as ruleset
-import run_develop_image_gate as gate
+import run_image_gate as gate
 import prebuilt_test_image
-import run_develop_pr_tests as pr_runner
+import run_pr_tests as pr_runner
 
 
 def images(isa: str) -> dict:
@@ -63,8 +63,8 @@ def hardware(cuda: int = 1, rocm: int = 1) -> dict:
                           for index in range(count))], "directed_peer_access": []}
 
 
-class DevelopImageGateTests(unittest.TestCase):
-    """Keep develop publishing smaller than, and incapable of replacing, certification."""
+class ImageGateTests(unittest.TestCase):
+    """Keep master push publishing smaller than, and incapable of replacing, certification."""
 
     def test_hardware_preflight_covers_every_supported_lane(self):
         """Replay physical cardinality without excluding mixed or multi-rank work."""
@@ -286,15 +286,15 @@ class DevelopImageGateTests(unittest.TestCase):
                 if unit_outcome == 0:
                     self.assertEqual(report["lanes"]["host"]["tests"], ["V2_Integration_HostContract"])
 
-    def test_required_arm64_context_runs_for_ready_develop_prs(self):
+    def test_required_arm64_context_runs_for_ready_master_prs(self):
         """Keep the ARM64 job name and merge-rule context bound to each other."""
-        workflow = yaml.load((ROOT / ".github/workflows/develop-pr-arm64.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/pr-arm64.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(workflow["on"]["pull_request"], {
-            "branches": ["develop"],
+            "branches": ["master"],
             "types": ["opened", "synchronize", "reopened", "ready_for_review"]})
         job = workflow["jobs"]["arm64"]
-        self.assertIn(job["name"], ruleset.DEVELOP_REQUIRED_CHECKS)
+        self.assertIn(job["name"], ruleset.MASTER_REQUIRED_CHECKS)
         self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
         self.assertEqual(job["if"], "${{ !github.event.pull_request.draft }}")
 
@@ -409,11 +409,11 @@ class DevelopImageGateTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_publish_requires_both_shipping_isas(self):
-        """A partial local diagnosis can never overwrite a public develop tag."""
+        """A partial local diagnosis can never overwrite a public master tag."""
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaises(SystemExit) as error:
                 gate.parse_arguments(["--output", str(Path(temporary) / "out"), "--publish",
-                                      "--image", "ghcr.io/llaminar/llaminar:develop",
+                                      "--image", "ghcr.io/llaminar/llaminar:master",
                                       "--cpu-isa", "AVX2"])
         self.assertEqual(error.exception.code, 2)
 
@@ -445,19 +445,19 @@ class DevelopImageGateTests(unittest.TestCase):
                  patch.object(gate, "run_pr_tests") as tests, \
                  patch.object(gate, "publish_runtime", side_effect=publish):
                 self.assertEqual(gate.main(["--output", str(output), "--build-only", "--publish",
-                                            "--image", "ghcr.io/llaminar/llaminar:develop"]), 0)
+                                            "--image", "ghcr.io/llaminar/llaminar:master"]), 0)
             tests.assert_not_called()
             cpu_admission.assert_not_called()
             self.assertEqual(events, [("build", "AVX512"), ("build", "AVX2"),
                                       ("publish", "AVX512"), ("publish", "AVX2")])
-            receipt = json.loads((output / "develop-image-gate.json").read_text())
+            receipt = json.loads((output / "image-gate.json").read_text())
             self.assertTrue(receipt["complete"])
             self.assertTrue(receipt["published"])
             self.assertEqual(receipt["validation"], "build-only")
             for variant in receipt["variants"].values():
                 self.assertEqual(set(variant), {"runtime_image", "publication"})
             self.assertEqual(receipt["variants"]["AVX2"]["publication"]["ref_tag"],
-                             "ghcr.io/llaminar/llaminar:develop-" + "a" * 40 + "-avx2")
+                             "ghcr.io/llaminar/llaminar:master-" + "a" * 40 + "-avx2")
 
     def test_second_build_failure_prevents_every_registry_mutation(self):
         """A successful first ISA cannot conceal failure of the second build."""
@@ -470,14 +470,14 @@ class DevelopImageGateTests(unittest.TestCase):
                  patch.object(gate, "publish_runtime") as publish:
                 with self.assertRaisesRegex(RuntimeError, "build red"):
                     gate.main(["--output", str(output), "--build-only", "--publish",
-                               "--image", "ghcr.io/llaminar/llaminar:develop"])
+                               "--image", "ghcr.io/llaminar/llaminar:master"])
             publish.assert_not_called()
-            self.assertFalse(json.loads((output / "develop-image-gate.json").read_text())["complete"])
+            self.assertFalse(json.loads((output / "image-gate.json").read_text())["complete"])
 
     def test_hosted_stage_builds_and_uploads_one_runtime(self):
-        """Staging has an ISA-specific receipt and leaves the develop aliases to the publisher."""
+        """Staging has an ISA-specific receipt and leaves the master aliases to the publisher."""
         source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
-        base = "ghcr.io/llaminar/llaminar:develop"
+        base = "ghcr.io/llaminar/llaminar:master"
         runtime = "sha256:" + "1" * 64
         manifest = "sha256:" + "2" * 64
         with tempfile.TemporaryDirectory() as temporary:
@@ -501,7 +501,7 @@ class DevelopImageGateTests(unittest.TestCase):
                 ["docker", "push", base + "-staging-avx2"],
             ])
             remote.assert_called_once_with(base.rsplit(":", 1)[0] + "@" + manifest)
-            receipt = json.loads((output / "develop-image-gate.json").read_text())
+            receipt = json.loads((output / "image-gate.json").read_text())
             self.assertTrue(receipt["complete"])
             self.assertFalse(receipt["published"])
             self.assertEqual(receipt["variants"], {"AVX2": {
@@ -510,7 +510,7 @@ class DevelopImageGateTests(unittest.TestCase):
     def test_hosted_publish_verifies_both_sources_before_copying_registry_manifests(self):
         """A missing, stale, mislabeled or conflicting lane cannot publish either ISA."""
         source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
-        base = "ghcr.io/llaminar/llaminar:develop"
+        base = "ghcr.io/llaminar/llaminar:master"
         for defect in (None, "missing", "foreign-tree", "foreign-isa", "different-config", "pinned-conflict"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -533,9 +533,9 @@ class DevelopImageGateTests(unittest.TestCase):
                     }}}
                     if negative == "pinned-conflict":
                         registry[gate.revision_tag(base, isa, source["revision"])] = "sha256:" + "f" * 64
-                    artifact = root / f"develop-stage-{isa}"
+                    artifact = root / f"master-stage-{isa}"
                     artifact.mkdir()
-                    gate.write_json(artifact / "develop-image-gate.json", {
+                    gate.write_json(artifact / "image-gate.json", {
                         "schema": 1, "source": {**source, "tree": "foreign"} if negative == "foreign-tree" else source,
                         "image": base, "validation": "build-only", "complete": True, "published": False,
                         "variants": {isa: {"runtime_image": runtime, "staged_manifest": manifest}},
@@ -563,7 +563,7 @@ class DevelopImageGateTests(unittest.TestCase):
                             *(gate.runtime_tag(base, isa) for isa in gate.SHIPPING_ISAS),
                         ])
                     build.assert_not_called()
-                receipt = json.loads((output / "develop-image-gate.json").read_text())
+                receipt = json.loads((output / "image-gate.json").read_text())
                 self.assertEqual(receipt["complete"], defect is None)
                 self.assertEqual(receipt["published"], defect is None)
                 if defect is None:
@@ -572,7 +572,7 @@ class DevelopImageGateTests(unittest.TestCase):
     def test_ref_tag_is_immutable_and_published_before_mutable_branch(self):
         source = "a" * 40
         runtime = {"runtime": {"id": "sha256:" + "1" * 64}}
-        base = "ghcr.io/llaminar/llaminar:develop"
+        base = "ghcr.io/llaminar/llaminar:master"
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             with patch.object(gate, "remote_image_id", return_value=None), \
@@ -653,10 +653,10 @@ class DevelopImageGateTests(unittest.TestCase):
     def test_ci_replaces_the_step_shell_with_the_cancellable_driver(self):
         """The selected CI steps deliver cancellation directly to the image gate."""
         workflows = ROOT / ".github/workflows"
-        driver = "python3 scripts/ci/run_develop_image_gate.py"
+        driver = "python3 scripts/ci/run_image_gate.py"
         for workflow, job in (
-            ("develop-pr-tests.yml", "unit"),
-            ("develop-image-isa.yml", "runtime"),
+            ("pr-tests.yml", "unit"),
+            ("master-image-isa.yml", "runtime"),
             ("ci.yml", "publish"),
         ):
             with self.subTest(workflow=workflow, job=job):
@@ -674,14 +674,14 @@ class DevelopImageGateTests(unittest.TestCase):
 
     def test_ci_stages_each_isa_after_its_own_toolchain_job(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("exec python3 scripts/ci/run_develop_image_gate.py", workflow)
+        self.assertIn("exec python3 scripts/ci/run_image_gate.py", workflow)
         policy = yaml.load(workflow, Loader=yaml.BaseLoader)
-        job = policy["jobs"]["develop-images"]
+        job = policy["jobs"]["master-images"]
         self.assertEqual(job["strategy"], {"fail-fast": "false", "matrix": {"cpu_isa": list(gate.SHIPPING_ISAS)}})
-        self.assertEqual(job["uses"], "./.github/workflows/develop-image-isa.yml")
+        self.assertEqual(job["uses"], "./.github/workflows/master-image-isa.yml")
         self.assertEqual(job["with"], {"cpu-isa": "${{ matrix.cpu_isa }}"})
         self.assertEqual(policy["concurrency"], {
-            "group": "llaminar-develop-images", "cancel-in-progress": "true"})
+            "group": "llaminar-master-images", "cancel-in-progress": "true"})
         reusable_path = ROOT / job["uses"]
         reusable = yaml.load(reusable_path.read_text(), Loader=yaml.BaseLoader)["jobs"]
         preparation, runtime = reusable["toolchain"], reusable["runtime"]
@@ -694,7 +694,7 @@ class DevelopImageGateTests(unittest.TestCase):
         buildx = next(step for step in steps if step.get("uses") == "docker/setup-buildx-action@v4")
         self.assertEqual(buildx["with"]["driver"], "docker-container")
         self.assertNotEqual(buildx["with"].get("keep-state"), "true")
-        cold_build, = [step for step in prepare_steps if step.get("uses") == "./.github/actions/cache-develop-toolchain"]
+        cold_build, = [step for step in prepare_steps if step.get("uses") == "./.github/actions/cache-toolchain"]
         self.assertEqual(cold_build["with"], {"cpu-isa": "${{ inputs.cpu-isa }}"})
         self.assertEqual(cold_build["if"], "steps.lookup.outputs.cache-hit != 'true'")
         first_lookup, ready = [step for step in prepare_steps if step.get("uses") == "actions/cache/restore@v5"]
@@ -711,21 +711,21 @@ class DevelopImageGateTests(unittest.TestCase):
         self.assertLess(steps.index(restore), steps.index(verify))
         self.assertLess(steps.index(verify), steps.index(staging))
         self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
-        self.assertIn("exec python3 scripts/ci/run_develop_image_gate.py", staging["run"])
+        self.assertIn("exec python3 scripts/ci/run_image_gate.py", staging["run"])
         self.assertIn("--build-only", staging["run"])
         self.assertEqual(staging["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "read-write")
-        self.assertIn(':build-cache-develop"', staging["run"])
+        self.assertIn(':build-cache-master"', staging["run"])
         self.assertIn('--cpu-isa "$CPU_ISA"', staging["run"])
         self.assertIn("kernel.core_pattern=/proc/llaminar-core-disabled", reusable_path.read_text())
         publisher = policy["jobs"]["publish"]
         self.assertEqual(publisher["runs-on"], "ubuntu-24.04")
-        self.assertEqual(publisher["needs"], "develop-images")
+        self.assertEqual(publisher["needs"], "master-images")
         self.assertTrue(any("--publish-staged" in step.get("run", "") for step in publisher["steps"]))
 
     def test_failed_job_logs_survive_a_killed_build_and_a_missing_sibling_log(self):
         """Replay a killed build's GitHub transcript without needing a live runner or network."""
         workflows = ROOT / ".github/workflows"
-        for caller, build in (("develop-pr.yml", "unit"), ("ci.yml", "develop-images")):
+        for caller, build in (("pr.yml", "unit"), ("ci.yml", "master-images")):
             job = yaml.load((workflows / caller).read_text(), Loader=yaml.BaseLoader)["jobs"]["failed-job-logs"]
             if caller == "ci.yml":
                 self.assertEqual(job["needs"], [build, "publish"])
@@ -770,12 +770,12 @@ esac
             self.assertEqual([p.name for p in logs.iterdir()], ["AVX512-13.log"])
             self.assertEqual((logs / "AVX512-13.log").read_text(), "https://cache.example/blob?[redacted]\nexit code 137\n")
 
-    def test_develop_pr_runs_both_isas_on_separate_dedicated_runners(self):
+    def test_pr_runs_both_isas_on_separate_dedicated_runners(self):
         """Exercise the real PR command, not a separately invented argument set."""
-        workflow = yaml.load((ROOT / ".github/workflows/develop-pr.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/pr.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow["on"]), {"pull_request"})
-        self.assertEqual(workflow["on"]["pull_request"]["branches"], ["develop"])
+        self.assertEqual(workflow["on"]["pull_request"]["branches"], ["master"])
         self.assertEqual(set(workflow["on"]["pull_request"]["types"]),
                          {"opened", "synchronize", "reopened", "ready_for_review"})
         self.assertEqual(workflow["permissions"], {"contents": "read"})
@@ -783,19 +783,19 @@ esac
         self.assertEqual(set(workflow["jobs"]), {"unit", "failed-job-logs"})
         job = workflow["jobs"]["unit"]
         self.assertEqual(job["uses"],
-                         "Llaminar/llaminar/.github/workflows/develop-pr-tests.yml@develop")
+                         "Llaminar/llaminar/.github/workflows/pr-tests.yml@master")
         # Drafts allocate no runner, while ready_for_review enters this gate.
         self.assertEqual(job["if"],
                          "github.event.pull_request.head.repo.full_name == github.repository && "
                          "!github.event.pull_request.draft")
-        reusable = yaml.load((ROOT / ".github/workflows/develop-pr-tests.yml").read_text(),
+        reusable = yaml.load((ROOT / ".github/workflows/pr-tests.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(set(reusable["on"]), {"workflow_call"})
         self.assertEqual(reusable["permissions"], {"contents": "read"})
         caller = job
         job = reusable["jobs"]["unit"]
         self.assertEqual(job["concurrency"], {
-            "group": "llaminar-develop-pr-${{ github.event.pull_request.number }}-${{ matrix.cpu_isa }}",
+            "group": "llaminar-pr-${{ github.event.pull_request.number }}-${{ matrix.cpu_isa }}",
             "cancel-in-progress": "true"})
         self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
         self.assertEqual(job["strategy"], {"fail-fast": "false", "max-parallel": "2",
@@ -806,16 +806,16 @@ esac
                  "check_name": "Unit + host (AVX512)"}]}})
         self.assertEqual(len({row["runner"] for row in job["strategy"]["matrix"]["include"]}), 2)
         self.assertEqual(f"{caller['name']} / {job['name']}",
-                         "Develop PR / ${{ matrix.check_name }}")
+                         "PR / ${{ matrix.check_name }}")
         self.assertIn("github.event_name == 'pull_request'", job["if"])
-        self.assertIn("github.base_ref == 'develop'", job["if"])
+        self.assertIn("github.base_ref == 'master'", job["if"])
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
         self.assertIn("!github.event.pull_request.draft", job["if"])
         steps = job["steps"]
         actions = {step["uses"] for step in steps if "uses" in step}
         self.assertEqual(actions, {"actions/checkout@v6", "docker/setup-buildx-action@v4",
                                    "actions/upload-artifact@v4",
-                                   "./.github/actions/cache-develop-toolchain"})
+                                   "./.github/actions/cache-toolchain"})
         checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v6")
         self.assertEqual(checkout["with"], {
             "submodules": "false", "lfs": "false", "persist-credentials": "false"})
@@ -825,7 +825,7 @@ esac
         commands = [step["run"] for step in steps if "run" in step]
         self.assertEqual(len(commands), 2)
         self.assertEqual(buildx["with"]["keep-state"], "true")
-        self.assertEqual(buildx["with"]["name"], "llaminar-develop")
+        self.assertEqual(buildx["with"]["name"], "llaminar-master")
         self.assertNotIn("cleanup", buildx["with"])
         self.assertNotIn("sudo", "\n".join(commands))
         build_step = next(step for step in steps if "exec python3" in step.get("run", ""))
@@ -838,7 +838,7 @@ esac
         self.assertIn("/*/pr-tests/**", artifact["with"]["path"])
         for isa in job["strategy"]["matrix"]["cpu_isa"]:
             command = shlex.split(commands[-1].split("exec ", 1)[1].replace("\\\n", ""))
-            self.assertEqual(command[:2], ["python3", "scripts/ci/run_develop_image_gate.py"])
+            self.assertEqual(command[:2], ["python3", "scripts/ci/run_image_gate.py"])
             arguments = command[2:]
             arguments[arguments.index("--cpu-isa") + 1] = isa
             gpu_policy = next(row["pr_gpus"] for row in job["strategy"]["matrix"]["include"]
@@ -846,8 +846,6 @@ esac
             arguments[arguments.index("--pr-gpus") + 1] = gpu_policy
             policy = gate.parse_arguments(arguments)
             self.assertEqual(policy.pr_gpus.value, gpu_policy)
-            # develop's protected caller supplies only the ISA and output on
-            # the first PR introducing GPU coverage. Exercise its actual argv.
             protected = gate.parse_arguments(["--cpu-isa", isa, "--output", "/unused"])
             self.assertIs(protected.pr_gpus, policy.pr_gpus)
             self.assertEqual(policy.cpu_isas, [isa])
@@ -887,7 +885,7 @@ esac
                 cpu_admission.assert_called_once_with(isa)
                 self.assertEqual(events, [("build", isa),
                                          ("unit", f"test-runner-{isa.lower()}")])
-                receipt = json.loads((output / "develop-image-gate.json").read_text())
+                receipt = json.loads((output / "image-gate.json").read_text())
                 self.assertTrue(receipt["complete"])
                 self.assertFalse(receipt["published"])
                 self.assertEqual(set(receipt["variants"]), {isa})
@@ -895,12 +893,12 @@ esac
                 self.assertEqual(receipt["variants"][isa]["unit_test_count"], 1)
                 self.assertEqual(receipt["variants"][isa]["host_test_count"], 1)
 
-    def test_develop_auto_merge_waits_for_protected_pr_gate(self):
+    def test_auto_merge_waits_for_protected_pr_gate(self):
         """Only trusted, non-draft PRs arm native auto-merge; no PR code runs."""
-        workflow = yaml.load((ROOT / ".github/workflows/develop-auto-merge.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/auto-merge.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow["on"]), {"pull_request_target"})
-        self.assertEqual(workflow["on"]["pull_request_target"]["branches"], ["develop"])
+        self.assertEqual(workflow["on"]["pull_request_target"]["branches"], ["master"])
         self.assertEqual(set(workflow["on"]["pull_request_target"]["types"]),
                          {"opened", "reopened", "synchronize", "ready_for_review", "edited"})
         self.assertEqual(workflow["permissions"],
@@ -938,7 +936,7 @@ esac
 
     def test_owner_job_migrates_native_merge_identity_for_the_current_head(self):
         """Execute the shipped workflow shell for new and previously armed PRs."""
-        workflow = yaml.load((ROOT / ".github/workflows/develop-auto-merge.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/auto-merge.yml").read_text(),
                              Loader=yaml.BaseLoader)
         command = workflow["jobs"]["arm-owner"]["steps"][-1]["run"]
         repo = "Llaminar/llaminar"
@@ -961,7 +959,7 @@ esac
                     ("dbsanfte", "edited", 3513358, "b" * 40, [])]:
                 with self.subTest(login=login, action=action, author=author, source=source):
                     fixture.write_text(json.dumps({"head": {"sha": source, "repo": {"full_name": repo}},
-                        "base": {"ref": "develop"}, "user": {"id": author}, "draft": False,
+                        "base": {"ref": "master"}, "user": {"id": author}, "draft": False,
                         "state": "open", "auto_merge": {"enabled_by": {"login": login}} if login else None}))
                     log.write_text("")
                     result = subprocess.run(["bash", "-c", command], capture_output=True, text=True,
@@ -976,7 +974,7 @@ esac
         values = yaml.load((ROOT / "scripts/ci/arc/llaminar-xeon-host-docker-values.yaml")
                            .read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(values["maxRunners"], "1")
-        expected = {"group": "llaminar-develop-image-gate",
+        expected = {"group": "llaminar-xeon-gpu-gate",
                     "cancel-in-progress": "false", "queue": "max"}
         admitted = []
         for path in (ROOT / ".github/workflows").glob("*.yml"):
@@ -1003,7 +1001,7 @@ esac
                 # The log wrapper receives the real canonical prerequisite
                 # command as positional arguments, retaining its exit status.
                 self.assertEqual(invocation[-8:], [
-                    "python3", "scripts/ci/run_develop_pr_tests.py",
+                    "python3", "scripts/ci/run_pr_tests.py",
                     "--build-dir", "build_v2_integration",
                     "--installed-build-receipt", "/src/installed-tests.json",
                     "--output", "/ci-results/pr-tests"])
@@ -1022,7 +1020,7 @@ esac
             retirement = retire.call_args.args[0]
             self.assertEqual(retirement[:3], ["docker", "rm", "-f"])
             self.assertEqual(len(retirement), 4)
-            self.assertTrue(retirement[3].startswith("llaminar-develop-pr-tests-"))
+            self.assertTrue(retirement[3].startswith("llaminar-pr-tests-"))
 
     def test_pr_receipt_cannot_omit_or_skip_the_host_lane(self):
         """The outer image transaction rejects incomplete and broader receipts."""

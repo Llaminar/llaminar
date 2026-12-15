@@ -1,17 +1,17 @@
-# @file develop-pr-arm64.yml
+# @file pr-arm64.yml
 # @brief Build native Linux ARM64 Llaminar and run its model-free PR test scope.
-name: Develop PR — ARM64
+name: PR — ARM64
 
 on:
   pull_request:
-    branches: [develop]
+    branches: [master]
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
 
 concurrency:
-  group: develop-pr-arm64-${{ github.event.pull_request.number }}
+  group: pr-arm64-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -33,7 +33,7 @@ jobs:
           driver-opts: |
             image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
           cache-binary: false
-      - uses: ./.github/actions/cache-develop-toolchain
+      - uses: ./.github/actions/cache-toolchain
         id: toolchain
         with:
           cpu-isa: NEON
@@ -148,7 +148,7 @@ jobs:
             --cap-add=SYS_NICE --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
             --env LLAMINAR_FORCE_CPU_ONLY_STARTUP=1 \
             --mount "type=bind,source=$RUNNER_TEMP/llaminar-arm64-evidence,target=/evidence" \
-            "$image" python3 scripts/ci/run_develop_pr_tests.py --arm64 \
+            "$image" python3 scripts/ci/run_pr_tests.py --arm64 \
               --build-dir build_v2_integration --installed-build-receipt /src/installed-tests.json \
               --output /evidence/tests
       - name: Export the BuildKit compiler cache mount
@@ -213,7 +213,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: develop-pr-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr-arm64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/llaminar-arm64-evidence/
             ${{ runner.temp }}/llaminar-toolchains/neon-toolchain.json

@@ -84,7 +84,7 @@ class ToolchainCacheTests(unittest.TestCase):
                            "requirements.txt": "dependency==1\n", "scripts/docker/seed": "SDK1\n",
                            "scripts/build/guard.py": "policy = 1\n", "src/source.cpp": "version1\n",
                            "scripts/ci/toolchain_cache.py": "schema = 1\n",
-                           ".github/actions/cache-develop-toolchain/action.yml": "name: policy\n"}.items():
+                           ".github/actions/cache-toolchain/action.yml": "name: policy\n"}.items():
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(data)
@@ -106,7 +106,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_split_jobs_resolve_the_existing_toolchain_cache_keys(self):
         """Run the workflow shell steps against a committed dependency fixture for both ISAs."""
-        workflow = ROOT / ".github/workflows/develop-image-isa.yml"
+        workflow = ROOT / ".github/workflows/master-image-isa.yml"
         jobs = yaml.safe_load(workflow.read_text())["jobs"]
         commands = [next(step["run"] for step in job["steps"] if step.get("id") == "toolchain-cache")
                     for job in jobs.values()]
@@ -133,7 +133,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_sdk_cache_upload_failure_is_independent_of_toolchain_build_status(self):
         """Only publishing intermediate layers can fail independently of the build."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         steps = action["runs"]["steps"]
         checkpoint = next(step for step in steps if step.get("with", {}).get("target") == "gpu-sdk")
         cache_export = dict(field.split("=", 1) for field in checkpoint["with"]["cache-to"].split(","))
@@ -144,7 +144,7 @@ class ToolchainCacheTests(unittest.TestCase):
 
     def test_dedicated_avx512_cache_miss_uses_the_persistent_builder(self):
         """A warm AVX512 worker can produce a verified OCI image without a remote SDK round-trip."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         checkpoint, avx512, avx2 = [step for step in action["runs"]["steps"]
                                     if step.get("with", {}).get("target") in {"gpu-sdk", "toolchain"}
                                     and "NEON" not in step["if"]]
@@ -162,7 +162,7 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertEqual(cache.identity(tree, "AVX512"), before)
         self.assertNotEqual(cache.identity(tree, "AVX2")["fingerprint"], before["fingerprint"])
         for name in ("Dockerfile", ".dockerignore", "requirements.txt", "scripts/docker/seed", "scripts/build/guard.py",
-                     "scripts/ci/toolchain_cache.py", ".github/actions/cache-develop-toolchain/action.yml"):
+                     "scripts/ci/toolchain_cache.py", ".github/actions/cache-toolchain/action.yml"):
             previous = cache.identity(tree, "AVX512")
             with (self.repo / name).open("a") as stream:
                 stream.write("changed\n")
@@ -204,8 +204,8 @@ class ToolchainCacheTests(unittest.TestCase):
         self.assertIn(f"build_context={context}", output.read_text().splitlines())
 
     def test_arm64_pr_and_publication_share_the_neon_cache_contract(self):
-        """Require authenticated inputs and keep registry writes on trusted develop jobs."""
-        action = yaml.safe_load((ROOT / ".github/actions/cache-develop-toolchain/action.yml").read_text())
+        """Require authenticated inputs and keep registry writes on trusted master jobs."""
+        action = yaml.safe_load((ROOT / ".github/actions/cache-toolchain/action.yml").read_text())
         neon_steps = [step for step in action["runs"]["steps"] if "NEON" in step.get("if", "")]
         restore, checkpoint, toolchain, verify, save = neon_steps
         self.assertEqual(restore["with"], save["with"])
@@ -222,13 +222,13 @@ class ToolchainCacheTests(unittest.TestCase):
             self.assertIn("LLAMINAR_ENABLE_ROCM=OFF", step["with"]["build-args"])
         self.assertIn("--github-output", verify["run"])
         workflows = ROOT / ".github/workflows"
-        pr = yaml.load((workflows / "develop-pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
+        pr = yaml.load((workflows / "pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
         publication = yaml.load((workflows / "ci.yml").read_text(), Loader=yaml.BaseLoader)
         pr_steps = pr["jobs"]["arm64"]["steps"]
-        publication_steps = publication["jobs"]["develop-arm64"]["steps"]
+        publication_steps = publication["jobs"]["master-arm64"]["steps"]
         for steps in (pr_steps, publication_steps):
             cache_step = next(step for step in steps if step.get("id") == "toolchain")
-            self.assertEqual(cache_step["uses"], "./.github/actions/cache-develop-toolchain")
+            self.assertEqual(cache_step["uses"], "./.github/actions/cache-toolchain")
             self.assertEqual(cache_step["with"]["cpu-isa"], "NEON")
         # The PR builds through shell `docker buildx build` commands.  Every one
         # must consume the admitted NEON toolchain context, and none may write

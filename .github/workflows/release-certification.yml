@@ -1,19 +1,38 @@
-# RC jobs share the Xeon host queue, including metadata checkouts.
-# Every model phase uses its authenticated frozen develop source.
-name: Master PR — release candidate certification
-run-name: 'master PR #${{ github.event.pull_request.number }} — ${{ github.event.pull_request.head.sha }}'
+# Release certification jobs share the Xeon host queue, including metadata checkouts.
+# Every model phase uses its authenticated source-pinned master image pair.
+name: Release certification (master commit)
+run-name: 'release certification — ${{ inputs.revision || github.sha }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full 40-hex master commit SHA to certify (blank certifies HEAD of master)
+        required: false
+        type: string
+
 permissions:
   contents: read
   packages: read
   actions: read
-  pull-requests: read
+
+concurrency:
+  group: llaminar-release-cert-${{ inputs.revision || github.sha }}
+  cancel-in-progress: false
+
 jobs:
   source:
-    if: ${{ !github.event.pull_request.draft }}
-    name: Admit frozen RC image source
+    if: github.ref == 'refs/heads/master'
+    name: Admit master release source
     runs-on:
       - llaminar-xeon-host
     timeout-minutes: 300
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      source_revision: ${{ steps.admit.outputs.source_revision }}
     steps:
       - name: Retire legacy checkout evidence before Actions cleans the worktree
         shell: bash
@@ -23,45 +42,48 @@ jobs:
           if [[ -d "$legacy" ]]; then
             docker run --rm --user 0:0 --entrypoint /bin/rm \
               --mount "type=bind,src=$legacy,dst=/legacy" \
-              "ghcr.io/${GITHUB_REPOSITORY,,}:develop-avx2" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
               -rf /legacy/published-preflight /legacy/published-benchmarks
           fi
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ inputs.revision || github.sha }}
           fetch-depth: 0
           submodules: false
           lfs: false
           persist-credentials: false
       - uses: ./.github/actions/ensure-github-cli
-      - name: Admit the frozen develop → RC source tree
+      - name: Admit the exact master commit on protected history
         id: admit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci/release_candidate.py --output "$RUNNER_TEMP/rc-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source.json"
-          --github-output "$GITHUB_OUTPUT"
-      - name: Wait for the admitted source-pinned develop image pair
+          REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ inputs.revision || github.sha }}
+        run: |
+          python3 scripts/ci/release_source.py \
+            --repository "$REPOSITORY" \
+            --revision "$TARGET_SHA" \
+            --output "$RUNNER_TEMP/release-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Wait for the admitted source-pinned master image pair
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_SHA: ${{ steps.admit.outputs.source_revision }}
           REPOSITORY: ${{ github.repository }}
-        run: python3 scripts/ci/wait_for_develop_image_gate.py --repository "$REPOSITORY" --revision "$SOURCE_SHA"
-          --frozen-rc
+        run: |
+          python3 scripts/ci/wait_for_master_image_gate.py \
+            --repository "$REPOSITORY" \
+            --revision "$SOURCE_SHA" \
+            --allow-ancestor
       - uses: actions/upload-artifact@v4
         with:
-          name: pr-rc-source-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/rc-source-${{ github.run_id }}-${{ github.run_attempt }}/source.json
+          name: release-source-${{ steps.admit.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-source-${{ github.run_id }}-${{ github.run_attempt }}/source.json
           if-no-files-found: error
           retention-days: 90
           overwrite: true
-    outputs:
-      source_revision: ${{ steps.admit.outputs.source_revision }}
-    concurrency:
-      group: llaminar-develop-image-gate
-      cancel-in-progress: false
-      queue: max
+
   preflight:
-    if: ${{ !github.event.pull_request.draft }}
     name: Full production preflight (AVX512 and AVX2)
     needs:
       - source
@@ -69,7 +91,7 @@ jobs:
       - llaminar-xeon-host
     timeout-minutes: 720
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
     steps:
@@ -86,7 +108,7 @@ jobs:
           if [[ -d "$legacy" ]]; then
             docker run --rm --user 0:0 --entrypoint /bin/rm \
               --mount "type=bind,src=$legacy,dst=/legacy" \
-              "ghcr.io/${GITHUB_REPOSITORY,,}:develop-avx2" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
               -rf /legacy/published-preflight /legacy/published-benchmarks
           fi
       - uses: actions/checkout@v6
@@ -111,29 +133,29 @@ jobs:
         run: |
           set -euo pipefail
           exec python3 scripts/ci/run_published_image_suite.py preflight \
-            --repository "$REPOSITORY" --branch develop \
-            --image "ghcr.io/${REPOSITORY,,}:develop-$HEAD_SHA" \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
             --expected-source-revision "$HEAD_SHA" \
-            --output "$RUNNER_TEMP/llaminar-pr-preflight-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/llaminar-release-preflight-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - name: Retain compact authenticated preflight evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: |-
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/images.json
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/all-cells.json
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/preflight-receipt.json
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/*.log
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/build-timeline.jsonl
-            ${{ runner.temp }}/llaminar-pr-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/prerequisites/**
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/images.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/all-cells.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/preflight-receipt.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/*.log
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/build-timeline.jsonl
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/prerequisites/**
           if-no-files-found: warn
           retention-days: 90
           overwrite: true
+
   accuracy:
-    if: ${{ !github.event.pull_request.draft }}
     name: PyTorch accuracy panels (AVX512 and AVX2)
     needs:
       - source
@@ -143,7 +165,7 @@ jobs:
     # Platform ceiling only; native cell watchdogs and numerical work stay unchanged.
     timeout-minutes: 7200
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
     steps:
@@ -160,7 +182,7 @@ jobs:
           lfs: false
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/accuracy-preflight
       - uses: docker/setup-buildx-action@v4
         with:
@@ -177,30 +199,30 @@ jobs:
         run: |
           set -euo pipefail
           exec python3 scripts/ci/run_published_image_suite.py accuracy \
-            --repository "$REPOSITORY" --branch develop \
-            --image "ghcr.io/${REPOSITORY,,}:develop-$HEAD_SHA" \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
             --expected-source-revision "$HEAD_SHA" \
             --preflight-bundle "$RUNNER_TEMP/accuracy-preflight" \
-            --output "$RUNNER_TEMP/llaminar-pr-accuracy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            --output "$RUNNER_TEMP/llaminar-release-accuracy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - name: Retain panel CSVs and original production fixture evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: |-
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/accuracy-receipt.json
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.json
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/outer-cleanup.json
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.csv
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.log
-            !${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/native/**/run.json
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/*.log
-            ${{ runner.temp }}/llaminar-pr-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.txt
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/accuracy-receipt.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/outer-cleanup.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.csv
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.log
+            !${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/native/**/run.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/*.log
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.txt
           if-no-files-found: error
           retention-days: 90
           overwrite: true
+
   coding_matrix:
-    if: ${{ !github.event.pull_request.draft }}
     name: Admit post-accuracy coding matrix
     needs:
       - source
@@ -208,6 +230,10 @@ jobs:
     runs-on:
       - llaminar-xeon-host
     timeout-minutes: 30
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
@@ -218,11 +244,11 @@ jobs:
           lfs: false
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-preflight
       - uses: actions/download-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-accuracy
       - name: Derive every blessed cell on both shipping ISAs
         id: matrix
@@ -234,12 +260,8 @@ jobs:
             --accuracy-bundle "$RUNNER_TEMP/coding-accuracy" \
             --expected-source-revision "$HEAD_SHA" \
             --output "$RUNNER_TEMP/coding-matrix.json" --github-output "$GITHUB_OUTPUT"
-    concurrency:
-      group: llaminar-develop-image-gate
-      cancel-in-progress: false
-      queue: max
+
   coding_cells:
-    if: ${{ !github.event.pull_request.draft }}
     name: OpenCode ${{ matrix.cpu_isa }} — ${{ matrix.case }}
     needs:
       - source
@@ -252,7 +274,7 @@ jobs:
       max-parallel: 1
       matrix: ${{ fromJSON(needs.coding_matrix.outputs.matrix) }}
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
     steps:
@@ -269,11 +291,11 @@ jobs:
           lfs: false
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-preflight
       - uses: actions/download-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-accuracy
       - uses: docker/setup-buildx-action@v4
         with:
@@ -292,8 +314,8 @@ jobs:
           CODING_ARTIFACT: ${{ matrix.artifact_id }}
         run: |
           exec python3 scripts/ci/run_published_image_suite.py opencode \
-            --repository "$REPOSITORY" --branch develop \
-            --image "ghcr.io/${REPOSITORY,,}:develop-$HEAD_SHA" \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
             --expected-source-revision "$HEAD_SHA" \
             --preflight-bundle "$RUNNER_TEMP/coding-preflight" \
             --accuracy-bundle "$RUNNER_TEMP/coding-accuracy" \
@@ -303,22 +325,26 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-coding-cell-${{ matrix.artifact_id }}
-          path: ${{ runner.temp }}/coding-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.artifact_id
-            }}/cell-result.json
+          name: release-coding-cell-${{ matrix.artifact_id }}
+          path: ${{ runner.temp }}/coding-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.artifact_id }}/cell-result.json
           if-no-files-found: error
           overwrite: true
           retention-days: 90
+
   coding:
     name: OpenCode stress (six five-phase sessions)
     needs:
       - source
       - coding_matrix
       - coding_cells
-    if: ${{ always() && !github.event.pull_request.draft }}
+    if: always() && needs.source.result == 'success'
     runs-on:
       - llaminar-xeon-host
     timeout-minutes: 30
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v6
         with:
@@ -327,15 +353,15 @@ jobs:
           lfs: false
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-preflight
       - uses: actions/download-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-accuracy
       - uses: actions/download-artifact@v4
         with:
-          pattern: pr-coding-cell-*
+          pattern: release-coding-cell-*
           path: ${{ runner.temp }}/coding-jobs
       - name: Revalidate complete canonical coverage and every independent audit
         env:
@@ -352,17 +378,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-opencode-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/coding-proof/opencode.json
           if-no-files-found: error
           overwrite: true
           retention-days: 90
-    concurrency:
-      group: llaminar-develop-image-gate
-      cancel-in-progress: false
-      queue: max
+
   benchmarks:
-    if: ${{ !github.event.pull_request.draft }}
     name: Published benchmarks (AVX512 and AVX2)
     needs:
       - source
@@ -370,13 +392,8 @@ jobs:
     runs-on:
       - llaminar-xeon-host
     timeout-minutes: 720
-    permissions:
-      contents: read
-      packages: read
-      actions: read
-      pull-requests: write
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
     steps:
@@ -393,7 +410,7 @@ jobs:
           if [[ -d "$legacy" ]]; then
             docker run --rm --user 0:0 --entrypoint /bin/rm \
               --mount "type=bind,src=$legacy,dst=/legacy" \
-              "ghcr.io/${GITHUB_REPOSITORY,,}:develop-avx2" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
               -rf /legacy/published-preflight /legacy/published-benchmarks
           fi
       - uses: actions/checkout@v6
@@ -404,15 +421,15 @@ jobs:
           lfs: false
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/llaminar-pr-preflight-evidence
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/llaminar-release-preflight-evidence
       - uses: actions/download-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/benchmark-accuracy
       - uses: actions/download-artifact@v4
         with:
-          name: pr-opencode-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/benchmark-coding
       - uses: docker/setup-buildx-action@v4
         with:
@@ -430,64 +447,45 @@ jobs:
         run: |
           set -euo pipefail
           exec python3 scripts/ci/run_published_image_suite.py benchmarks \
-            --repository "$REPOSITORY" --branch develop \
-            --image "ghcr.io/${REPOSITORY,,}:develop-$HEAD_SHA" \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
             --expected-source-revision "$HEAD_SHA" \
-            --preflight-bundle "$RUNNER_TEMP/llaminar-pr-preflight-evidence" \
+            --preflight-bundle "$RUNNER_TEMP/llaminar-release-preflight-evidence" \
             --accuracy-bundle "$RUNNER_TEMP/benchmark-accuracy" \
             --opencode-bundle "$RUNNER_TEMP/benchmark-coding" \
-            --output "$RUNNER_TEMP/llaminar-pr-benchmarks-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-      - name: Install GitHub CLI for PR measurement summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v gh >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends gh
-          fi
-      - name: Report all benchmark numbers and RAG on the PR
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/post_pr_benchmark_rag.py \
-            --repository "$REPOSITORY" --pr "$PR_NUMBER" \
-            --source-revision "$HEAD_SHA" \
-            --report "$RUNNER_TEMP/llaminar-pr-benchmarks-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/results.json" \
+            --output "$RUNNER_TEMP/llaminar-release-benchmarks-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - name: Retain complete compact benchmark evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-benchmarks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-benchmarks-${{ needs.source.outputs.source_revision }}
           path: |
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/images.json
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/results.json
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/benchmarks.svg
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx512/benchmarks.json
-            ${{ runner.temp }}/llaminar-pr-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx2/benchmarks.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/images.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/results.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/benchmarks.svg
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx512/benchmarks.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx2/benchmarks.json
           if-no-files-found: warn
           retention-days: 90
           overwrite: true
+
   eligible:
-    name: RC release eligibility
+    name: Master release eligibility
     needs:
       - source
       - preflight
       - accuracy
       - coding
       - benchmarks
-    if: ${{ always() && !github.event.pull_request.draft }}
+    if: always() && needs.source.result == 'success'
     runs-on:
       - llaminar-xeon-host
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
     steps:
       - name: Require every phase to succeed
         env:
@@ -500,60 +498,46 @@ jobs:
           CHECK
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.source.outputs.source_revision }}
           fetch-depth: 0
           submodules: false
           lfs: false
       - uses: ./.github/actions/ensure-github-cli
       - uses: actions/download-artifact@v4
         with:
-          name: pr-rc-source-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/release-proof/rc-source
+          name: release-source-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/source
       - uses: actions/download-artifact@v4
         with:
-          name: pr-preflight-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/release-proof/preflight
       - uses: actions/download-artifact@v4
         with:
-          name: pr-accuracy-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/release-proof/accuracy
       - uses: actions/download-artifact@v4
         with:
-          name: pr-opencode-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/release-proof/opencode
       - uses: actions/download-artifact@v4
         with:
-          name: pr-benchmarks-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: release-benchmarks-${{ needs.source.outputs.source_revision }}
           path: ${{ runner.temp }}/release-proof/benchmarks
       - name: Independently replay the complete release proof
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
-          RC_BRANCH: ${{ github.event.pull_request.head.ref }}
-          RC_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/ci/certify_release_candidate.py --repository "$REPOSITORY" --rc-branch "$RC_BRANCH"
-          --rc-sha "$RC_SHA" --proof "$RUNNER_TEMP/release-proof" --output "$RUNNER_TEMP/release-candidate.json"
+          MASTER_SHA: ${{ needs.source.outputs.source_revision }}
+        run: |
+          python3 scripts/ci/certify_release.py \
+            --repository "$REPOSITORY" \
+            --revision "$MASTER_SHA" \
+            --proof "$RUNNER_TEMP/release-proof" \
+            --output "$RUNNER_TEMP/release-certificate.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: pr-release-eligibility-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha
-            }}
-          path: ${{ runner.temp }}/release-candidate.json
+          name: release-eligibility-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-certificate.json
           if-no-files-found: error
           retention-days: 90
           overwrite: true
-    concurrency:
-      group: llaminar-develop-image-gate
-      cancel-in-progress: false
-      queue: max
-concurrency:
-  group: llaminar-master-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-on:
-  pull_request:
-    branches:
-      - master
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review

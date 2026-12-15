@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-## @file run_develop_pr_tests.py
+## @file run_pr_tests.py
 #  @brief Validate and execute a sealed PR test inventory in its device-scoped container.
 """Run one explicitly isolated PR test scope in its native test container.
 

@@ -10,7 +10,7 @@ Load the relevant skill before executing operational, build, testing, or tuning 
 |---|---|
 | Configuring/compiling (`Debug`/`Release`/`Integration`/CPU/ARM64), Ninja, GPU spill guard, ROCm/CUDA SDKs, RCCL/NCCL/HIP graph runtime closures, or `corpora/` submodule | `.agents/llaminar-build/SKILL.md` |
 | Running `llaminar2` (`plan`, `serve`, `oneshot`, `benchmark`), auto vs explicit TP/PP/ExpertOverlay placement, dynamic MoE residency, MPI clusters, MTP/KV defaults, HTTP `/stats`, or Release benchmarks | `.agents/llaminar-run-and-configure/SKILL.md` |
-| Unit/host PR checks, `ProductionTestPreflight`, RC release gates, PyTorch/HF frozen-history KLD accuracy panels, OpenCode stress, branch/PR/RC workflow, `ctest`, or parity/`StageDumper` diagnostics | `.agents/llaminar-testing/SKILL.md` |
+| Unit/host PR checks, `ProductionTestPreflight`, release certification gates, PyTorch/HF frozen-history KLD accuracy panels, OpenCode stress, branch/PR/release workflow, `ctest`, or parity/`StageDumper` diagnostics | `.agents/llaminar-testing/SKILL.md` |
 | CPU profiling (`perf`), AVX2/AVX-512 dispatch, physical-core/NUMA/OpenMP scaling | `.agents/cpu-tuning/SKILL.md` |
 | CUDA profiling (`ncu`/`nsys`), CUDA kernel harnesses, parity-preserving CUDA tuning | `.agents/cuda-tuning/SKILL.md` |
 | ROCm/HIP profiling (`rocprof`/ISA), register/LDS analysis, ROCm kernel tuning | `.agents/rocm-tuning/SKILL.md` |
@@ -130,7 +130,7 @@ Prefer the narrowest code-owned source over duplicating tables in docs:
 | Runtime environment variables | `src/v2/utils/DebugEnv.h` |
 | Test names, labels, and registration | `tests/v2/CMakeLists.txt`, `.agents/llaminar-testing/SKILL.md` |
 | Golden accuracy reference (PyTorch/HF KLD panels) | `.agents/llaminar-testing/references/accuracy-panels.md`, `scripts/ci/release_accuracy_panels.py`, `scripts/ci/full_vocabulary_metrics.py` |
-| Branch, PR, and RC release workflow | `.github/workflows/`, `docs/production-ci.md`, `.agents/llaminar-testing/references/branch-release-and-diagnostics.md` |
+| Branch, PR, and release workflow | `.github/workflows/`, `docs/production-ci.md`, `.agents/llaminar-testing/references/branch-release-and-diagnostics.md` |
 | Public docs and release reports | `docs/public/`, `mkdocs.public.yml`, `scripts/ci/build_public_docs.py` |
 
 ## Project-Specific Implementation Conventions

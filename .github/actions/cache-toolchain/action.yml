@@ -1,6 +1,6 @@
 # @file action.yml
 # @brief Restore and authenticate ISA-specific toolchains, reusing each runner's BuildKit cache.
-name: Cache develop toolchains
+name: Cache toolchains
 description: Restore dependency-bound OCI toolchains before source compilation
 inputs:
   cpu-isa:
@@ -11,7 +11,7 @@ outputs:
     description: Digest-pinned BuildKit context for the admitted ARM64 toolchain
     value: ${{ steps.verify-neon.outputs.build_context }}
   neon-registry-cache:
-    description: Trusted develop ARM64 layer-cache reference
+    description: Trusted master ARM64 layer-cache reference
     value: ${{ steps.cache.outputs.image }}-neon
 runs:
   using: composite
@@ -26,7 +26,7 @@ runs:
         python3 scripts/ci/toolchain_cache.py prepare \
           --root "$RUNNER_TEMP/llaminar-toolchains" --cpu-isa "$CPU_ISA" \
           --github-output "$GITHUB_OUTPUT"
-        printf 'image=ghcr.io/%s:build-cache-develop\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        printf 'image=ghcr.io/%s:build-cache-master\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
     - name: Restore complete AVX512 toolchain
       id: restore-avx512
       if: inputs.cpu-isa == 'AVX512' || inputs.cpu-isa == 'both'

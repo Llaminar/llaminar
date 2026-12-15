@@ -6024,11 +6024,11 @@ if(HAVE_ROCM AND NOT V2_PERF_TESTS_ONLY)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmAnnotationRuntime)
 endif()
 
-add_test(NAME V2_Unit_DevelopImageGate
+add_test(NAME V2_Unit_ImageGate
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
 )
-set_tests_properties(V2_Unit_DevelopImageGate PROPERTIES
+set_tests_properties(V2_Unit_ImageGate PROPERTIES
     LABELS "V2;Unit;BuildSystem;Container;Preflight;Publication;Regression"
     TIMEOUT 30
 )
@@ -6042,45 +6042,45 @@ add_test(NAME V2_Integration_ToolchainCacheIdentity
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)
 set_tests_properties(V2_Integration_ToolchainCacheIdentity PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;Cache;Regression" TIMEOUT 30)
-add_test(NAME V2_Integration_DevelopImageGateCancellation
+add_test(NAME V2_Integration_ImageGateCancellation
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_canceled_build_retires_exact_child_group
-            DevelopImageGateTests.test_failed_job_logs_survive_a_killed_build_and_a_missing_sibling_log
-            DevelopImageGateTests.test_ci_stages_each_isa_after_its_own_toolchain_job
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_canceled_build_retires_exact_child_group
+            ImageGateTests.test_failed_job_logs_survive_a_killed_build_and_a_missing_sibling_log
+            ImageGateTests.test_ci_stages_each_isa_after_its_own_toolchain_job
 )
-set_tests_properties(V2_Integration_DevelopImageGateCancellation PROPERTIES
+set_tests_properties(V2_Integration_ImageGateCancellation PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;Cancellation;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopImageGateCancellation)
-add_test(NAME V2_Integration_DevelopPRGateContract
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ImageGateCancellation)
+add_test(NAME V2_Integration_PRGateContract
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_develop_pr_runs_both_isas_on_separate_dedicated_runners
-            DevelopImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
-            DevelopImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
-            DevelopImageGateTests.test_develop_auto_merge_waits_for_protected_pr_gate
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_pr_runs_both_isas_on_separate_dedicated_runners
+            ImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
+            ImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
+            ImageGateTests.test_auto_merge_waits_for_protected_pr_gate
 )
-set_tests_properties(V2_Integration_DevelopPRGateContract PROPERTIES
+set_tests_properties(V2_Integration_PRGateContract PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;PullRequest;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopPRGateContract)
-add_test(NAME V2_Integration_DevelopHardwarePreflightCoverage
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PRGateContract)
+add_test(NAME V2_Integration_HardwarePreflightCoverage
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_hardware_preflight_covers_every_supported_lane
-            DevelopImageGateTests.test_unknown_gpu_locality_preserves_count_tests_and_rejects_topology_claims
-            DevelopImageGateTests.test_gpu_scope_executes_exact_ctest_inventory_and_rejects_skips
-            DevelopImageGateTests.test_gpu_checks_use_separate_required_container_and_receipt
-            DevelopImageGateTests.test_gpu_requirements_cannot_be_ignored_by_build_only
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_hardware_preflight_covers_every_supported_lane
+            ImageGateTests.test_unknown_gpu_locality_preserves_count_tests_and_rejects_topology_claims
+            ImageGateTests.test_gpu_scope_executes_exact_ctest_inventory_and_rejects_skips
+            ImageGateTests.test_gpu_checks_use_separate_required_container_and_receipt
+            ImageGateTests.test_gpu_requirements_cannot_be_ignored_by_build_only
 )
-set_tests_properties(V2_Integration_DevelopHardwarePreflightCoverage PROPERTIES
+set_tests_properties(V2_Integration_HardwarePreflightCoverage PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;BuildSystem;Container;PullRequest;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopHardwarePreflightCoverage)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HardwarePreflightCoverage)
 
 # Legacy single-prompt v1 KLD canary is retired; schema-2 observer CLI smoke stays in preflight.
 add_v2_test(V2_Integration_ModelKLDCanaryCLI
@@ -6089,9 +6089,8 @@ add_v2_test(V2_Integration_ModelKLDCanaryCLI
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDCanaryCLI)
 
-# RC release routing and panel scoring are device-free CI contracts. Keep
-# their focused regressions in preflight as well as ordinary Unit coverage.
-foreach(V2_RELEASE_SCRIPT IN ITEMS release_candidate release_accuracy_panels)
+# Trunk-based master release lineage and panel scoring are device-free CI contracts.
+foreach(V2_RELEASE_SCRIPT IN ITEMS master_release release_accuracy_panels)
     add_test(NAME V2_Unit_${V2_RELEASE_SCRIPT}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_${V2_RELEASE_SCRIPT}.py)
     set_tests_properties(V2_Unit_${V2_RELEASE_SCRIPT} PROPERTIES
@@ -33397,7 +33396,7 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_NativeSharedExpertWorkspaceAxis
     V2_Integration_AutomaticMoEIntermediateShardLayout
     V2_Integration_InstalledCompanionCancellationOwner
-    V2_Integration_release_candidate
+    V2_Integration_master_release
     V2_Integration_release_accuracy_panels
     V2_Integration_AccuracyPanelHistory
     V2_Integration_Qwen4ExpReleaseGates

@@ -1,40 +1,41 @@
 # @file ci.yml
-# @brief Publish the develop images and retain build evidence and failed job transcripts.
+# @brief Publish the master images on every push to master and retain build evidence and failed job transcripts.
 name: CI
 
-# Develop builds the Release runtimes in parallel on standard hosted Ubuntu VMs.
-# Unit and host-preflight tests belong to the separate PR gate. This push job
-# only builds and publishes; complete certification remains production work.
+# Every push to master builds the Release runtimes in parallel on standard hosted
+# Ubuntu VMs. Unit and host/hardware preflight tests belong to the separate PR gate.
+# This push job only builds and publishes master images; full release certification
+# runs on a chosen master commit before tagging a vetted release.
 on:
   push:
-    branches: [develop]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
-# Only the newest develop head needs publication. Cancel superseded builds.
+# Only the newest master head needs publication. Cancel superseded builds.
 concurrency:
-  group: llaminar-develop-images
+  group: llaminar-master-images
   cancel-in-progress: true
 
 jobs:
-  develop-images:
-    # Manual dispatches from another branch must not mutate the develop tag.
-    if: github.ref == 'refs/heads/develop'
-    name: Develop images (${{ matrix.cpu_isa }})
+  master-images:
+    # Manual dispatches from another branch must not mutate the master tag.
+    if: github.ref == 'refs/heads/master'
+    name: Master images (${{ matrix.cpu_isa }})
     strategy:
       fail-fast: false
       matrix:
         cpu_isa: [AVX512, AVX2]
-    uses: ./.github/workflows/develop-image-isa.yml
+    uses: ./.github/workflows/master-image-isa.yml
     with:
       cpu-isa: ${{ matrix.cpu_isa }}
 
   publish:
-    name: Publish develop images
-    needs: develop-images
+    name: Publish master images
+    needs: master-images
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -50,31 +51,31 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/download-artifact@v4
         with:
-          pattern: develop-stage-*
+          pattern: master-stage-*
           path: ${{ runner.temp }}/llaminar-staged-images
       - name: Verify and publish the matching Release pair
         shell: bash
         run: |
           set -euo pipefail
-          exec python3 scripts/ci/run_develop_image_gate.py \
+          exec python3 scripts/ci/run_image_gate.py \
             --publish-staged "$RUNNER_TEMP/llaminar-staged-images" \
-            --output parity-results/develop-image-gate \
-            --image "ghcr.io/${GITHUB_REPOSITORY,,}:develop"
-      - name: Retain paired develop publication evidence
+            --output parity-results/image-gate \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:master"
+      - name: Retain paired master publication evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: develop-image-gate-${{ github.run_id }}
+          name: master-image-gate-${{ github.run_id }}
           path: |
-            parity-results/develop-image-gate/develop-image-gate.json
-            parity-results/develop-image-gate/publish.log
+            parity-results/image-gate/image-gate.json
+            parity-results/image-gate/publish.log
           if-no-files-found: error
           overwrite: true
           retention-days: 30
 
-  develop-arm64:
-    if: github.ref == 'refs/heads/develop'
-    name: Build and publish develop ARM64 CUDA runtime
+  master-arm64:
+    if: github.ref == 'refs/heads/master'
+    name: Build and publish master ARM64 CUDA runtime
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     steps:
@@ -95,7 +96,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: ./.github/actions/cache-develop-toolchain
+      - uses: ./.github/actions/cache-toolchain
         id: toolchain
         with:
           cpu-isa: NEON
@@ -107,29 +108,29 @@ jobs:
         run: |
           test "$(uname -m)" = aarch64
           exec bash scripts/docker/build-runtime-image.sh --variant cuda --cpu-isa NEON \
-            --load --verify --tag llaminar-arm64-runtime:develop \
+            --load --verify --tag llaminar-arm64-runtime:master \
             --build-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
-            --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing develop NEON cache reference}" \
+            --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing master NEON cache reference}" \
             --cache-to "type=registry,ref=$REGISTRY_CACHE,mode=max,image-manifest=true,oci-mediatypes=true" \
             --build-arg "LLAMINAR_SOURCE_TREE=$(git rev-parse HEAD^{tree})"
       - name: Publish the tested ARM64 runtime
         shell: bash
         run: |
           repository="ghcr.io/${GITHUB_REPOSITORY,,}"
-          for tag in "sha-$GITHUB_SHA-arm64" develop-arm64; do
-            docker tag llaminar-arm64-runtime:develop "$repository:$tag"
+          for tag in "sha-$GITHUB_SHA-arm64" master-arm64; do
+            docker tag llaminar-arm64-runtime:master "$repository:$tag"
             docker push "$repository:$tag"
           done
       - name: Retain ARM64 toolchain evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: develop-arm64-toolchain-${{ github.run_id }}-${{ github.run_attempt }}
+          name: master-arm64-toolchain-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/llaminar-toolchains/neon-toolchain.json
           retention-days: 30
 
   failed-job-logs:
-    needs: [develop-images, publish]
+    needs: [master-images, publish]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     permissions:
       actions: read

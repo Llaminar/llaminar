@@ -1,6 +1,6 @@
-# @file develop-image-isa.yml
-# @brief Prepare the cached toolchain and build one source-bound develop runtime.
-name: Develop image by ISA
+# @file master-image-isa.yml
+# @brief Prepare the cached toolchain and build one source-bound master runtime.
+name: Master image by ISA
 
 on:
   workflow_call:
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   toolchain:
-    name: Prepare develop toolchain
+    name: Prepare master toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -78,7 +78,7 @@ jobs:
           key: ${{ steps.toolchain-cache.outputs.key }}
           path: ${{ steps.toolchain-cache.outputs.path }}
           lookup-only: true
-      - uses: ./.github/actions/cache-develop-toolchain
+      - uses: ./.github/actions/cache-toolchain
         if: steps.lookup.outputs.cache-hit != 'true'
         with:
           cpu-isa: ${{ inputs.cpu-isa }}
@@ -92,7 +92,7 @@ jobs:
           fail-on-cache-miss: true
 
   runtime:
-    name: Build develop runtime
+    name: Build master runtime
     needs: toolchain
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -125,37 +125,37 @@ jobs:
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: read-write
         run: |
           set -euo pipefail
-          export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-develop"
-          exec python3 scripts/ci/run_develop_image_gate.py \
+          export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
+          exec python3 scripts/ci/run_image_gate.py \
             --build-only \
             --cpu-isa "$CPU_ISA" \
-            --output parity-results/develop-image-gate \
-            --image "ghcr.io/${GITHUB_REPOSITORY,,}:develop" \
+            --output parity-results/image-gate \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:master" \
             --stage
       - name: Retain the staged runtime receipt
         uses: actions/upload-artifact@v4
         with:
-          name: develop-stage-${{ inputs.cpu-isa }}
-          path: parity-results/develop-image-gate/develop-image-gate.json
+          name: master-stage-${{ inputs.cpu-isa }}
+          path: parity-results/image-gate/image-gate.json
           if-no-files-found: error
           overwrite: true
           retention-days: 30
-      - name: Retain develop-image build evidence
+      - name: Retain master-image build evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           # Compact build evidence; compiler/layer caches are not artifacts.
-          name: develop-image-gate-${{ github.run_id }}-${{ inputs.cpu-isa }}
+          name: master-image-gate-${{ github.run_id }}-${{ inputs.cpu-isa }}
           # The per-ISA source snapshot is a Buildx input, not evidence. Its
-          # identity is sealed in develop-image-gate.json and it can contain
+          # identity is sealed in image-gate.json and it can contain
           # hundreds of MiB of tracked diagnostic CSVs which Docker itself
           # excludes. Upload build/publication logs and identity receipts only.
           path: |
             ${{ runner.temp }}/llaminar-toolchains/*-toolchain.json
-            parity-results/develop-image-gate/develop-image-gate.json
-            parity-results/develop-image-gate/**/build-*.log
-            parity-results/develop-image-gate/**/build-timeline.jsonl
-            parity-results/develop-image-gate/**/stage.log
+            parity-results/image-gate/image-gate.json
+            parity-results/image-gate/**/build-*.log
+            parity-results/image-gate/**/build-timeline.jsonl
+            parity-results/image-gate/**/stage.log
           if-no-files-found: error
           overwrite: true
           retention-days: 30

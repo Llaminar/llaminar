@@ -93,7 +93,7 @@ class EvidenceTests(unittest.TestCase):
         import shlex
         import subprocess
         import sys
-        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/develop-pr-arm64.yml').read_text()
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/pr-arm64.yml').read_text()
         pipelines = re.findall(r'\{ docker buildx build .*?3>&1[^\n]*', workflow, re.S)
         self.assertEqual(len(pipelines), 2)
         marker = 'FINAL-PROGRESS-MARKER'

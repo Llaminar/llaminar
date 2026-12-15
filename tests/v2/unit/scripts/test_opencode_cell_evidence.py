@@ -337,21 +337,21 @@ class CodingEvidenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix_cli.main(['prepare', *wrong])
 
-    def test_workflow_runs_only_on_master_pr_after_accuracy_and_keeps_all_failures(self):
-        workflow = yaml.load((ROOT / '.github/workflows/master-pr-certification.yml').read_text(),
+    def test_workflow_runs_only_on_master_certification_after_accuracy_and_keeps_all_failures(self):
+        workflow = yaml.load((ROOT / '.github/workflows/release-certification.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow['on']), {'pull_request'})
-        self.assertEqual(workflow['on']['pull_request']['branches'], ['master'])
+        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
         jobs = workflow['jobs']
+        self.assertEqual(jobs['source']['if'], "github.ref == 'refs/heads/master'")
         self.assertEqual(jobs['coding_matrix']['needs'], ['source', 'accuracy'])
         self.assertEqual(jobs['coding_cells']['needs'], ['source', 'coding_matrix'])
         self.assertEqual(jobs['coding_cells']['strategy']['fail-fast'], 'false')
         self.assertIn('needs.coding_matrix.outputs.matrix', jobs['coding_cells']['strategy']['matrix'])
         self.assertEqual(jobs['coding_cells']['concurrency'], jobs['benchmarks']['concurrency'])
         self.assertEqual(set(jobs['coding']['needs']), {'source', 'coding_matrix', 'coding_cells'})
-        self.assertEqual(jobs['coding']['if'], '${{ always() && !github.event.pull_request.draft }}')
-        from apply_master_ruleset import REQUIRED_CHECKS
-        self.assertIn(jobs['coding']['name'], REQUIRED_CHECKS)
+        self.assertEqual(jobs['coding']['if'], "always() && needs.source.result == 'success'")
+        from apply_master_ruleset import RELEASE_CERTIFICATION_PHASES
+        self.assertIn(jobs['coding']['name'], RELEASE_CERTIFICATION_PHASES)
         command = '\n'.join(step.get('run', '') for step in jobs['coding_cells']['steps'])
         self.assertIn('--accuracy-bundle', command)
         self.assertIn('--expected-source-revision', command)
