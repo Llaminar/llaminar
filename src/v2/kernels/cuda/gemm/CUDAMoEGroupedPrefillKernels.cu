@@ -1461,7 +1461,7 @@ namespace
         // Short lookup lifetimes preserve the existing spill-free warp budget.
         __shared__ volatile int original_rows[kRows];
         if (int(threadIdx.x) < active_rows)
-            original_rows[threadIdx.x] = source_rows.sourceRow(grouped_row_base + threadIdx.x);
+            original_rows[threadIdx.x] = source_rows.mappedSourceRow(grouped_row_base + threadIdx.x);
         __syncthreads();
         const int column_base =
             (static_cast<int>(blockIdx.x) * Geometry::gate_up_warps + warp) *
@@ -2495,6 +2495,7 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     if (!d_A_int8 || !d_scales_A || !d_gate_desc_table ||
         !d_up_desc_table || !d_group_counts || !d_group_offsets ||
         !d_directory || !d_swiglu_int8 || !d_swiglu_scales || !stream ||
+        !source_rows.mapped() ||
         directory_entries <= 0 || num_experts <= 0 ||
         num_experts > llaminar2::cuda::moe::kGroupedImmaMaximumExperts ||
         total_slots <= 0 || N <= 0 || K <= 0 ||
