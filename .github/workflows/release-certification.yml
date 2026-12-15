@@ -161,6 +161,7 @@ jobs:
             ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/benchmark-*.json
             ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/opencode-*.json
             ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/rc-failures.json
+            ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*.log
             ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/*.log
             ${{ runner.temp }}/llaminar-rc-cert-${{ github.run_id }}-${{ github.run_attempt }}/*/*/*.log
           if-no-files-found: warn
