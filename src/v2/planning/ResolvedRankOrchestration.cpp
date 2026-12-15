@@ -441,6 +441,18 @@ namespace llaminar2
         : config_(std::move(config)), rank_plan_(std::move(rank_plan)),
           overlay_execution_(std::move(overlay_execution)), overlay_origin_(origin) {}
 
+    /**
+     * @return Whether the authored sidecar placement is the replicated one DSpark runs.
+     * @details `auto` is the CLI default and resolves to replicated-per-participant
+     * for every non-QFN domain (ExecutionPlanBuilder), so it is accepted here;
+     * only an explicit tensor-parallel request is rejected. The resolvers clear
+     * `config.mtp` afterwards, so the value never reaches the plan builder.
+     */
+    static bool dsparkSidecarDenseReplicated(MTPSidecarDensePolicy policy) noexcept
+    {
+        return policy == MTPSidecarDensePolicy::Automatic || policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
+    }
+
     /** @brief Compile fixed DSpark only on its original explicitly placed CPU target; leave NextN to its own resolver. */
     static std::shared_ptr<const deepseek4::DSparkBlockPlan> resolveCPUDSparkBlock(
         OrchestrationConfig &config, const DSparkPlanningPair &pair, int worldSize)
@@ -471,7 +483,7 @@ namespace llaminar2
         if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
             (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
              authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||
-            authored.sidecar_dense_policy != MTPSidecarDensePolicy::ReplicatedPerParticipant)
+            !dsparkSidecarDenseReplicated(authored.sidecar_dense_policy))
             throw std::invalid_argument("DeepSeek-V4 DSpark requires fixed depth and the original whole-vocabulary predictor pair");
         const auto retained = authored.graph_capacity_draft_tokens != 0 ? authored.graph_capacity_draft_tokens : authored.draft_tokens;
         auto block = deepseek4::DSparkBlockPlan::fixed(config.max_seq_len, static_cast<int>(pair.contextLimit),
@@ -512,7 +524,7 @@ namespace llaminar2
         if (authored.depth_policy.mode != MTPDepthPolicyMode::Fixed ||
             (authored.terminal_head_policy != MTPTerminalHeadPolicy::Automatic &&
              authored.terminal_head_policy != MTPTerminalHeadPolicy::MirroredFullVocabulary) ||
-            authored.sidecar_dense_policy != MTPSidecarDensePolicy::ReplicatedPerParticipant)
+            !dsparkSidecarDenseReplicated(authored.sidecar_dense_policy))
             throw std::invalid_argument("DeepSeek-V4 DSpark requires fixed depth and the original whole-vocabulary predictor pair");
         const auto retained = authored.graph_capacity_draft_tokens != 0 ? authored.graph_capacity_draft_tokens : authored.draft_tokens;
         auto block = deepseek4::DSparkBlockPlan::fixed(config.max_seq_len, static_cast<int>(pair.contextLimit),
@@ -537,6 +549,9 @@ namespace llaminar2
 
         auto config = requested;
         std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark;
+        // Backend whose resolver compiled `dspark`; the sealed rank plan must
+        // keep exactly that one continuation (CPU or CUDA), never a peer.
+        DeviceType dspark_backend = DeviceType::CPU;
         if (const auto &pair = model.dsparkPair())
         {
             // The capability record is the sole DSpark backend authority; the
@@ -550,6 +565,7 @@ namespace llaminar2
             if (!admitted)
                 throw std::invalid_argument(std::string(
                     modelCapabilitiesOf(model.memoryProfile().architecture).learned_mtp_message));
+            dspark_backend = backend;
             dspark = backend == DeviceType::CUDA ? resolveCUDADSparkBlock(config, *pair, inventory.world_size)
                                                  : resolveCPUDSparkBlock(config, *pair, inventory.world_size);
         }
@@ -805,9 +821,10 @@ namespace llaminar2
                 bindOriginalSharedExpertTP(profile, rank_plan.runtime.mtp, assignment).withPromptEmbeddingPublication(
                     images ? PromptEmbeddingPeerPublication::RootedBroadcast : PromptEmbeddingPeerPublication::None));
         }
-        if (dspark && (!rank_plan.primary_device.isCPU() || rank_plan.usesLocalTP() || rank_plan.usesGlobalTP() ||
-            rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution || !rank_plan.has_embedding || !rank_plan.has_lm_head))
-            throw std::logic_error("DeepSeek-V4 DSpark cold quote lost its original single CPU continuation");
+        if (dspark && (rank_plan.primary_device.device_type != dspark_backend || rank_plan.usesLocalTP() ||
+            rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || rank_plan.usesLocalPP() || overlay_execution ||
+            !rank_plan.has_embedding || !rank_plan.has_lm_head))
+            throw std::logic_error("DeepSeek-V4 DSpark cold quote lost its original single continuation");
         rank_plan.dspark_block = std::move(dspark);
         requireValid(rank_plan.validate(), "Plan validation failed");
         return ResolvedRankOrchestration(std::move(config), std::move(rank_plan),

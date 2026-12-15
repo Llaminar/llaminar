@@ -24,6 +24,10 @@
 #include "utils/MPIContext.h"
 #include "models/deepseek4/DeepSeekV4DSparkWeightPlan.h"
 #include "planning/PlanningModelMetadata.h"
+#include "planning/ResolvedRankOrchestration.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "config/OrchestrationConfigParser.h"
+#include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <algorithm>
@@ -395,6 +399,93 @@ TEST(DeepSeekV4DSparkSourceBinding, PairedPlanningWireAuthenticatesSourceWithout
     std::fill_n(malformed.begin() + 8, 4, 0); // Missing draft stages.
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(malformed), std::runtime_error);
     EXPECT_THROW((void)PlanningModelMetadata::deserialize(std::span(wire).first(48)), std::runtime_error);
+}
+
+/** @return One host whose rank 0 observes @p cuda RTX 3090 cards beside its CPU NUMA node. */
+ClusterInventory dsparkPlanningInventory(int cuda)
+{
+    ClusterInventory cluster;
+    cluster.world_size = 1;
+    RankInventory &rank = cluster.ranks.emplace_back();
+    rank.rank = rank.local_rank = rank.node_id = 0;
+    rank.hostname = "node";
+    rank.numa_nodes = 1;
+    rank.cpu.numa_node = 0;
+    rank.cpu_cores = rank.cpu_worker_threads = 8;
+    for (int ordinal = 0; ordinal < cuda; ++ordinal)
+    {
+        DeviceInfo &card = rank.gpus.emplace_back();
+        card.type = DeviceType::CUDA;
+        card.local_device_id = ordinal;
+        card.numa_node = 0;
+        card.uuid = "cuda" + std::to_string(ordinal);
+        card.name = "NVIDIA GeForce RTX 3090";
+        card.compute_units = 82;
+    }
+    return cluster;
+}
+
+/** @return Production CLI parse of @p pair as one explicit fixed-depth DSpark continuation on @p device. */
+OrchestrationConfig dsparkPlanningConfig(const std::string &device, const PairFiles &pair,
+    std::vector<std::string> extra = {})
+{
+    std::vector<std::string> arguments{"llaminar2", "--model", pair.target(), "--device", device,
+        "--mtp-model", pair.sidecar(),
+        "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "3", "--context-length", "256",
+        "--moe-residency-maintenance", "off"};
+    arguments.insert(arguments.end(), extra.begin(), extra.end());
+    std::vector<char *> argv;
+    for (auto &argument : arguments) argv.push_back(argument.data());
+    return OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+}
+
+/**
+ * @test Public rank planning seals the DSpark block on the continuation whose
+ * backend resolver compiled it: one explicit CPU and one explicit CUDA
+ * continuation both compile from the CLI defaults, so `--mtp-model --device
+ * cuda:N` reaches the runner instead of failing a CPU-only post-condition,
+ * and the default `--mtp-sidecar-dense-policy auto` is accepted. Explicit
+ * tensor-parallel sidecars, dynamic depth and TP still reject.
+ */
+TEST(DeepSeekV4DSparkPlanning, ExplicitCPUAndCUDAContinuationsSealTheirBlock)
+{
+    const PairFiles pair;
+    ModelLoader main;
+    main.setUseMmap(true);
+    main.setPayloadAccessPattern(ModelPayloadAccessPattern::SparseSelection);
+    ASSERT_TRUE(main.loadModel(pair.target()));
+    main.bindSharedPredictor(SharedPredictorGGUFSource(pair.sidecar()), SharedPredictorMaterialization::Active);
+    const auto model = PlanningModelMetadata::fromDSparkTarget(main);
+    ASSERT_TRUE(model.dsparkPair());
+    const auto cluster = dsparkPlanningInventory(2);
+    ExecutionPlanBuilder builder;
+    for (const auto &[device, backend] : {std::pair{std::string("cpu:0"), DeviceType::CPU},
+                                          std::pair{std::string("cuda:1"), DeviceType::CUDA}})
+        for (const auto &dense : {std::string(), std::string("replicated-per-participant")})
+        {
+            SCOPED_TRACE(device + " sidecar=" + (dense.empty() ? "default" : dense));
+            std::vector<std::string> extra;
+            if (!dense.empty()) extra = {"--mtp-sidecar-dense-policy", dense};
+            const auto resolved = ResolvedRankOrchestration::resolve(
+                dsparkPlanningConfig(device, pair, extra), model, cluster, builder, 0);
+            const auto &rank = resolved.rankPlan();
+            ASSERT_TRUE(rank.dspark_block);
+            EXPECT_EQ(rank.primary_device.device_type, backend);
+            EXPECT_FALSE(rank.usesLocalTP());
+            EXPECT_EQ(rank.dspark_block->comparisons(), 3);
+            EXPECT_EQ(rank.dspark_block->contextLimit(), 256);
+        }
+    for (const auto &device : {std::string("cpu:0"), std::string("cuda:0")})
+    {
+        SCOPED_TRACE(device);
+        EXPECT_THROW((void)ResolvedRankOrchestration::resolve(dsparkPlanningConfig(device, pair,
+            {"--mtp-sidecar-dense-policy", "tensor-parallel"}), model, cluster, builder, 0), std::invalid_argument);
+        EXPECT_THROW((void)ResolvedRankOrchestration::resolve(dsparkPlanningConfig(device, pair,
+            {"--mtp-depth-policy", "dynamic"}), model, cluster, builder, 0), std::invalid_argument);
+    }
+    auto tp = dsparkPlanningConfig("cuda:0", pair);
+    tp.tp_degree = 2;
+    EXPECT_THROW((void)ResolvedRankOrchestration::resolve(tp, model, cluster, builder, 0), std::invalid_argument);
 }
 
 TEST(DeepSeekV4DSparkWeightPlan, AssignsOnlyOriginalDraftRolesToOnePhysicalOwner)
