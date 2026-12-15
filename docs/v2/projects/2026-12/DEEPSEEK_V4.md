@@ -24,10 +24,10 @@ compressed layers only. Vision: a 32-layer ViT (width 1024, 2D RoPE) plus a 3×3
 attend bidirectionally and route with `exp_probs_b_vl`.
 
 Mathematical oracle: `python/reference/deepseek4.py` (full-recompute FP32 with the official QAT rounding on
-by default; `qat=False` gives the pre-QAT formulation). It was validated against llama.cpp b12079 with
-`scripts/deepseek4/`: without QAT, prefill stage cosine ≥ 0.9999 on non-indexer stages, with indexer top-k
-differences only at near-ties caused by llama.cpp's Q8 activation quantization. llama.cpp skips the QAT
-rounding, so it is not the token oracle. The vision reference `python/reference/deepseek4_vision.py`
+by default; `qat=False` gives the pre-QAT formulation). During bring-up it was validated against llama.cpp
+b12079: without QAT, prefill stage cosine ≥ 0.9999 on non-indexer stages, with indexer top-k differences only
+at near-ties caused by llama.cpp's Q8 activation quantization. llama.cpp skips the QAT rounding, so it is not
+the token oracle. The vision reference `python/reference/deepseek4_vision.py`
 matches the official `vision.py` to 1e-6.
 
 The release model (≥ 81 GiB) does not fit development hosts; `scripts/deepseek4/make_tiny_checkpoint.py`
