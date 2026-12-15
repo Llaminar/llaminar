@@ -32,11 +32,6 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16SharedLoanReplay)
     replayGroupedRoutedSmallShape(CountedRoutedArithmetic::GroupedBF16, PrefillHCMixerArithmetic::OrderedFP32, true);
 }
 
-TEST_F(DeepSeekV4CUDAKernels, GroupedFP8SharedLoanReplay)
-{
-    replayGroupedRoutedSmallShape(CountedRoutedArithmetic::GroupedFP8, PrefillHCMixerArithmetic::OrderedFP32, true);
-}
-
 TEST_F(DeepSeekV4CUDAKernels, GroupedHCMixerAdmittedReplay)
 {
     replayGroupedRoutedSmallShape(CountedRoutedArithmetic::GroupedBF16, PrefillHCMixerArithmetic::HopperBF16, true);
@@ -95,21 +90,6 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
     ASSERT_EQ(gate.codebook_id, ll::kNativeQuantisedMXFP4Codebook);
     ASSERT_EQ(up.codebook_id, ll::kNativeQuantisedMXFP4Codebook);
     ASSERT_EQ(down.codebook_id, ll::kNativeQuantisedMXFP4Codebook);
-
-    const bool routedFP8 = routedArithmetic == CountedRoutedArithmetic::GroupedFP8;
-    const auto scaleBlocks = [](const Matrix &m) { return std::size_t(m.n) * m.blocks_per_row; };
-    DeviceBuffer<std::uint8_t> gateExponent(routedFP8 ? scaleBlocks(gate) : 1),
-        upExponent(routedFP8 ? scaleBlocks(up) : 1), downExponent(routedFP8 ? scaleBlocks(down) : 1);
-    if (routedFP8)
-    {
-        const auto bindExponent = [&](Matrix &matrix, auto &buffer) {
-            CUDA_OK(cudaMemsetAsync(buffer.data, 121, buffer.count, stream_));
-            matrix.scales = buffer.data;
-        };
-        ASSERT_NO_FATAL_FAILURE(bindExponent(gate, gateExponent));
-        ASSERT_NO_FATAL_FAILURE(bindExponent(up, upExponent));
-        ASSERT_NO_FATAL_FAILURE(bindExponent(down, downExponent));
-    }
 
     DeviceBuffer<int> live(1), tokens(capacity), hash(slots), counts(experts), offsets(experts),
         grouped(slots), inverse(slots), runtimeIds(slots), owners(slots);
@@ -189,8 +169,7 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
         ASSERT_NO_FATAL_FAILURE(uploadInput(mixer, mixerValues));
         ASSERT_NO_FATAL_FAILURE(uploadInput(comb, combValues));
     };
-    if (!routedFP8) { ASSERT_NO_FATAL_FAILURE(uploadMixerInputs()); }
-    else { zeros(prior); zeros(mixer); }
+    ASSERT_NO_FATAL_FAILURE(uploadMixerInputs());
     ASSERT_NO_FATAL_FAILURE(uploadInput(post, onesPost));
     ASSERT_NO_FATAL_FAILURE(uploadInput(gain, onesGain));
     ASSERT_NO_FATAL_FAILURE(uploadInput(scale, onesScale));
@@ -258,7 +237,7 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
         device, missingScratch, span(rounded), generation), std::invalid_argument);
     if (admittedMixer)
     {
-        ASSERT_TRUE(sharedFP8 && !routedFP8);
+        ASSERT_TRUE(sharedFP8);
         auto unsupported = binding;
         unsupported.shared->diagnosticFP8.reset();
         try
@@ -274,7 +253,7 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
     }
     const auto program = backend::PackedPrefillPostAttentionProgram::prepareWithRoundedInput(
         device, binding, span(rounded), generation);
-    const bool observeMixer = !routedFP8;
+    constexpr bool observeMixer = true;
     DeviceBuffer<float> directParts(observeMixer ? 8 * capacity * mixWidth : 1), wmmaParts(directParts.count),
         directMix(observeMixer ? mixes.count : 1), wmmaMix(directMix.count),
         directPost(observeMixer ? ffnPost.count : 1), wmmaPost(directPost.count),
@@ -347,29 +326,25 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
             CUDA_OK(cudaFuncGetName(&name, params.func));
             ASSERT_NE(name, nullptr);
             if (std::string_view{name}.find("observeHCMixer") != std::string_view::npos) ++observerNodes;
-            if (!routedFP8 && std::string_view{name}.find("selectGroupedBF16Post") != std::string_view::npos)
+            if (std::string_view{name}.find("selectGroupedBF16Post") != std::string_view::npos)
             {
                 ++selectorNodes;
                 ASSERT_NE(params.kernelParams, nullptr);
                 ASSERT_NE(params.kernelParams[2], nullptr);
                 std::memcpy(&selectorGrid, params.kernelParams[2], sizeof(selectorGrid));
             }
-            const auto entry = routedFP8 ? (sharedFP8 ? "groupedFP8SharedFP8Post" : "groupedFP8Post")
-                : (sharedFP8 ? "groupedBF16SharedFP8Post" : "groupedBF16Post");
+            const auto entry = sharedFP8 ? "groupedBF16SharedFP8Post" : "groupedBF16Post";
             if (std::string_view{name}.find(entry) == std::string_view::npos) continue;
             ++groupedNodes;
-            ASSERT_EQ(params.blockDim.x, routedFP8 ? kGroupedFP8Threads : kGroupedBF16PostThreads);
-            if (!routedFP8)
-            {
-                // Counted capture records a placeholder grid of one. Work argument 1
-                // is the sealed maximumGrid, also supplied to the production selector.
-                ASSERT_NE(params.kernelParams, nullptr);
-                ASSERT_NE(params.kernelParams[1], nullptr);
-                // The runtime owns the returned pointer array and its pointees.
-                // Copy now, before another GetParams call, recursion or graph mutation.
-                std::memcpy(&admittedGrid, params.kernelParams[1], sizeof(admittedGrid));
-                ASSERT_GT(admittedGrid, 0u);
-            }
+            ASSERT_EQ(params.blockDim.x, kGroupedBF16PostThreads);
+            // Counted capture records a placeholder grid of one. Work argument 1
+            // is the sealed maximumGrid, also supplied to the production selector.
+            ASSERT_NE(params.kernelParams, nullptr);
+            ASSERT_NE(params.kernelParams[1], nullptr);
+            // The runtime owns the returned pointer array and its pointees.
+            // Copy now, before another GetParams call, recursion or graph mutation.
+            std::memcpy(&admittedGrid, params.kernelParams[1], sizeof(admittedGrid));
+            ASSERT_GT(admittedGrid, 0u);
             cudaFuncAttributes attributes{};
             CUDA_OK(cudaFuncGetAttributes(&attributes, params.func));
             ASSERT_EQ(attributes.localSizeBytes, 0u);
@@ -378,26 +353,20 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
     ASSERT_NO_FATAL_FAILURE(inspect(inspect, capture.graph()));
     ASSERT_EQ(groupedNodes, 1u);
     ASSERT_EQ(observerNodes, observeMixer ? 2u : 0u);
-    if (!routedFP8)
-    {
-        ASSERT_EQ(selectorNodes, 1u);
-        ASSERT_EQ(selectorGrid, admittedGrid);
-    }
+    ASSERT_EQ(selectorNodes, 1u);
+    ASSERT_EQ(selectorGrid, admittedGrid);
     ASSERT_TRUE(capture.instantiate());
 
     namespace transition_tape = ll::test::grouped_transition;
     static_assert(capacity == transition_tape::capacity && hidden == transition_tape::hidden &&
         experts == transition_tape::experts && topK == transition_tape::topK &&
         kGroupedBF16PostThreads == transition_tape::threads);
-    const bool transitionCovered = !routedFP8 && transition_tape::supportsStride(admittedGrid);
-    if (!routedFP8)
+    const bool transitionCovered = transition_tape::supportsStride(admittedGrid);
+    RecordProperty("GroupedBF16TransitionStride", static_cast<int>(admittedGrid));
+    if (!transitionCovered)
     {
-        RecordProperty("GroupedBF16TransitionStride", static_cast<int>(admittedGrid));
-        if (!transitionCovered)
-        {
-            RecordProperty("GroupedBF16TransitionCoverage", "out-of-domain");
-            std::cout << "Grouped BF16 P,S,P diagnostic not covered: resident stride " << admittedGrid << '\n';
-        }
+        RecordProperty("GroupedBF16TransitionCoverage", "out-of-domain");
+        std::cout << "Grouped BF16 P,S,P diagnostic not covered: resident stride " << admittedGrid << '\n';
     }
     for (const unsigned profile : {0u, 1u, 2u})
     {
@@ -639,11 +608,10 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
                 }
             }
         }
-        // FP8 has no transition profile. Install its nonzero operands only after
-        // both original route tapes, without rebinding the captured pointers.
+        // Check the ordered mixer after both original route tapes, without
+        // rebinding the captured pointers.
         if (profile == 1 && !admittedMixer)
         {
-            if (routedFP8) { ASSERT_NO_FATAL_FAILURE(uploadMixerInputs()); }
             constexpr int reduction = hc * hidden;
             const auto checkOrdered = [&](int n) {
                 ASSERT_NO_FATAL_FAILURE(poison(mixes));
@@ -678,10 +646,6 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedRoutedSmallShapeReplay)
     FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
 }
 TEST_F(DeepSeekV4CUDAKernels, GroupedBF16SharedLoanReplay)
-{
-    FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
-}
-TEST_F(DeepSeekV4CUDAKernels, GroupedFP8SharedLoanReplay)
 {
     FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
 }

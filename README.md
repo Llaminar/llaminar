@@ -1827,7 +1827,7 @@ required for any topology with a CPU participant:
 ```sh
 export LLAMINAR_DSV4_FP8_INDEXER=1
 export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
-export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # or grouped-fp8; default exact-q8
+export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # default exact-q8
 export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
 ```
 

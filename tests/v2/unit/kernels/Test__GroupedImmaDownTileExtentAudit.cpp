@@ -124,10 +124,9 @@ namespace
 
     TEST(GroupedImmaDownTileExtentAudit, TileRowsAreNotEnvironmentSelectable)
     {
-        // Ordinary inference must never reach the 32/64-row specializations.
-        // The legacy env name must be inert: reload keeps the production 16
-        // and does not activate the geometry override for the tile-row axis.
-        // (The pre-B1 column/schedule overrides remain active on their own.)
+        // Only the 16-row Down tile is compiled. The legacy env name must be
+        // inert: it neither activates the geometry override nor admits another
+        // tile height. The column/schedule overrides remain active on their own.
         constexpr const char *kEnv = "LLAMINAR_CUDA_MOE_IMMA_DOWN_TILE_ROWS";
         constexpr const char *kGateCols = "LLAMINAR_CUDA_MOE_IMMA_GATEUP_COLUMNS";
         struct EnvGuard
@@ -164,19 +163,19 @@ namespace
         setenv(kEnv, "32", 1);
         unsetenv(kGateCols);
         llaminar2::mutableDebugEnv().gemm.reload();
-        EXPECT_EQ(llaminar2::debugEnv().gemm.cuda_moe_imma_down_tile_rows, 16);
+        EXPECT_FALSE(llaminar2::cuda::moe::validGroupedImmaDownTileRows(32));
+        EXPECT_FALSE(llaminar2::cuda::moe::validGroupedImmaDownTileRows(64));
+        EXPECT_TRUE(llaminar2::cuda::moe::validGroupedImmaDownTileRows(16));
         EXPECT_FALSE(
             llaminar2::debugEnv().gemm.cuda_moe_imma_geometry_override_active);
 
-        // Pre-B1 override surface is preserved: setting the gate columns env
-        // still activates the existing explicit geometry override, but the
-        // tile-row axis stays at production 16 regardless of its env value.
+        // The column override surface is preserved: setting the gate columns
+        // env still activates the explicit geometry override.
         setenv(kGateCols, "64", 1);
         llaminar2::mutableDebugEnv().gemm.reload();
         EXPECT_TRUE(
             llaminar2::debugEnv().gemm.cuda_moe_imma_geometry_override_active);
         EXPECT_EQ(
             llaminar2::debugEnv().gemm.cuda_moe_imma_gateup_columns, 64);
-        EXPECT_EQ(llaminar2::debugEnv().gemm.cuda_moe_imma_down_tile_rows, 16);
     }
 } // namespace

@@ -927,9 +927,8 @@ namespace
                     h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillPostRoundedBank));
                     if (requiresGroupedRoutedPrefillWorkspace(family))
                     {
-                        const bool fp8 = family == CountedRoutedArithmetic::GroupedFP8;
-                        h = (h ^ (fp8 ? kGroupedFP8Threads : kGroupedBF16PostThreads)) * 1099511628211ull;
-                        h = (h ^ (fp8 ? kGroupedFP8DynamicBytes : kGroupedBF16PostDynamicBytes)) * 1099511628211ull;
+                        h = (h ^ kGroupedBF16PostThreads) * 1099511628211ull;
+                        h = (h ^ kGroupedBF16PostDynamicBytes) * 1099511628211ull;
                         h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillRoutedActivationBank));
                         h = mixPrefillScratchAddress(h, workspace_->getBuffer(kPrefillRoutedMiddleBank));
                     }

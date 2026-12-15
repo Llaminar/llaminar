@@ -206,16 +206,14 @@ namespace llaminar2::deepseek4
     }
 
     /** @brief Cold-resolved compute and selector pair; never carried in the original CUDA ABI. */
-    enum class CountedRoutedPost : std::uint8_t { Original, HopperInlineExactQ8, HopperGroupedBF16, HopperGroupedFP8 };
+    enum class CountedRoutedPost : std::uint8_t { Original, HopperInlineExactQ8, HopperGroupedBF16 };
 
     constexpr bool hasGroupedRoutedPost(CountedRoutedPost member) noexcept
     {
-        return member == CountedRoutedPost::HopperGroupedBF16 || member == CountedRoutedPost::HopperGroupedFP8;
+        return member == CountedRoutedPost::HopperGroupedBF16;
     }
     inline constexpr unsigned kGroupedBF16PostThreads = 384;
     inline constexpr unsigned kGroupedBF16PostDynamicBytes = 122880;
-    inline constexpr unsigned kGroupedFP8Threads = 256;
-    inline constexpr unsigned kGroupedFP8DynamicBytes = 96 * 1024;
 
     constexpr CountedRoutedPost deepSeekV4CountedRoutedPost(const DeepSeekV4PrefillFacts &f)
     {
@@ -225,8 +223,6 @@ namespace llaminar2::deepseek4
         {
         case CountedRoutedArithmetic::ExactQ8: return CountedRoutedPost::HopperInlineExactQ8;
         case CountedRoutedArithmetic::GroupedBF16: return CountedRoutedPost::HopperGroupedBF16;
-        case CountedRoutedArithmetic::GroupedFP8: return CountedRoutedPost::HopperGroupedFP8;
-        case CountedRoutedArithmetic::GroupedFP8RevisedRounding: return CountedRoutedPost::Original;
         }
         return CountedRoutedPost::Original;
     }
@@ -394,9 +390,6 @@ namespace llaminar2::deepseek4
             any |= hasGroupedRoutedPost(member);
             switch (member)
             {
-            case CountedRoutedPost::HopperGroupedFP8:
-                values.push_back("counted-hopper-tp-mxfp4-grouped-e4m3-k128-bf16-middle-v1");
-                break;
             case CountedRoutedPost::HopperGroupedBF16:
                 values.push_back("counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1");
                 break;

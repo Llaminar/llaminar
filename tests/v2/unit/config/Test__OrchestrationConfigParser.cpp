@@ -111,23 +111,10 @@ TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillArithmeticValues)
     using namespace deepseek4;
     EXPECT_EQ(parseCountedRoutedArithmetic("exact-q8"), CountedRoutedArithmetic::ExactQ8);
     EXPECT_EQ(parseCountedRoutedArithmetic("grouped-bf16"), CountedRoutedArithmetic::GroupedBF16);
-    EXPECT_EQ(parseCountedRoutedArithmetic("grouped-fp8"), CountedRoutedArithmetic::GroupedFP8);
-    EXPECT_TRUE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::GroupedFP8));
+    EXPECT_TRUE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::GroupedBF16));
+    EXPECT_FALSE(requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic::ExactQ8));
+    EXPECT_THROW((void)parseCountedRoutedArithmetic("grouped-fp8"), std::invalid_argument);
     EXPECT_THROW((void)parseCountedRoutedArithmetic("approximate"), std::invalid_argument);
-}
-
-TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedFP8ExponentAdmission)
-{
-    std::array<std::uint8_t, 4 * llaminar2::mxfp4::kSourceBlockBytes> bytes{};
-    constexpr auto block = llaminar2::mxfp4::kSourceBlockBytes;
-    bytes[block] = 117;
-    bytes[2 * block] = 126;
-    bytes[3 * block] = 116;
-    EXPECT_EQ(llaminar2::mxfp4::firstInadmissibleRoutedE4M3Block(bytes.data(), bytes.size()), 3 * block);
-    bytes[3 * block] = 127;
-    EXPECT_EQ(llaminar2::mxfp4::firstInadmissibleRoutedE4M3Block(bytes.data(), bytes.size()), 3 * block);
-    bytes[3 * block] = 0;
-    EXPECT_EQ(llaminar2::mxfp4::firstInadmissibleRoutedE4M3Block(bytes.data(), bytes.size()), bytes.size());
 }
 
 TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillCaptureIdentity)
@@ -136,10 +123,7 @@ TEST(Test__OrchestrationConfigParser, DeepSeekV4RoutedPrefillCaptureIdentity)
     constexpr std::uint64_t prior = 0xcbf29ce484222325ull;
     EXPECT_EQ(mixCountedRoutedPrefillArithmetic(prior, CountedRoutedArithmetic::ExactQ8), prior);
     const auto bf16 = mixCountedRoutedPrefillArithmetic(prior, CountedRoutedArithmetic::GroupedBF16);
-    const auto fp8 = mixCountedRoutedPrefillArithmetic(prior, CountedRoutedArithmetic::GroupedFP8);
     EXPECT_NE(bf16, prior);
-    EXPECT_NE(fp8, prior);
-    EXPECT_NE(fp8, bf16);
 }
 
 /** @test Compact tier CLI and saved config preserve expert policies without selecting a topology implementation. */

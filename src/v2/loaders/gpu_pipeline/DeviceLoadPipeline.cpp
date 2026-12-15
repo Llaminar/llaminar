@@ -177,7 +177,6 @@ namespace llaminar2
                     source_identities[source_index] == source_identities[previous_index] &&
                     source.bounded_source == previous.bounded_source &&
                     source.format == previous.format &&
-                    source.require_routed_e4m3_exponents == previous.require_routed_e4m3_exponents &&
                     source.N == previous.N &&
                     source.K == previous.K && source.columns == previous.columns &&
                     source.is_asymmetric == previous.is_asymmetric &&
@@ -641,13 +640,6 @@ namespace llaminar2
                                 if (rejected + mxfp4::kSourceBlockBytes <= job.raw_bytes)
                                     result.error = "MXFP4 block exponent " + std::to_string(bytes[rejected]) +
                                                    " in '" + job.name + "' is outside the native E8M0 range [2, 252]";
-                                else if (job.require_routed_e4m3_exponents)
-                                {
-                                    const auto incompatible = mxfp4::firstInadmissibleRoutedE4M3Block(bytes, job.raw_bytes);
-                                    if (incompatible + mxfp4::kSourceBlockBytes <= job.raw_bytes)
-                                        result.error = "MXFP4 block exponent " + std::to_string(bytes[incompatible]) +
-                                            " in '" + job.name + "' is outside the routed FP8 range [117, 126]";
-                                }
                             }
                         }
                         result.read_ms =

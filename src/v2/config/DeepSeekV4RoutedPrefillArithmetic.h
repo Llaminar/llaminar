@@ -10,18 +10,17 @@
 
 namespace llaminar2::deepseek4
 {
-    // Revised rounding has a reserved identity until its device owner is installed.
+    // Enumerator values are part of the retained capture key; do not renumber.
     enum class CountedRoutedArithmetic : std::uint8_t
     {
-        ExactQ8, GroupedBF16, GroupedFP8, GroupedFP8RevisedRounding
+        ExactQ8, GroupedBF16
     };
     inline constexpr auto kDefaultCountedRoutedArithmetic = CountedRoutedArithmetic::ExactQ8;
 
     /** @brief Grouped planes belong only to the resolved grouped member. */
     [[nodiscard]] constexpr bool requiresGroupedRoutedPrefillWorkspace(CountedRoutedArithmetic resolved) noexcept
     {
-        return resolved == CountedRoutedArithmetic::GroupedBF16 ||
-            resolved == CountedRoutedArithmetic::GroupedFP8;
+        return resolved == CountedRoutedArithmetic::GroupedBF16;
     }
 
     /** @brief Include byte-changing routed arithmetic in a retained capture key.
@@ -40,8 +39,6 @@ namespace llaminar2::deepseek4
         {
         case CountedRoutedArithmetic::ExactQ8: return "exact-q8";
         case CountedRoutedArithmetic::GroupedBF16: return "grouped-bf16";
-        case CountedRoutedArithmetic::GroupedFP8: return "grouped-fp8";
-        case CountedRoutedArithmetic::GroupedFP8RevisedRounding: return "grouped-fp8-revised-rounding";
         }
         return {};
     }
@@ -50,8 +47,7 @@ namespace llaminar2::deepseek4
     {
         if (value == "exact-q8") return CountedRoutedArithmetic::ExactQ8;
         if (value == "grouped-bf16") return CountedRoutedArithmetic::GroupedBF16;
-        if (value == "grouped-fp8") return CountedRoutedArithmetic::GroupedFP8;
-        throw std::invalid_argument("DeepSeek-V4 routed prefill arithmetic must be exact-q8, grouped-bf16 or grouped-fp8");
+        throw std::invalid_argument("DeepSeek-V4 routed prefill arithmetic must be exact-q8 or grouped-bf16");
     }
 
     /** @brief Resolve the diagnostic policy once before planning any request. */

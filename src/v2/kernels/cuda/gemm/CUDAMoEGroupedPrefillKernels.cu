@@ -2398,30 +2398,6 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
             total_slots,
             directory_entries);
         break;
-    case 32:
-        buildGroupedImmaDirectoryKernel<32><<<
-            1,
-            llaminar2::moe_grouped_directory::directoryThreads(num_experts),
-            0,
-            static_cast<cudaStream_t>(stream)>>>(
-            d_group_counts,
-            d_directory,
-            num_experts,
-            total_slots,
-            directory_entries);
-        break;
-    case 64:
-        buildGroupedImmaDirectoryKernel<64><<<
-            1,
-            llaminar2::moe_grouped_directory::directoryThreads(num_experts),
-            0,
-            static_cast<cudaStream_t>(stream)>>>(
-            d_group_counts,
-            d_directory,
-            num_experts,
-            total_slots,
-            directory_entries);
-        break;
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2473,20 +2449,6 @@ extern "C" bool cudaMoEGroupedImma_project(
         {                                                                \
         case 16:                                                         \
             return launchGroupedImmaProjectionTable<COLS, 16>(           \
-                codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
-                d_desc_table, d_group_counts, d_group_offsets,           \
-                d_directory, d_route_weights, d_output,                  \
-                directory_entries, num_experts, total_slots, N, K,       \
-                k_partitions);                                           \
-        case 32:                                                         \
-            return launchGroupedImmaProjectionTable<COLS, 32>(           \
-                codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
-                d_desc_table, d_group_counts, d_group_offsets,           \
-                d_directory, d_route_weights, d_output,                  \
-                directory_entries, num_experts, total_slots, N, K,       \
-                k_partitions);                                           \
-        case 64:                                                         \
-            return launchGroupedImmaProjectionTable<COLS, 64>(           \
                 codebook_mask, cuda_stream, d_A_int8, d_scales_A,       \
                 d_desc_table, d_group_counts, d_group_offsets,           \
                 d_directory, d_route_weights, d_output,                  \
@@ -2860,16 +2822,6 @@ extern "C" bool cudaMoEGroupedImma_queryKernelResources(
         {                                                                        \
         case 16:                                                                 \
             return queryGroupedImmaCodebookResources<COLS, 16>(                  \
-                codebook_id, registers_per_thread,                              \
-                local_memory_bytes_per_thread, static_shared_memory_bytes,       \
-                max_threads_per_block, max_active_blocks_per_sm);                \
-        case 32:                                                                 \
-            return queryGroupedImmaCodebookResources<COLS, 32>(                  \
-                codebook_id, registers_per_thread,                              \
-                local_memory_bytes_per_thread, static_shared_memory_bytes,       \
-                max_threads_per_block, max_active_blocks_per_sm);                \
-        case 64:                                                                 \
-            return queryGroupedImmaCodebookResources<COLS, 64>(                  \
                 codebook_id, registers_per_thread,                              \
                 local_memory_bytes_per_thread, static_shared_memory_bytes,       \
                 max_threads_per_block, max_active_blocks_per_sm);                \

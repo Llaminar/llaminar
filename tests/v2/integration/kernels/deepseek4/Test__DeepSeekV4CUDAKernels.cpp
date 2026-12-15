@@ -841,7 +841,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PrefillIngressSplitReplay.inc"
 #include "DeepSeekV4PrefillPostAttentionReplay.inc"
 #include "DeepSeekV4GroupedRoutedSmallShapeReplay.inc"
-#include "DeepSeekV4GroupedFP8SmallShapeReplay.inc"
 #include "DeepSeekV4PrefillRouteFoldReplay.inc"
 #include "DeepSeekV4HeadMixMInvariantReplay.inc"
 #include "DeepSeekV4CountedHCReplay.inc"

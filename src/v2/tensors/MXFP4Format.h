@@ -171,21 +171,6 @@ namespace llaminar2::mxfp4
      * flagged group repeats the exact per-block test, including the all-zero
      * code exemption. The result is identical to testing every block in order.
      */
-    LLAMINAR_MXFP4_HD constexpr bool exponentFitsRoutedE4M3(uint8_t exponent) noexcept
-    {
-        return exponent == 0 || (exponent >= 117 && exponent <= 126);
-    }
-
-    inline std::size_t firstInadmissibleRoutedE4M3Block(const uint8_t *bytes, std::size_t size) noexcept
-    {
-        const auto whole = size / kSourceBlockBytes * kSourceBlockBytes;
-        for (std::size_t offset = 0; offset < whole; offset += kSourceBlockBytes)
-            if (!exponentFitsRoutedE4M3(bytes[offset]) &&
-                !(!exponentFitsNativeE8M0(bytes[offset]) && codesAllZero(bytes + offset + 1)))
-                return offset;
-        return whole;
-    }
-
     inline std::size_t firstInadmissibleNativeE8M0Block(const uint8_t *bytes, std::size_t size) noexcept
     {
         constexpr std::size_t kBlock = kSourceBlockBytes;

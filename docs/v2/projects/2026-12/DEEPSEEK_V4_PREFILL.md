@@ -89,9 +89,9 @@ rejected (`fast arithmetic requires a GPU-only topology`).
 
 | Variable | Values | Effect |
 |---|---|---|
-| `LLAMINAR_DSV4_FP8_INDEXER` | `0` (default), `1` | E4M3 WGMMA K128 indexer scorer (`e4m3-wgmma-k128-v1`) instead of the exact IMMA FP4 scorer. |
+| `LLAMINAR_DSV4_FP8_INDEXER` | `0` (default), `1` | E4M3 WGMMA K128 indexer scorer (`e4m3-wgmma-k128-v1`) instead of the exact IMMA FP4 scorer. Rejected at admission unless the plan has a rank-local CUDA TP continuation. |
 | `LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8` | `0`, `1` | Shared expert in FP8 on Hopper, including decode. |
-| `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` | `exact-q8` (default), `grouped-bf16`, `grouped-fp8` | Grouped routed prefill: BF16 WGMMA with ordered FP32 fold, or E4M3 K128 with a BF16 middle. Routed decode is unchanged. |
+| `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` | `exact-q8` (default), `grouped-bf16` | Grouped routed prefill: BF16 WGMMA with ordered FP32 fold. Routed decode is unchanged. |
 | `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` | `0`, `1` | BF16 HC mixer (`grouped_hopper_bf16_k8_v1`); requires `grouped-bf16` and shared FP8. |
 | `LLAMINAR_DSV4_PREFILL_R4_K64` | `0`, `1` | K64 sparse attention on eligible fused R4 layers (not the standalone terminal layer); requires `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and `--moe-overlay-prefill-segment-rows 4096` without `--prefill-max-bucket-size`. Fixed physical 4,096-row geometry only. |
 
@@ -141,7 +141,8 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
 - Ordered FP32 HC mixer in position-major form, same arithmetic: native M64 owner 8.414 → 7.946 ms;
   inside the packed slab owner 5.789 → 5.389 ms (−6.8%). A production-shaped port to both published
   grouped owners is built but not GPU-qualified.
-- Grouped FP8 routed prefill on TP2: mixer off 1/47, mixer on 6/47 paired-gate failures.
+- Grouped FP8 routed prefill on TP2 failed the paired gate (mixer off 1/47, mixer on 6/47); the `grouped-fp8`
+  member was removed.
 - A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.
 
 ## Open work

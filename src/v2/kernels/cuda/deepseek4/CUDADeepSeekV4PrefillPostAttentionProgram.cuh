@@ -9,7 +9,6 @@
  */
 #pragma once
 
-#include "CUDADeepSeekV4GroupedFP8Post.h"
 
 #include "CUDADeepSeekV4PrefillPostAttentionPrefix.cuh"
 #include "CUDADeepSeekV4GroupedPostExperts.cuh"
@@ -352,8 +351,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
             };
             if (routedPost == CountedRoutedPost::HopperGroupedBF16)
                 return groupArguments(routed);
-            if (routedPost == CountedRoutedPost::HopperGroupedFP8)
-                return groupArguments(GroupedFP8Views{routed.activation, routed.middle});
             if (fp8)
             {
                 auto operands = *fp8;

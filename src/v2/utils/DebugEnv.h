@@ -702,7 +702,6 @@ namespace llaminar2
         int cuda_moe_down_ordered_kpart_tile_n = 128;   ///< Warp-aligned output columns per ordered split-K CUDA down producer block used for canonical route publication (LLAMINAR_CUDA_MOE_DOWN_ORDERED_KPART_TILE_N, valid 64..256 in steps of 32, proven default 128)
         int cuda_moe_imma_gateup_columns = 32;  ///< Capture-time grouped-IMMA fused gate/up output width (LLAMINAR_CUDA_MOE_IMMA_GATEUP_COLUMNS, valid 32|64|128).
         int cuda_moe_imma_down_columns = 32;    ///< Capture-time grouped-IMMA down output width (LLAMINAR_CUDA_MOE_IMMA_DOWN_COLUMNS, valid 32|64|128|256).
-        int cuda_moe_imma_down_tile_rows = 16;  ///< Grouped-IMMA down rows per tile. 16 = production; 32/64 exist only as opt-in benchmark specializations of the shared body and are NOT selectable through any environment variable (in-process mutableDebugEnv only, so ordinary inference cannot reach them).
         int cuda_moe_imma_gateup_schedule = 0;  ///< Gate/up warp ownership (LLAMINAR_CUDA_MOE_IMMA_GATEUP_SCHEDULE, 0=parallel banks, 1=paired projections).
         bool cuda_moe_imma_geometry_override_active = false; ///< True only when a profiler/trainer or explicit environment overrides installed IMMA dispatch.
         CUDARouterPrefillArithmetic cuda_moe_router_prefill = CUDARouterPrefillArithmetic::FP32; ///< Explicit ordinary CUDA router prefill operands (LLAMINAR_CUDA_MOE_ROUTER_PREFILL=fp32|q8); decode remains independently selected.
@@ -901,7 +900,6 @@ namespace llaminar2
             cuda_moe_imma_gateup_columns = 32;
             cuda_moe_imma_down_columns = 32;
             cuda_moe_imma_gateup_schedule = 0;
-            cuda_moe_imma_down_tile_rows = 16;
             cuda_moe_imma_geometry_override_active = false;
             const char *moe_imma_gateup_columns_env =
                 std::getenv("LLAMINAR_CUDA_MOE_IMMA_GATEUP_COLUMNS");
@@ -909,11 +907,6 @@ namespace llaminar2
                 std::getenv("LLAMINAR_CUDA_MOE_IMMA_DOWN_COLUMNS");
             const char *moe_imma_gateup_schedule_env =
                 std::getenv("LLAMINAR_CUDA_MOE_IMMA_GATEUP_SCHEDULE");
-            // NOTE: the Down tile-row axis (16/32/64) is NOT environment
-            // selectable. The 32/64 specializations are opt-in benchmark-only
-            // variants of the shared tile body; ordinary inference always
-            // keeps 16. The pre-B1 column/schedule overrides above remain
-            // exactly as before for the profiler/trainer override surface.
             if (moe_imma_gateup_columns_env || moe_imma_down_columns_env ||
                 moe_imma_gateup_schedule_env)
             {

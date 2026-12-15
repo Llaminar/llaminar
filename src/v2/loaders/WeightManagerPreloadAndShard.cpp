@@ -2117,8 +2117,6 @@ namespace llaminar2
 
                 logical_job.raw_bytes = bounded ? bounded->sourceBytes() : quantizedViewRawBytes(*mj.view);
                 logical_job.format = *repack_format;
-                logical_job.require_routed_e4m3_exponents = logical_job.format == RepackFormat::MXFP4 &&
-                    deepseek4::startupCountedRoutedArithmetic() == deepseek4::CountedRoutedArithmetic::GroupedFP8;
                 logical_job.N = static_cast<int>(mj.view->rows());
                 logical_job.K = static_cast<int>(mj.view->cols());
                 logical_job.is_asymmetric = canonicalDeviceVnniFormat(*vnni).is_asymmetric;

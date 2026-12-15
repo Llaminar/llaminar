@@ -127,7 +127,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         args.compute.prefix.arithmetic = deepSeekV4CountedPostArithmetic(facts);
         const auto routedPost = deepSeekV4CountedRoutedPost(facts);
         const bool a16 = routedPost == CountedRoutedPost::HopperGroupedBF16;
-        const bool routedFP8 = routedPost == CountedRoutedPost::HopperGroupedFP8;
         if (hasGroupedRoutedPost(routedPost))
         {
             if (!grouped || floating || !reduced || hosted || !onlyQ8 || width != 4096 ||
@@ -144,17 +143,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         }
         else if (grouped)
             throw std::invalid_argument("DeepSeek-V4 original post cannot borrow grouped BF16 workspace");
-        if (routedFP8)
-        {
-            if (grouped->activation.data() != reinterpret_cast<std::uint16_t *>(a.routed.packed.down.output))
-                throw std::invalid_argument("DeepSeek-V4 grouped FP8 activation must alias compact Down");
-            const auto activation = reinterpret_cast<std::uintptr_t>(grouped->activation.data());
-            const auto middle = reinterpret_cast<std::uintptr_t>(grouped->middle.data());
-            const auto downBytes = 2 * grouped->activation.size_bytes();
-            if (activation <= middle ? middle - activation < downBytes
-                                     : activation - middle < grouped->middle.size_bytes())
-                throw std::invalid_argument("DeepSeek-V4 grouped FP8 middle overlaps compact Down");
-        }
         if (prefix.arithmetic == kCountedPostInlineArithmetic)
         {
             const auto need = countedPrefillPostRoundedBytes(capacity, width);
@@ -167,7 +155,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
             if (a16) return groupedBF16PostEntry();
-            if (routedFP8) return groupedFP8PostEntry();
 #endif
             if constexpr (kDeepSeekV4HopperSplitCompiled)
                 if (prefix.arithmetic == kCountedPostInlineArithmetic)
@@ -212,8 +199,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if (exact || hosted || floating || a.dsparkTape.bank || !a.commit.shared || fp8->output != a.commit.shared || fp8->input != prefix.ffnRead.output ||
                 hardware.sm_major != 9 || hardware.sm_minor != 0 || !rounded.data() || fp8->capacity != capacity)
                 throw std::invalid_argument("DeepSeek-V4 shared FP8 requires counted local Hopper prefill");
-            kernel = routedFP8 ? groupedFP8SharedFP8PostEntry()
-                : a16 ? groupedBF16SharedFP8PostEntry() : sharedFP8HopperEntry(onlyQ8);
+            kernel = a16 ? groupedBF16SharedFP8PostEntry() : sharedFP8HopperEntry(onlyQ8);
 #else
             throw std::invalid_argument("DeepSeek-V4 shared FP8 Hopper entry was not built");
 #endif
@@ -225,9 +211,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
 #endif
         const bool packedPrefill=!floating&&!exact;
         unsigned dynamicShared=0u;
-        if (routedFP8)
-            dynamicShared = kGroupedFP8DynamicBytes;
-        else if (a16)
+        if (a16)
             dynamicShared = kGroupedBF16PostDynamicBytes;
         else if(packedPrefill)
         {
@@ -246,7 +230,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             dynamicShared=geometry.sharedBytes();
         }
         return {NativeCooperativeKernelBoundary<NativeCooperativeBackend::CUDA>::prepare(device, kernel,
-            routedFP8 ? kGroupedFP8Threads : a16 ? kGroupedBF16PostThreads : cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
+            a16 ? kGroupedBF16PostThreads : cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
             packedPrefill?NativeCooperativeOccupancy::OneBlockPerProcessor:NativeCooperativeOccupancy::AnyResident),
             args, exact ? nullptr : selector, hosted ? 32u : 1u, routedPost, rounded.data(),
             grouped ? GroupedBF16PostViews{grouped->activation.data(), grouped->middle.data()} : GroupedBF16PostViews{}, std::move(fp8)};

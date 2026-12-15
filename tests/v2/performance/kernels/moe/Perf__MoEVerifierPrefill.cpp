@@ -1114,9 +1114,6 @@ namespace
               old_imma_gateup_schedule_(
                   llaminar2::mutableDebugEnv().gemm
                       .cuda_moe_imma_gateup_schedule),
-              old_imma_down_tile_rows_(
-                  llaminar2::mutableDebugEnv().gemm
-                      .cuda_moe_imma_down_tile_rows),
               old_imma_override_active_(
                   llaminar2::mutableDebugEnv().gemm
                       .cuda_moe_imma_geometry_override_active)
@@ -1130,7 +1127,6 @@ namespace
             gemm.cuda_moe_imma_down_columns = old_imma_down_columns_;
             gemm.cuda_moe_imma_gateup_schedule =
                 old_imma_gateup_schedule_;
-            gemm.cuda_moe_imma_down_tile_rows = old_imma_down_tile_rows_;
             gemm.cuda_moe_imma_geometry_override_active =
                 old_imma_override_active_;
         }
@@ -1139,15 +1135,13 @@ namespace
         void setGroupedImmaGeometry(
             int gateup_columns,
             int down_columns,
-            llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule,
-            int down_tile_rows = llaminar2::cuda::moe::kGroupedImmaTileRows)
+            llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule)
         {
             auto &gemm = llaminar2::mutableDebugEnv().gemm;
             gemm.cuda_moe_imma_gateup_columns = gateup_columns;
             gemm.cuda_moe_imma_down_columns = down_columns;
             gemm.cuda_moe_imma_gateup_schedule =
                 static_cast<int>(schedule);
-            gemm.cuda_moe_imma_down_tile_rows = down_tile_rows;
             gemm.cuda_moe_imma_geometry_override_active = true;
         }
 
@@ -1155,7 +1149,6 @@ namespace
         int old_imma_gateup_columns_ = 32;
         int old_imma_down_columns_ = 32;
         int old_imma_gateup_schedule_ = 0;
-        int old_imma_down_tile_rows_ = 16;
         bool old_imma_override_active_ = false;
     };
 
@@ -2086,8 +2079,7 @@ namespace
         forced_config.setGroupedImmaGeometry(
             reference_candidate.gateup_columns,
             reference_candidate.down_columns,
-            reference_candidate.schedule,
-            reference_candidate.down_tile_rows);
+            reference_candidate.schedule);
         llaminar2::PerfStatsCollector::reset();
         {
             auto graph_owner = llaminar2::GPUDeviceContextPool::instance().getNvidiaContext(device_ordinal).createGraphCapture(stream);
@@ -2203,8 +2195,7 @@ namespace
             forced_config.setGroupedImmaGeometry(
                 candidate.gateup_columns,
                 candidate.down_columns,
-                candidate.schedule,
-                candidate.down_tile_rows);
+                candidate.schedule);
             llaminar2::PerfStatsCollector::reset();
             auto graph_owner = llaminar2::GPUDeviceContextPool::instance().getNvidiaContext(device_ordinal).createGraphCapture(stream);
         auto &graph = dynamic_cast<llaminar2::CUDAGraphCapture &>(*graph_owner);
@@ -3744,7 +3735,7 @@ TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
     // Sparse/partial/filled expert coverage is exercised with the production
     // route profiles plus an explicit partial/filled ladder that forces one
     // row and one or more complete tiles per candidate tile M.
-    const int tile_m_profiles[] = {16, 32, 64};
+    const int tile_m_profiles[] = {llaminar2::cuda::moe::kGroupedImmaTileRows};
     const int route_rows[] = {513, 1025}; // 512+1 and 1024+1 live route rows.
     const llaminar2::test::native_quantised_dispatch::MoERoutingProfile
         route_profiles[] = {
@@ -3832,8 +3823,7 @@ TEST(Perf__MoEVerifierPrefill, CUDA_B1RoutedExpertDownTileMProductionVsWide)
             {
                 for (const int tile_rows : tile_m_profiles)
                 {
-                    // Production tile M is 16; both 32 and 64 are compiled
-                    // specializations of the same single-source body.
+                    // Only the production 16-row Down tile is compiled.
                     const CudaMoEProductionCandidate candidate{
                         .gateup_columns = 32,
                         .down_columns = 32,

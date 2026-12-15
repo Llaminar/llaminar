@@ -1630,11 +1630,7 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
     EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(reverse).has_value());
 #endif
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    PrefixFingerprintMaterial withGrouped, withFP8, withExact, missing;
-    auto fp8 = hopper;
-    fp8.routed_arithmetic = CountedRoutedArithmetic::GroupedFP8;
-    const std::array fp8TP{fp8, fp8};
-    appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withFP8.runtime, fp8TP);
+    PrefixFingerprintMaterial withGrouped, withExact, missing;
     appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withGrouped.runtime, tp);
     appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(withExact.runtime, exactTP);
     const auto key = [](const PrefixFingerprintMaterial &material) {
@@ -1642,9 +1638,6 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
     };
     EXPECT_NE(key(withGrouped), key(withExact));
     EXPECT_NE(key(withGrouped), key(missing));
-    EXPECT_NE(key(withFP8), key(missing));
-    EXPECT_NE(key(withFP8), key(withExact));
-    EXPECT_NE(key(withFP8), key(withGrouped));
 #endif
     // A roster with no active counted Hopper group emits no routed field.
     const std::array absent{ampere, cudaFact(9, 1, hopper.boundary, hopper.row_authority),

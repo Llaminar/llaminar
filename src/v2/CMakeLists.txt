@@ -2677,8 +2677,7 @@ if(HAVE_CUDA)
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedFP8Post.cu)
+            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu)
         set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
             CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
             CUDA_ARCHITECTURES "90a-real"

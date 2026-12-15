@@ -649,8 +649,6 @@ namespace
                 policy.imma_gateup_schedule = static_cast<
                     llaminar2::cuda::moe::GroupedImmaGateUpSchedule>(
                     gemm.cuda_moe_imma_gateup_schedule);
-                policy.imma_down_tile_rows =
-                    gemm.cuda_moe_imma_down_tile_rows;
                 policy.gateup_tile_n =
                     gemm.cuda_moe_imma_gateup_columns;
                 policy.source = "tensor_core_imma_explicit_override";

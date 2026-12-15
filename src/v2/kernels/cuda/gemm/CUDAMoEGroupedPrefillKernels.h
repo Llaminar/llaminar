@@ -237,7 +237,7 @@ namespace llaminar2::cuda::moe
     [[nodiscard]] inline constexpr bool validGroupedImmaDownTileRows(
         int tile_rows) noexcept
     {
-        return tile_rows == 16 || tile_rows == 32 || tile_rows == 64;
+        return tile_rows == kGroupedImmaTileRows;
     }
 
     /** @return whether the compiled wide-tile specialization exists at a width.
@@ -494,8 +494,8 @@ extern "C"
      * @param codebook_mask OR-mask of every descriptor codebook in the table.
      * @param k_partitions Public serial-M1 partition count.
      * @param columns Capture-time output-column ownership per CTA.
-     * @param tile_rows Rows per grouped-Down work tile; 16 is the production
-     *        value, 32/64 are benchmark-only compiled specializations.
+     * @param tile_rows Rows per grouped-Down work tile; only the compiled
+     *        16-row tile is accepted.
      * @param device_idx CUDA ordinal owning every pointer.
      * @param stream Exact non-null producer stream.
      * @return true when every required specialization launch was accepted.

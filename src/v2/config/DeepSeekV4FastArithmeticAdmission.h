@@ -92,4 +92,15 @@ namespace llaminar2::deepseek4
             throw std::invalid_argument(
                 "DeepSeek-V4 fast arithmetic requires a GPU-only topology; an admitted participant is CPU");
     }
+
+    /** @brief Reject an FP8 indexer request that no admitted phase would honour.
+     * @param denseTensorParallel Whether the plan has a rank-local CUDA TP continuation,
+     *        the only topology whose counted prefill selects the FP8 scorer.
+     */
+    inline void requireFastIndexerTopology(bool denseTensorParallel)
+    {
+        if (startupFastArithmeticValue(FastArithmeticSwitch::Indexer) != "0" && !denseTensorParallel)
+            throw std::invalid_argument(
+                "LLAMINAR_DSV4_FP8_INDEXER applies only to rank-local CUDA dense tensor-parallel prefill");
+    }
 }

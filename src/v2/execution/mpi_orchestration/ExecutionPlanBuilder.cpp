@@ -525,6 +525,8 @@ namespace llaminar2
             });
             deepseek4::requireFastArithmeticTopology(includes_cpu
                 ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
+            deepseek4::requireFastIndexerTopology(std::any_of(plans.begin(), plans.end(),
+                [](const auto &plan) { return plan.usesLocalTP(); }));
         }
 
         // Declared ngram source/cache roles may be outside compute domains,
