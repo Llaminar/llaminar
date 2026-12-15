@@ -6,9 +6,9 @@
  * keeps its raw window, compressor state and compressed/indexer pools in
  * model-owned arena banks; its canonical cache carries only the sequence
  * frontier (every layer is a `model_state` hybrid layer). This single
- * authority drives cache construction (DeviceGraphOrchestrator), runtime
- * capability gates (TPPPValidator: prefix caching cannot archive the banks
- * yet) and graph configuration, so no consumer branches on model names.
+ * authority drives cache construction (DeviceGraphOrchestrator), prefix-cache
+ * archive selection (model banks are archived by the model's auxiliary state)
+ * and graph configuration, so no consumer branches on model names.
  */
 #pragma once
 

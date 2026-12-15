@@ -128,7 +128,7 @@ namespace llaminar2
         PrefillProjectionArithmetic policy);
 
     /**
-     * @brief Record the DeepSeek-V4 prefill-arithmetic family identity (M15).
+     * @brief Record the DeepSeek-V4 prefill-arithmetic family identity.
      * @param fields Runtime compatibility fields owned by the prefix builder.
      * @param output_value,shared_value,query_value Resolved member family names
      *        produced by the graph builder from the SAME predicate/rule
@@ -150,7 +150,7 @@ namespace llaminar2
         deepseek4::SharedArithmetic shared_execution = deepseek4::SharedArithmetic::Original);
 
     /**
-     * @brief Record the DeepSeek-V4 counted routed-post member (D41).
+     * @brief Record the DeepSeek-V4 counted routed-post member.
      * @param fields Runtime compatibility fields owned by the prefix builder.
      * @param roster The same roster the graph builder resolves (single decision
      *        table).

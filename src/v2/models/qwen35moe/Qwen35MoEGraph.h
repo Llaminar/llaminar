@@ -377,7 +377,7 @@ namespace llaminar2
          * @return Original topology only for a sealed ordinary DeepSeek-V4 forward.
          */
         [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchTopologyForForward(DeviceId device) const;
-        /** @brief Config/rank/env-only hosted-family predicate (no forward input; M15 R1). */
+        /** @brief Config/rank/env-only hosted-family predicate (no forward input). */
         [[nodiscard]] std::optional<MoEOverlayHostedDispatchTopology> hostedDispatchFamilyTopology(DeviceId device) const;
 
         /**

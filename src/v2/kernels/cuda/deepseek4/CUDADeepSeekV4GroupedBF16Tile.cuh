@@ -1,5 +1,5 @@
 /** @file CUDADeepSeekV4GroupedBF16Tile.cuh
- * @brief Private D41 warp-specialized tile, called only inside the resident post CTA.
+ * @brief Private warp-specialized tile, called only inside the resident post CTA.
  * One producer shares decoded B across two independently owned positive M panels.
  */
 #pragma once

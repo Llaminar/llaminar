@@ -220,7 +220,8 @@ namespace llaminar2
          * The prefix cache archives DeepSeek-V4's model-owned attention banks
          * through DeepSeekV4AuxiliaryState. Dense TP requires the original
          * complete native CUDA text continuation; ordinary single-continuation
-         * ExpertOverlay remains independent. MTP/DSpark and PP are not admitted.
+         * ExpertOverlay remains independent. Learned MTP and PP are not admitted;
+         * a DSpark sidecar is admitted only on one CPU continuation (planning).
          *
          * The scalar degrees alone are not sufficient: a MoE request's simple
          * TP selectors are retired when its single-domain ExpertOverlay is
@@ -235,7 +236,7 @@ namespace llaminar2
             if (model.architecture() != "deepseek4")
                 return;
             if (config.mtp.enabled)
-                result.addError("DeepSeek V4: MTP/DSpark speculative decoding unimplemented; omit --mtp");
+                result.addError("DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation only");
             if (denseOwnerParticipantCount(config) > 1)
             {
                 try

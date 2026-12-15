@@ -192,12 +192,12 @@ private:
     bool declaresResidentLocalWholeExperts(DeviceId device) const override;
     /** @brief Resolve GPU grouped eligibility from shared model and TP facts. */
     [[nodiscard]] deepseek4::CountedRoutedArithmetic countedRoutedArithmetic() const;
-    /** @brief M15: ordered prefill-arithmetic roster facts (empty when not CUDA). */
+    /** @brief Ordered prefill-arithmetic roster facts (empty when not CUDA). */
     [[nodiscard]] std::vector<deepseek4::DeepSeekV4PrefillFacts> deepSeekV4PrefillArithmeticRosterFacts() const;
-    /** @brief Config-only resident family predicate (no forward input; M15 R1). */
+    /** @brief Config-only resident family predicate (no forward input). */
     [[nodiscard]] bool declaresResidentLocalWholeExpertsFamily(DeviceId device) const;
     /**
-     * @brief ONE family -> PostAttentionBoundary mapping (M15 C2).
+     * @brief ONE family -> PostAttentionBoundary mapping.
      * @return Dense TP -> LocalIntermediateShard; hosted family -> ColocatedCPU;
      * resident family -> DeviceOnly; otherwise std::nullopt (base-FFN family).
      * @throws std::logic_error if two family predicates hold.

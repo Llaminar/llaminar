@@ -1582,7 +1582,7 @@ namespace llaminar2
     std::optional<MoEOverlayHostedDispatchTopology>
     Qwen35MoEGraph::hostedDispatchFamilyTopology(DeviceId device) const
     {
-        // Family part (M15 R1): every condition that is evaluable BEFORE any
+        // Family part: every condition that is evaluable BEFORE any
         // forward input exists (config/plan/MPI rank+world/DebugEnv). This is
         // the SAME predicate the fingerprint resolver consumes; the forward
         // gate (input presence + OrdinaryResidentRequest::admits) is added
@@ -1606,7 +1606,7 @@ namespace llaminar2
     std::optional<MoEOverlayHostedDispatchTopology>
     Qwen35MoEGraph::hostedDispatchTopologyForForward(DeviceId device) const
     {
-        // Forward part (M15 R1): keep the original evaluation order - the
+        // Forward part: keep the original evaluation order - the
         // construction-only input and admits() still precede hostedTopology.
         // The plan/ctx null checks now run inside the family function AFTER
         // admits(): pure pointer checks with no side effects or throws, so the

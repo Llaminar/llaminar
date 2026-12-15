@@ -4467,7 +4467,7 @@ namespace llaminar2
             appendQwen4ExpArithmeticFingerprintFields(material.runtime, config.qfn_hc_up_activation, config.qfn_gdn_output_activation, config.qfn_fa_output_activation, config.qfn_gdn_qkv_activation, config.attention_phase_schedule);
         if (graph_builder_->architectureName() == "deepseek4" && state_.device_id.is_cuda())
         {
-            // M15: the prefill-arithmetic fields are emitted by the graph
+            // The prefill-arithmetic fields are emitted by the graph
             // builder hook (DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial)
             // from the SAME family predicates and role rule functions the
             // selector sites consume; the old constant strings are removed.

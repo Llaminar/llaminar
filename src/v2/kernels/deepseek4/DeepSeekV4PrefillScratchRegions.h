@@ -4,18 +4,17 @@
  *
  * Every member of this region is a participant-local prefill scratch plane
  * whose [first write, last read] interval lies inside exactly one captured
- * node of the strictly serial per-layer chain (d51/SEPARATE-LAUNCHES.md order,
- * one exact non-null capture stream per card):
+ * node of the strictly serial per-layer chain (one exact non-null capture
+ * stream per card):
  *   - `dsv4_prefill_ingress_split_bf16`      counted ingress node
  *   - `dsv4.prefill.decoded_kv`              counted attention node
  *   - `dsv4_prefill_output_split_bf16`       counted Wo node
  *   - `dsv4_prefill_post_rounded_bf16`       counted post node (router segment)
  * The canonical FP32 `moe_prefill_gate` is LIVE in the counted post as the
- * FP32 compact-Down operand and is read by the final fold
- * (MoEIntermediateShardPipeline.cpp:365-377, CUDAMoEKernelExecution.cpp:77,82,
- * Program.cuh:151) — its interval starts in the grouped phases, strictly after
- * the cooperative grid.sync() that retires the router scratch
- * (Prefix.cuh:126), so every plane above ends before the gate becomes live.
+ * FP32 compact-Down operand and is read by the final fold. Its interval starts
+ * in the grouped phases, strictly after the cooperative grid.sync() at the end
+ * of the post prefix that retires the router scratch, so every plane above
+ * ends before the gate becomes live.
  * Decode and verifier participants run after the prefill family on the same
  * event-ordered stream, so this region never overlaps live bytes.
  *

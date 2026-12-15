@@ -423,7 +423,7 @@
                     // metadata read: the metadata and payload loads below then share one
                     // straight-line block and overlap (loadBlockMetadataAs()). A coded
                     // read inside its own branch serialized a global-load latency ahead
-                    // of the payload loads (PR #73 GB10 prefill regression).
+                    // of the payload loads (measured as a GB10 prefill regression).
                     const auto decode_block = [&](auto metadata_form) __attribute__((always_inline))
                     {
                         constexpr auto kMetadataForm = decltype(metadata_form)::value;

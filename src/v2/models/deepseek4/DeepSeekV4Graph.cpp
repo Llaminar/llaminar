@@ -700,22 +700,16 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
     // text-only prefix, so text archives remain shareable across projectors.
     if (hasDenseAttentionTP() && deepseek4::graphAdmitsPromptImages(config_))
         material.topology.push_back({"dsv4.prompt_image_publication", "rooted_broadcast"});
-    // M15: the durable prefill-arithmetic identity is resolved from the SAME
-    // family predicates and role rules the selector sites consume (no second
-    // table). CPU participants emit nothing (byte-identical material); every
-    // CUDA DeepSeek-V4 family gets new value bytes, so every old key misses.
-    // C4: config_.default_device is the orchestrator's own device. The runner
-    // assigns the SAME per-participant `device` variable to
-    // graph_config.default_device (InferenceRunnerFactory.cpp:3297/:4315,
-    // after resolveMoEExpertOverlayExecutionDeviceForGraph for the overlay
-    // lane) before GraphBuilderRegistry::create constructs this builder, and
-    // the same variable is passed to
-    // initializeInferenceStateFromArena(..., device, ...)
-    // (InferenceRunnerFactory.cpp:3584/:4501 -> state_.device_id,
-    // DeviceGraphOrchestratorRebalance.cpp:2262) - so the hosted lane's CUDA
-    // participant and every TP participant have default_device == the
-    // orchestrator device. The CPU hosted participant is not CUDA and emits
-    // nothing (byte-identical).
+    // The durable prefill-arithmetic identity is resolved from the same family
+    // predicates and role rules the selector sites consume (no second table).
+    // CPU participants emit nothing (byte-identical material); every CUDA
+    // DeepSeek-V4 family carries its member values, so older keys miss.
+    // config_.default_device is the orchestrator's own device:
+    // InferenceRunnerFactory passes one per-participant device both to the
+    // graph config (after overlay execution-device resolution) and to the
+    // orchestrator's inference state, so the hosted lane's CUDA participant and
+    // every TP participant resolve against their own device. The CPU hosted
+    // participant is not CUDA and emits nothing.
     if (config_.default_device.is_cuda() && config_.deepseek_v4)
     {
         // S3: the hook only gathers facts; the pure header function composes
@@ -791,10 +785,10 @@ DeepSeekV4Graph::deepSeekV4PrefillArithmeticRosterFacts() const
     const auto device = config_.default_device;
     if (!device.is_cuda())
         return roster;
-    // Row authority per builder config (M15 C3): a verifier config names the
+    // Row authority per builder config: a verifier config names the
     // exact-verifier lane (Original members + the native verifier triplet); a
     // main MTP config keeps the counted main-lane family (MTP-ness and
-    // verifier-ness are separately hashed by material.mtp). S3c: no
+    // verifier-ness are separately hashed by material.mtp). No
     // builder-config field identifies a draft-only config (see the header
     // note); draft lanes share the config-level family and are never claimed
     // counted (7.2 iv residual; 7.9 states NOT DETERMINED + consequence).
@@ -1074,7 +1068,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (tp && prefill_rows)
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
             policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode);
-    // M15: the same boundary policy is used by retained admission and the
+    // The same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
         prefill_rows->queryArithmetic = deepseek4::deepSeekV4QueryPrefillPolicy(tp
@@ -1284,7 +1278,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 
 bool DeepSeekV4Graph::declaresResidentLocalWholeExpertsFamily(DeviceId device) const
 {
-    // Family part (M15 R1): config-only conditions, identical to the launch
+    // Family part: config-only conditions, identical to the launch
     // predicate below minus the forward input and the per-forward role gate.
 #ifdef HAVE_CUDA
     if (!device.is_cuda() || config_.moe.routed_expert_plan ||
@@ -1321,7 +1315,7 @@ bool DeepSeekV4Graph::declaresResidentLocalWholeExperts(DeviceId device) const
 std::optional<deepseek4::PostAttentionBoundary>
 DeepSeekV4Graph::postAttentionBoundaryFamily(DeviceId device) const
 {
-    // M15 C2: ONE family -> boundary mapping, consumed by the fingerprint
+    // ONE family -> boundary mapping, consumed by the fingerprint
     // resolver AND by postLayerComposition. The three family predicates are
     // mutually exclusive by construction (plan presence separates the
     // resident family from the hosted/dense-TP families; dense TP needs a
@@ -1442,7 +1436,7 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
                                                       : deepseek4::AttentionIngressRows{*prefill},
         {composer.ref(prefix + "wo_a"), composer.ref(prefix + "wo_b"),
             composer.ref(layer.attention_terminal), composer.ref(layer.ffn_terminal), {}},
-        // M15 C2: the SAME family->boundary mapping the fingerprint resolver
+        // The SAME family->boundary mapping the fingerprint resolver
         // uses. Identical on this path: dense TP returned above; here hosted_fwd
         // or resident_fwd holds; hosted_fwd implies the hosted family (forward
         // gates subsume the config-only family predicate) and resident_fwd

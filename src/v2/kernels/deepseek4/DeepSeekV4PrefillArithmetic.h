@@ -7,13 +7,12 @@
  * select it. The graph owner chooses it from the admitted forward topology;
  * kernels never infer it from hardware or capacity alone.
  *
- * ONE authority for selection and durable identity (M15): the pure functions
- * below are the rules the selector sites call (OutputTiles.cuh:101,
- * PostAttentionProgram.inc:335/558, Ingress.inc:333-341, DeepSeekV4Graph.cpp:875)
- * AND the rules the prefix fingerprint resolver composes. No second decision
- * table exists; per-launch facts (live row counts, packs, weight kind, row
- * authority, draft mixing) stay at the sites and enter only as family-level
- * contracts (M15 round-2 conditions C1-C3).
+ * ONE authority for selection and durable identity: the pure functions below
+ * are the rules the selector sites call (prefill output tiles, the post-attention
+ * program, the ingress launch and the graph owner) AND the rules the prefix
+ * fingerprint resolver composes. No second decision table exists; per-launch
+ * facts (live row counts, packs, weight kind, row authority, draft mixing) stay
+ * at the sites and enter the identity only as family-level contracts.
  */
 #pragma once
 
@@ -52,13 +51,13 @@ namespace llaminar2::deepseek4
         CountedMainPrefill,  ///< Counted main-inference prefill rows (owner.count present).
         ExactVerifier        ///< Exact-verifier rows (fully active, no counted row owner).
     };
-    // NOTE (M15 S6): no builder-config field identifies a draft-only config
-    // (the draft forward role is the per-launch `!draftMixer` gate at
-    // Ingress.inc:333; the DSpark builder fields are the verifier sidecar
-    // `cuda_prefill_tape_` and `config_.deepseek_v4_verifier`, both verifier
-    // family), so there is NO Draft enumerator: draft lanes are covered by the
-    // config-level family contract and never claimed counted (7.2 iv residual;
-    // 7.9 states NOT DETERMINED + consequence).
+    // NOTE: no builder-config field identifies a draft-only config (the draft
+    // forward role is the per-launch `!draftMixer` gate of the ingress launch;
+    // the DSpark builder fields `cuda_prefill_tape_` and
+    // `config_.deepseek_v4_verifier` both name the verifier family), so there
+    // is NO Draft enumerator: draft lanes are covered by the config-level
+    // family contract and are never claimed counted. Draft rows are never
+    // archived; a draft family must be added if they ever are.
 
     /** @brief One resolved member of a prefill arithmetic role. */
     enum class DeepSeekV4PrefillMember : std::uint8_t
@@ -87,7 +86,7 @@ namespace llaminar2::deepseek4
         return sm_major == 9 && sm_minor == 0;
     }
 
-    /** @brief Output role rule as evaluated at OutputTiles.cuh:101. */
+    /** @brief Output role rule, as evaluated by the prefill output tiles. */
     constexpr bool deepSeekV4OutputFixedKSelected(bool count_present, int sm_major, int sm_minor)
     {
         return count_present && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
@@ -107,13 +106,13 @@ namespace llaminar2::deepseek4
             : DeepSeekV4PrefillMember::CountedHopperFixedKDouble;
     }
 
-    /** @brief Shared role rule as evaluated at PostAttentionProgram.inc:335 with the :558 boundary fact. */
+    /** @brief Shared role rule, as evaluated by the post-attention program with its boundary fact. */
     constexpr bool deepSeekV4SharedFixedKSelected(bool device_only_boundary, int sm_major, int sm_minor)
     {
         return device_only_boundary && deepSeekV4CountedHopperFixedKSelected(sm_major, sm_minor);
     }
 
-    /** @brief Query role rule as evaluated at Ingress.inc:340 (inside the enum+row gate). */
+    /** @brief Query role rule, as evaluated by the ingress launch inside its policy and row gate. */
     constexpr bool deepSeekV4QueryFixedKSelected(
         PrefillQueryArithmetic arithmetic, int sm_major, int sm_minor)
     {
@@ -166,7 +165,7 @@ namespace llaminar2::deepseek4
         }
     }
 
-    /** @brief One architecture-family decision shared by cold admission, PMA and M15. */
+    /** @brief One architecture-family decision shared by cold admission, PMA and prefix identity. */
     constexpr bool deepSeekV4SplitIngressSelected(PrefillQueryArithmetic arithmetic, int sm_major, int sm_minor)
     {
         return kDeepSeekV4HopperSplitCompiled && arithmetic == PrefillQueryArithmetic::CountedDenseTensorParallel &&
@@ -241,7 +240,7 @@ namespace llaminar2::deepseek4
         if (!f.cuda || f.row_authority != DeepSeekV4PrefillRowAuthority::CountedMainPrefill)
             return DeepSeekV4PrefillMember::OriginalFP32; // no CUDA and ExactVerifier rows carry no counted owner.
         // The counted row authority supplies count_present = true; at the site
-        // the per-launch owner.count pointer supplies it (OutputTiles.cuh:101).
+        // the per-launch owner.count pointer supplies it.
         const auto placement = !f.base_ffn && f.boundary == PostAttentionBoundary::LocalIntermediateShard
             ? PrefillWoPlacement::LocalTensorParallel : PrefillWoPlacement::WholeProjection;
         return deepSeekV4OutputArithmetic(true, placement, f.sm_major, f.sm_minor);
@@ -333,7 +332,7 @@ namespace llaminar2::deepseek4
 
 
     /**
-     * @brief Ordered-roster arithmetic contract (R4/i): unanimous one value,
+     * @brief Ordered-roster arithmetic contract: unanimous one value,
      * otherwise ``mixed-v2:`` + the per-participant values in roster order.
      * Symmetric across participants; device ordinals never enter the bytes.
      */
@@ -429,7 +428,7 @@ namespace llaminar2::deepseek4
     }
 
     /**
-     * @brief Compose the THREE legacy field roles for one admission family (S3).
+     * @brief Compose the THREE legacy field roles for one admission family.
      * @param ordered_roster Facts in TP participant order (forRank(0..world-1));
      *        one entry for a single participant.
      * @return std::nullopt when the roster is empty or any participant is not
