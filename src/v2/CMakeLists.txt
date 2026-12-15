@@ -2669,30 +2669,33 @@ if(HAVE_CUDA)
        _dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
         set(_dsv4_hopper_toolchain ON)
     endif()
-    # The published DeepSeek-V4 Hopper policy includes the sm_90a members. A
-    # build that targets sm_90 must contain them; silently dropping them would
-    # ship a different arithmetic family. Builds without an sm_90 target still
-    # configure; DeepSeek-V4 admission then rejects capability 9.0 devices.
+    # The published DeepSeek-V4 Hopper policy includes the sm_90a members.
+    # Without CUDA >= 13 and CUTLASS >= 3.6 they are omitted. Configure
+    # still succeeds (the Docker image builds with packaged CUTLASS until
+    # issue #96), and DeepSeek-V4 admission refuses capability 9.0
+    # devices, so no H100 runs a different arithmetic family silently.
     set(_dsv4_targets_hopper OFF)
     if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90a?(-real|-virtual)?(;|$)" OR
        CMAKE_CUDA_ARCHITECTURES MATCHES "^all(-major)?$")
         set(_dsv4_targets_hopper ON)
     endif()
-    if(_dsv4_targets_hopper AND NOT _dsv4_hopper_toolchain)
+    if(NOT _dsv4_hopper_toolchain)
         if(NOT LLAMINAR_HAVE_CUTLASS)
             set(_dsv4_cutlass_found "no CUTLASS headers at CUTLASS_DIR=${CUTLASS_DIR}")
         else()
             set(_dsv4_cutlass_found "CUTLASS ${_dsv4_cutlass_version} at CUTLASS_DIR=${CUTLASS_DIR}")
         endif()
-        message(FATAL_ERROR
-            "V2: CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} targets sm_90, which requires "
-            "CUDA >= 13.0 and CUTLASS >= ${_dsv4_cutlass_minimum} for the DeepSeek-V4 sm_90a members; "
-            "found CUDA ${CUDAToolkit_VERSION} and ${_dsv4_cutlass_found}. Point the CUTLASS_DIR environment variable at "
-            "CUTLASS >= ${_dsv4_cutlass_minimum} (scripts/docker/install-cutlass.sh) and use CUDA 13, "
-            "or remove 90 from the architecture list.")
-    elseif(NOT _dsv4_hopper_toolchain)
-        message(STATUS "V2: DeepSeek-V4 sm_90a members not built (no sm_90 target and CUDA ${CUDAToolkit_VERSION}, "
-            "CUTLASS ${_dsv4_cutlass_version}); DeepSeek-V4 admission rejects capability 9.0 devices")
+        string(CONCAT _dsv4_omitted_message
+            "V2: DeepSeek-V4 sm_90a members omitted: they need CUDA >= 13.0 and "
+            "CUTLASS >= ${_dsv4_cutlass_minimum}; found CUDA ${CUDAToolkit_VERSION} and ${_dsv4_cutlass_found}. "
+            "This build refuses DeepSeek-V4 on capability 9.0 (H100) devices. Point the CUTLASS_DIR "
+            "environment variable at CUTLASS >= ${_dsv4_cutlass_minimum} and use CUDA 13 to include them "
+            "(issue #96 moves the Docker image to such a CUTLASS).")
+        if(_dsv4_targets_hopper)
+            message(WARNING "${_dsv4_omitted_message}")
+        else()
+            message(STATUS "${_dsv4_omitted_message}")
+        endif()
     endif()
 
     # Only the owning TU needs this compile-time capability. Host lowering and
