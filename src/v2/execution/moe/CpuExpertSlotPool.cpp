@@ -8,7 +8,7 @@
 #include "ExpertPreparedMemoryGeometry.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
-#include "memory/CPUStorageRoot.h"
+#include "memory/CPUWeightStoragePlacement.h"
 #include "memory/NUMAAllocator.h"
 #include "tensors/TensorClasses.h"
 #include "utils/PerfStatsCollector.h"
@@ -123,27 +123,36 @@ namespace llaminar2
         }
 
         /**
-         * @brief Materialize one final projection inside the pool's aggregate PMA claim.
+         * @brief Final storage policy of one pool's projections.
          *
-         * Bound projections must use the shared exact-root fault policy and
-         * certify locality before exporting any pointer to the transfer path.
-         * Unbound projections retain the existing page-aligned heap geometry.
+         * Exact-node pools allocate every projection through the shared
+         * exact-root policy (base pages, locality certified before any pointer
+         * reaches the transfer path). An admitted exact-node pool charges each
+         * projection to PhysicalMemoryAuthority as it is materialized. Unbound
+         * pools keep page-aligned heap storage inside the pool's one aggregate
+         * claim, whose size the pool checks against the materialized bytes.
          */
-        template <typename T>
-        AlignedVector<T> allocateProjectionStorage(
-            std::size_t elements, CpuExpertSlotPool::MemoryPlacement placement)
+        struct SlotStorage
         {
-            if (placement.requiresNodeBinding())
-                return CPUStoragePlacement::onNode(placement.node()).allocateUnadmitted<T>(elements);
-            AlignedVector<T> storage;
-            storage.resize_uninitialized_aligned(elements, NUMAAllocator::externalRangeAlignment());
-            return storage;
+            CpuExpertSlotPool::MemoryPlacement placement;
+            CPUWeightStoragePlacement exact_node;
+        };
+
+        /** @brief Materialize one final projection under the pool's storage policy. */
+        template <typename T>
+        AlignedVector<T> allocateProjectionStorage(std::size_t elements, const SlotStorage &storage)
+        {
+            if (storage.placement.requiresNodeBinding())
+                return storage.exact_node.allocate<T>(elements);
+            AlignedVector<T> heap;
+            heap.resize_uninitialized_aligned(elements, NUMAAllocator::externalRangeAlignment());
+            return heap;
         }
 
         /** @brief Canonicalize and allocate one projection's final metadata. */
         CpuPacked makePackedMetadata(
             const CpuExpertSlotPool::ProjectionSpec &spec,
-            CpuExpertSlotPool::MemoryPlacement placement)
+            const SlotStorage &placement)
         {
             const NativeQuantisedFormatInfo *source =
                 validateProjectionSpec(spec);
@@ -228,7 +237,7 @@ namespace llaminar2
         /** @brief Allocate one final row-major floating tensor for a slot. */
         FloatingTensorAllocation makeFloatingTensor(
             const CpuExpertSlotPool::ProjectionSpec &spec,
-            CpuExpertSlotPool::MemoryPlacement placement)
+            const SlotStorage &placement)
         {
             const std::vector<std::size_t> shape{
                 static_cast<std::size_t>(spec.N),
@@ -354,9 +363,21 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "CPU expert slot pool requires a rank-local CPU memory authority and a live/shadow expert owner");
             }
+        }
+        const bool exact_node = config.memory_placement.requiresNodeBinding();
+        const SlotStorage storage{
+            .placement = config.memory_placement,
+            .exact_node = [&] {
+                if (!exact_node)
+                    return CPUWeightStoragePlacement::local();
+                auto placement = CPUWeightStoragePlacement::onNode(config.memory_placement.node());
+                return admitted ? CPUWeightStoragePlacement::accounted(memory_authority, DeviceId::cpu(), owner, placement)
+                                : placement;
+            }()};
+        // Exact-node projections carry their own claims; only heap slots share one.
+        if (admitted && !exact_node)
             memory_lease.emplace(memory_authority->claimNewAllocation(
                 DeviceId::cpu(), owner, planned_allocation_bytes));
-        }
 
         std::vector<Slot> slots;
         slots.reserve(static_cast<std::size_t>(config.capacity));
@@ -369,7 +390,7 @@ namespace llaminar2
             {
                 if (spec.format.isFloating())
                 {
-                    auto allocation = makeFloatingTensor(spec, config.memory_placement);
+                    auto allocation = makeFloatingTensor(spec, storage);
                     auto *destination = static_cast<std::uint8_t *>(
                         allocation.tensor->raw_mutable_data());
                     const std::size_t destination_bytes =
@@ -407,7 +428,7 @@ namespace llaminar2
                         "CPU floating expert pool");
                     continue;
                 }
-                CpuPacked packed = makePackedMetadata(spec, config.memory_placement);
+                CpuPacked packed = makePackedMetadata(spec, storage);
                 /* Slot bytes are never sealed here: each acquisition opens a
                  * new generation and arrival admits it before publication. */
                 const std::span<std::uint8_t> slot_bytes =

@@ -3,8 +3,9 @@
  */
 #pragma once
 
+#include "utils/DebugEnv.h"
+
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,37 +15,29 @@ namespace llaminar2::deepseek4
     enum class FastArithmeticSwitch : std::uint8_t { Indexer, Shared, RoutedPrefill, R4K64 };
     enum class FastArithmeticTopology : std::uint8_t { GPUOnly, IncludesCPU };
 
-    /** @brief One process-wide source of switch values for admission and selectors. */
+    /** @brief One process-wide source of switch values for admission and selectors.
+     * @details The first read is fixed for the process: graph and prefix identity
+     * must not change if DebugEnv is reloaded later.
+     */
     [[nodiscard]] inline std::string_view startupFastArithmeticValue(FastArithmeticSwitch option)
     {
+        const auto &env = debugEnv().deepseek4;
         switch (option)
         {
         case FastArithmeticSwitch::Indexer: {
-            static const std::string value = [] {
-                const auto *env = std::getenv("LLAMINAR_DSV4_FP8_INDEXER");
-                return env ? env : "0";
-            }();
+            static const std::string value = env.fp8_indexer;
             return value;
         }
         case FastArithmeticSwitch::Shared: {
-            static const std::string value = [] {
-                const auto *env = std::getenv("LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8");
-                return env ? env : "0";
-            }();
+            static const std::string value = env.shared_fp8;
             return value;
         }
         case FastArithmeticSwitch::R4K64: {
-            static const std::string value = [] {
-                const auto *env = std::getenv("LLAMINAR_DSV4_PREFILL_R4_K64");
-                return env ? env : "0";
-            }();
+            static const std::string value = env.r4_k64;
             return value;
         }
         case FastArithmeticSwitch::RoutedPrefill: {
-            static const std::string value = [] {
-                const auto *env = std::getenv("LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL");
-                return env ? env : "exact-q8";
-            }();
+            static const std::string value = env.routed_prefill;
             return value;
         }
         }
@@ -52,15 +45,14 @@ namespace llaminar2::deepseek4
     }
 
     enum class PrefillHCMixerArithmetic : std::uint8_t { OrderedFP32, HopperBF16 };
-    inline constexpr char kPrefillHCMixerEnv[] = "LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16";
 
     /** @brief Independent, process-fixed opt-in; the published profile is unchanged. */
     [[nodiscard]] inline PrefillHCMixerArithmetic startupPrefillHCMixerArithmetic()
     {
         static const auto arithmetic = [] {
-            const auto *v = std::getenv(kPrefillHCMixerEnv);
-            if (!v || std::string_view(v) == "0") return PrefillHCMixerArithmetic::OrderedFP32;
-            if (std::string_view(v) == "1") return PrefillHCMixerArithmetic::HopperBF16;
+            const std::string_view v = debugEnv().deepseek4.hc_mixer_bf16;
+            if (v == "0") return PrefillHCMixerArithmetic::OrderedFP32;
+            if (v == "1") return PrefillHCMixerArithmetic::HopperBF16;
             throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer switch must be 0 or 1");
         }();
         return arithmetic;

@@ -14,6 +14,7 @@
 #include <omp.h>
 #endif
 #include "DeepSeekV4SharedFP8Geometry.h"
+#include "utils/OpenMPUtils.h"
 
 namespace llaminar2::deepseek4 {
 struct SharedFP8WeightEncoding {
@@ -66,6 +67,7 @@ struct SharedFP8WeightEncoding {
         // The loader may already have concurrent device producers. Bound each
         // team by available independent blocks and its current OpenMP budget.
         const int workers = std::min({8, omp_get_max_threads(), static_cast<int>(rows / block)});
+        ::llaminar::v2::noteOpenMPTeamFork();
         #pragma omp parallel for schedule(static) reduction(|:invalid) num_threads(workers) if(workers > 1 && cells >= 1024u * 1024u)
 #endif
         for (unsigned r = 0; r < rows; r += block)
