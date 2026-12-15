@@ -695,8 +695,8 @@ class ImageGateTests(unittest.TestCase):
         shard_matrix = shards["strategy"]["matrix"]["shard"]
         self.assertEqual([entry["id"] for entry in shard_matrix], [
             "cuda-0", "cuda-1", "cuda-2", "cuda-3",
-            "rocm-0", "rocm-1", "rocm-2", "rocm-3",
-            "cpp-0",
+            "rocm-0", "rocm-1", "rocm-2",
+            "cpp-0", "cpp-1", "cpp-2",
         ])
         shard_steps = shards["steps"]
         self.assertTrue(any("exec python3 scripts/ci/run_compile_shard.py" in step.get("run", "") for step in shard_steps))
@@ -743,7 +743,7 @@ class ImageGateTests(unittest.TestCase):
         self.assertLess(steps.index(staging), steps.index(export_ccache))
         self.assertLess(steps.index(export_ccache), steps.index(ccache_save))
         self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
-        self.assertIn('--expected "cuda:4,rocm:4,cpp:1"', merge_shards["run"])
+        self.assertIn('--expected "cuda:4,rocm:3,cpp:3"', merge_shards["run"])
         self.assertIn("exec python3 scripts/ci/run_image_gate.py", staging["run"])
         self.assertIn("--build-only", staging["run"])
         self.assertEqual(staging["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "read-write")
@@ -757,12 +757,12 @@ class ImageGateTests(unittest.TestCase):
         self.assertEqual(arm64_toolchain["runs-on"], "ubuntu-24.04-arm")
         self.assertEqual(arm64_shards["needs"], "master-arm64-toolchain")
         self.assertEqual([entry["id"] for entry in arm64_shards["strategy"]["matrix"]["shard"]], [
-            "cuda-0", "cuda-1", "cpp-0",
+            "cuda-0", "cuda-1", "cpp-0", "cpp-1",
         ])
         self.assertEqual(arm64_runtime["needs"], ["master-arm64-toolchain", "master-arm64-shards"])
         arm64_steps = arm64_runtime["steps"]
         self.assertTrue(any("kernel.core_pattern=/proc/llaminar-core-disabled" in step.get("run", "") for step in arm64_steps))
-        self.assertTrue(any("merge_ccache_shards.py" in step.get("run", "") and '--expected "cuda:2,cpp:1"' in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("merge_ccache_shards.py" in step.get("run", "") and '--expected "cuda:2,cpp:2"' in step.get("run", "") for step in arm64_steps))
         self.assertTrue(any("transfer_arm64_ccache.sh restore" in step.get("run", "") and "if" not in step for step in arm64_steps))
         self.assertTrue(any("transfer_arm64_ccache.sh save" in step.get("run", "") for step in arm64_steps))
         self.assertTrue(any("LLAMINAR_BUILD_JOBS=2" in step.get("run", "") for step in arm64_steps))

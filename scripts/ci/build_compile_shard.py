@@ -64,6 +64,67 @@ def discover_llaminar2_objects(build_dir: Path, target: str = "llaminar2") -> di
     return {kind: sorted(paths) for kind, paths in grouped.items()}
 
 
+def _target_group_prefix(obj_target: str) -> str:
+    """Group object targets by their CMake target directory (sharing order-only deps)."""
+    if ".dir/" in obj_target:
+        return obj_target.split(".dir/", 1)[0] + ".dir"
+    return obj_target
+
+
+def filter_independent_cpp_targets(build_dir: Path, cpp_targets: list[str]) -> tuple[list[str], list[str]]:
+    """Exclude C++ targets whose Ninja order-only deps pull in GPU objects.
+
+    Top-level executable wrappers (e.g. `CMakeFiles/llaminar2.dir/main.cpp.o`)
+    can depend via `add_dependencies()` on sibling executables that link
+    `libllaminar2_core.so` -> `libcuda_backend.a` / `librocm_backend.a`.
+    Leaving those 1-3 tiny entrypoints for the final `runtime` link job keeps
+    every `cpp` shard 100% free of GPU compilation.
+    """
+    by_prefix: dict[str, list[str]] = defaultdict(list)
+    for target in cpp_targets:
+        by_prefix[_target_group_prefix(target)].append(target)
+
+    kept: list[str] = []
+    skipped: list[str] = []
+    for prefix, members in sorted(by_prefix.items()):
+        probe = members[0]
+        inputs = subprocess.check_output(
+            ["ninja", "-C", str(build_dir), "-t", "inputs", probe],
+            text=True,
+        ).splitlines()
+        has_gpu_dep = any(
+            line.endswith((".cu.o", ".hip.o", "device_link.o")) for line in inputs
+        )
+        if has_gpu_dep:
+            skipped.extend(members)
+        else:
+            kept.extend(members)
+    return sorted(kept), sorted(skipped)
+
+
+def verify_shard_isolation(build_dir: Path, kind: str, shard_targets: list[str]) -> None:
+    """Fail fast if a shard's Ninja closure leaks forbidden cross-backend compiles."""
+    if not shard_targets:
+        return
+    inputs = subprocess.check_output(
+        ["ninja", "-C", str(build_dir), "-t", "inputs", *shard_targets],
+        text=True,
+    ).splitlines()
+    if kind == "cpp":
+        forbidden = [x for x in inputs if x.endswith((".cu.o", ".hip.o", "device_link.o"))]
+    elif kind == "cuda":
+        forbidden = [x for x in inputs if x.endswith((".hip.o", "device_link.o"))]
+    elif kind == "rocm":
+        forbidden = [x for x in inputs if x.endswith((".cu.o", "device_link.o"))]
+    else:
+        forbidden = []
+    if forbidden:
+        raise RuntimeError(
+            f"shard kind={kind} leaked {len(forbidden)} forbidden cross-backend Ninja dependency(s): "
+            f"{forbidden[:5]}"
+        )
+
+
 def resolve_object_source_path(obj_target: str, source_root: Path, build_dir: Path) -> Path | None:
     """Map a Ninja object target path back to its primary source file for LPT weighting."""
     if not obj_target.endswith(".o"):
@@ -361,9 +422,19 @@ def run_shard(args: argparse.Namespace) -> dict:
 
     grouped = discover_llaminar2_objects(Path(args.build_dir), target=args.cmake_target)
     kind_targets = grouped[args.kind]
+    skipped_cpp: list[str] = []
+    if args.kind == "cpp":
+        kind_targets, skipped_cpp = filter_independent_cpp_targets(Path(args.build_dir), kind_targets)
+        if skipped_cpp:
+            print(
+                f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
+                f"deferred {len(skipped_cpp)} GPU-linked wrapper object(s) to runtime: {skipped_cpp[:5]}",
+                flush=True,
+            )
     weights = estimate_target_weights(kind_targets, Path(args.source_dir), Path(args.build_dir))
     shards = partition_targets_lpt(kind_targets, args.shard_count, weights=weights)
     my_targets = shards[args.shard_index]
+    verify_shard_isolation(Path(args.build_dir), args.kind, my_targets)
 
     print(
         f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "

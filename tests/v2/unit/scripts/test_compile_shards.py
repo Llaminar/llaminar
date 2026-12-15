@@ -222,6 +222,12 @@ class CompileShardTests(unittest.TestCase):
         self.assertIn("LLAMINAR_SHARD_INDEX=1", cmd)
         self.assertIn("LLAMINAR_SHARD_COUNT=2", cmd)
 
+    def test_cmake_jinja_template_target_is_decoupled_from_gpu_backends(self):
+        cmake_txt = (ROOT / "src/v2/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn('add_custom_target(llaminar2_jinja_templates DEPENDS "${QWEN35_JINJA_HDR}")', cmake_txt)
+        self.assertIn("add_dependencies(llaminar2_core llaminar2_jinja_templates)", cmake_txt)
+        self.assertNotIn('target_sources(llaminar2_core PRIVATE "${QWEN35_JINJA_HDR}")', cmake_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

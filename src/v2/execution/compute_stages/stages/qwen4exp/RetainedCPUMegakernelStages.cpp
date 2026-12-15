@@ -2229,7 +2229,8 @@ namespace
                                 const auto &qkv_packed = projs_[0].native_engine->packedWeights();
                                 const auto qkv_bpr = static_cast<size_t>(qkv_packed.blocks_per_row);
 #if defined(__aarch64__) && defined(__ARM_NEON)
-                                const auto q8_isa = cpu::native_quantised::neon_execution::instruction(ISAPath::AUTO);
+                                const auto q8_isa = cpu::native_quantised::neon_execution::instruction(
+                                    cpu::native_quantised::ISAPath::AUTO);
 #else
                                 const bool q8_isa = (r.isa >= ISALevel::AVX512);
 #endif

@@ -130,7 +130,8 @@ jobs:
         shard:
           - { id: cuda-0, kind: cuda, index: 0, count: 2 }
           - { id: cuda-1, kind: cuda, index: 1, count: 2 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 1 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 2 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 2 }
     steps:
       - *arm64-checkout
       - *arm64-prepare-vm
@@ -243,7 +244,7 @@ jobs:
             --ccache-dir "$RUNNER_TEMP/llaminar-neon-ccache" \
             --cpu-isa NEON \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:2,cpp:1" \
+            --expected "cuda:2,cpp:2" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
