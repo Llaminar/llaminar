@@ -9,6 +9,7 @@
  */
 #include "kernels/common/MoEIntermediateShardRowExecution.h"
 #include "DeepSeekV4GroupedTransitionTape.h"
+#include "DeepSeekV4OrderedHCMixerOracle.h"
 
 #include <iostream>
 #include <numeric>
@@ -178,8 +179,7 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
     // Distinct FP32 streams and mixed-sign weights exercise the K mapping rather
     // than comparing trivial all-zero dots. Keep unrelated grouped-FP8 unchanged.
     std::vector<float> priorValues, mixerValues, combValues;
-    if (!routedFP8)
-    {
+    const auto uploadMixerInputs = [&] {
         priorValues = randomVector(prior.count, 7273u, 0.125f);
         mixerValues = randomVector(mixer.count, 9593u, 0.03125f);
         combValues.resize(comb.count);
@@ -188,7 +188,8 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
         ASSERT_NO_FATAL_FAILURE(uploadInput(prior, priorValues));
         ASSERT_NO_FATAL_FAILURE(uploadInput(mixer, mixerValues));
         ASSERT_NO_FATAL_FAILURE(uploadInput(comb, combValues));
-    }
+    };
+    if (!routedFP8) { ASSERT_NO_FATAL_FAILURE(uploadMixerInputs()); }
     else { zeros(prior); zeros(mixer); }
     ASSERT_NO_FATAL_FAILURE(uploadInput(post, onesPost));
     ASSERT_NO_FATAL_FAILURE(uploadInput(gain, onesGain));
@@ -636,6 +637,34 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
                     ASSERT_EQ(bytes(compact, n * topK * hidden), firstCompact);
                     ASSERT_EQ(bytes(middle, n * topK * localF), firstMiddle);
                 }
+            }
+        }
+        // FP8 has no transition profile. Install its nonzero operands only after
+        // both original route tapes, without rebinding the captured pointers.
+        if (profile == 1 && !admittedMixer)
+        {
+            if (routedFP8) { ASSERT_NO_FATAL_FAILURE(uploadMixerInputs()); }
+            constexpr int reduction = hc * hidden;
+            const auto checkOrdered = [&](int n) {
+                ASSERT_NO_FATAL_FAILURE(poison(mixes));
+                ASSERT_NO_FATAL_FAILURE(launch(n));
+                const auto rows = download(trunk);
+                const auto actual = download(mixes);
+                for (int row = 0; row < n; ++row)
+                    for (int column = 0; column < mixWidth; ++column)
+                    {
+                        const float expected = ll::test::orderedHCMixerCell(rows.data() + row * reduction,
+                            mixerValues.data() + column * reduction, reduction);
+                        ASSERT_TRUE(std::isfinite(expected));
+                        ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[row * mixWidth + column]),
+                                  std::bit_cast<std::uint32_t>(expected)) << n << ':' << row << ':' << column;
+                    }
+                for (std::size_t i = n * mixWidth; i < actual.size(); ++i)
+                    ASSERT_EQ(std::bit_cast<std::uint32_t>(actual[i]), 0xffffffffu) << n << ':' << i;
+            };
+            for (const int n : {17, 7, 0, 17})
+            {
+                ASSERT_NO_FATAL_FAILURE(checkOrdered(n));
             }
         }
     }
