@@ -111,8 +111,24 @@ namespace llaminar2
             if (!std::holds_alternative<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(shared)) ||
                 shared.model_path.empty() || shared.mpi_procs != count || shared.max_seq_len < 2)
                 throw std::invalid_argument("Automatic startup requires a model, discovery-sized auto intent and context >= 2");
-            workload = shared.automatic_planning.workload.value_or(
-                OrchestrationPlanningWorkload::defaultsForContext(shared.max_seq_len));
+            if (shared.automatic_planning.workload.has_value())
+            {
+                workload = *shared.automatic_planning.workload;
+            }
+            else if (shared.max_seq_len > 8192)
+            {
+                // Long-context reservations (> 8K, e.g. 16K/32K/64K) price a context-proportional
+                // multi-chunk prompt (ctx/2) alongside the 256-token decode horizon so multi-stage
+                // PP candidates are ranked on true pipelined prefill balance while <= 8K contexts
+                // preserve canonical decode-latency-optimal splits.
+                const int prompt = shared.max_seq_len / 2;
+                const int generation = std::min(256, shared.max_seq_len - prompt);
+                workload = OrchestrationPlanningWorkload(prompt, generation);
+            }
+            else
+            {
+                workload = OrchestrationPlanningWorkload::defaultsForContext(shared.max_seq_len);
+            }
             workload->requireFitsContext(shared.max_seq_len);
         });
 
@@ -123,7 +139,21 @@ namespace llaminar2
         // avoiding any requirement for peers to mount the launcher's model path.
         std::optional<PlanningModelSource> source;
         const auto metadata = exchangePlanningModelMetadata(mpi, [&] {
-            source.emplace(shared.model_path, shared.shared_predictor);
+            bool observed_cuda = false;
+            for (const auto &rank_inv : inventory.ranks)
+            {
+                for (const auto &gpu : rank_inv.gpus)
+                {
+                    if (gpu.type == DeviceType::CUDA)
+                        observed_cuda = true;
+                }
+            }
+            const bool cuda_allowed =
+                AutomaticOrchestrationRequest(shared.automatic_planning).allows(DeviceType::CUDA);
+            const bool predictor_repack_q4_0 =
+                resolveEffectiveMTPDraftDiet(shared.mtp_draft_diet, observed_cuda && cuda_allowed)
+                    .repack_predictor_q4_0;
+            source.emplace(shared.model_path, shared.shared_predictor, predictor_repack_q4_0);
             // Root authenticates learned weights before any hardware samples,
             // BOM search or rank selection. This fallible work stays inside the
             // metadata publication transaction so every discovery rank rejects

@@ -92,7 +92,7 @@ esac
         with self.assertRaisesRegex(ValueError, "different NCCL build policy"):
             GUARD.check_image_source("nccl", self.revision)
         with self.assertRaisesRegex(ValueError, "manifest digest"):
-            GUARD.confirm_published("nccl", self.library, "ghcr.io/llaminar/llaminar:develop")
+            GUARD.confirm_published("nccl", self.library, "ghcr.io/llaminar/llaminar:master")
         self.assertFalse((self.root / "actions").exists())
 
     def test_unproven_source_library_fails_before_probing_a_device(self):

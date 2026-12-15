@@ -18,6 +18,7 @@
 
 namespace llaminar2
 {
+class ActivationRotation;
 /** @brief Canonical construction-only phase; definition belongs to IGraphBuilder. */
 enum class ForwardExecutionPhase : std::uint8_t;
 /** @brief Packed prior codec binding; it cannot be reinterpreted as an FP32 arena tensor. */
@@ -68,6 +69,10 @@ public:
         std::optional<QwenSparseTransactionPriorBinding> transactionPrior; ///< Original typed replay/tail source in verifier mode.
         qwen4exp::QwenSparsePoolSelection poolSelection = qwen4exp::QwenSparsePoolSelection::Installed; ///< Immutable native selection implementation, sealed into capture identity.
         qwen4exp::QwenSparseQueryDemand queryDemand = qwen4exp::QwenSparseQueryDemand::AllLive; ///< Original-query authorship, independent of selection arithmetic.
+        bool prepooledRawKeys = false; ///< Upstream prefill megakernel pre-pooled complete 4-token blocks in rawKey.
+        bool terminalRowOnly = false; ///< Track 31B terminal-layer lightcone: preparePools on all rows, query/score/select ONLY on live_rows - 1.
+        std::optional<Qwen4ExpIntBinding> pooledKeysQ8; ///< Optional ROCm Phase 2A per-pool symmetric INT8 screening sidecar (136 B/pool).
+        std::optional<Qwen4ExpIntBinding> queryQ8Meta; ///< Optional ROCm Phase 2A per-row quantized query & 16-subset Joint ReLU bounds (896 B/row).
     };
     /** @brief Immutable selected-read cache identity and explicit publication encoding. */
     struct NativeCache
@@ -94,6 +99,8 @@ public:
         qwen4exp::QwenSparseAttentionArithmetic arithmetic = qwen4exp::kDefaultQwenSparseAttentionArithmetic; ///< Resolved immutable program; copied to native args and capture identity.
         std::optional<ForwardExecutionPhase> executionPhase; ///< Original graph phase for cold admission/counters only; never forwarded as a native arithmetic switch.
         int retainedMtpCandidateRows = 0; ///< Existing canonical retained R; proves33 Decode capacity without a new admission ledger.
+        const ActivationRotation *kvRotation = nullptr; ///< Optional CPU Q16_1 Hadamard rotation matching KVCacheAppendStage.
+        bool terminalRowOnly = false; ///< Track 31B terminal-layer lightcone: attend ONLY on live_rows - 1.
     };
     /** @brief Publish only the accepted raw incomplete pool; frontier is published separately. */
     struct CommitPartial
@@ -192,6 +199,16 @@ public:
     bool restoreVerifierStateCaptureRowsFromDeviceIndices(std::span<const int> rows_view,int requestCount,int rowIndexStride,void *stream) override;
     /** @brief Inspect sealed operation identity without reading live state. */
     const Params &getParams() const noexcept { return params_; }
+    /**
+     * @brief Seal the exact 4-token pre-pooled raw-key contract during pre-capture lowering.
+     * @throws std::invalid_argument If this stage is not an ordinary FP32 Indexer without transactionPrior.
+     */
+    void enablePrepooledRawKeys();
+    /**
+     * @brief Seal the Track 31B terminal-row-only lightcone during pre-capture lowering.
+     * @throws std::invalid_argument If this stage is neither an ordinary Indexer nor SelectedAttention.
+     */
+    void enableTerminalRowOnly();
 private:
     /** @brief Observe the exact sealed selected-attention policy without reading live device state.
      * @param domain PerfStats domain for setup, actual recording or CPU execution.

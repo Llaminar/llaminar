@@ -335,17 +335,23 @@ class InspectionDiagnosticTest(unittest.TestCase):
                    "--llvm-bin", "/sdk/llvm", "--config", "Release", "--policy-id", "v1", "--",
                    "ccache", "clang++", "--offload-arch=gfx906", "--offload-arch=gfx1100",
                    "-o", "object with spaces.o", "-c", "source with spaces.hip"]
+        chained = [sys.executable, str(ROOT / "scripts/build/gpu_text_guard.py"),
+                   "--language", "hip", "--tool-bin", "/sdk/llvm", "--config", "Release",
+                   "--policy-id", "t1", "--budgets", str(ROOT / "cmake/gpu_kernel_text_budgets.json"),
+                   "--", *command]
         args = argparse.Namespace(ninja="/active/ninja")
-        with patch.object(proof.subprocess, "check_output", return_value=shlex.join(command)), \
-                patch.object(proof.subprocess, "run", return_value=subprocess.CompletedProcess(
-                    [], 1, "", "HIP bundle inspection: targets=''")) as replay:
-            diagnostic = proof.failed_hip_inspection(args, Path("/private/build"), "clean")
-        self.assertIn("exit=1", diagnostic)
-        self.assertIn("targets=''", diagnostic)
-        actual = replay.call_args.args[0]
-        self.assertEqual(actual[:2], [sys.executable, "-c"])
-        self.assertEqual(actual[3:], command[2:])
-        self.assertEqual(replay.call_args.kwargs["cwd"], Path("/private/build"))
+        for label, emitted in (("direct", command), ("chained_text_guard", chained)):
+            with self.subTest(label=label), \
+                    patch.object(proof.subprocess, "check_output", return_value=shlex.join(emitted)), \
+                    patch.object(proof.subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 1, "", "HIP bundle inspection: targets=''")) as replay:
+                diagnostic = proof.failed_hip_inspection(args, Path("/private/build"), "clean")
+            self.assertIn("exit=1", diagnostic)
+            self.assertIn("targets=''", diagnostic)
+            actual = replay.call_args.args[0]
+            self.assertEqual(actual[:2], [sys.executable, "-c"])
+            self.assertEqual(actual[3:], command[2:])
+            self.assertEqual(replay.call_args.kwargs["cwd"], Path("/private/build"))
 
     def test_ambiguous_or_indirect_launcher_is_rejected(self):
         command = shlex.join([sys.executable, str(ROOT / "scripts/build/gpu_spill_guard.py"), "--"])
@@ -548,13 +554,23 @@ class CompilerProofTest(unittest.TestCase):
         """Synthetic evidence tests admission only, never certifies a compiler."""
         observations = []
         for config, variant, attempt in proof.cases():
-            rejected = config != "Debug" and variant in ("spill", "helper")
+            spill_rejected = config != "Debug" and variant in ("spill", "helper")
+            text_rejected = config != "Debug" and variant == "text_bloat"
+            private_rejected = config != "Debug" and variant == "private_forbidden"
+            rejected = spill_rejected or text_rejected or private_rejected
+            if spill_rejected:
+                diagnostic = "register spills are forbidden; Registers are spilled"
+            elif text_rejected:
+                diagnostic = "kernel .text size / private-memory limit exceeded: exceeds limit 64 B"
+            elif private_rejected:
+                diagnostic = "kernel .text size / private-memory limit exceeded: private/local memory is forbidden"
+            else:
+                diagnostic = "scalar-to-vector register moves; no memory spill"
             observations.append({
                 "config": config, "variant": variant, "attempt": attempt,
                 "returncode": 1 if rejected else 0,
                 "objects_present": not rejected,
-                "diagnostic": ("register spills are forbidden; Registers are spilled" if rejected
-                               else "scalar-to-vector register moves; no memory spill"),
+                "diagnostic": diagnostic,
             })
         return {"schema": 1, "language": language, "compiler": "/absent/compiler",
                 "architectures": "a;b", "compiler_version": "fixture compiler",
@@ -603,6 +619,111 @@ class CompilerProofTest(unittest.TestCase):
                     self.assertRaises(FileNotFoundError):
                 proof.compile_report(args)
             self.assertFalse(path.exists())
+
+
+class ReceiptCacheAndSinglePassHandoffTest(unittest.TestCase):
+    """Content-addressed spill receipts skip redundant unbundling while failing closed on any change."""
+
+    def test_receipt_cache_reuses_exact_certified_object_and_fails_closed_on_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ccache_dir = root / "ccache"
+            ccache_dir.mkdir()
+            output = root / "shard.hip.o"
+            output.write_bytes(b"clean-hip-fatbin-v1")
+            good_stdout = AllocationTest.record("decode_k")
+            args = [
+                "--llvm-bin", "/llvm", "--config", "Release", "--policy-id", "policy-a", "--",
+                "ccache", "clang++", "-o", str(output),
+            ]
+            with patch.dict(guard.os.environ, {"CCACHE_DIR": str(ccache_dir)}, clear=False):
+                # First run: cache miss -> full audit runs and persists receipt.
+                stderr_first = io.StringIO()
+                with patch.object(guard, "compile_hip", return_value=subprocess.CompletedProcess([], 0, good_stdout, "")), \
+                        patch.object(guard, "audit_rocm_object", return_value=[guard.KernelSpills("decode_k", 3, 0)]) as audit, \
+                        patch.object(sys, "stdout", io.StringIO()), \
+                        patch.object(sys, "stderr", stderr_first):
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_called_once()
+                self.assertIn("3 scalar-to-vector register moves", stderr_first.getvalue())
+
+                # Second run with identical bytes/policy/stdout -> receipt hit, audit skipped, report replayed.
+                stderr_hit = io.StringIO()
+                with patch.object(guard, "compile_hip", return_value=subprocess.CompletedProcess([], 0, good_stdout, "")), \
+                        patch.object(guard, "audit_rocm_object", side_effect=AssertionError("must not re-audit")) as audit, \
+                        patch.object(sys, "stdout", io.StringIO()), \
+                        patch.object(sys, "stderr", stderr_hit):
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_not_called()
+                self.assertIn("3 scalar-to-vector register moves", stderr_hit.getvalue())
+
+                # Changed policy_id -> receipt miss -> full audit runs.
+                policy_b_args = copy.copy(args)
+                policy_b_args[policy_b_args.index("policy-a")] = "policy-b"
+                with patch.object(guard, "compile_hip", return_value=subprocess.CompletedProcess([], 0, good_stdout, "")), \
+                        patch.object(guard, "audit_rocm_object", return_value=[guard.KernelSpills("decode_k", 0, 0)]) as audit, \
+                        patch.object(sys, "stdout", io.StringIO()), \
+                        patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(guard.main(policy_b_args), 0)
+                    audit.assert_called_once()
+
+                # Changed object bytes -> receipt miss -> failing spill retires output and writes no receipt.
+                output.write_bytes(b"spilling-hip-fatbin-v2")
+                spilling_stdout = AllocationTest.record("decode_k", [("Spill", 8)])
+                with patch.object(guard, "compile_hip", return_value=subprocess.CompletedProcess([], 0, spilling_stdout, "")), \
+                        patch.object(guard, "audit_rocm_object", return_value=[guard.KernelSpills("decode_k", 0, 1)]) as audit, \
+                        patch.object(sys, "stdout", io.StringIO()), \
+                        patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(guard.main(args), 1)
+                    audit.assert_called_once()
+                self.assertFalse(output.exists())
+
+                # Corrupt receipt falls back cleanly to live audit.
+                output.write_bytes(b"clean-hip-fatbin-v1")
+                for receipt_file in (ccache_dir / "llaminar-guard-receipts").rglob("*.json"):
+                    receipt_file.write_text("{corrupt json", encoding="utf-8")
+                with patch.object(guard, "compile_hip", return_value=subprocess.CompletedProcess([], 0, good_stdout, "")), \
+                        patch.object(guard, "audit_rocm_object", return_value=[guard.KernelSpills("decode_k", 0, 0)]) as audit, \
+                        patch.object(sys, "stdout", io.StringIO()), \
+                        patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_called_once()
+
+    def test_single_pass_hip_text_handoff_emits_verified_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "shard.hip.o"
+            output.write_bytes(b"hip-object-bytes")
+            handoff = root / "handoff.json"
+            readobj_payload = guard.json.dumps([{
+                "Symbols": [
+                    {"Symbol": {"Name": {"Name": "kernel"}, "Type": {"Name": "Function"}, "Size": 24576}},
+                    {"Symbol": {"Name": {"Name": "helper_fn"}, "Type": {"Name": "Function"}, "Size": 4096}},
+                ],
+                "NoteSections": [{"NoteSection": {"Notes": [{"AMDGPU Metadata": metadata(name="kernel", private="64")}]}}],
+            }])
+            tool_outputs = [
+                " [7] .hip_fatbin PROGBITS",
+                "",
+                "hipv4-amdgcn-amd-amdhsa--gfx906\n",
+                "",
+                readobj_payload,
+            ]
+            with patch.object(guard, "run_tool", side_effect=tool_outputs):
+                kernels = guard.audit_rocm_object(
+                    output,
+                    Path("/llvm"),
+                    text_audit_out=handoff,
+                    output_sha256="deadbeef",
+                )
+            self.assertEqual(kernels, [guard.KernelSpills("kernel", 0, 0, 64)])
+            written = guard.json.loads(handoff.read_text(encoding="utf-8"))
+            self.assertEqual(written["output_sha256"], "deadbeef")
+            self.assertEqual(written["tool_bin"], "/llvm")
+            self.assertEqual(written["metrics"], [
+                {"architecture": "gfx906", "name": "kernel", "text_bytes": 24576, "private_bytes": 64, "is_kernel": True},
+                {"architecture": "gfx906", "name": "helper_fn", "text_bytes": 4096, "private_bytes": 0, "is_kernel": False},
+            ])
 
 
 if __name__ == "__main__":

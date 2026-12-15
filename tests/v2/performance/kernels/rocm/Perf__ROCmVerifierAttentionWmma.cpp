@@ -18,6 +18,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/attention/AttentionWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionKernelT.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/attention/ROCmVerifierAttentionWmma.h"
 #include "tensors/Tensors.h"
 #include "tensors/FP16Utils.h"
@@ -124,7 +125,9 @@ void runAttention(const AttentionCase &c, Evidence evidence)
         const auto requirements = attention_workspace::requirements({
             .compact_query_rows = c.rows, .request_count = 1,
             .local_query_heads = c.heads, .local_kv_heads = c.kv_heads,
-            .head_dim = width, .context_rows = capacity, .include_fp32_kv_conversion = false});
+            .head_dim = width, .context_rows = capacity,
+            .decode_splits = rocm::fa2_policy::rocmGQADecodeSplitCapacity(c.heads, c.kv_heads, capacity),
+            .include_fp32_kv_conversion = false});
         std::array<std::unique_ptr<DeviceWorkspaceManager>, 3> workspaces;
         std::array<std::unique_ptr<IGPUGraphCapture>, 2> fragments, graphs;
         std::array<std::vector<uint32_t>, 2> observed;
@@ -192,6 +195,7 @@ void runAttention(const AttentionCase &c, Evidence evidence)
             requireAttention(backend->hostToDevice(cached.gpu_data_ptr(), &published[0], sizeof(int), ordinal, stream) &&
                 backend->hostToDevice(active.gpu_data_ptr(), &published[1], sizeof(int), ordinal, stream), "attention device metadata");
             // Independent scalar calls have their own params and output banks.
+            rocm::ScopedVerifierAttentionEngine serial_engine(Engine::OrderedDot2);
             for (int row = 0; row < c.rows; ++row)
             {
                 const int effective_live = std::max(live, 1);

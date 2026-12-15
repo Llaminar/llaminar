@@ -439,6 +439,21 @@ namespace llaminar2
         virtual void postLayerComposition(ComputeGraph &, const LayerComposition &) {}
 
         /**
+         * @brief Apply model-owned whole-graph lowering after all layers and head stages are composed.
+         * @param graph Complete cold participant DAG prior to transaction sealing.
+         * @param input Immutable invocation declaration for this graph.
+         * @param device Participant device owning @p graph.
+         * @param first_layer First global transformer layer index included in @p graph.
+         * @param last_layer_exclusive Exclusive upper bound of global transformer layer indices.
+         */
+        virtual void postForwardGraphComposition(
+            ComputeGraph &,
+            const ForwardInput &,
+            DeviceId,
+            int /*first_layer*/,
+            int /*last_layer_exclusive*/) {}
+
+        /**
          * @brief Retain immutable input bindings only during declarative graph construction.
          *
          * Nested graph builders restore the outer input automatically. Stages
@@ -866,6 +881,8 @@ namespace llaminar2
             BufferId output_id = BufferId::LOGITS;
             DeviceId device = DeviceId::cpu();
             std::string stage_name;
+            bool compact_shard_argmax = false;
+            bool compact_shard_argmax_top2 = false;
         };
 
         /**

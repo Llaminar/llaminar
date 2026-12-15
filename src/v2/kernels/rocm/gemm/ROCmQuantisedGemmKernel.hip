@@ -916,6 +916,120 @@ void quantizeActivationsQ8_blockwise_v4_with_sums_kernel(
 }
 
 /**
+ * @brief Full-wave64 paired-block M=1 activation quantizer (2 x 32-element blocks per wave64).
+ *
+ * Eliminates the 2-round half-wave tail on 60-CU MI50 for `K = 2,560` (`40` full-wave CTAs instead
+ * of `80` half-wave CTAs) while preserving 0-ULP bit identity with `quantizeActivationsQ8_blockwise_v4_kernel`.
+ */
+template<bool Counted, class Rows>
+__global__ __launch_bounds__(64, 8)
+void quantizeActivationsQ8_blockwise_v4_wave64_kernel(
+    const float *__restrict__ d_A_fp32,
+    int8_t *__restrict__ d_A_int8,
+    float *__restrict__ d_scales,
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
+{
+    const int global_block = static_cast<int>(blockIdx.x) * 2 + static_cast<int>(threadIdx.x >> 5);
+    if (global_block >= total_blocks)
+        return;
+    const int row = global_block / blocks_per_row;
+    const int block_idx = global_block % blocks_per_row;
+    if (row >= M)
+        return;
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows, row))
+            return;
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int k_start = block_idx * 32;
+    const float *src = d_A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(K) + k_start;
+    int8_t *dst = d_A_int8 + static_cast<size_t>(row) * static_cast<size_t>(K) + k_start;
+
+    const float val = src[lane];
+    float local_max = fabsf(val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        local_max = fmaxf(local_max, __shfl_down(local_max, offset, 32));
+    local_max = __shfl(local_max, 0, 32);
+
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(local_max);
+    const float inv_scale = 1.0f / scale;
+    if (lane == 0)
+        d_scales[static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row) + block_idx] = scale;
+    dst[lane] = static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8(val, inv_scale));
+}
+
+/**
+ * @brief Coalesced `float4` 8-lane/block grouped verifier Q8 quantizer with exact block sums (`M = 2..16`).
+ *
+ * Packs 32 blocks per 256-thread CTA (`20` CTAs for `M=8, K=2560`, `40` CTAs for `M=16, K=2560`
+ * vs `640` / `1,280` half-wave CTAs), emitting coalesced `float4` loads and packed `uint32_t` stores
+ * with 0-ULP bit identity against `quantizeActivationsQ8_blockwise_v4_with_sums_kernel`.
+ */
+template<bool Counted, class Rows>
+__global__ __launch_bounds__(256)
+void quantizeActivationsQ8_blockwise_f4_with_sums_kernel(
+    const float *__restrict__ d_A_fp32,
+    int8_t *__restrict__ d_A_int8,
+    float *__restrict__ d_scales,
+    int32_t *__restrict__ d_sums,
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
+{
+    const unsigned gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned sub = gtid & 7u;
+    const int global_block = static_cast<int>(gtid >> 3);
+    if (global_block >= total_blocks)
+        return;
+    const int row = global_block / blocks_per_row;
+    const int block_idx = global_block % blocks_per_row;
+    if (row >= M)
+        return;
+    // All 8 lanes in this subgroup share the identical `row`, so row admission is subgroup-uniform.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows, row))
+            return;
+    }
+
+    const size_t elem_base = static_cast<size_t>(row) * static_cast<size_t>(K) +
+                             static_cast<size_t>(block_idx) * 32u;
+    const float4 f = reinterpret_cast<const float4 *>(d_A_fp32 + elem_base)[sub];
+    float local_max = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 1));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 2));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 4));
+
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(local_max);
+    const float inv_scale = 1.0f / scale;
+    const int q0 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.x, inv_scale);
+    const int q1 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.y, inv_scale);
+    const int q2 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.z, inv_scale);
+    const int q3 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.w, inv_scale);
+
+    const uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    reinterpret_cast<uint32_t *>(d_A_int8 + elem_base)[sub] = packed;
+
+    int q_sum = q0 + q1 + q2 + q3;
+    q_sum += __shfl_xor(q_sum, 1);
+    q_sum += __shfl_xor(q_sum, 2);
+    q_sum += __shfl_xor(q_sum, 4);
+    if (sub == 0u)
+    {
+        const size_t out_idx =
+            static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row) +
+            static_cast<size_t>(block_idx);
+        d_scales[out_idx] = scale;
+        d_sums[out_idx] = q_sum;
+    }
+}
+
+/**
  * Generic blockwise quantization kernel for arbitrary block sizes (32, 64, 128).
  *
  * Uses a single wavefront (64 threads) per block. Each thread handles
@@ -1545,19 +1659,39 @@ extern "C"
             }
             case 4:
             {
-                // V4: Minimal WG — 32 threads, 1 block/WG
-                dim3 grid(total_blocks, 1, 1);
-                dim3 block(32, 1, 1);
-                if (countedRows) {
-                    hipLaunchKernelGGL(
-                        (quantizeActivationsQ8_blockwise_v4_kernel<true, decltype(rowAuthority)>),
-                        grid, block, 0, s,
-                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
-                } else {
-                    hipLaunchKernelGGL(
-                        (quantizeActivationsQ8_blockwise_v4_kernel<false, decltype(rowAuthority)>),
-                        grid, block, 0, s,
-                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                // Full-wave64 paired blocks (2 x 32-element blocks/CTA) when K%32==0 and total_blocks>=2
+                if ((K & 31) == 0 && total_blocks >= 2)
+                {
+                    dim3 grid((total_blocks + 1) / 2, 1, 1);
+                    dim3 block(64, 1, 1);
+                    if (countedRows) {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_wave64_kernel<true, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                    } else {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_wave64_kernel<false, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                    }
+                }
+                else
+                {
+                    // V4: Minimal WG — 32 threads, 1 block/WG (handles non-multiple-of-32 K tails)
+                    dim3 grid(total_blocks, 1, 1);
+                    dim3 block(32, 1, 1);
+                    if (countedRows) {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_kernel<true, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                    } else {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_kernel<false, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                    }
                 }
                 break;
             }
@@ -1669,6 +1803,26 @@ extern "C"
             launchRegisterBlockQuantization<true>(
                 d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
                 M, K, static_cast<hipStream_t>(stream), rowRange);
+        else if (M >= 2 && (K & 31) == 0 &&
+                 ((reinterpret_cast<std::uintptr_t>(d_A_fp32) & 15u) == 0u) &&
+                 ((reinterpret_cast<std::uintptr_t>(d_A_int8) & 3u) == 0u))
+        {
+            const dim3 grid((total_blocks + 31) / 32, 1, 1);
+            const dim3 block(256, 1, 1);
+            if (countedRows) {
+                hipLaunchKernelGGL(
+                    (quantizeActivationsQ8_blockwise_f4_with_sums_kernel<true, decltype(rowAuthority)>),
+                    grid, block, 0, static_cast<hipStream_t>(stream),
+                    d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                    M, K, blocks_per_row, total_blocks, rowAuthority);
+            } else {
+                hipLaunchKernelGGL(
+                    (quantizeActivationsQ8_blockwise_f4_with_sums_kernel<false, decltype(rowAuthority)>),
+                    grid, block, 0, static_cast<hipStream_t>(stream),
+                    d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                    M, K, blocks_per_row, total_blocks, rowAuthority);
+            }
+        }
         else
             if (countedRows) {
                 hipLaunchKernelGGL(

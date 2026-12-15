@@ -14,13 +14,23 @@
 #include "kernels/common/DeviceNativeQuantisedContributionContract.h"
 #include "kernels/common/Q8ResidualGroupedGeometry.h"
 namespace llaminar2::cuda_q8_residual {
+__device__ __forceinline__ void cpAsync16OrZero(void* smem_ptr, const void* gmem_ptr, bool valid) {
+#if __CUDA_ARCH__ >= 800
+ const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+ if (valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+ } else {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+ }
+#else
+ *reinterpret_cast<int4*>(smem_ptr) = valid ? *reinterpret_cast<const int4*>(gmem_ptr) : make_int4(0, 0, 0, 0);
+#endif
+}
+
 /**
- * @brief Apply one64×64 tile through the canonical signed-INT8 MMA primitive.
+ * @brief Apply one 64x64 tile through the canonical signed-INT8 MMA primitive with
+ *        256-thread split loading and double-buffered cp.async pipelining (1 barrier/K32).
  * @param a Borrowed prepared source, exact count authority and four admitted banks.
- *
- * Warp rows16 and columns32 bound each thread to sixteen outputs per term.
- * Two CTA barriers protect shared producer publication and old-reader retirement.
- * There are no global partials, atomics, partition sums or output-sized scratch.
  */
 __global__ __launch_bounds__(256,2) void projectGrouped(GPUQ8ResidualCorrectionArgs a) {
  constexpr int Rows=64,Cols=64,Stride=12;
@@ -29,42 +39,66 @@ __global__ __launch_bounds__(256,2) void projectGrouped(GPUQ8ResidualCorrectionA
  const unsigned columnBase=(blockIdx.x%columnTiles)*Cols;
  const int live=a.rows.activeRows();
  if(rowBase>=static_cast<unsigned>(live))return;
- __shared__ __align__(16) int primary[Rows][Stride],residual[Rows][Stride],weights[Cols][Stride];
- __shared__ float primaryScale[Rows],residualScale[Rows],weightScale[Cols];
+ // Double-buffered operands: 2 * (3 * 64 * 12 * 4 + 3 * 64 * 4) = 19,968 B (fits 2 CTAs/SM in 48 KB).
+ __shared__ __align__(16) int primary[2][Rows][Stride],residual[2][Rows][Stride],weights[2][Cols][Stride];
+ __shared__ float primaryScale[2][Rows],residualScale[2][Rows],weightScale[2][Cols];
  const int lane=threadIdx.x%32,warp=threadIdx.x/32;
  const int warpRow=(warp/2)*16,warpColumn=(warp%2)*32;
- float sum0[4][4]{},sum1[4][4]{};
- for(unsigned group=0;group<a.weights.blocks_per_row;++group) {
+ const unsigned totalGroups=a.weights.blocks_per_row;
+ if(totalGroups==0u)return;
+
+ auto stageGroup = [&](unsigned stage, unsigned group) __attribute__((always_inline)) {
   if(threadIdx.x<Rows*2) {
-   const unsigned local=threadIdx.x/2,half=threadIdx.x%2;
+   const unsigned local=threadIdx.x>>1,half=threadIdx.x&1u;
    const auto row=rowBase+local;
-   const auto activation=(row*a.weights.blocks_per_row+group)*32;
-   const int4 p=row<static_cast<unsigned>(live)?reinterpret_cast<const int4*>(a.primary+activation)[half]:make_int4(0,0,0,0);
-   *reinterpret_cast<int4*>(&primary[local][half*4])=p;
-   const int4 r=row<static_cast<unsigned>(live)?reinterpret_cast<const int4*>(a.residual+activation)[half]:make_int4(0,0,0,0);
-   *reinterpret_cast<int4*>(&residual[local][half*4])=r;
+   const bool validRow=row<static_cast<unsigned>(live);
+   const auto activation=(row*totalGroups+group)*32;
+   cpAsync16OrZero(&primary[stage][local][half*4],
+    validRow?(a.primary+activation+half*16):a.primary,validRow);
+   cpAsync16OrZero(&residual[stage][local][half*4],
+    validRow?(a.residual+activation+half*16):a.residual,validRow);
+   if(half==0u) {
+    const auto block=row*totalGroups+group;
+    primaryScale[stage][local]=validRow?a.primaryScales[block]:0.f;
+    residualScale[stage][local]=validRow?a.residualScales[block]:0.f;
+   }
+  } else {
+   const unsigned wtid=threadIdx.x-Rows*2; // 0..127
+   const unsigned local=wtid>>1,half=wtid&1u;
    const unsigned column=columnBase+local;
+   const bool validCol=column<static_cast<unsigned>(a.weights.n);
    const auto block=(static_cast<std::uint64_t>(group)*a.weights.n+column)*32;
-   const int4 w=column<static_cast<unsigned>(a.weights.n)?reinterpret_cast<const int4*>(a.weights.payload+block)[half]:make_int4(0,0,0,0);
-   *reinterpret_cast<int4*>(&weights[local][half*4])=w;
+   cpAsync16OrZero(&weights[stage][local][half*4],
+    validCol?(a.weights.payload+block+half*16):a.weights.payload,validCol);
+   if(half==0u) {
+    weightScale[stage][local]=validCol?
+     __half2float(__ushort_as_half(static_cast<const unsigned short*>(a.weights.scales)[
+      static_cast<std::uint64_t>(group)*a.weights.n+column])):0.f;
+   }
   }
-  if(threadIdx.x<Rows) {
-   const auto row=rowBase+threadIdx.x;
-   const auto block=row*a.weights.blocks_per_row+group;
-   primaryScale[threadIdx.x]=row<static_cast<unsigned>(live)?a.primaryScales[block]:0.f;
-   residualScale[threadIdx.x]=row<static_cast<unsigned>(live)?a.residualScales[block]:0.f;
-   const unsigned column=columnBase+threadIdx.x;
-   weightScale[threadIdx.x]=column<static_cast<unsigned>(a.weights.n)?
-    __half2float(__ushort_as_half(static_cast<const unsigned short*>(a.weights.scales)[static_cast<std::uint64_t>(group)*a.weights.n+column])):0.f;
+#if __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+ };
+
+ stageGroup(0u, 0u);
+#if __CUDA_ARCH__ >= 800
+ asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+ __syncthreads();
+ float sum0[4][4]{},sum1[4][4]{};
+ for(unsigned group=0;group<totalGroups;++group) {
+  const unsigned cur=group&1u;
+  if(group+1u<totalGroups) {
+   stageGroup(cur^1u, group+1u);
   }
-  __syncthreads();
   std::uint32_t af0[4],af1[4];
-  cuda::prefill::load_ldmatrix_a_m16n8k32(af0,&primary[warpRow][0],Stride,lane);
-  cuda::prefill::load_ldmatrix_a_m16n8k32(af1,&residual[warpRow][0],Stride,lane);
+  cuda::prefill::load_ldmatrix_a_m16n8k32(af0,&primary[cur][warpRow][0],Stride,lane);
+  cuda::prefill::load_ldmatrix_a_m16n8k32(af1,&residual[cur][warpRow][0],Stride,lane);
 #pragma unroll
   for(int fragment=0;fragment<4;++fragment) {
    const int firstColumn=warpColumn+fragment*8;
-   std::uint32_t bf[2];cuda::prefill::load_ldmatrix_b_m16n8k32(bf,&weights[firstColumn][0],Stride,lane);
+   std::uint32_t bf[2];cuda::prefill::load_ldmatrix_b_m16n8k32(bf,&weights[cur][firstColumn][0],Stride,lane);
    std::int32_t dot0[4]{},dot1[4]{};
    cuda::prefill::mma_m16n8k32_s8(dot0,af0,bf);
    cuda::prefill::mma_m16n8k32_s8(dot1,af1,bf);
@@ -73,12 +107,17 @@ __global__ __launch_bounds__(256,2) void projectGrouped(GPUQ8ResidualCorrectionA
     const int row=warpRow+cuda::prefill::frag_row(lane,element);
     const int column=firstColumn+cuda::prefill::frag_col(lane,element);
     sum0[fragment][element]=device_fp32_contract::add(sum0[fragment][element],
-     device_native_quantised_contract::singleScaleBlock(dot0[element],weightScale[column],primaryScale[row]));
+     device_native_quantised_contract::singleScaleBlock(dot0[element],weightScale[cur][column],primaryScale[cur][row]));
     sum1[fragment][element]=device_fp32_contract::add(sum1[fragment][element],
-     device_native_quantised_contract::singleScaleBlock(dot1[element],weightScale[column],residualScale[row]));
+     device_native_quantised_contract::singleScaleBlock(dot1[element],weightScale[cur][column],residualScale[cur][row]));
    }
   }
-  __syncthreads();
+  if(group+1u<totalGroups) {
+#if __CUDA_ARCH__ >= 800
+   asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+   __syncthreads();
+  }
  }
 #pragma unroll
  for(int fragment=0;fragment<4;++fragment) {
@@ -153,9 +192,11 @@ __global__ __launch_bounds__(256, 2) void projectNativeGrouped(GPUQ8ResidualCorr
                 residualScale[local] = row < static_cast<unsigned>(live) ? a.residualScales[index] : 0.f;
             }
         }
-        if (threadIdx.x < Cols)
+        // Run weight decoding on upper warps concurrently with lower-warp activation loads.
+        if (threadIdx.x >= 128 && threadIdx.x < 128 + Cols)
         {
-            const unsigned column = columnBase + threadIdx.x;
+            const unsigned wcol = threadIdx.x - 128;
+            const unsigned column = columnBase + wcol;
             int w[8]{};
             NativeBlock<C> meta;
             if (column < static_cast<unsigned>(a.weights.n))
@@ -170,16 +211,16 @@ __global__ __launch_bounds__(256, 2) void projectNativeGrouped(GPUQ8ResidualCorr
             {
                 if constexpr (Traits::is_dual_scale)
                 {
-                    weights[0][threadIdx.x][word] = word < 4 ? w[word] : 0;
-                    weights[1][threadIdx.x][word] = word >= 4 ? w[word] : 0;
+                    weights[0][wcol][word] = word < 4 ? w[word] : 0;
+                    weights[1][wcol][word] = word >= 4 ? w[word] : 0;
                 }
                 else
-                    weights[0][threadIdx.x][word] = w[word];
+                    weights[0][wcol][word] = w[word];
             }
-            scales[threadIdx.x] = meta.scale;
-            secondary[threadIdx.x] = meta.secondary;
-            emins[threadIdx.x] = meta.emin;
-            signs[threadIdx.x] = meta.qh;
+            scales[wcol] = meta.scale;
+            secondary[wcol] = meta.secondary;
+            emins[wcol] = meta.emin;
+            signs[wcol] = meta.qh;
         }
         __syncthreads();
         // Consume the two terms in disjoint register lifetimes. The B fragment

@@ -19,7 +19,8 @@ namespace llaminar2 {
 constexpr bool useQwen4ExpRetainedM1HCFFN(bool opt_in, ForwardExecutionPhase phase,
     ForwardExecutionRole role, int rows, int requests) noexcept
 {
-    return opt_in&&phase==ForwardExecutionPhase::Decode&&role==ForwardExecutionRole::MainInference&&
+    return opt_in&&phase==ForwardExecutionPhase::Decode&&
+        (role==ForwardExecutionRole::MainInference||role==ForwardExecutionRole::MTPCondition)&&
         rows==1&&requests==1;
 }
 }

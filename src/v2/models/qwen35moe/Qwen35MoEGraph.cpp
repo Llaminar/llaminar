@@ -878,6 +878,8 @@ namespace llaminar2
         }
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         graph.addNode(
             params.stage_name,
             ComputeStageFactory::createMoEDeviceRebalance(params),
@@ -1979,8 +1981,11 @@ namespace llaminar2
             else if (source_plan->placementLayerCapacity(config_.n_layers) < requested_layers)
                 throw std::invalid_argument("Qwen35 MoE child runtime exceeds its stage placement manifest");
         }
+        const int runtime_top_k = identity.role == MoERuntimeTableRole::MTPDepth
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         DeviceMoERuntimeTable::Config result{.device_id = device, .num_layers = table_layers,
-            .num_experts = config_.moe.num_experts, .top_k = config_.moe.top_k,
+            .num_experts = config_.moe.num_experts, .top_k = runtime_top_k,
             .mirror_to_device = true, .first_model_layer = config_.pp_layer_offset};
         if (intermediateShardArena())
         {
@@ -2455,8 +2460,50 @@ namespace llaminar2
         // declared heterogeneous ticket boundary. A second drain of accepted
         // GPU marginals would duplicate rows and discard their batch identity.
         // Native all-GPU controllers retain their evidence on device.
+        //
+        // Exception: in explicit Observe mode on a node-local mapped activation
+        // topology (no host ticket boundary and no Dynamic movement authority),
+        // the continuation logical root's DeviceMoERuntimeTable is the sole
+        // routing-evidence producer. Registering its shutdown-only host drain
+        // preserves zero hot-path D2H and zero double-counting while enabling
+        // empirical tier_0 hit-rate reporting and Track 72B routing-prior export.
         if (config_.moe.expert_overlay_residency_authority)
-            return;
+        {
+            const bool allow_observe_mapped_device_sync = [&]() -> bool {
+                if (config_.moe.rebalance_config.mode !=
+                    MoERebalanceRuntimeMode::Observe)
+                    return false;
+                const auto *device_table =
+                    dynamic_cast<const DeviceMoERuntimeTable *>(table);
+                if (!device_table || !config_.moe.routed_expert_plan ||
+                    !config_.moe.overlay_mpi_ctx)
+                    return false;
+                const auto snapshot =
+                    config_.moe.expert_overlay_residency_authority->snapshot();
+                if (!snapshot || !snapshot->valid())
+                    return false;
+                const auto &owners = snapshot->originalOwnerMap();
+                const auto host_service =
+                    MoEOverlayHostServiceContract::resolveAdmitted(
+                        *config_.moe.routed_expert_plan,
+                        owners,
+                        *config_.moe.overlay_mpi_ctx);
+                if (host_service.hasHostBoundary())
+                    return false;
+                const int root_participant = std::max(
+                    0,
+                    config_.moe.routed_expert_plan
+                        ->continuation_domain_spec.logical_root_participant);
+                const auto *root = owners.participantForId(root_participant);
+                return root != nullptr &&
+                       root->world_rank_known &&
+                       root->world_rank == config_.moe.overlay_mpi_ctx->rank() &&
+                       root->device == device_table->deviceId() &&
+                       root->domain_participant_index == config_.tp_device_idx;
+            }();
+            if (!allow_observe_mapped_device_sync)
+                return;
+        }
 
         auto *histogram = config_.moe.decode_histogram;
         const std::string sync_key =
@@ -2630,6 +2677,8 @@ namespace llaminar2
         publishInitialMoEIntermediateShardRuntimeLayer(*runtime, owners, source, layer_idx, stream);
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockRead> residual_read;
         std::string norm;
         if (config_.usesResidualTrunk())
@@ -2659,12 +2708,15 @@ namespace llaminar2
                !owner->router_q8_publication->requireOriginalM1Consumer(buffers.normalized,config_.d_model))
                 throw std::invalid_argument("QFN hidden Q8 reuse requires original quantized fully-active ordinary M1 rows");
         }
+        const int effective_top_k = mtp
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         auto *indices = buffers.get(buffers.idFor(BufferId::MOE_EXPERT_INDICES));
         auto *weights = buffers.get(buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS));
         MoERoutingStage::Params route;
         route.device_id = device; route.input = buffers.normalized; route.gate_weights = layer.moe_gate;
         route.seq_len = rows; route.d_model = config_.d_model; route.layer_idx = layer_idx;
-        route.num_experts = config_.moe.num_experts; route.top_k = config_.moe.top_k;
+        route.num_experts = config_.moe.num_experts; route.top_k = effective_top_k;
         route.norm_topk_prob = config_.moe.norm_topk_prob;
         route.output_indices = indices; route.output_weights = weights;
         route.moe_runtime_table = runtime; route.routed_pipeline_kernel_owner = owner;
@@ -2695,7 +2747,7 @@ namespace llaminar2
         if (config_.deepseek_v4)
             local.swiglu_activation = config_.deepseek_v4->layer(layer_idx).routedSwiGLU;
         local.family = declaration->family(); local.runtime = runtime; local.kernel_owner = owner;
-        local.rows = rows; local.top_k = config_.moe.top_k; local.phase = phase;
+        local.rows = rows; local.top_k = effective_top_k; local.phase = phase;
         local.row_mode = grouped ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
         local.verifier_kernel_policy=route.verifier_kernel_policy;
         // These independent diagnostic policies select only the original ROCm
@@ -2813,11 +2865,14 @@ namespace llaminar2
         if (!local.ungated_shared_fold && !rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
-        if(config_.flash_next && !mtp && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
-            (config_.qfn_resident_ffn_candidate || qfnRetainedM1HCFFNEnabled(
+        const bool has_retained_m1_sources = config_.flash_next &&
+            (mtp ? config_.flash_next->hasRetainedM1HCFFNPredictorSources(layer_idx)
+                 : config_.flash_next->hasRetainedM1HCFFNSources(layer_idx));
+        if(config_.flash_next && !grouped && phase==MoEOverlayServicePhaseHint::Decode &&
+            ((!mtp && config_.qfn_resident_ffn_candidate) || qfnRetainedM1HCFFNEnabled(
                 config_.moe.routed_expert_plan && config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
                 !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-                config_.flash_next->hasRetainedM1HCFFNSources(layer_idx))))
+                has_retained_m1_sources)))
             finish.execution=MoEIntermediateShardFFNExecution::ResidentCandidate;
         finish.shared_ffn_node = shared_node; finish.shared_weights = weight_bindings_.original_frozen_source;
         finish.shared_partition = config_.tp_config.get();
@@ -2995,6 +3050,8 @@ namespace llaminar2
             predictor ? predictor->weights().fa_block : layerWeightBindingsForGraph(layer_idx);
 
         ComputeGraph graph;
+        if (!config_.flash_next)
+            graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
         std::optional<ResidualBlockRead> residual_read;
         std::string norm_node;
         if (config_.flash_next)
@@ -3029,6 +3086,9 @@ namespace llaminar2
         TensorBase *moe_output = buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT));
         TensorBase *shared_output = buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT));
 
+        const int effective_top_k = mtp
+            ? resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).effectivePredictorTopK(config_.moe.top_k)
+            : config_.moe.top_k;
         MoERoutingStage::Params route_params;
         route_params.device_id = device;
         route_params.input = buffers.normalized;
@@ -3037,7 +3097,7 @@ namespace llaminar2
         route_params.d_model = config_.d_model;
         route_params.layer_idx = layer_idx;
         route_params.num_experts = config_.moe.num_experts;
-        route_params.top_k = config_.moe.top_k;
+        route_params.top_k = effective_top_k;
         route_params.norm_topk_prob = config_.moe.norm_topk_prob;
         route_params.output_indices = indices;
         route_params.output_weights = weights;
@@ -3098,7 +3158,7 @@ namespace llaminar2
         expert_params.seq_len = rows;
         expert_params.d_model = config_.d_model;
         expert_params.num_experts = config_.moe.num_experts;
-        expert_params.top_k = config_.moe.top_k;
+        expert_params.top_k = effective_top_k;
         expert_params.routed_pipeline_kernel_owner = routed_kernel_owner;
         expert_params.cpu_router_q8_input_publication =
             CPURouterQ8InputPublicationPolicy::RequireRouterStage;

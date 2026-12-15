@@ -166,6 +166,26 @@ namespace llaminar2
                     ? PrefillChunkWidthPolicy::ExactRetained : PrefillChunkWidthPolicy::RetainedPadding);
             // Model-declared atomic spans (image blocks) of this request.
             policy.atomic_spans = prompt_atomic_spans_;
+            std::vector<int> pp_stage_layers;
+            if (const auto *global = dynamic_cast<const GlobalOrchestrator *>(runner_.get()))
+            {
+                if (global->originalRankPipelineReady())
+                {
+                    const auto &stages = global->topology().stages;
+                    pp_stage_layers.reserve(stages.size());
+                    for (const auto &stage : stages)
+                        pp_stage_layers.push_back(stage.layerCount());
+                }
+            }
+            else if (plan_.local_pp_layer_boundaries.size() >= 3u)
+            {
+                const auto &bounds = plan_.local_pp_layer_boundaries;
+                pp_stage_layers.reserve(bounds.size() - 1u);
+                for (std::size_t i = 0; i + 1u < bounds.size(); ++i)
+                    pp_stage_layers.push_back(bounds[i + 1u] - bounds[i]);
+            }
+            policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens(
+                pp_stage_layers, policy.bucket_sizes, token_count, policy.width_policy);
 
             PrefillChunkSchedule chunk_schedule = planPrefillChunkSchedule(policy);
             if (!chunk_schedule)
@@ -441,6 +461,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::prefill(const std::vector<int32_t> &prompt_tokens)
     {
+        request_state_clean_ = false;
         // Multimodal rows belong to exactly this request, even when it fails.
         auto prompt_rows = std::move(next_prompt_embedding_rows_);
         next_prompt_embedding_rows_.reset();
@@ -1444,6 +1465,7 @@ namespace llaminar2
     bool OrchestrationRunner::prefillBatch(
         const std::vector<std::vector<int32_t>> &token_batches)
     {
+        request_state_clean_ = false;
         if (debugEnv().runtime_debug.mtp_depth_transaction_trace)
             return setError("MTP depth-transaction trace requires exactly one logical request");
         if (!initialization_lifecycle_.readyForInference())
@@ -1669,6 +1691,7 @@ namespace llaminar2
 
     GenerationBatchResult OrchestrationRunner::decodeStepBatch(int request_batch)
     {
+        request_state_clean_ = false;
         GenerationBatchResult batch_result;
 
         if (!initialization_lifecycle_.readyForInference())

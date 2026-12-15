@@ -85,22 +85,34 @@ void inspect(Captured &graph,std::vector<unsigned> expectedZ,int expectedPublica
    const bool is_tiled_fp32 = type == 0 && name.find("fp32_small_n_tiled_batched_projection_kernel") != std::string::npos;
    const bool is_n1_multirow_fp32 = type == 0 && name.find("fp32_small_n_n1_multirow_kernel") != std::string::npos;
    const bool is_tiled_fp16 = type != 0 && name.find("fp32x16_tiled_batched_projection_kernel") != std::string::npos;
-   if (!is_tiled_fp32 && !is_n1_multirow_fp32 && !is_tiled_fp16)
+   const bool is_k2560_slc_fp16 = type != 0 && k == 2560 && m <= 16 && n >= 4 &&
+       name.find("fp32x16_k2560_") != std::string::npos &&
+       name.find("_slc_kernel") != std::string::npos;
+   if (!is_tiled_fp32 && !is_n1_multirow_fp32 && !is_tiled_fp16 && !is_k2560_slc_fp16)
     ASSERT_NE(name.find(type==0?"fp32_small_n_batched_projection_kernel":"fp32x16_batched_projection_kernel"),std::string::npos)<<name;
-   EXPECT_EQ(params.blockDim.x,256u);
-   if (is_tiled_fp32) {
-    const unsigned expected_rm = (m >= 256 || (m >= 16 && n >= 8)) ? 4u : 1u;
-    EXPECT_EQ(params.gridDim.x,unsigned((n + 3) / 4));
-    EXPECT_EQ(params.gridDim.y,unsigned((m + int(expected_rm) - 1) / int(expected_rm)));
-   } else if (is_n1_multirow_fp32) {
-    EXPECT_EQ(params.gridDim.x,1u);
-    EXPECT_EQ(params.gridDim.y,unsigned((m + 7) / 8));
-   } else if (is_tiled_fp16) {
-    const unsigned expected_tn = (m >= 16 && n >= 64) ? 8u : 4u;
-    EXPECT_EQ(params.gridDim.x,unsigned((n + int(expected_tn) - 1) / int(expected_tn)));
-    EXPECT_EQ(params.gridDim.y,unsigned((m + 3) / 4));
+   if (is_k2560_slc_fp16) {
+    const unsigned expected_block = m <= 2 ? 256u : (m <= 4 ? 512u : 1024u);
+    const int expected_rn = (m == 1 || (m == 2 && type == 1) || m > 4) ? 2 : 4;
+    EXPECT_EQ(params.blockDim.x,expected_block);
+    EXPECT_GT(params.gridDim.x,0u);
+    EXPECT_LE(params.gridDim.x,unsigned((n + expected_rn - 1) / expected_rn));
+    EXPECT_EQ(params.gridDim.y,1u);
    } else {
-    EXPECT_EQ(params.gridDim.x,unsigned(n));EXPECT_EQ(params.gridDim.y,unsigned(m));
+    EXPECT_EQ(params.blockDim.x,256u);
+    if (is_tiled_fp32) {
+     const unsigned expected_rm = (m >= 256 || (m >= 16 && n >= 8)) ? 4u : 1u;
+     EXPECT_EQ(params.gridDim.x,unsigned((n + 3) / 4));
+     EXPECT_EQ(params.gridDim.y,unsigned((m + int(expected_rm) - 1) / int(expected_rm)));
+    } else if (is_n1_multirow_fp32) {
+     EXPECT_EQ(params.gridDim.x,1u);
+     EXPECT_EQ(params.gridDim.y,unsigned((m + 7) / 8));
+    } else if (is_tiled_fp16) {
+     const unsigned expected_tn = (m >= 16 && n >= 64) ? 8u : 4u;
+     EXPECT_EQ(params.gridDim.x,unsigned((n + int(expected_tn) - 1) / int(expected_tn)));
+     EXPECT_EQ(params.gridDim.y,unsigned((m + 3) / 4));
+    } else {
+     EXPECT_EQ(params.gridDim.x,unsigned(n));EXPECT_EQ(params.gridDim.y,unsigned(m));
+    }
    }
    if(!original) {
     // Graph topology is proof: validate the actual mode of this native chunk,

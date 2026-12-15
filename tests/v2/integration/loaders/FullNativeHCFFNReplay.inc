@@ -115,8 +115,9 @@ void appendFullProductionHCPrefix(Lane& lane,FullProductionHCPrefix& p,std::map<
  */
 const void* fullProductionHCFunction(const MoEOverlayParticipantLayerBank& source,
     const FrozenModelWeightSet& shared,PreparedWeightStore& store,DeviceId device,unsigned expected_groups=0,
-    bool allow_fast=false,bool* uses_fast=nullptr) {
+    bool allow_fast=false,bool* uses_fast=nullptr,const void** compact_out=nullptr) {
     if(uses_fast)*uses_fast=false;
+    if(compact_out)*compact_out=nullptr;
     const auto declaration=MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(source.fragment_family);
     rocm::ResidentMoEFFNExecutionMasks exec{};
     exec.routed_gate=declaration.nativeGateUpEnvelope().execution_codebook_mask;
@@ -141,6 +142,11 @@ const void* fullProductionHCFunction(const MoEOverlayParticipantLayerBank& sourc
     if(allow_fast) {
         if(const void* fast=rocm::fastFullNativeHCFFNKernelFunction(exec)) {
             if(uses_fast)*uses_fast=true;
+            if(compact_out) {
+                *compact_out = rocm::isFastFullNativeHCFFNCompatFunction(fast)
+                    ? rocm::fastFullNativeHCFFNCompatCompactFunction(exec)
+                    : rocm::fastFullNativeHCFFNSpecializedCompactFunction(exec);
+            }
             return fast;
         }
     }
@@ -291,7 +297,8 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
     FullProductionHCProbe mode,FullProductionHCStorageReuse storage_reuse=FullProductionHCStorageReuse::Distinct,
     unsigned expected_groups=0,bool timing=false,
     FullProductionHCObservation observation=FullProductionHCObservation::ObservedAll,
-    RealRetainedTPSourceWindow* original_window=nullptr)
+    RealRetainedTPSourceWindow* original_window=nullptr,
+    const QuantizedVerifierFormatCase* hc_quantized=nullptr)
 {
     require(device.is_rocm()&&tp.degree()==1&&member==0&&shape.hidden==2560&&mode!=FullProductionHCProbe::Disabled,
         "full production replay uses its explicit ordinary original M1 local source");
@@ -353,7 +360,8 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
         const auto declaration=MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(source.fragment_family);
         const bool allow_fast=(observation==FullProductionHCObservation::DemandedOnly||retained);
         bool uses_fast_full=false;
-        const auto* full_function=fullProductionHCFunction(source,shared,store,device,expected_groups,allow_fast,&uses_fast_full);
+        const void* compact_function=nullptr;
+        const auto* full_function=fullProductionHCFunction(source,shared,store,device,expected_groups,allow_fast,&uses_fast_full,&compact_function);
         const bool skip_canonical_binding = retained;
         // All sources, captures and asynchronous destinations precede the guard.
         // Its destructor retires work before any borrowed storage can be released.
@@ -380,6 +388,9 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
                 std::memcpy(p.gain->mutable_data(),gain->raw_data(),K*sizeof(float));
                 TransferEngine::prepareDeviceInput(p.gain.get(),device,stream);
                 require(completion.join(),"retire original real HC gain publication");
+            } else if(hc_quantized) {
+                p.down_source=hc_quantized->create({R,K},864411u);
+                p.up_source=hc_quantized->create({K,R},864412u);
             } else {
                 p.down_source=TestTensorFactory::createQ8_0Random({R,K},864411u);
                 p.up_source=TestTensorFactory::createQ8_0Random({K,R},864412u);
@@ -490,8 +501,13 @@ void replayFullNativeHCFFN(DeviceId device,int member,ILocalTPContext& tp,std::b
             if(side) {
                 require(middle?nodes.size()>=2u:nodes.size()==(outside_reader?2u:1u),
                     "one full production entry, plus original collective/next write only for middle correctness");
-                if(!skip_canonical_binding)barrier_binding=requireFullProductionHCBinding(*captures[side],full_function,prefix[side],lane);
-                const auto body=std::find_if(nodes.begin(),nodes.end(),[&](const auto& n){return n.function_identity==reinterpret_cast<std::uintptr_t>(full_function);});
+                const auto body=std::find_if(nodes.begin(),nodes.end(),[&](const auto& n){
+                    return n.function_identity==reinterpret_cast<std::uintptr_t>(full_function) ||
+                           (compact_function && n.function_identity==reinterpret_cast<std::uintptr_t>(compact_function));
+                });
+                const void* active_fn=(body!=nodes.end() && compact_function &&
+                    body->function_identity==reinterpret_cast<std::uintptr_t>(compact_function)) ? compact_function : full_function;
+                if(!skip_canonical_binding)barrier_binding=requireFullProductionHCBinding(*captures[side],active_fn,prefix[side],lane);
                 require(body!=nodes.end()&&body->local_memory_bytes_per_thread==0&&body->block_x==1024,
                     "actual full production entry retains zero private bytes and admitted physical geometry");
             }

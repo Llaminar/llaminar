@@ -116,7 +116,8 @@ namespace llaminar2
         int first_layer,
         int last_layer,
         const std::string &kv_precision,
-        MTPStateRole mtp_role)
+        MTPStateRole mtp_role,
+        bool retain_distinct_full_gdn_bank)
     {
         if (mtp_role != MTPStateRole::Disabled &&
             mtp_role != MTPStateRole::MainModelFollower &&
@@ -192,7 +193,9 @@ namespace llaminar2
             kv_precision,
             device);
         result.mtp_kv_cache_bytes = KVCacheMemoryEstimator::estimate(
-            KVCacheFamily::AttentionOnly,
+            result.mtp_full_attention_layers > 0
+                ? result.main_kv_family
+                : KVCacheFamily::AttentionOnly,
             result.mtp_full_attention_layers,
             batch_size,
             max_seq_len,
@@ -218,7 +221,9 @@ namespace llaminar2
                 profile.gdn_time_step_rank,
                 profile.gdn_state_size,
                 profile.gdn_inner_size,
-                profile.gdn_conv_kernel_size);
+                profile.gdn_conv_kernel_size,
+                GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+                retain_distinct_full_gdn_bank);
             if (device.is_gpu())
             {
                 result.live_recurrent_state_bytes =

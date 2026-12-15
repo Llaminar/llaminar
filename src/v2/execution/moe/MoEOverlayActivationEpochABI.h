@@ -200,18 +200,76 @@ namespace llaminar2
                     : returned_rows == dispatched_rows && returned_entries == dispatched_entries);
     }
 
-    /** @brief Immutable prefill wire encoding negotiated for one GPU-to-GPU channel. */
+    /** @brief Immutable wire encoding negotiated for one GPU-to-GPU activation channel. */
     enum class MoEOverlayActivationPrefillWirePolicy : std::uint32_t
     {
-        FP32Canonical = 0u,          ///< Default FP32 dispatch and FP32 per-slot return.
-        FixedPoint32Adaptive16 = 1u, ///< MainPrefill only: exact Q8_1 wire dispatch + fixed-point int32 pre-folded return (adaptive 16/32b wire).
+        FP32Canonical = 0u,                ///< Default FP32 dispatch and FP32 per-slot return.
+        FixedPoint32Adaptive16 = 1u,       ///< MainPrefill (M>1) only: exact Q8_1 dispatch + fixed-point int32 pre-folded return (adaptive 16/32b wire).
+        ExactQ8DecodeDispatch = 2u,        ///< MainPrefill (M>1): ExactQ8 + FixedPoint32Adaptive16; MainPrefill(M=1)/Decode/Verifier: 0-ULP ExactQ8 dispatch + FP32 return.
+        ExactQ8AndFixedPointAllRoles = 3u, ///< MainPrefill + Decode/Verifier: 0-ULP ExactQ8 dispatch + FixedPoint32Adaptive16 pre-folded return (MTPDraft stays FP32).
     };
 
     [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
     moeOverlayActivationPrefillWirePolicyValid(std::uint32_t policy) noexcept
     {
         return policy <= static_cast<std::uint32_t>(
-                             MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16);
+                             MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles);
+    }
+
+    /** @return Whether @p role participates in GPU-to-GPU decode/verifier wire compaction (excludes MTPDraft sidecar). */
+    [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
+    moeOverlayRoleSupportsDecodeWireCompaction(MoEOverlayInferenceGraphRole role) noexcept
+    {
+        return role == MoEOverlayInferenceGraphRole::MainDecode ||
+               role == MoEOverlayInferenceGraphRole::MTPGroupedVerifier ||
+               role == MoEOverlayInferenceGraphRole::MTPConditionSpeculativeContinuation ||
+               role == MoEOverlayInferenceGraphRole::MTPConditionCommittedSerialToken ||
+               role == MoEOverlayInferenceGraphRole::OrdinaryForwardOnly;
+    }
+
+    /** @return Whether paired GPU lanes share one single-row dispatch hidden buffer on M=1 graphs. */
+    [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
+    moeOverlayWirePolicyUsesSharedSingleRowHidden(MoEOverlayActivationPrefillWirePolicy policy) noexcept
+    {
+        return policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+    }
+
+    /** @return Whether this GPU-to-GPU packet compacts dispatch hidden rows into 0-ULP ExactQ8 wire (`2,880 B/row` at H=2560). */
+    [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
+    moeOverlayUsesExactQ8DispatchWire(
+        MoEOverlayActivationPrefillWirePolicy policy,
+        MoEOverlayInferenceGraphRole role,
+        std::int32_t physical_rows) noexcept
+    {
+        if (policy == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)
+            return role == MoEOverlayInferenceGraphRole::MainPrefill && physical_rows > 1;
+        if (policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch ||
+            policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles)
+        {
+            return role == MoEOverlayInferenceGraphRole::MainPrefill ||
+                   moeOverlayRoleSupportsDecodeWireCompaction(role);
+        }
+        return false;
+    }
+
+    /** @return Whether this GPU-to-GPU packet pre-folds follower returns into adaptive FixedPoint32Adaptive16 wire. */
+    [[nodiscard]] LLAMINAR_MOE_ACTIVATION_HD constexpr bool
+    moeOverlayUsesFixedPointReturnWire(
+        MoEOverlayActivationPrefillWirePolicy policy,
+        MoEOverlayInferenceGraphRole role,
+        std::int32_t physical_rows) noexcept
+    {
+        if (policy == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16 ||
+            policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)
+        {
+            return role == MoEOverlayInferenceGraphRole::MainPrefill && physical_rows > 1;
+        }
+        if (policy == MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles)
+        {
+            return role == MoEOverlayInferenceGraphRole::MainPrefill ||
+                   moeOverlayRoleSupportsDecodeWireCompaction(role);
+        }
+        return false;
     }
 
     struct alignas(64) MoEOverlayActivationChannelHeader

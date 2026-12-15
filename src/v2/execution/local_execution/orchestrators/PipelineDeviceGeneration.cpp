@@ -29,10 +29,12 @@
 #include "loaders/ResolvedImmutableRowTablePlacement.h"
 #include "PipelineActivationFanout.h"
 #include "DeviceGraphOrchestrator.h"
+#include "DeviceGraphOrchestratorInternal.h"
 #include "IRankOrchestrator.h"
 #include "RankOrchestrator.h"
 #include "TPWorkerPool.h"
 #include "backends/BackendManager.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "collective/LocalTPContext.h"
 #include "collective/CollectiveTimeoutPolicy.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -271,15 +273,19 @@ bool PipelineDeviceGeneration::recordOriginalRankProducerCompletion(IBackend &ba
 /** @brief Cold-allocated event set retaining one exact original transaction's native producers. */
 struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayInferenceCompletionFence
 {
+    static constexpr std::chrono::microseconds kNonTerminalPollInterval{250};
+
     std::vector<DeviceGraphOrchestrator *> stages;
     std::vector<std::shared_ptr<void>> events;
     std::vector<RankTransactionTerminal> identity;
+    std::vector<uint8_t> participant_ready;
+    std::chrono::steady_clock::time_point next_poll_time_{};
     bool recorded = false;
     std::atomic<MoEOverlayInferenceCompletionFenceProgress> completion{MoEOverlayInferenceCompletionFenceProgress::Pending};
 
     /** @brief Create persistent native events before any request can submit work. */
     explicit RankTransactionCompletion(const std::vector<DeviceGraphOrchestrator *> &participants)
-        : stages(participants), identity(participants.size())
+        : stages(participants), identity(participants.size()), participant_ready(participants.size(), 0u)
     {
         events.reserve(stages.size());
         for (auto *stage : stages)
@@ -324,7 +330,11 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
                 std::terminate();
             }
             identity[i] = receipt;
+            participant_ready[i] = 0u;
         }
+        // Throttle non-terminal driver queries so follower polling does not
+        // contend with active GPU command submission across multi-GPU TP ranks.
+        next_poll_time_ = std::chrono::steady_clock::now() + kNonTerminalPollInterval;
         recorded = true;
         for (auto &receipt : receipts) receipt = {};
         return true;
@@ -335,9 +345,12 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
     {
         if (!recorded) return MoEOverlayInferenceCompletionFenceProgress::Failed;
         return pollRetainedInferenceCompletion(completion, [&] {
-            bool complete = true;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_poll_time_)
+                return MoEOverlayInferenceCompletionFenceProgress::Pending;
             for (size_t i = 0; i < stages.size(); ++i)
             {
+                if (participant_ready[i] != 0u) continue;
                 auto &stage = *stages[i];
                 auto *backend = getBackendFor(stage.state_.device_id);
                 bool ready = false;
@@ -348,10 +361,14 @@ struct PipelineDeviceGeneration::RankTransactionCompletion final : IMoEOverlayIn
                     if (error) *error = "Original rank async completion lost its retained workspace/session or native event";
                     return MoEOverlayInferenceCompletionFenceProgress::Failed;
                 }
-                complete = complete && ready;
+                if (!ready)
+                {
+                    next_poll_time_ = now + kNonTerminalPollInterval;
+                    return MoEOverlayInferenceCompletionFenceProgress::Pending;
+                }
+                participant_ready[i] = 1u;
             }
-            return complete ? MoEOverlayInferenceCompletionFenceProgress::Ready :
-                MoEOverlayInferenceCompletionFenceProgress::Pending;
+            return MoEOverlayInferenceCompletionFenceProgress::Ready;
         });
     }
 };
@@ -2229,23 +2246,49 @@ bool PipelineDeviceGeneration::composeParticipants()
             std::vector<GPUOrderedTimelineStep> steps;
             for (const auto &fragment : body)
                 steps.push_back({.name = fragment.name, .capture = fragment.capture});
+            bool fuse_ticket_publisher = false;
+            if (tail)
+            {
+                std::string detail;
+                IBackend *const tail_backend = getBackendFor(stage.state_.device_id);
+                sampling_math::DeviceGenerationDispatchTicket *const mapped_ticket_device_ptr =
+                    (tail_backend &&
+                     tail_backend->supportsMappedHostDispatchTicketPublication() &&
+                     stage.device_generation_dispatch_ticket_host_scratch_ &&
+                     stage.device_generation_dispatch_ticket_host_scratch_->canServe(1))
+                        ? stage.device_generation_dispatch_ticket_host_scratch_->device_alias
+                        : nullptr;
+                const DeviceGenerationGraphControl control{stage.active_device_generation_admission_->depth_policy,
+                    stage.device_generation_storage_.control_device, stage.device_generation_storage_.control_stride, 1};
+                if (!loop.ordinary_children[OrdinaryGenerationGraphPlan::prefill_sampler]->instantiate() ||
+                    !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context,
+                        *tail_backend, stage.state_.device_id, control, nullptr,
+                        stage.device_generation_storage_.dispatch_tickets_device, detail,
+                        stage.retained_storage_boundary_.get(), mapped_ticket_device_ptr))
+                {
+                    LOG_ERROR("Pipeline ticket publisher compilation failed: " << detail);
+                    return false;
+                }
+                loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
+                const auto stepNodeCount = [](const IGPUGraphCapture *cap) -> size_t {
+                    return cap->computeNodeCount() > 0u ? cap->computeNodeCount() : cap->nodeCount();
+                };
+                size_t total_nodes = stepNodeCount(loop.capture.get());
+                for (const auto &step : steps)
+                    total_nodes += stepNodeCount(step.capture);
+                if (total_nodes <= kMaxRecordedGPUGraphComputeNodes)
+                {
+                    steps.push_back({.name = "pipeline_ticket_publisher", .capture = loop.capture.get()});
+                    fuse_ticket_publisher = true;
+                }
+            }
             auto &transaction = tail ? loop.ordinary_children[OrdinaryGenerationGraphPlan::hosted_transaction] : loop.capture;
             if (tail) transaction = context.createGraphCapture(stream);
             if (!transaction || !transaction->buildOrderedTimelineTransaction(steps) || !transaction->instantiate())
                 return false;
             if (tail)
             {
-                std::string detail;
-                const DeviceGenerationGraphControl control{stage.active_device_generation_admission_->depth_policy,
-                    stage.device_generation_storage_.control_device, stage.device_generation_storage_.control_stride, 1};
-                if (!loop.ordinary_children[OrdinaryGenerationGraphPlan::prefill_sampler]->instantiate() ||
-                    !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context,
-                        *getBackendFor(stage.state_.device_id), stage.state_.device_id, control, nullptr,
-                        stage.device_generation_storage_.dispatch_tickets_device, detail,stage.retained_storage_boundary_.get()))
-                {
-                    LOG_ERROR("Pipeline ticket publisher compilation failed: " << detail);
-                    return false;
-                }
+                loop.ordinary_hosted_transaction_includes_ticket_publisher = fuse_ticket_publisher;
                 loop.hosted_fragments.push_back({.name = "pipeline_complete_transaction",
                     .kind = DeviceGraphOrchestrator::HostedDeviceGenerationFragment::Kind::CapturedLocal,
                     .capture = transaction.get()});
@@ -2850,8 +2893,8 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
                     stage->sparseQueryGraphProgram())) return false;
         }
     }
-    for (auto *stage : stages_)
-    {
+    const auto launch_stage = [this, physical_rows](size_t index) -> bool {
+        auto *stage = stages_[index];
         auto &loop = stage->deviceGenerationLoopGraph();
         if (!loop.launched)
         {
@@ -2860,17 +2903,14 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
             if (!stage->joinPublishedLiveStateHandoffs(loop.stream.get(),
                     DeviceTimelineRole::DeviceGenerationController, "original_rank_follower_submission") ||
                 !stage->consumeDeviceGenerationStateReady(loop.stream.get(),
-                    DeviceTimelineRole::DeviceGenerationController, 1, "original_rank_follower_submission")) return false;
+                    DeviceTimelineRole::DeviceGenerationController, 1, "original_rank_follower_submission"))
+                return false;
             loop.launched = true;
         }
         auto *capture = physical_rows == 1 ? loop.capture.get() :
             loop.pipeline_verifier_branches[stage->mtpPublicationWidthIndex(physical_rows)].capture.get();
         if (!capture->launchOnStream(loop.stream.get()))
-        {
-            phase_ = Phase::Failed;
-            if (error) *error = "Original rank follower failed after partial retained-parent submission";
             return false;
-        }
         // This counter proves a real retained exact-width verifier parent was
         // submitted on this original participant's authenticated graph stream.
         if (physical_rows > 1)
@@ -2879,6 +2919,32 @@ bool PipelineDeviceGeneration::submitOriginalRankFollowerBody(int physical_rows,
                 {{"epoch_boundary", stage->moe_overlay_epoch_execution_binding_ ? "captured" : "not_required"},
                  {"physical_rows", std::to_string(physical_rows)}, {"family", "exact_rows"},
                  {"world_rank", std::to_string(rank_plan_->rank)}, {"authority", "original_rank"}});
+        return true;
+    };
+    bool all_submitted = true;
+    if (stages_.size() > 1 && workers_ && workers_->numWorkers() == stages_.size())
+    {
+        // Launch all TP participants on this follower rank concurrently so
+        // multi-GPU HIP/CUDA graph submission does not serialize on one thread.
+        workers_->dispatch(launch_stage);
+        all_submitted = collectPreparation(*workers_);
+    }
+    else
+    {
+        for (size_t i = 0; i < stages_.size(); ++i)
+        {
+            if (!launch_stage(i))
+            {
+                all_submitted = false;
+                break;
+            }
+        }
+    }
+    if (!all_submitted)
+    {
+        phase_ = Phase::Failed;
+        if (error) *error = "Original rank follower failed after partial retained-parent submission";
+        return false;
     }
     phase_ = Phase::Submitted;
     return true;

@@ -18,7 +18,7 @@ from run_qfn_source_admission import (SOURCE_ADMISSION_REPORT_SCHEMA, SourceAdmi
                                       validate_outcome, source_artifact_directory, validate_runner_retirement, validate_retirement, validate_native_retirement, cleanup_prefixes)
 from qfn_source_admission_image import validate_report, validate_binding
 from production_artifacts import digest, artifact_identity_path
-import run_develop_image_gate as gate
+import run_image_gate as gate
 import qfn_source_admission_image as image_gate
 import run_qfn_source_admission as source_gate
 

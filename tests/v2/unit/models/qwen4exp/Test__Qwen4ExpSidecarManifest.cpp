@@ -112,3 +112,93 @@ TEST(Qwen4ExpSidecarManifest, RejectsForeignTokenizerAndAmbiguousOrUnsupportedPo
     fixture.predictor.metadata["qwen4exp.attention.compress_ratios"]=qwen4Array(GGUFValueType::UINT64,ratios);
     EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main,fixture.predictor),std::invalid_argument);
 }
+
+/** @test Canonical default-valued optional tokenizer booleans normalize cleanly; non-defaults and unknown keys fail hard. */
+TEST(Qwen4ExpSidecarManifest, NormalizesCanonicalDefaultOptionalTokenizerBooleansOnly)
+{
+    const auto ggufBool = [](bool v) -> GGUFValue {
+        return {.type = GGUFValueType::BOOL, .data = {static_cast<uint8_t>(v ? 1 : 0)}};
+    };
+
+    // Positive: main declares canonical defaults omitted by shared MTP (exact IQ4_NL vs shared Q8_0 MTP case).
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(false);
+        fixture.main.metadata["tokenizer.ggml.clean_spaces"] = ggufBool(false);
+        fixture.main.metadata["tokenizer.ggml.normalizer.nfc"] = ggufBool(true);
+        const Qwen4ExpSidecarManifest manifest(fixture.main, fixture.predictor);
+        EXPECT_EQ(manifest.sourceLayer(), 48u);
+    }
+
+    // Positive: symmetric case where predictor declares canonical defaults omitted by main.
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.predictor.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(false);
+        fixture.predictor.metadata["tokenizer.ggml.clean_spaces"] = ggufBool(false);
+        fixture.predictor.metadata["tokenizer.ggml.normalizer.nfc"] = ggufBool(true);
+        const Qwen4ExpSidecarManifest manifest(fixture.main, fixture.predictor);
+        EXPECT_EQ(manifest.sourceLayer(), 48u);
+    }
+
+    // Positive: matching explicit non-default values on both sides remain valid.
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(true);
+        fixture.predictor.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(true);
+        const Qwen4ExpSidecarManifest manifest(fixture.main, fixture.predictor);
+        EXPECT_EQ(manifest.sourceLayer(), 48u);
+    }
+
+    // Negative: non-default optional boolean on main while omitted on predictor MUST fail hard.
+    for (const auto &[key, non_default] : std::vector<std::pair<std::string, bool>>{
+             {"tokenizer.ggml.add_eos_token", true},
+             {"tokenizer.ggml.clean_spaces", true},
+             {"tokenizer.ggml.normalizer.nfc", false},
+         })
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata[key] = ggufBool(non_default);
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument)
+            << "Expected non-default " << key << " on main to fail";
+    }
+
+    // Negative: non-default optional boolean on predictor while omitted on main MUST fail hard.
+    for (const auto &[key, non_default] : std::vector<std::pair<std::string, bool>>{
+             {"tokenizer.ggml.add_eos_token", true},
+             {"tokenizer.ggml.clean_spaces", true},
+             {"tokenizer.ggml.normalizer.nfc", false},
+         })
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.predictor.metadata[key] = ggufBool(non_default);
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument)
+            << "Expected non-default " << key << " on predictor to fail";
+    }
+
+    // Negative: explicit disagreement when both sides declare the key MUST fail hard.
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(false);
+        fixture.predictor.metadata["tokenizer.ggml.add_eos_token"] = ggufBool(true);
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument);
+    }
+
+    // Negative: non-BOOL GGUF type for a canonical default key MUST fail hard.
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata["tokenizer.ggml.add_eos_token"] = {.type = GGUFValueType::UINT8, .data = {0}};
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument);
+    }
+
+    // Negative: unknown/unlisted extra tokenizer.* key on either side MUST fail hard.
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.main.metadata["tokenizer.ggml.unknown_optional_flag"] = ggufBool(false);
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument);
+    }
+    {
+        Qwen4ExpSidecarFixture fixture;
+        fixture.predictor.metadata["tokenizer.ggml.unknown_optional_flag"] = ggufBool(false);
+        EXPECT_THROW((void)Qwen4ExpSidecarManifest(fixture.main, fixture.predictor), std::invalid_argument);
+    }
+}

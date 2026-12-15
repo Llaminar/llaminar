@@ -19,6 +19,8 @@
 #include "planning/WeightShardGeometry.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
+#include "planning/CapturedGraphMemoryEstimator.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "app/RuntimeInitPhase.h"
@@ -1724,4 +1726,348 @@ TEST(AutomaticOrchestrationCandidates, QFNAutomaticTensorShardsHonorTopologyAndO
         });
         EXPECT_GT(selected, 0);
     }
+}
+
+/**
+ * @test Homogeneous rank-local GPU pipeline stages promote to stationary
+ *       TensorSharded + TensorParallel and admit BoundedMegakernel on CUDA.
+ */
+TEST(AutomaticOrchestrationCandidates, ExactDeviceCountsHomogeneousGPUPipelineAdmitsTensorShardedAndBoundedMegakernel)
+{
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = inventory.ranks[1].hostname = "shared-host";
+    inventory.ranks[0].node_id = inventory.ranks[1].node_id = 0;
+    inventory.ranks[0].cpu.numa_node = 0;
+    inventory.ranks[1].cpu.numa_node = 1;
+    cards(inventory, 0, DeviceType::CUDA, 2);
+    cards(inventory, 1, DeviceType::ROCm, 4);
+    for (auto &gpu : inventory.ranks[0].gpus) gpu.native_isa = "sm_86";
+    for (auto &gpu : inventory.ranks[1].gpus) { gpu.native_isa = "gfx906"; gpu.compute_units = 60; }
+
+    using Compute = RoutedExpertComputePolicy;
+    using Maintenance = MoERebalanceRuntimeMode;
+
+    // Automatic promotes both 2xCUDA and 4xROCm rank-local stages to stationary
+    // TensorSharded under both Dynamic and Off maintenance, unlocking all-phase
+    // TensorParallel dense weights and BoundedMegakernel on CUDA stages.
+    for (const auto mode : {Maintenance::Dynamic, Maintenance::Off})
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+        config.moe_rebalance.mode = mode;
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+            ASSERT_EQ(proposal.config.domain_definitions.size(), 2u);
+            for (const auto &dom : proposal.config.domain_definitions)
+                EXPECT_EQ(dom.routed_compute_policy, Compute::TensorSharded);
+
+            for (int rank = 0; rank < 2; ++rank)
+            {
+                ExecutionPlanBuilder builder;
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+                ASSERT_EQ(resolved.pipelineStages().size(), 1u);
+                const auto &stage = resolved.pipelineStages().front();
+                ASSERT_TRUE(stage.config().moe_routed_expert_plan);
+                const auto &overlay = *stage.config().moe_routed_expert_plan;
+                EXPECT_TRUE(hasStationaryTensorShardTopology(overlay));
+                EXPECT_EQ(overlay.domains.front().routed_compute_policy, Compute::TensorSharded);
+                EXPECT_EQ(overlay.continuation_domain_spec.effectiveDensePolicy(), DenseParallelPolicy::TensorParallel);
+
+                if (stage.rankPlan().primary_device.isCUDA())
+                {
+                    const auto policy = resolveMoEOverlayCapacityAdmissionPolicy(
+                        overlay, stage.config(), proposal.membership.inventory().world_size,
+                        stage.scope().layerCount(), qfn.memoryProfile().expert_count);
+                    const MoEOverlayInferenceGraphFamilyIdentity family{
+                        .graph_family_generation = 1,
+                        .main_layer_count = stage.scope().layerCount(),
+                        .mtp_source_layers = {},
+                        .max_graph_rows = 512,
+                        .max_decode_rows = 1,
+                        .max_request_count = 1,
+                        .max_mtp_draft_depth = 0,
+                        .first_model_layer = stage.scope().first_layer};
+                    const std::vector<int> buckets{64, 128, 512};
+                    const auto inputs = buildMoEOverlayMemoryPlanInputs({
+                        .model = qfn.memoryProfile(),
+                        .rank_plan = stage.rankPlan(),
+                        .config = stage.config(),
+                        .inventory = proposal.membership.inventory(),
+                        .execution = stage.overlayExecution(),
+                        .capacity_policy = policy,
+                        .retained_mtp = stage.rankPlan().runtime.mtp,
+                        .graph_family = family,
+                        .prefill = {.bucket_rows = buckets, .minimum_sequence_rows = 1, .maximum_cached_buckets = 16},
+                        .gpu_weight_load = {.maximum_source_bytes = 4096},
+                        .pipeline_stage = stage.scope()}, 512);
+                    const auto &execs = inputs.local_capacity.captured_graph_plan.resident_executables;
+                    EXPECT_GT(execs.bounded_megakernel_executable_count, 0u);
+                    const std::size_t graph_bytes = estimateCapturedGraphExecutableBytes(DeviceId::cuda(0), execs);
+                    EXPECT_LT(graph_bytes, 1ULL << 30)
+                        << "CUDA TensorSharded PP stage must reserve BoundedMegakernel, not multi-GiB General slots";
+                }
+            }
+        });
+        EXPECT_EQ(seen, 2u); // ROCm->CUDA and CUDA->ROCm.
+    }
+
+    // Explicit Apportioned / GateUpOwnedDownColumns remain honored without rewrite.
+    for (const auto explicit_policy : {Compute::Apportioned, Compute::GateUpOwnedDownColumns})
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+        config.routed_expert_compute_policy = explicit_policy;
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            for (const auto &dom : proposal.config.domain_definitions)
+                EXPECT_EQ(dom.routed_compute_policy, explicit_policy);
+        });
+        EXPECT_EQ(seen, 2u);
+    }
+
+    // Mixed singleton + multi-GPU stages: Automatic keeps singleton Apportioned while
+    // promoting multi-GPU stage; explicit TensorSharded rejects invalid singleton stages.
+    {
+        auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+        config.automatic_planning.device_counts = {{DeviceType::CUDA, 1}, {DeviceType::ROCm, 4}};
+        std::size_t seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+            ++seen;
+            for (const auto &dom : proposal.config.domain_definitions)
+            {
+                if (dom.devices.size() == 1u)
+                    EXPECT_EQ(dom.routed_compute_policy, Compute::Automatic);
+                else
+                    EXPECT_EQ(dom.routed_compute_policy, Compute::TensorSharded);
+            }
+            for (int rank = 0; rank < 2; ++rank)
+            {
+                ExecutionPlanBuilder builder;
+                const auto resolved = ResolvedRankOrchestration::resolve(
+                    proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+                ASSERT_EQ(resolved.pipelineStages().size(), 1u);
+                const auto &dom = resolved.pipelineStages().front().config().moe_routed_expert_plan->domains.front();
+                EXPECT_EQ(dom.routed_compute_policy,
+                          dom.participants.size() == 1u ? Compute::Apportioned : Compute::TensorSharded);
+            }
+        });
+        EXPECT_GT(seen, 0u);
+
+        config.routed_expert_compute_policy = Compute::TensorSharded;
+        std::size_t explicit_seen = 0;
+        visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &) { ++explicit_seen; });
+        EXPECT_EQ(explicit_seen, 0u);
+    }
+}
+
+/**
+ * @test Heterogeneous observed-memory pipelines emit deduplicated weighted,
+ *       tail-headroom-adjusted, and symmetric layer splits for arbitrary stage
+ *       counts while preserving exact cardinal splits when memory is unobserved.
+ */
+TEST(AutomaticOrchestrationCandidates, HeterogeneousObservedMemoryEmitsWeightedTailAdjustedAndSymmetricSplits)
+{
+    // 1. Direct weighted apportionment contract across arbitrary K=2,3,5 stages (including huge byte totals).
+    {
+        const std::array<std::uint64_t, 2> mem_weights{
+            4ULL * (32ULL << 30), 2ULL * (24ULL << 30)};
+        EXPECT_EQ(automaticPipelineLayerCountsWeighted(48, mem_weights), (std::vector<int>{35, 13}));
+
+        const std::array<std::uint64_t, 3> three_stage_weights{
+            2ULL * (32ULL << 30), 2ULL * (24ULL << 30), 1ULL * (16ULL << 30)};
+        const auto three = automaticPipelineLayerCountsWeighted(48, three_stage_weights);
+        ASSERT_EQ(three.size(), 3u);
+        EXPECT_EQ(std::accumulate(three.begin(), three.end(), 0), 48);
+        EXPECT_GT(three[0], three[1]);
+        EXPECT_GT(three[1], three[2]);
+        EXPECT_GE(three[2], 1);
+
+        const std::array<std::uint64_t, 5> five_stage_weights{1000, 1, 1, 1, 1};
+        const auto five = automaticPipelineLayerCountsWeighted(8, five_stage_weights);
+        ASSERT_EQ(five.size(), 5u);
+        EXPECT_EQ(std::accumulate(five.begin(), five.end(), 0), 8);
+        for (const int count : five) EXPECT_GE(count, 1);
+    }
+
+    // 2. Heterogeneous 2-stage observed-memory 4x32GiB + 2x24GiB emits cardinal,
+    //    memory-proportional, tail-fixed-adjusted, and symmetric eighth splits;
+    //    every proposal compiles cleanly to contiguous [0, 47] layers.
+    test::Qwen4ExpPlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto &qfn = source.metadata();
+
+    auto inventory = hosts(2);
+    inventory.ranks[0].hostname = inventory.ranks[1].hostname = "shared-host";
+    inventory.ranks[0].node_id = inventory.ranks[1].node_id = 0;
+    inventory.ranks[0].cpu.numa_node = 0;
+    inventory.ranks[1].cpu.numa_node = 1;
+    cards(inventory, 0, DeviceType::CUDA, 2);
+    cards(inventory, 1, DeviceType::ROCm, 4);
+    for (auto &gpu : inventory.ranks[0].gpus)
+    {
+        gpu.native_isa = "sm_86";
+        gpu.compute_units = 82;
+        gpu.memory_bytes = gpu.free_memory_bytes = 24ULL << 30;
+    }
+    for (auto &gpu : inventory.ranks[1].gpus)
+    {
+        gpu.native_isa = "gfx906";
+        gpu.compute_units = 60;
+        gpu.memory_bytes = gpu.free_memory_bytes = 32ULL << 30;
+    }
+
+    auto config = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+    config.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::ROCm, 4}};
+    std::set<std::pair<DeviceType, std::vector<int>>> partitions;
+    visitAutomaticOrchestrationCandidates(config, qfn, inventory, [&](const auto &proposal) {
+        ASSERT_EQ(proposal.strategy, OrchestrationStrategy::PipelineParallel);
+        ASSERT_EQ(proposal.config.pp_stage_definitions.size(), 2u);
+        const auto &stages = proposal.config.pp_stage_definitions;
+        EXPECT_EQ(stages[0].first_layer, 0);
+        EXPECT_EQ(stages[1].first_layer, stages[0].last_layer + 1);
+        EXPECT_EQ(stages[1].last_layer, qfn.mainLayerCount() - 1);
+        const std::vector<int> counts{
+            stages[0].last_layer - stages[0].first_layer + 1,
+            stages[1].last_layer - stages[1].first_layer + 1};
+        DeviceType first_backend = DeviceType::CPU;
+        for (const auto &dom : proposal.config.domain_definitions)
+            if (dom.name == stages[0].domain_name) first_backend = dom.devices.front().device_type;
+        EXPECT_TRUE(partitions.insert({first_backend, counts}).second)
+            << "Duplicate PP partition emitted for same stage order";
+
+        for (int rank = 0; rank < 2; ++rank)
+        {
+            ExecutionPlanBuilder builder;
+            const auto resolved = ResolvedRankOrchestration::resolve(
+                proposal.config, qfn, proposal.membership.inventory(), builder, rank);
+            EXPECT_EQ(resolved.pipelineStages().size(), 1u);
+        }
+    });
+
+    // ROCm->CUDA must include cardinal [32,16], memory-weighted [35,13], and symmetric eighths.
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {32, 16}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {35, 13}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {36, 12}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {24, 24}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {18, 30}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {12, 36}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::ROCm, {6, 42}}));
+    // CUDA->ROCm must likewise include both cardinal [16,32] and memory-weighted [13,35].
+    EXPECT_TRUE(partitions.contains({DeviceType::CUDA, {16, 32}}));
+    EXPECT_TRUE(partitions.contains({DeviceType::CUDA, {13, 35}}));
+
+    // 3. Three-stage heterogeneous memory-weighted PP emits both cardinal and memory splits.
+    auto three_rank = hosts(3);
+    cards(three_rank, 0, DeviceType::CUDA, 2);
+    cards(three_rank, 1, DeviceType::ROCm, 2);
+    cards(three_rank, 2, DeviceType::CUDA, 2);
+    for (auto &gpu : three_rank.ranks[0].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 48ULL << 30;
+    for (auto &gpu : three_rank.ranks[1].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 24ULL << 30;
+    for (auto &gpu : three_rank.ranks[2].gpus) gpu.memory_bytes = gpu.free_memory_bytes = 12ULL << 30;
+    auto three_cfg = request({DeviceType::CUDA, DeviceType::ROCm}, {OrchestrationStrategy::PipelineParallel});
+    three_cfg.automatic_planning.device_counts = {{DeviceType::CUDA, 4}, {DeviceType::ROCm, 2}};
+    three_cfg.automatic_planning.pipeline_stage_widths = std::vector<int>{2, 2, 2};
+    bool saw_non_equal_three_stage = false;
+    visitAutomaticOrchestrationCandidates(three_cfg, qfn, three_rank, [&](const auto &proposal) {
+        if (proposal.config.pp_stage_definitions.size() != 3u) return;
+        const int c0 = proposal.config.pp_stage_definitions[0].last_layer - proposal.config.pp_stage_definitions[0].first_layer + 1;
+        const int c1 = proposal.config.pp_stage_definitions[1].last_layer - proposal.config.pp_stage_definitions[1].first_layer + 1;
+        const int c2 = proposal.config.pp_stage_definitions[2].last_layer - proposal.config.pp_stage_definitions[2].first_layer + 1;
+        EXPECT_EQ(c0 + c1 + c2, 48);
+        if (c0 != c1 || c1 != c2) saw_non_equal_three_stage = true;
+    });
+    EXPECT_TRUE(saw_non_equal_three_stage);
+}
+
+/** @test Track 85: Exact K-stage PP DP & greedy/harmonic splits recover all 3 Lean witnesses
+ *        and the synthetic GAH/GABH multi-stage optimal partitions. */
+TEST(AutomaticOrchestrationCandidates, Track85HeterogeneousKStagePipelineDPAndWitnesses)
+{
+    // Witness 1 (`memory_only_failure`): slopes (1, 10), caps (40, 64), L=48, C=1, N=0 => 40+8 (cost 120 vs 408 = 3.400x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{40, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 10.0, 10.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{40, 8}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 120.0);
+        const auto greedy = planningGreedyDecodePipelineSplit(48, stages);
+        ASSERT_TRUE(greedy.has_value());
+        EXPECT_EQ(*greedy, (std::vector<int>{40, 8}));
+    }
+
+    // Witness 2 (`eighth_ladder_failure`): slopes (1, 12), caps (46, 64), L=48 => 46+2 (cost 70 vs 114 = 1.629x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{46, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 12.0, 12.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{46, 2}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 70.0);
+    }
+
+    // Witness 3 (`two_stage_limit_failure`): slopes (1, 2, 12), caps (24, 20, 64), L=48 => 24+20+4 (cost 112 vs 312 = 2.786x).
+    {
+        const std::array stages{
+            PlanningPipelineStageProfile{24, 1.0, 1.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{20, 2.0, 2.0, 0.0, 0.0},
+            PlanningPipelineStageProfile{64, 12.0, 12.0, 0.0, 0.0},
+        };
+        const auto dp = planningOptimalPipelineSplitDP(48, 1, 0, 0.0, stages);
+        ASSERT_TRUE(dp.has_value());
+        EXPECT_EQ(dp->layer_counts, (std::vector<int>{24, 20, 4}));
+        EXPECT_DOUBLE_EQ(dp->request_seconds, 112.0);
+    }
+
+    // Synthetic GAH (MI50 A, RTX 3090 G, CPU H) at 48x512 MiB (C=64, N=4) and 48x768 MiB (C=4, N=256).
+    const double us = 1e-6;
+    const double tail_p = 2500.0 * us, tail_d = 420.0 * us, bcomm = 35.0 * us;
+    {
+        // 48x512 MiB: A cap=28, G cap=40, H cap=221 (with 1.5 GiB tail on last stage H).
+        const std::array agh_512{
+            PlanningPipelineStageProfile{28, 1850 * us, 235 * us, 450 * us, 65 * us},
+            PlanningPipelineStageProfile{40, 1180 * us, 150 * us, 360 * us, 40 * us},
+            PlanningPipelineStageProfile{221, 10400 * us, 1700 * us, 850 * us + tail_p, 140 * us + tail_d},
+        };
+        const auto dp_pf = planningOptimalPipelineSplitDP(48, 64, 4, bcomm, agh_512);
+        ASSERT_TRUE(dp_pf.has_value());
+        EXPECT_EQ(dp_pf->layer_counts, (std::vector<int>{18, 28, 2}));
+        EXPECT_NEAR(dp_pf->request_seconds * 1e3, 2272.290, 0.05);
+    }
+    {
+        // 48x768 MiB: A cap=18, G cap=26, H cap=147 => AGH 18+26+4 wins massively over 2-stage!
+        const std::array agh_768{
+            PlanningPipelineStageProfile{18, 1850 * us, 235 * us, 450 * us, 65 * us},
+            PlanningPipelineStageProfile{26, 1180 * us, 150 * us, 360 * us, 40 * us},
+            PlanningPipelineStageProfile{147, 10400 * us, 1700 * us, 850 * us + tail_p, 140 * us + tail_d},
+        };
+        const auto dp_dec = planningOptimalPipelineSplitDP(48, 4, 256, bcomm, agh_768);
+        ASSERT_TRUE(dp_dec.has_value());
+        EXPECT_EQ(dp_dec->layer_counts, (std::vector<int>{18, 26, 4}));
+        EXPECT_NEAR(dp_dec->request_seconds * 1e3, 4255.110, 0.05);
+    }
+
+    // Automatic candidate enumeration with 3 distinct backends (CUDA + ROCm + CPU) emits 3-stage PP!
+    auto tri = hosts(2);
+    cards(tri, 0, DeviceType::CUDA, 1);
+    cards(tri, 1, DeviceType::ROCm, 1);
+    auto tri_cfg = request({DeviceType::CUDA, DeviceType::ROCm, DeviceType::CPU},
+        {OrchestrationStrategy::PipelineParallel});
+    const auto tri_props = candidates(tri_cfg, tri);
+    bool saw_three_stage = false;
+    for (const auto &p : tri_props)
+        if (p.config.pp_stage_definitions.size() == 3u) saw_three_stage = true;
+    EXPECT_TRUE(saw_three_stage);
 }

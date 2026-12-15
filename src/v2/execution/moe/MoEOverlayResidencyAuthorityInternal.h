@@ -452,6 +452,27 @@ namespace llaminar2
             const MoEOverlayParticipantRebalancePolicy &policy);
 
         /** @brief Project canonical whole/cohort owners to their complete economy target. */
+        struct OwnershipRotation3Choice
+        {
+            uint32_t expert_indices[3]{0u, 0u, 0u};
+            uint32_t owner_participants[3]{0u, 0u, 0u};
+            uint64_t improvement = 0u;
+            bool valid = false;
+        };
+
+        OwnershipRotation3Choice
+        bestServiceAwareOverlayParticipantRotation3(
+            const std::vector<uint64_t> &participant_load,
+            const std::vector<int> &tier_expert_ids,
+            const std::vector<uint64_t> &expert_counts,
+            const std::vector<int32_t> &expert_owner,
+            const std::vector<int> &tier_participant_ids,
+            std::span<const MoEOverlayRouteTarget> complete_targets,
+            int layer_idx,
+            uint64_t routed_window_activations,
+            ObservedTransactionServiceObjective &service_objective,
+            const MoEOverlayParticipantRebalancePolicy &policy);
+
         MoEOverlayRouteTarget economyExecutionTarget(const MoEExpertOwner &owner);
 
         /**
@@ -479,13 +500,15 @@ namespace llaminar2
             const ValidatedDecodeExpertHistogramWindowView &window,
             const MoEOverlayParticipantRebalancePolicy &policy,
             std::optional<std::reference_wrapper<
-                ObservedTransactionServiceObjective>> service_objective)
+                ObservedTransactionServiceObjective>> service_objective,
+            const ValidatedDecodeExpertHistogramWindowView *observed_window = nullptr)
         {
             ParticipantRebalancePlan result{
                 .owner_map = base_owner_map,
             };
             if (!policy.enabled)
                 return result;
+            const auto &evidence_window = observed_window ? *observed_window : window;
             std::vector<MoELayeredExpertOwnershipChange> whole_owner_changes;
 
             /*
@@ -501,10 +524,10 @@ namespace llaminar2
             {
                 uint64_t routed_window_activations = 0u;
                 for (int expert_id = 0;
-                     expert_id < window.numExperts();
+                     expert_id < evidence_window.numExperts();
                      ++expert_id)
                 {
-                    const uint64_t count = window.activationCount(
+                    const uint64_t count = evidence_window.activationCount(
                         placement.layer, expert_id);
                     routed_window_activations =
                         std::numeric_limits<uint64_t>::max() -
@@ -656,7 +679,48 @@ namespace llaminar2
                                   routed_window_activations,
                                   policy);
                         if (!choice.valid)
-                            break;
+                        {
+                            // Track 98: When pairwise 2-swaps stall at a local minimum on >= 3 participants,
+                            // search bounded 3-owner cycle rotations (e0 -> p1, e1 -> p2, e2 -> p0) scored
+                            // through exact transaction makespan to escape 3-owner co-routing knots.
+                            if (!service_objective || participant_ids.size() < 3u || layer_swap_pairs > 0u)
+                                break;
+                            const auto rot3 = bestServiceAwareOverlayParticipantRotation3(
+                                participant_load,
+                                expert_ids,
+                                expert_counts,
+                                local_owners,
+                                participant_ids,
+                                layer_targets,
+                                placement.layer,
+                                routed_window_activations,
+                                service_objective->get(),
+                                policy);
+                            if (!rot3.valid)
+                                break;
+                            const uint32_t i0 = rot3.expert_indices[0];
+                            const uint32_t i1 = rot3.expert_indices[1];
+                            const uint32_t i2 = rot3.expert_indices[2];
+                            const uint32_t p0 = rot3.owner_participants[0];
+                            const uint32_t p1 = rot3.owner_participants[1];
+                            const uint32_t p2 = rot3.owner_participants[2];
+                            participant_load[p0] = participant_load[p0] - expert_counts[i0] + expert_counts[i2];
+                            participant_load[p1] = participant_load[p1] - expert_counts[i1] + expert_counts[i0];
+                            participant_load[p2] = participant_load[p2] - expert_counts[i2] + expert_counts[i1];
+                            local_owners[i0] = static_cast<int32_t>(p1);
+                            local_owners[i1] = static_cast<int32_t>(p2);
+                            local_owners[i2] = static_cast<int32_t>(p0);
+                            layer_targets.at(static_cast<std::size_t>(expert_ids.at(i0))) =
+                                MoEOverlayRouteTarget::whole(participant_ids.at(p1));
+                            layer_targets.at(static_cast<std::size_t>(expert_ids.at(i1))) =
+                                MoEOverlayRouteTarget::whole(participant_ids.at(p2));
+                            layer_targets.at(static_cast<std::size_t>(expert_ids.at(i2))) =
+                                MoEOverlayRouteTarget::whole(participant_ids.at(p0));
+                            ++layer_swap_pairs;
+                            ++result.swap_pairs;
+                            ++evidence.swap_pairs;
+                            continue;
+                        }
                         if (!moe_rebalance_policy::applyDynamicOwnershipSwap(
                                 participant_load.data(),
                                 local_owners.data(),
@@ -852,6 +916,74 @@ namespace llaminar2
                     return result;
                 }
 
+                /**
+                 * @brief Price a 3-owner cycle rotation in every observed phase.
+                 * @param first Expert moving from owner(first) -> owner(second).
+                 * @param second Expert moving from owner(second) -> owner(third).
+                 * @param third Expert moving from owner(third) -> owner(first).
+                 * @return Exact sums of independent transaction critical paths.
+                 */
+                Score scoreRotation3(
+                    std::uint32_t first, std::uint32_t second, std::uint32_t third) const
+                {
+                    Score result;
+                    for (std::size_t phase = 0; phase < transactions_.size(); ++phase)
+                        for (const auto &transaction : transactions_[phase])
+                        {
+                            requireComplete(moe_overlay_economy::appendTransaction(
+                                result.by_phase[phase], moe_overlay_economy::repeatPreparedTransaction(
+                                    transaction.cost.scoreRotation3(first, second, third),
+                                    transaction.occurrences)));
+                            checkedAddWide(&result.minimum_before_by_phase[phase],
+                                checkedMultiplyWide(transaction.cost.minimumBefore(), transaction.occurrences,
+                                                    "rotation3 source imbalance floor"),
+                                "rotation3 source imbalance floor");
+                        }
+                    return result;
+                }
+
+                /**
+                 * @brief Measure co-routing clumping exposure of swapping @p first and @p second.
+                 *
+                 * Computes the signed change in quadratic transaction work
+                 * `sum_t m_t * (W'_A(t)^2 + W'_B(t)^2 - W_A(t)^2 - W_B(t)^2)` across
+                 * all observed transactions (exact 128-bit signed arithmetic). Negative
+                 * values indicate strictly lower co-routing variance across participants,
+                 * used as a deterministic tie-breaker when two swaps yield equal exact
+                 * critical-path makespan.
+                 */
+                __int128 swapCoRoutingQuadraticDelta(
+                    std::uint32_t first, std::uint32_t second,
+                    std::uint32_t owner_first, std::uint32_t owner_second) const noexcept
+                {
+                    __int128 delta = 0;
+                    for (std::size_t phase = 0; phase < transactions_.size(); ++phase)
+                    {
+                        for (const auto &transaction : transactions_[phase])
+                        {
+                            const auto a = transaction.cost.expertActivations(first);
+                            const auto b = transaction.cost.expertActivations(second);
+                            if (a == b)
+                                continue;
+                            const __int128 wa = static_cast<__int128>(transaction.cost.participantBefore(owner_first));
+                            const __int128 wb = static_cast<__int128>(transaction.cost.participantBefore(owner_second));
+                            const __int128 pa = static_cast<__int128>(transaction.cost.participantPrice(owner_first));
+                            const __int128 pb = static_cast<__int128>(transaction.cost.participantPrice(owner_second));
+                            const __int128 act_diff = static_cast<__int128>(b) - static_cast<__int128>(a);
+                            // Exact signed change in (W_A'^2 + W_B'^2 - W_A^2 - W_B^2) in ns^2:
+                            //   W_A' = W_A + da, da = (b - a) * pa  -> W_A'^2 - W_A^2 = da * (2*W_A + da)
+                            //   W_B' = W_B + db, db = (a - b) * pb  -> W_B'^2 - W_B^2 = db * (2*W_B + db)
+                            const __int128 da = act_diff * pa;
+                            const __int128 db = -act_diff * pb;
+                            const __int128 term =
+                                da * (static_cast<__int128>(2) * wa + da) +
+                                db * (static_cast<__int128>(2) * wb + db);
+                            delta += term * static_cast<__int128>(transaction.occurrences);
+                        }
+                    }
+                    return delta;
+                }
+
             private:
                 friend class ObservedTransactionServiceObjective;
                 /** @brief Equal phase-local transactions retain exact multiplicity. */
@@ -939,9 +1071,11 @@ namespace llaminar2
                         throw std::logic_error("ExpertOverlay swap found demand in an unreachable phase");
                     if (!topology_.requiresServiceEvidence(layer, phase)) continue;
                     for (std::size_t participant = 0; participant < prices_.size(); ++participant)
-                        prices_[participant] = rows_[
-                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)]
-                            ->nanoseconds_per_activation[phase];
+                    {
+                        const auto *row = rows_[
+                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)];
+                        prices_[participant] = row ? row->nanoseconds_per_activation[phase] : 0u;
+                    }
                     auto &transactions = result.transactions_[phase];
                     transactions.reserve(prepared.transactions[phase].size());
                     for (const auto &[batch, occurrences] : prepared.transactions[phase])
@@ -993,9 +1127,11 @@ namespace llaminar2
                 for (std::size_t phase = 0; phase < kProductionHistogramSources.size(); ++phase)
                 {
                     for (std::size_t participant = 0; participant < prices_.size(); ++participant)
-                        prices_[participant] = rows_[
-                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)]
-                            ->nanoseconds_per_activation[phase];
+                    {
+                        const auto *row = rows_[
+                            participant * topology_.layerCount() + storageIndexForModelLayer(layer)];
+                        prices_[participant] = row ? row->nanoseconds_per_activation[phase] : 0u;
+                    }
                     for (const auto &[batch, occurrences] : prepared.transactions[phase])
                     {
                         if (!topology_.reachable(layer, phase))
@@ -1220,6 +1356,7 @@ namespace llaminar2
             const auto swap_search = service_objective.prepareSwapSearch(
                 layer_idx, before_owners, selected_targets);
             WideCost best_after_total = ~WideCost{0};
+            __int128 best_corouting_delta = 0;
             for (std::size_t first = 0;
                  first < candidate_count;
                  ++first)
@@ -1288,16 +1425,26 @@ namespace llaminar2
                         continue;
                     }
 
+                    const __int128 corouting_delta =
+                        (!choice.valid || after_total == best_after_total)
+                            ? swap_search.swapCoRoutingQuadraticDelta(
+                                  static_cast<std::uint32_t>(first_expert),
+                                  static_cast<std::uint32_t>(second_expert),
+                                  static_cast<std::uint32_t>(before_owners[first_expert]),
+                                  static_cast<std::uint32_t>(before_owners[second_expert]))
+                            : 0;
                     const bool better =
                         !choice.valid ||
                         after_total < best_after_total ||
                         (after_total == best_after_total &&
-                         (tier_expert_ids[first] <
-                              tier_expert_ids[choice.heavy_expert] ||
-                          (tier_expert_ids[first] ==
-                               tier_expert_ids[choice.heavy_expert] &&
-                           tier_expert_ids[second] <
-                               tier_expert_ids[choice.light_expert])));
+                         (corouting_delta < best_corouting_delta ||
+                          (corouting_delta == best_corouting_delta &&
+                           (tier_expert_ids[first] <
+                                tier_expert_ids[choice.heavy_expert] ||
+                            (tier_expert_ids[first] ==
+                                 tier_expert_ids[choice.heavy_expert] &&
+                             tier_expert_ids[second] <
+                                 tier_expert_ids[choice.light_expert])))));
                     if (!better)
                         continue;
 
@@ -1365,6 +1512,186 @@ namespace llaminar2
                         "service-aware participant improvement");
                     choice.valid = true;
                     best_after_total = after_total;
+                    best_corouting_delta =
+                        swap_search.swapCoRoutingQuadraticDelta(
+                            static_cast<std::uint32_t>(first_expert),
+                            static_cast<std::uint32_t>(second_expert),
+                            static_cast<std::uint32_t>(before_owners[first_expert]),
+                            static_cast<std::uint32_t>(before_owners[second_expert]));
+                }
+            }
+            return choice;
+        }
+
+        /**
+         * @brief Search bounded 3-owner cycle rotations when pairwise swaps stall.
+         *
+         * Track 98 escape mechanism: finds a 3-expert directed rotation
+         * `e0 (on p0) -> p1`, `e1 (on p1) -> p2`, `e2 (on p2) -> p0` across
+         * distinct tier participants that strictly lowers exact observed
+         * transaction makespan without regressing any recurring phase.
+         */
+        OwnershipRotation3Choice
+        bestServiceAwareOverlayParticipantRotation3(
+            const std::vector<uint64_t> &participant_load,
+            const std::vector<int> &tier_expert_ids,
+            const std::vector<uint64_t> &expert_counts,
+            const std::vector<int32_t> &expert_owner,
+            const std::vector<int> &tier_participant_ids,
+            std::span<const MoEOverlayRouteTarget> complete_targets,
+            int layer_idx,
+            uint64_t routed_window_activations,
+            ObservedTransactionServiceObjective &service_objective,
+            const MoEOverlayParticipantRebalancePolicy &policy)
+        {
+            OwnershipRotation3Choice choice{};
+            const std::size_t candidate_count = tier_expert_ids.size();
+            const std::size_t participant_count = tier_participant_ids.size();
+            if (candidate_count < 3u ||
+                participant_count < 3u ||
+                expert_counts.size() != candidate_count ||
+                expert_owner.size() != candidate_count ||
+                participant_load.size() != participant_count ||
+                routed_window_activations < policy.minimum_window_activations)
+            {
+                return choice;
+            }
+            std::vector<std::int32_t> before_owners(service_objective.numExperts());
+            if (complete_targets.size() != before_owners.size())
+                throw std::logic_error("Participant rotation3 search requires complete targets");
+            for (int expert = 0; expert < service_objective.numExperts(); ++expert)
+                before_owners[static_cast<std::size_t>(expert)] =
+                    service_objective.targetIndex(complete_targets[static_cast<std::size_t>(expert)]);
+            std::vector<int> selected_targets;
+            selected_targets.reserve(participant_count);
+            for (const int participant : tier_participant_ids)
+                selected_targets.push_back(service_objective.targetIndex(MoEOverlayRouteTarget::whole(participant)));
+            const auto baseline = service_objective.score(
+                layer_idx, before_owners, before_owners, selected_targets);
+            WideCost before_total = 0;
+            bool imbalance_threshold_met = false;
+            for (std::size_t phase = 0; phase < kProductionHistogramSources.size(); ++phase)
+            {
+                const WideCost tier_max = baseline.by_phase[phase].before_ns;
+                const WideCost tier_min = baseline.minimum_before_by_phase[phase];
+                checkedAddWide(&before_total, tier_max, "observed rotation3 service");
+                if (tier_max != 0 &&
+                    (tier_min == 0 ||
+                     checkedMultiplyWide(tier_max, 1000u, "observed rotation3 imbalance numerator") >=
+                     checkedMultiplyWide(tier_min, policy.imbalance_threshold_per_mille,
+                                         "observed rotation3 imbalance denominator")))
+                    imbalance_threshold_met = true;
+            }
+            if (!imbalance_threshold_met || before_total == 0)
+                return choice;
+
+            // Gather top-K active experts per participant (+ at most 1 coldest zero-count slot)
+            // so 3-cycle search stays deterministic and strictly bounded in O(P^3 * K^3).
+            constexpr std::size_t kMaxActivePerParticipant = 12u;
+            struct CandSlot { std::size_t local_idx; int expert_id; std::uint64_t obs_count; };
+            std::vector<std::vector<CandSlot>> per_participant(participant_count);
+            for (std::size_t idx = 0; idx < candidate_count; ++idx)
+            {
+                const int32_t owner = expert_owner[idx];
+                if (owner < 0 || owner >= static_cast<int32_t>(participant_count))
+                    throw std::logic_error("ExpertOverlay rotation3 candidate has invalid owner");
+                const int eid = tier_expert_ids[idx];
+                const std::uint64_t obs = service_objective.activationCount(layer_idx, eid);
+                per_participant[static_cast<std::size_t>(owner)].push_back({idx, eid, obs});
+            }
+            for (auto &slots : per_participant)
+            {
+                std::sort(slots.begin(), slots.end(), [](const CandSlot &a, const CandSlot &b) {
+                    if (a.obs_count != b.obs_count) return a.obs_count > b.obs_count;
+                    return a.expert_id < b.expert_id;
+                });
+                std::vector<CandSlot> trimmed;
+                trimmed.reserve(kMaxActivePerParticipant + 1u);
+                bool added_zero = false;
+                for (const auto &s : slots)
+                {
+                    if (s.obs_count > 0u)
+                    {
+                        if (trimmed.size() < kMaxActivePerParticipant)
+                            trimmed.push_back(s);
+                    }
+                    else if (!added_zero)
+                    {
+                        trimmed.push_back(s);
+                        added_zero = true;
+                        break;
+                    }
+                }
+                slots = std::move(trimmed);
+            }
+
+            const auto swap_search = service_objective.prepareSwapSearch(
+                layer_idx, before_owners, selected_targets);
+            WideCost best_after_total = ~WideCost{0};
+            for (std::size_t p0 = 0; p0 < participant_count; ++p0)
+            {
+                if (per_participant[p0].empty()) continue;
+                for (std::size_t p1 = p0 + 1u; p1 < participant_count; ++p1)
+                {
+                    if (per_participant[p1].empty()) continue;
+                    for (std::size_t p2 = p0 + 1u; p2 < participant_count; ++p2)
+                    {
+                        if (p2 == p1 || per_participant[p2].empty()) continue;
+                        for (const auto &c0 : per_participant[p0])
+                        {
+                            for (const auto &c1 : per_participant[p1])
+                            {
+                                for (const auto &c2 : per_participant[p2])
+                                {
+                                    if (c0.obs_count == 0u && c1.obs_count == 0u && c2.obs_count == 0u)
+                                        continue;
+                                    const auto measured = swap_search.scoreRotation3(
+                                        static_cast<std::uint32_t>(c0.expert_id),
+                                        static_cast<std::uint32_t>(c1.expert_id),
+                                        static_cast<std::uint32_t>(c2.expert_id));
+                                    WideCost after_total = 0;
+                                    bool phase_regressed = false;
+                                    for (std::size_t phase = 0; phase < kProductionHistogramSources.size(); ++phase)
+                                    {
+                                        const auto &cost = measured.by_phase[phase];
+                                        phase_regressed |= cost.after_ns > cost.before_ns;
+                                        checkedAddWide(&after_total, cost.after_ns,
+                                                       "observed candidate rotation3 service");
+                                    }
+                                    if (phase_regressed || after_total >= before_total)
+                                        continue;
+                                    const WideCost improvement = before_total - after_total;
+                                    if (policy.minimum_improvement_per_mille != 0u &&
+                                        checkedMultiplyWide(
+                                            improvement, 1000u, "rotation3 improvement numerator") <
+                                            checkedMultiplyWide(
+                                                before_total, policy.minimum_improvement_per_mille,
+                                                "rotation3 improvement denominator"))
+                                        continue;
+                                    const bool better =
+                                        !choice.valid ||
+                                        after_total < best_after_total ||
+                                        (after_total == best_after_total &&
+                                         (c0.expert_id < tier_expert_ids[choice.expert_indices[0]] ||
+                                          (c0.expert_id == tier_expert_ids[choice.expert_indices[0]] &&
+                                           (c1.expert_id < tier_expert_ids[choice.expert_indices[1]] ||
+                                            (c1.expert_id == tier_expert_ids[choice.expert_indices[1]] &&
+                                             c2.expert_id < tier_expert_ids[choice.expert_indices[2]])))));
+                                    if (!better) continue;
+                                    choice.expert_indices[0] = static_cast<uint32_t>(c0.local_idx);
+                                    choice.expert_indices[1] = static_cast<uint32_t>(c1.local_idx);
+                                    choice.expert_indices[2] = static_cast<uint32_t>(c2.local_idx);
+                                    choice.owner_participants[0] = static_cast<uint32_t>(p0);
+                                    choice.owner_participants[1] = static_cast<uint32_t>(p1);
+                                    choice.owner_participants[2] = static_cast<uint32_t>(p2);
+                                    choice.improvement = checkedCostToU64(
+                                        improvement, "service-aware rotation3 improvement");
+                                    choice.valid = true;
+                                    best_after_total = after_total;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             return choice;
@@ -1386,7 +1713,7 @@ namespace llaminar2
             return lhs * rhs;
         }
 
-        /** @brief Nearest-integer deterministic smoothing with wide products. */
+        /** @brief Nearest-integer deterministic smoothing for token counts and overflow stress paths. */
         uint64_t smoothCount(
             uint64_t previous,
             uint64_t current,
@@ -1410,19 +1737,99 @@ namespace llaminar2
             return static_cast<uint64_t>(smoothed);
         }
 
+        /** @brief Fixed-point Q16 scale for Track 101 zero-ghost/zero-blind-spot EMA forecasts. */
+        inline constexpr uint64_t kForecastQ16 = uint64_t{1} << 16;
+        inline constexpr uint64_t kForecastQ16MaxRaw = std::numeric_limits<uint64_t>::max() / kForecastQ16;
+        /** @brief Calibrated Q16 CUSUM drift allowance (above stationary noise ceiling 0.636). */
+        inline constexpr uint64_t kForecastCusumDeltaQ16 = 42726u;
+        /** @brief Calibrated Q16 CUSUM alarm threshold (Q16 / 8 = 0.125). */
+        inline constexpr uint64_t kForecastCusumGammaQ16 = 8192u;
+        /** @brief Minimum observed activation mass before CUSUM drift detection activates. */
+        inline constexpr uint64_t kForecastCusumMinMass = 64u;
+
+        /**
+         * @brief Floor Q16 fixed-point EMA update (Track 101).
+         *
+         * Eliminates both idle fixed-point ghosts and cold-start dead zones
+         * with uniform error <= (h + c - 1) / (c * 65536) hits per counter.
+         */
+        uint64_t smoothCountQ16(
+            uint64_t previous_q16,
+            uint64_t current,
+            const MoEOverlayMigrationEconomyPolicy &policy)
+        {
+            const uint64_t h = static_cast<uint64_t>(policy.historical_window_weight);
+            const uint64_t c = static_cast<uint64_t>(policy.current_window_weight);
+            const uint64_t total_weight = h + c;
+            if (c == 0u || total_weight == 0u || current > kForecastQ16MaxRaw)
+            {
+                throw std::overflow_error(
+                    "ExpertOverlay Q16 smoothed histogram count exceeds safe range");
+            }
+            const WideCost numerator =
+                static_cast<WideCost>(previous_q16) * h +
+                static_cast<WideCost>(current) * kForecastQ16 * c;
+            const WideCost smoothed = numerator / total_weight;
+            if (smoothed > std::numeric_limits<uint64_t>::max())
+            {
+                throw std::overflow_error(
+                    "ExpertOverlay Q16 smoothed histogram count exceeds uint64");
+            }
+            return static_cast<uint64_t>(smoothed);
+        }
+
+        /**
+         * @brief Deterministic integer Q16 CUSUM regime-shift detector (Track 101).
+         *
+         * Compares the incoming raw window counts against the previous Q16 EMA
+         * via normalized L1/2 distance `sum |Q16*curr_i - prevQ_i| / (2*mass)`.
+         * Resets the accumulator and returns true on an inclusive alarm
+         * `next >= gamma`.
+         */
+        bool cusumResetQ16(
+            std::span<const uint64_t> previous_q16,
+            std::span<const uint64_t> current,
+            uint64_t mass,
+            uint64_t delta,
+            uint64_t gamma,
+            uint64_t &accumulator)
+        {
+            if (previous_q16.size() != current.size() || mass == 0u || delta == 0u || gamma == 0u)
+                throw std::invalid_argument("ExpertOverlay CUSUM geometry or policy is invalid");
+            WideCost prev_mass = 0u;
+            for (const uint64_t s : previous_q16)
+                prev_mass += static_cast<WideCost>(s);
+            if (prev_mass == 0u)
+                return false;
+            WideCost l1 = 0u;
+            for (std::size_t i = 0; i < current.size(); ++i)
+            {
+                const WideCost p_curr = (static_cast<WideCost>(current[i]) * kForecastQ16) / mass;
+                const WideCost p_prev = (static_cast<WideCost>(previous_q16[i]) * kForecastQ16) / prev_mass;
+                l1 += (p_curr >= p_prev) ? (p_curr - p_prev) : (p_prev - p_curr);
+            }
+            const WideCost dist_q16 = l1 / static_cast<WideCost>(2u);
+            const WideCost total = static_cast<WideCost>(accumulator) + dist_q16;
+            const WideCost next = (total > delta) ? (total - delta) : 0u;
+            const bool alarm = (next >= gamma);
+            accumulator = alarm ? 0u : static_cast<uint64_t>(next);
+            return alarm;
+        }
+
         /**
          * @brief Private placement prediction paired with its last observed input.
          *
-         * Only candidate ranking borrows the rounded counts. The actual input
-         * remains immutable and is the sole source of executable activity and
-         * transaction geometry. Keeping both in one value makes advancing the
-         * prediction atomic even if validation, allocation or arithmetic fails.
+         * Only candidate ranking borrows the Q16-scaled expert counts. The actual
+         * observed input remains immutable and is the sole source of executable
+         * activity, admission floors, and transaction geometry. Keeping both in
+         * one value makes advancing the prediction atomic even if validation,
+         * allocation, or arithmetic fails.
          */
         class PlacementDemandForecast final
         {
         public:
             /**
-             * @brief Seed a prediction without claiming observed transactions.
+             * @brief Seed a Q16 prediction without claiming observed transactions.
              * @param observed Complete immutable input retained for generation identity.
              * @throws std::invalid_argument If the input is absent or malformed.
              */
@@ -1433,9 +1840,33 @@ namespace llaminar2
                 if (!observed_ || !observed_->valid())
                     throw std::invalid_argument("ExpertOverlay forecast requires valid observed demand");
                 counts_ = *observed_;
-                // Rounded marginals describe no particular collection of
+                // Derived marginals describe no particular collection of
                 // batches. Never attach the observed trace to that prediction.
                 counts_.transaction_demand.reset();
+                q16_active_ = true;
+                for (const uint64_t c : observed_->source_expert_counts)
+                {
+                    if (c > kForecastQ16MaxRaw / kExpertHistogramProductionSourceCount)
+                    {
+                        q16_active_ = false;
+                        break;
+                    }
+                }
+                if (q16_active_)
+                {
+                    for (std::size_t index = 0; index < observed_->source_expert_counts.size(); ++index)
+                        counts_.source_expert_counts[index] = observed_->source_expert_counts[index] * kForecastQ16;
+                    const std::size_t entries = counts_.expert_counts.size();
+                    for (std::size_t entry = 0; entry < entries; ++entry)
+                    {
+                        WideCost phase_sum = 0u;
+                        for (std::size_t phase = 0; phase < kExpertHistogramProductionSourceCount; ++phase)
+                            phase_sum += counts_.source_expert_counts[phase * entries + entry];
+                        counts_.expert_counts[entry] = checkedCostToU64(phase_sum, "forecast Q16 expert total");
+                    }
+                }
+                if (!counts_.valid())
+                    throw std::logic_error("ExpertOverlay forecast produced invalid seed counts");
             }
 
             /**
@@ -1443,7 +1874,7 @@ namespace llaminar2
              * @param observed New complete input, or an identical retransmission.
              * @param policy Validated deterministic history/current weights.
              * @throws std::invalid_argument On stale, changed or malformed input.
-             * @throws std::overflow_error If rounded phase sums exceed their ABI.
+             * @throws std::overflow_error If phase sums exceed their ABI.
              */
             void observe(std::shared_ptr<const DecodeExpertHistogramWindow> observed,
                          const MoEOverlayMigrationEconomyPolicy &policy)
@@ -1466,30 +1897,72 @@ namespace llaminar2
                     return;
                 }
 
+                const bool incoming_q16 = std::all_of(
+                    observed->source_expert_counts.begin(),
+                    observed->source_expert_counts.end(),
+                    [](uint64_t c) { return c <= kForecastQ16MaxRaw / kExpertHistogramProductionSourceCount; });
+                const bool use_q16 = q16_active_ && incoming_q16;
+
+                uint64_t next_cusum = cusum_q16_;
+                bool regime_reset = false;
+                if (use_q16)
+                {
+                    WideCost obs_mass_wide = 0u;
+                    for (const uint64_t c : observed->source_expert_counts)
+                        obs_mass_wide += c;
+                    if (obs_mass_wide >= kForecastCusumMinMass &&
+                        obs_mass_wide <= std::numeric_limits<uint64_t>::max())
+                    {
+                        regime_reset = cusumResetQ16(
+                            counts_.source_expert_counts,
+                            observed->source_expert_counts,
+                            static_cast<uint64_t>(obs_mass_wide),
+                            kForecastCusumDeltaQ16,
+                            kForecastCusumGammaQ16,
+                            next_cusum);
+                    }
+                }
+
                 PlacementDemandForecast next(std::move(observed));
-                WideCost token_sum = 0;
-                for (std::size_t phase = 0; phase < kExpertHistogramProductionSourceCount; ++phase)
+                next.q16_active_ = use_q16;
+                next.cusum_q16_ = next_cusum;
+                if (!regime_reset)
                 {
-                    next.counts_.source_token_counts[phase] = smoothCount(
-                        counts_.source_token_counts[phase], next.counts_.source_token_counts[phase], policy);
-                    token_sum += next.counts_.source_token_counts[phase];
-                }
-                // Round each primitive once, then derive its redundant total.
-                // Rounding the aggregate independently can disagree by a row.
-                next.counts_.token_count = checkedCostToU64(token_sum, "forecast token total");
-                for (std::size_t index = 0; index < counts_.source_expert_counts.size(); ++index)
-                    next.counts_.source_expert_counts[index] = smoothCount(
-                        counts_.source_expert_counts[index], next.counts_.source_expert_counts[index], policy);
-                const std::size_t entries = counts_.expert_counts.size();
-                for (std::size_t entry = 0; entry < entries; ++entry)
-                {
-                    WideCost phase_sum = 0;
+                    WideCost token_sum = 0u;
                     for (std::size_t phase = 0; phase < kExpertHistogramProductionSourceCount; ++phase)
-                        phase_sum += next.counts_.source_expert_counts[phase * entries + entry];
-                    next.counts_.expert_counts[entry] = checkedCostToU64(phase_sum, "forecast expert total");
+                    {
+                        next.counts_.source_token_counts[phase] = smoothCount(
+                            counts_.source_token_counts[phase],
+                            next.observed_->source_token_counts[phase],
+                            policy);
+                        token_sum += next.counts_.source_token_counts[phase];
+                    }
+                    next.counts_.token_count = checkedCostToU64(token_sum, "forecast token total");
+                    for (std::size_t index = 0; index < counts_.source_expert_counts.size(); ++index)
+                    {
+                        next.counts_.source_expert_counts[index] = use_q16
+                            ? smoothCountQ16(
+                                  counts_.source_expert_counts[index],
+                                  next.observed_->source_expert_counts[index],
+                                  policy)
+                            : smoothCount(
+                                  q16_active_ ? (counts_.source_expert_counts[index] / kForecastQ16)
+                                              : counts_.source_expert_counts[index],
+                                  next.observed_->source_expert_counts[index],
+                                  policy);
+                    }
+                    const std::size_t entries = counts_.expert_counts.size();
+                    for (std::size_t entry = 0; entry < entries; ++entry)
+                    {
+                        WideCost phase_sum = 0u;
+                        for (std::size_t phase = 0; phase < kExpertHistogramProductionSourceCount; ++phase)
+                            phase_sum += next.counts_.source_expert_counts[phase * entries + entry];
+                        next.counts_.expert_counts[entry] =
+                            checkedCostToU64(phase_sum, "forecast expert total");
+                    }
+                    if (!next.counts_.valid())
+                        throw std::logic_error("ExpertOverlay forecast produced invalid candidate counts");
                 }
-                if (!next.counts_.valid())
-                    throw std::logic_error("ExpertOverlay forecast produced invalid candidate counts");
                 *this = std::move(next);
             }
 
@@ -1500,7 +1973,7 @@ namespace llaminar2
                     !observed_.owner_before(window) && !window.owner_before(observed_);
             }
 
-            /** @return Borrowed prediction for candidate ranking, never publication. */
+            /** @return Borrowed Q16 prediction for candidate ranking, never publication. */
             [[nodiscard]] const DecodeExpertHistogramWindow &candidateCounts() const noexcept
             {
                 return counts_;
@@ -1515,6 +1988,8 @@ namespace llaminar2
         private:
             std::shared_ptr<const DecodeExpertHistogramWindow> observed_;
             DecodeExpertHistogramWindow counts_;
+            bool q16_active_ = true;
+            uint64_t cusum_q16_ = 0u;
         };
     } // namespace
 
@@ -1701,10 +2176,13 @@ namespace llaminar2
             int layer) const
         {
             const std::size_t participants = execution_targets.size();
-            return *migration_cost_rows.at(
+            const auto *row = migration_cost_rows.at(
                 (targetIndex(source_target) * participants + targetIndex(destination_target)) *
                     static_cast<std::size_t>(num_layers) +
                 storageIndexForModelLayer(layer));
+            if (!row)
+                throw std::out_of_range("ExpertOverlay migration cost is inactive for frozen-zero tier/layer");
+            return *row;
         }
 
         /**

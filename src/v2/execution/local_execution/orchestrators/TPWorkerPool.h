@@ -212,21 +212,25 @@ namespace llaminar2
         }
 
         /**
-         * @brief Wait for all workers to complete and return results.
+         * @brief Wait for all workers to complete and populate a caller-owned result buffer.
          *
-         * If all workers complete within timeout, returns results normally.
-         * If timeout expires with incomplete workers, returns partial results
-         * (check WorkerResult::completed to distinguish).
+         * Preserves the exact generation-collection and exception-safety protocol
+         * of `collectAll()`, while allowing hot-path rank schedulers to reuse a
+         * pre-sized result buffer across decode steps without per-step heap
+         * allocations.
          *
-         * @param timeout_ms Maximum wait time in milliseconds (0 = wait forever)
-         * @return Vector of WorkerResult, one per worker.
+         * @param out Destination buffer overwritten with the generation snapshot.
+         * @param timeout_ms Maximum wait time in milliseconds (0 = wait forever).
          */
-        std::vector<WorkerResult> collectAll(int timeout_ms = 0)
+        void collectAllInto(std::vector<WorkerResult> &out, int timeout_ms = 0)
         {
             std::unique_lock<std::mutex> lock(mutex_);
             const uint64_t target_generation = generation_;
             if (target_generation == 0)
-                return results_;
+            {
+                out = results_;
+                return;
+            }
             ++active_collectors_;
             struct CollectorAdmission
             {
@@ -250,12 +254,28 @@ namespace llaminar2
                 collect_cv_.wait(lock, pred);
             }
 
-            std::vector<WorkerResult> snapshot = results_;
+            out = results_;
             if (completed_generation_ >= target_generation)
             {
                 collected_generation_ =
                     std::max(collected_generation_, target_generation);
             }
+        }
+
+        /**
+         * @brief Wait for all workers to complete and return results.
+         *
+         * If all workers complete within timeout, returns results normally.
+         * If timeout expires with incomplete workers, returns partial results
+         * (check WorkerResult::completed to distinguish).
+         *
+         * @param timeout_ms Maximum wait time in milliseconds (0 = wait forever)
+         * @return Vector of WorkerResult, one per worker.
+         */
+        std::vector<WorkerResult> collectAll(int timeout_ms = 0)
+        {
+            std::vector<WorkerResult> snapshot;
+            collectAllInto(snapshot, timeout_ms);
             return snapshot;
         }
 
@@ -330,7 +350,7 @@ namespace llaminar2
 
             while (true)
             {
-                std::function<bool(size_t)> fn;
+                const std::function<bool(size_t)> *fn_ptr = nullptr;
                 uint64_t work_generation = 0;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
@@ -342,7 +362,11 @@ namespace llaminar2
 
                     last_gen = generation_;
                     work_generation = generation_;
-                    fn = work_fn_;
+                    // Safe to borrow without copying: dispatch() cannot replace
+                    // work_fn_ until every worker has published completion and a
+                    // collector has consumed this generation, and ~TPWorkerPool()
+                    // joins all workers before destroying work_fn_.
+                    fn_ptr = &work_fn_;
                 }
 
                 // Execute the work
@@ -351,7 +375,7 @@ namespace llaminar2
                 bool schedule_failure_callback = false;
                 try
                 {
-                    result.success = fn(index);
+                    result.success = (*fn_ptr)(index);
                     if (!result.success)
                     {
                         // Record first failure

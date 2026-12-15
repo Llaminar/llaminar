@@ -1172,17 +1172,17 @@ namespace llaminar2
 
         if (use_fp16_allreduce)
         {
-            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
-            const std::size_t fused_max_elements =
-                (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
             const bool count_in_range =
                 effective_count > 0 &&
-                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+                (is_streaming_capable || effective_count <= fused_max_elements);
             const bool rows_in_range =
                 !live_rows ||
                 (live_rows->rows().capacity() > 0 &&
                  live_rows->elementsPerRow() > 0 &&
-                 (is_rocm_streaming_capable ||
+                 (is_streaming_capable ||
                   live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
             const bool can_fused_peer_push =
                 grouped_explicit_streams &&
@@ -2669,17 +2669,17 @@ namespace llaminar2
 
         if (use_fp16_allreduce && sidebands.empty())
         {
-            const bool is_rocm_streaming_capable = (backend_ == CollectiveBackendType::RCCL);
-            const std::size_t fused_max_elements =
-                (backend_ == CollectiveBackendType::NCCL) ? 4096u : rankOrderedPushMaxElements;
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
             const bool count_in_range =
                 effective_count > 0 &&
-                (is_rocm_streaming_capable || effective_count <= fused_max_elements);
+                (is_streaming_capable || effective_count <= fused_max_elements);
             const bool rows_in_range =
                 !live_rows ||
                 (live_rows->rows().capacity() > 0 &&
                  live_rows->elementsPerRow() > 0 &&
-                 (is_rocm_streaming_capable ||
+                 (is_streaming_capable ||
                   live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
             const bool can_fused_peer_push =
                 (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&
@@ -2987,6 +2987,52 @@ namespace llaminar2
                 device_label,
                 std::move(result_byte_tags));
         };
+
+        if (sidebands.size() > 1u &&
+            sidebands.size() <= PeerPushPackedBroadcastPacket::kMaxFields &&
+            backend_impl_->supportsPackedBroadcastSingleDeviceOnStream())
+        {
+            PeerPushPackedBroadcastPacket packet{};
+            const int shared_root = sidebands.front().root_device_index;
+            bool packable = (shared_root >= 0 && shared_root < degree());
+            std::size_t running_words = 0u;
+            for (const auto &sideband : sidebands)
+            {
+                if (!packable)
+                    break;
+                const void *send_buf = sideband.send_buffer ? sideband.send_buffer : sideband.recv_buffer;
+                if (sideband.kind != LocalTPCollectiveSidebandKind::Broadcast ||
+                    (sideband.dtype != CollectiveDataType::INT32 &&
+                     sideband.dtype != CollectiveDataType::FLOAT32) ||
+                    sideband.root_device_index != shared_root ||
+                    sideband.element_count == 0u ||
+                    !send_buf || !sideband.recv_buffer ||
+                    (reinterpret_cast<std::uintptr_t>(send_buf) % alignof(std::uint32_t) != 0u) ||
+                    (reinterpret_cast<std::uintptr_t>(sideband.recv_buffer) % alignof(std::uint32_t) != 0u) ||
+                    sideband.element_count > PeerPushPackedBroadcastPacket::kMaxTotalWords - running_words)
+                {
+                    packable = false;
+                    break;
+                }
+                packet.fields[packet.field_count++] = PeerPushPackedBroadcastField{
+                    .send_ptr = send_buf,
+                    .recv_ptr = sideband.recv_buffer,
+                    .offset_words = static_cast<std::uint32_t>(running_words),
+                    .words = static_cast<std::uint32_t>(sideband.element_count),
+                };
+                running_words += sideband.element_count;
+            }
+            if (packable && running_words > 0u)
+            {
+                packet.total_words = static_cast<std::uint32_t>(running_words);
+                if (!backend_impl_->broadcastPackedSingleDeviceOnStream(
+                        packet, shared_root, device_index, producer_stream))
+                    return fail_backend(sidebands.front(), "packed broadcast sideband");
+                for (const auto &sideband : sidebands)
+                    record_sideband_runtime(sideband, "broadcastPackedSingleDeviceOnStream");
+                return true;
+            }
+        }
 
         for (const auto &sideband : sidebands)
         {
@@ -3441,6 +3487,262 @@ namespace llaminar2
         return true;
     }
 
+    bool LocalTPContext::broadcastFP32ViaFP16OnStream(
+        const void *root_send,
+        void *local_recv,
+        size_t count,
+        int root_device_index,
+        int device_index,
+        void *producer_stream,
+        const std::string &stage_name)
+    {
+        if (!root_send || !local_recv || count == 0)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid buffer/count"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (!producer_stream)
+        {
+            throw std::invalid_argument(
+                "LocalTPContext::broadcastFP32ViaFP16OnStream requires a non-null GPU stream");
+        }
+        if (device_index < 0 || device_index >= degree() ||
+            root_device_index < 0 || root_device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid participant/root"
+                      << " device_index=" << device_index
+                      << " root_device_index=" << root_device_index
+                      << " degree=" << degree()
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (degree() <= 1 || !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL &&
+             backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess() ||
+            !backend_impl_->supportsBroadcastSingleDeviceOnStream())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: homogeneous native broadcast is unavailable"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend=" << collectiveBackendTypeToString(backend_)
+                      << " degree=" << degree());
+            return false;
+        }
+
+        if (backend_impl_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() &&
+            (reinterpret_cast<std::uintptr_t>(root_send) % alignof(float) == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(local_recv) % alignof(float) == 0u))
+        {
+            if (!backend_impl_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                    root_send,
+                    local_recv,
+                    count,
+                    root_device_index,
+                    device_index,
+                    producer_stream))
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: fused peer-push broadcast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                          << " backend_error=" << backend_impl_->lastError());
+                requestAbort();
+                return false;
+            }
+            recordLocalTPRuntimeRawRootedCollective(
+                device_group_,
+                backend_,
+                devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                stage_name,
+                static_cast<size_t>(degree()),
+                device_index,
+                root_device_index,
+                count,
+                CollectiveDataType::FLOAT16,
+                "broadcast_fp32_via_fp16_peer_push",
+                isGraphCaptureActive());
+            return true;
+        }
+
+        // Non-P2P GPU path: borrow pre-admitted FP16 transport scratch and apply
+        // identical FP32 -> FP16 -> FP32 rounding on BOTH root and non-root ranks.
+        void *const fp16_buf = requireReservedFp16Scratch(
+            device_index,
+            count,
+            stage_name,
+            "LocalTPContext::broadcastFP32ViaFP16OnStream");
+        const int ordinal = devices_[static_cast<size_t>(device_index)].device_ordinal;
+        if (device_index == root_device_index)
+        {
+            bool cast_ok = false;
+#ifdef HAVE_CUDA
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+            {
+                cast_ok = (cudaCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+            }
+#endif
+#ifdef HAVE_ROCM
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+            {
+                cast_ok = (rocmCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, producer_stream) == 0);
+            }
+#endif
+            if (!cast_ok)
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP32->FP16 cast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                requestAbort();
+                return false;
+            }
+        }
+        if (!backend_impl_->broadcastSingleDeviceOnStream(
+                fp16_buf,
+                fp16_buf,
+                count,
+                CollectiveDataType::FLOAT16,
+                root_device_index,
+                device_index,
+                producer_stream))
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: native FP16 broadcast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend_error=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        bool back_ok = false;
+#ifdef HAVE_CUDA
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+        {
+            back_ok = (cudaCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+        }
+#endif
+#ifdef HAVE_ROCM
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+        {
+            back_ok = (rocmCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, producer_stream) == 0);
+        }
+#endif
+        if (!back_ok)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP16->FP32 cast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            requestAbort();
+            return false;
+        }
+        recordLocalTPRuntimeRawRootedCollective(
+            device_group_,
+            backend_,
+            devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+            stage_name,
+            static_cast<size_t>(degree()),
+            device_index,
+            root_device_index,
+            count,
+            CollectiveDataType::FLOAT16,
+            "broadcast_fp32_via_fp16_scratch",
+            isGraphCaptureActive());
+        return true;
+    }
+
+    bool LocalTPContext::supportsPeerPushRowShardedOnStream() const noexcept
+    {
+        return degree() >= 2 && backend_initialized_ && backend_impl_ &&
+               (backend_ == CollectiveBackendType::NCCL || backend_ == CollectiveBackendType::RCCL) &&
+               backend_impl_->isMultiGpuSingleProcess() &&
+               backend_impl_->supportsPeerPushRowShardedSingleDeviceOnStream();
+    }
+
+    bool LocalTPContext::exportPeerPushBinding(int device_index, PeerPushBinding &out_binding) const noexcept
+    {
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+            return false;
+        return backend_impl_->exportPeerPushBinding(device_index, out_binding);
+    }
+
+    bool LocalTPContext::peerPushReduceScatterRowsOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushReduceScatterRowsOnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushAllGatherRowsFP32OnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushAllGatherRowsFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushBroadcastLastRowFP32OnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushBroadcastLastRowFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_index, producer_stream, payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
     bool LocalTPContext::allgatherRawOnStream(
         const void *local_send,
         void *full_recv,
@@ -3634,7 +3936,8 @@ namespace llaminar2
     bool LocalTPContext::rankOrderedFP32OnStream(const void *send, void *banks, void *output,
         const NativeCollectiveRows &rows, int participant, void *stream, const std::string &stage_name)
     {
-        if (!backend_initialized_ || !backend_impl_ || backend_ != CollectiveBackendType::RCCL ||
+        if (!backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::RCCL && backend_ != CollectiveBackendType::NCCL) ||
             !backend_impl_->isMultiGpuSingleProcess() || !banks ||
             !nativeCollectiveRowsValid(NativeRowCollective::AllReduce, send, output, rows,
                 CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM, degree(), participant, stream))

@@ -161,6 +161,21 @@ namespace llaminar2
     };
 
     /**
+     * @brief Sentinel value in `MoEOverlayMappedReturnDeviceView::row_wide_flags[row]`
+     *        indicating that a follower folded this compact row's fixed-point contribution
+     *        into another follower peer's return payload (P2P in-switch follower reduction).
+     *
+     * Value encoding for `row_wide_flags[row]`:
+     *   - `0`: adaptive `int16_t` fixed-point payload at `orig0`.
+     *   - `1`: wide `int32_t` fixed-point payload at `orig0`.
+     *   - `2` (`kMoEOverlayRowWideFlagFoldedIntoPeer`): contribution was folded into a peer
+     *     follower's return payload; zero payload bytes were written for this row.
+     *     Direct-remote-fold consumers skip tagging `orig0` (`0` payload bytes read);
+     *     non-direct materializers zero `canonical_route_contributions_fp32[orig0]`.
+     */
+    inline constexpr std::int32_t kMoEOverlayRowWideFlagFoldedIntoPeer = 2;
+
+    /**
      * @brief Device-visible canonical return matrix for one rank-pair channel.
      *
      * Every participant lane in the same channel aliases this matrix.  A route
@@ -176,7 +191,7 @@ namespace llaminar2
         /** Maximum original route slots admitted by model setup. */
         std::size_t route_slot_capacity = 0u;
         std::int32_t d_model = 0; ///< Hidden width of one contribution row.
-        /** Per-participant `[row_capacity]` adaptive 16b/32b fixed-point flags (optional for FP32). */
+        /** Per-participant `[row_capacity]` adaptive 16b/32b/peer-folded flags (`0`/`1`/`2`). */
         std::int32_t *row_wide_flags = nullptr;
         /** @return Whether all aliases and immutable geometry are complete. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()

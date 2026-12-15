@@ -420,6 +420,15 @@ namespace llaminar2
             int root_device_index = 0;
             int participant_device_index = -1;
             std::string stage_name;
+            /**
+             * @brief Optional transport precision override for GPU FP32 rooted broadcasts.
+             *
+             * Empty string resolves Llaminar's canonical global collective precision policy
+             * (`AllreducePrecisionPolicy.h`, defaulting to `"fp16"`). Explicit `"fp32"`
+             * selects lossless 0-ULP FP32 transport. Ignored for non-FP32 (e.g. INT32)
+             * and ReduceSum operations.
+             */
+            std::string precision;
             std::optional<BufferId> tensor_buffer_id;
             /**
              * @brief Explicit no-P2P dense publication authority.
@@ -431,6 +440,17 @@ namespace llaminar2
              */
             std::shared_ptr<MoEOverlayNodeLocalRouteExchange>
                 mapped_dense_publication_exchange;
+            /**
+             * @brief Explicit direct-P2P overlapped broadcast authority.
+             *
+             * When non-null on a CUDA `Broadcast` stage, this stage MUST be
+             * lowered symmetrically across root (`CUDAMappedOverlayReturnFoldGateStage`
+             * Phase-3 overlapped P2P TX) and non-root peers
+             * (`CUDAMappedOverlayPeerReceiveCombinedStage`). Leaving an un-lowered
+             * stage with this field set is a fatal capture/execution error.
+             */
+            std::shared_ptr<MoEOverlayNodeLocalRouteExchange>
+                direct_p2p_overlapped_exchange;
             /**
              * @brief Persistent-workspace metadata collectives ordered after
              *        the rooted activation collective on the same stream.
@@ -459,6 +479,14 @@ namespace llaminar2
             return "tp_local_rooted_collective";
         }
         bool requiresAllreduce() const override { return true; }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return ((params_.direct_p2p_overlapped_exchange != nullptr ||
+                     params_.mapped_dense_publication_exchange != nullptr) &&
+                    device().is_gpu())
+                       ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                       : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override;
         StageBufferRequirements getBufferRequirements() const override;
@@ -491,8 +519,14 @@ namespace llaminar2
             noexcept;
         /** @return Immutable operation parameters for graph regressions. */
         [[nodiscard]] const Params &params() const { return params_; }
+        /** @return Whether GPU FP32 rooted broadcast narrows to RN FP16 per AllreducePrecisionPolicy.h. */
+        [[nodiscard]] bool usesFP16BroadcastTransport() const noexcept
+        {
+            return broadcastUsesFP16Transport();
+        }
 
     private:
+        [[nodiscard]] bool broadcastUsesFP16Transport() const noexcept;
         void recordBillOfMaterials() const;
 
         Params params_;

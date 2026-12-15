@@ -2078,6 +2078,19 @@ namespace llaminar2
                     local_lanes.begin(),
                     local_lanes.end(),
                     [](const auto &lane) { return lane.device.is_gpu(); });
+            const bool all_overlay_participants_gpu =
+                owner_map_ && !owner_map_->participants().empty() &&
+                std::all_of(
+                    owner_map_->participants().begin(),
+                    owner_map_->participants().end(),
+                    [](const auto &p) { return p.device.is_gpu(); });
+            const bool gpu_decode_fixed_point_return =
+                gpu_to_gpu_prefill_fp16 &&
+                all_overlay_participants_gpu &&
+                config_.placement_plan &&
+                config_.placement_plan->observed_route_transport.has_value() &&
+                config_.placement_plan->observed_route_transport->decode ==
+                    MoEOverlayNodeLocalRouteTransport::MappedSparse;
             auto transport = createMoEOverlayRankBatchTransport(
                     MoEOverlayRankBatchTransportConfig{
                         .mpi_ctx = config_.mpi_context,
@@ -2106,6 +2119,7 @@ namespace llaminar2
                             activation_graph_families,
                         .local_lanes = std::move(local_lanes),
                         .enable_gpu_prefill_fp16_wire = gpu_to_gpu_prefill_fp16,
+                        .enable_gpu_decode_fixed_point_return = gpu_decode_fixed_point_return,
                     });
             rank_batch_transports_.emplace(key, transport);
             return transport;
@@ -2500,6 +2514,36 @@ namespace llaminar2
              * after its first graph captured addresses, which is intentionally
              * forbidden.
              */
+#ifdef HAVE_ROCM
+            using ROCmP2PChannelMap =
+                std::unordered_map<const void *, MoEOverlayROCmFollowerP2PExchangeState>;
+            std::shared_ptr<ROCmP2PChannelMap> rocm_p2p_channels;
+            if ((d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK &&
+                config_.max_graph_activation_rows >= 2)
+            {
+                if (!rocm_follower_p2p_exchange_)
+                    rocm_follower_p2p_exchange_ = std::make_shared<ROCmP2PChannelMap>();
+                rocm_p2p_channels = std::static_pointer_cast<ROCmP2PChannelMap>(
+                    rocm_follower_p2p_exchange_);
+                std::unordered_map<const void *, std::vector<std::pair<int, DeviceId>>>
+                    rocm_by_channel;
+                for (const auto &b : bindings)
+                {
+                    if (b.participant && b.participant->device.is_rocm() && b.mapped)
+                    {
+                        rocm_by_channel[b.mapped].emplace_back(
+                            b.participant->participant_id, b.participant->device);
+                    }
+                }
+                for (const auto &[channel_key, members] : rocm_by_channel)
+                {
+                    (*rocm_p2p_channels)[channel_key].ensureInitialized(
+                        members, config_.max_graph_activation_rows, d_model);
+                }
+            }
+#endif
+
             for (auto shape_it = row_shapes.rbegin();
                  shape_it != row_shapes.rend();
                  ++shape_it)
@@ -2508,6 +2552,88 @@ namespace llaminar2
                 CachedParticipantGraph::MappedGPUFollowerShape shape;
                 shape.physical_rows = physical_rows;
                 shape.endpoints.reserve(bindings.size());
+
+#ifdef HAVE_ROCM
+                // Pre-collect exact per-(channel, layer) ROCm participants guaranteed to emit the
+                // matching fused megakernel on this shape, so in-switch P2P barriers are symmetric
+                // and deadlock-free even if a layer has empty expert ownership on some peer.
+                std::unordered_map<const void *, std::unordered_map<int, std::vector<int>>>
+                    fused_rocm_p2p_participants;
+                if (rocm_p2p_channels &&
+                    physical_rows >= 2 &&
+                    physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                    (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                    top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
+                {
+                    for (const auto &b : bindings)
+                    {
+                        if (!b.participant || !b.participant->device.is_rocm() || !b.mapped)
+                            continue;
+                        const auto ch_it = rocm_p2p_channels->find(b.mapped);
+                        if (ch_it == rocm_p2p_channels->end() || ch_it->second.cliques.empty())
+                            continue;
+                        const auto b_lane = b.mapped->activationDeviceLane(
+                            b.participant->participant_id,
+                            graph_family_ordinal,
+                            b.participant->device);
+                        if (!b_lane.valid())
+                            continue;
+                        const auto b_payload = b_lane.dispatchPayload(physical_rows);
+                        if (!b_payload.valid() ||
+                            b_payload.selection.physical_rows != physical_rows)
+                            continue;
+                        for (const int layer : spec.source_layers)
+                        {
+                            const auto b_mask = owner_map_->expertMaskForParticipant(
+                                layer, b.participant->participant_id, num_experts);
+                            if (!hasActiveMask(b_mask))
+                                continue;
+                            std::vector<ITensorGemm *> p_gate, p_up, p_down;
+                            (void)registry.populateExpertEnginesForParticipant(
+                                b.tier->domain,
+                                b.participant->device,
+                                b.participant->world_rank,
+                                b.participant->domain_participant_index,
+                                layer,
+                                num_experts,
+                                p_gate,
+                                p_up,
+                                p_down);
+                            bool all_native = true;
+                            std::uint32_t g_mask = 0u, d_mask = 0u;
+                            for (int e = 0; e < num_experts && all_native; ++e)
+                            {
+                                if (!b_mask[static_cast<std::size_t>(e)])
+                                    continue;
+                                DeviceMoEExpertDescriptor desc{};
+                                if (!exportDeviceMoEExpertWeightDescriptors(
+                                        p_gate[static_cast<std::size_t>(e)],
+                                        p_up[static_cast<std::size_t>(e)],
+                                        p_down[static_cast<std::size_t>(e)],
+                                        d_model, expert_intermediate, desc) ||
+                                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                {
+                                    all_native = false;
+                                    break;
+                                }
+                                g_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                          (std::uint32_t{1u} << desc.up.codebook_id);
+                                d_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                            }
+                            const bool has_kernel =
+                                physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                    ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(g_mask, d_mask) != nullptr)
+                                    : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                       rocm::fastMappedFollowerMoEPrefillKernelFunction(g_mask, d_mask) != nullptr);
+                            if (all_native && has_kernel)
+                            {
+                                fused_rocm_p2p_participants[b.mapped][layer].push_back(
+                                    b.participant->participant_id);
+                            }
+                        }
+                    }
+                }
+#endif
 
                 for (const auto &binding : bindings)
                 {
@@ -2695,13 +2821,21 @@ namespace llaminar2
                         target_device);
                     std::shared_ptr<TensorBase> rocm_follower_scratch;
 #ifdef HAVE_ROCM
-                    if (physical_rows == 1 && target_device.is_rocm() &&
+                    if (physical_rows >= 1 &&
+                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                        target_device.is_rocm() &&
                         (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
-                        top_k > 0 && top_k <= 16)
+                        top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
                     {
-                        const std::size_t scratch_bytes =
+                        const int max_grouped_rows = std::max(
+                            physical_rows,
+                            std::min(rocm::kMaxMappedFollowerGroupedRows,
+                                     config_.max_graph_activation_rows));
+                        const std::size_t scratch_bytes = std::max(
                             rocm::MappedFollowerScratchLayout::totalBytes(
-                                d_model, top_k, expert_intermediate);
+                                d_model, top_k, expert_intermediate),
+                            rocm::MappedFollowerGroupedScratchLayout::totalBytes(
+                                max_grouped_rows, d_model, top_k, expert_intermediate));
                         const std::size_t scratch_words =
                             (scratch_bytes + sizeof(std::int32_t) - 1u) /
                             sizeof(std::int32_t);
@@ -2751,6 +2885,54 @@ namespace llaminar2
                         }
                         rocm_follower_scratch = scratch_it->second;
                         endpoint->tensor_lifetimes.push_back(rocm_follower_scratch);
+                    }
+#endif
+                    std::shared_ptr<TensorBase> cuda_follower_scratch;
+#ifdef HAVE_CUDA
+                    if (physical_rows >= 1 && physical_rows <= 512 && target_device.is_cuda() &&
+                        (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                        top_k > 0 && top_k <= cuda::mapped_follower_moe::kMaxTopK)
+                    {
+                        const int scratch_max_rows = std::max(
+                            physical_rows,
+                            std::min(config_.max_graph_activation_rows, 512));
+                        const std::size_t required_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                physical_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                scratch_max_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_words =
+                            (scratch_bytes + sizeof(std::int32_t) - 1u) /
+                            sizeof(std::int32_t);
+                        auto scratch_it =
+                            participant_mapped_follower_scratch_buffers_.find(
+                                endpoint->participant_id);
+                        if (scratch_it ==
+                            participant_mapped_follower_scratch_buffers_.end())
+                        {
+                            auto buf = std::make_shared<INT32Tensor>(
+                                std::vector<size_t>{scratch_words});
+                            TransferEngine::allocateDeviceStorage(
+                                buf.get(), target_device);
+                            if (!buf->gpu_data_ptr())
+                            {
+                                throw std::runtime_error(
+                                    "CUDA mapped follower scratch buffer has no device storage");
+                            }
+                            scratch_it =
+                                participant_mapped_follower_scratch_buffers_
+                                    .emplace(
+                                        endpoint->participant_id,
+                                        std::move(buf))
+                                    .first;
+                        }
+                        if (scratch_it->second &&
+                            scratch_it->second->size_bytes() >= required_bytes)
+                        {
+                            cuda_follower_scratch = scratch_it->second;
+                            endpoint->tensor_lifetimes.push_back(cuda_follower_scratch);
+                        }
                     }
 #endif
                     std::string previous_layer_return;
@@ -3010,10 +3192,122 @@ namespace llaminar2
 #ifdef HAVE_ROCM
                         if (rocm_follower_scratch && hasActiveMask(expert_mask))
                         {
-                            const auto single_payload = lane.dispatchPayload(1);
-                            if (single_payload.valid() &&
-                                single_payload.selection.physical_rows == 1 &&
-                                single_payload.selection.usesCompactRows())
+                            const auto mapped_payload = lane.dispatchPayload(physical_rows);
+                            if (mapped_payload.valid() &&
+                                mapped_payload.selection.physical_rows == physical_rows &&
+                                (physical_rows == 1
+                                     ? (mapped_payload.selection.usesCompactRows() ||
+                                        mapped_payload.selection.usesSharedPhysicalRows())
+                                     : (physical_rows >= 2 &&
+                                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows)))
+                            {
+                                bool all_native = true;
+                                std::uint32_t gate_mask = 0u;
+                                std::uint32_t down_mask = 0u;
+                                for (int e = 0; e < num_experts && all_native; ++e)
+                                {
+                                    if (!expert_mask[static_cast<std::size_t>(e)])
+                                        continue;
+                                    DeviceMoEExpertDescriptor desc{};
+                                    if (!exportDeviceMoEExpertWeightDescriptors(
+                                            prepared_gate[static_cast<std::size_t>(e)],
+                                            prepared_up[static_cast<std::size_t>(e)],
+                                            prepared_down[static_cast<std::size_t>(e)],
+                                            d_model, expert_intermediate, desc) ||
+                                        desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                    {
+                                        all_native = false;
+                                        break;
+                                    }
+                                    gate_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                                 (std::uint32_t{1u} << desc.up.codebook_id);
+                                    down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                                }
+                                const bool has_fused_kernel = physical_rows == 1
+                                    ? (rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
+                                    : (physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                           ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(gate_mask, down_mask) != nullptr)
+                                           : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                              rocm::fastMappedFollowerMoEPrefillKernelFunction(gate_mask, down_mask) != nullptr));
+                                if (all_native && has_fused_kernel)
+                                {
+                                    const std::string fused_name =
+                                        stem + "_fused_mapped_follower";
+                                    MoEOverlayROCmMappedFollowerStage::Params fused_params;
+                                    fused_params.device_id = target_device;
+                                    fused_params.lane = lane;
+                                    fused_params.placement =
+                                        gpu_runtime->runtime_table->overlayRoutePlacementBinding(layer);
+                                    fused_params.runtime_layer =
+                                        gpu_runtime->runtime_table->deviceLayerState(layer);
+                                    fused_params.service_telemetry =
+                                        gpu_runtime->runtime_table->deviceOverlayServiceTelemetryBinding(layer);
+                                    fused_params.service_graph_role =
+                                        &lane.grant_device->graph_role;
+                                    fused_params.active_row_count_device =
+                                        static_cast<std::int32_t *>(endpoint->active_rows->gpu_data_ptr());
+                                    fused_params.scratch_buffer = rocm_follower_scratch.get();
+                                    fused_params.hidden = tensor_family->hidden.get();
+                                    fused_params.routing_indices = tensor_family->routing_indices.get();
+                                    fused_params.routing_weights = tensor_family->routing_weights.get();
+                                    fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
+                                    fused_params.d_model = d_model;
+                                    fused_params.expert_intermediate = expert_intermediate;
+                                    fused_params.num_experts = num_experts;
+                                    fused_params.top_k = top_k;
+                                    fused_params.model_layer_index = layer;
+                                    fused_params.stage_ordinal = stage_ordinal;
+                                    fused_params.gate_execution_mask = gate_mask;
+                                    fused_params.down_execution_mask = down_mask;
+                                    fused_params.observe_histogram = true;
+                                    if (rocm_p2p_channels && physical_rows >= 2)
+                                    {
+                                        const auto ch_it = rocm_p2p_channels->find(binding.mapped);
+                                        const auto part_ch_it = fused_rocm_p2p_participants.find(binding.mapped);
+                                        if (ch_it != rocm_p2p_channels->end() &&
+                                            part_ch_it != fused_rocm_p2p_participants.end())
+                                        {
+                                            const auto layer_it = part_ch_it->second.find(layer);
+                                            if (layer_it != part_ch_it->second.end())
+                                            {
+                                                fused_params.p2p = ch_it->second.bindingFor(
+                                                    endpoint->participant_id,
+                                                    physical_rows,
+                                                    d_model,
+                                                    layer_it->second);
+                                            }
+                                        }
+                                    }
+                                    fused_params.stage_name = fused_name;
+                                    endpoint->graph->addNode(
+                                        fused_name,
+                                        std::make_unique<MoEOverlayROCmMappedFollowerStage>(
+                                            std::move(fused_params)),
+                                        target_device);
+                                    if (!previous_layer_return.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, previous_layer_return);
+                                    }
+                                    else if (!epoch_acquire_name.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, epoch_acquire_name);
+                                    }
+                                    previous_layer_return = fused_name;
+                                    continue;
+                                }
+                            }
+                        }
+#endif
+
+#ifdef HAVE_CUDA
+                        if (cuda_follower_scratch && hasActiveMask(expert_mask))
+                        {
+                            const auto cuda_payload = lane.dispatchPayload(physical_rows);
+                            if (cuda_payload.valid() &&
+                                cuda_payload.selection.physical_rows == physical_rows)
                             {
                                 bool all_native = true;
                                 std::uint32_t gate_mask = 0u;
@@ -3038,11 +3332,12 @@ namespace llaminar2
                                     down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
                                 }
                                 if (all_native &&
-                                    rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
+                                    cuda::mapped_follower_moe::cudaMappedFollowerMoEKernelFunction(
+                                        gate_mask, down_mask) != nullptr)
                                 {
                                     const std::string fused_name =
                                         stem + "_fused_mapped_follower";
-                                    MoEOverlayROCmMappedFollowerStage::Params fused_params;
+                                    MoEOverlayCUDAMappedFollowerStage::Params fused_params;
                                     fused_params.device_id = target_device;
                                     fused_params.lane = lane;
                                     fused_params.placement =
@@ -3055,11 +3350,12 @@ namespace llaminar2
                                         &lane.grant_device->graph_role;
                                     fused_params.active_row_count_device =
                                         static_cast<std::int32_t *>(endpoint->active_rows->gpu_data_ptr());
-                                    fused_params.scratch_buffer = rocm_follower_scratch.get();
+                                    fused_params.scratch_buffer = cuda_follower_scratch.get();
                                     fused_params.hidden = tensor_family->hidden.get();
                                     fused_params.routing_indices = tensor_family->routing_indices.get();
                                     fused_params.routing_weights = tensor_family->routing_weights.get();
                                     fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
                                     fused_params.d_model = d_model;
                                     fused_params.expert_intermediate = expert_intermediate;
                                     fused_params.num_experts = num_experts;
@@ -3074,7 +3370,7 @@ namespace llaminar2
                                     fused_params.stage_name = fused_name;
                                     endpoint->graph->addNode(
                                         fused_name,
-                                        std::make_unique<MoEOverlayROCmMappedFollowerStage>(
+                                        std::make_unique<MoEOverlayCUDAMappedFollowerStage>(
                                             std::move(fused_params)),
                                         target_device);
                                     if (!previous_layer_return.empty())

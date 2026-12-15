@@ -1501,6 +1501,13 @@ namespace llaminar2
             qk_contract=GDNPreparedQKBinding{bank,
                 n_k_heads,n_v_heads,d_k,d_v,true};
         }
+        // Resident MTP condition passes the absolute target-cache length in
+        // `sequence_lengths_device` for attention and pipeline handoff; a
+        // scalar M=1 condition step always owns exactly one GDN row.
+        const int32_t *const gdn_live_lengths_device =
+            (config_.live_mtp_request_batch_condition && total_tokens == 1)
+                ? nullptr
+                : sequence_lengths_device;
         ShortConv1dStage::Params conv_params;
         conv_params.device_id = device;
         conv_params.input = buffers.get(BufferId::GDN_QKV);
@@ -1516,7 +1523,7 @@ namespace llaminar2
         conv_params.request_count = batch_size;
         conv_params.request_seq_len = seq_len;
         conv_params.request_seq_lens_host = sequence_lengths;
-        conv_params.request_seq_lens_device = sequence_lengths_device;
+        conv_params.request_seq_lens_device = gdn_live_lengths_device;
         conv_params.channels = qkv_dim;
         conv_params.kernel_size = config_.gdn.conv_kernel_size;
         conv_params.layer_idx = layer_idx;
@@ -1576,7 +1583,7 @@ namespace llaminar2
         rec_params.request_count = batch_size;
         rec_params.request_seq_len = seq_len;
         rec_params.request_seq_lens_host = sequence_lengths;
-        rec_params.request_seq_lens_device = sequence_lengths_device;
+        rec_params.request_seq_lens_device = gdn_live_lengths_device;
         rec_params.n_heads = n_v_heads;   // Recurrence runs with value head count
         rec_params.n_k_heads = n_k_heads; // Key head count for QKV split
         rec_params.d_k = d_k;
@@ -1836,7 +1843,7 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(),predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->n_kv_heads()!=predictor->layout().kvHeads() ||
+            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer()!=GraphAttentionConsumer::Dense || batch_size!=1 || first_seq_idx!=0 ||
@@ -1876,10 +1883,24 @@ namespace llaminar2
         const int k = config_.d_model;
         const int k_n = static_cast<int>(layer.wk->shape()[0]);
         const int v_n = static_cast<int>(layer.wv->shape()[0]);
+        // Large shifted-prefill buckets (total_tokens > 16) populate the
+        // predictor KV cache via ordinary fast fused K/V prefill GEMM with
+        // device-counted live rows, while small (<= 16) predictor rows retain
+        // exact decode-equivalent small-M GEMV.
+        const bool predictor_decode_equivalent_kv =
+            predictor != nullptr && total_tokens <= 16;
         const bool force_decode_equivalent_kv_prefill =
             (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&
             total_tokens > 1 &&
-            (predictor || config_.usesMTPGroupedDecodeEquivalentRows());
+            (predictor_decode_equivalent_kv ||
+             (!predictor && config_.usesMTPGroupedDecodeEquivalentRows()));
+        std::optional<DeviceRowRange> kv_prefill_live_rows;
+        if (predictor && !force_decode_equivalent_kv_prefill &&
+            device.is_gpu() && total_tokens > 1 &&
+            predictor->rows().tokens().countOwner() != nullptr)
+        {
+            kv_prefill_live_rows = predictor->rows().tokens();
+        }
 
         const std::string kv_projection = prefix + "kv_proj";
         graph.addNode(kv_projection,
@@ -1901,7 +1922,11 @@ namespace llaminar2
                           .output_v_buffer_id = buffers.idFor(BufferId::V_PROJ),
                           .force_decode_equivalent_verifier_prefill =
                               force_decode_equivalent_kv_prefill,
-                          .verifier_row_range = predictor ? std::optional{predictor->rows().tokens()} : std::nullopt,
+                          .verifier_row_range =
+                              predictor_decode_equivalent_kv
+                                  ? std::optional{predictor->rows().tokens()}
+                                  : std::nullopt,
+                          .prefill_live_rows = kv_prefill_live_rows,
                           .prepared_ref_k = preparedRefForGraphWeight(wk_binding, device),
                           .prepared_ref_v = preparedRefForGraphWeight(wv_binding, device),
                           .prepared_store = prepared_weight_store_,
@@ -1992,7 +2017,7 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(), predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->n_kv_heads()!=predictor->layout().kvHeads() ||
+            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer() != GraphAttentionConsumer::Dense || batch_size != 1 ||

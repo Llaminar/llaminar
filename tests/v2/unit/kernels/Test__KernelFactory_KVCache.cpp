@@ -702,4 +702,34 @@ namespace llaminar2::test
         }
     }
 
+    TEST_F(Test__KernelFactory_KVCache, PreferNativeQ81RingMatchesHybridLinearBOMAcrossGPUs)
+    {
+        for (const DeviceId device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+        {
+            SCOPED_TRACE(device.toString());
+            KVCacheConfig aq8_cfg;
+            aq8_cfg.precision = ActivationPrecision::Q8_1;
+            aq8_cfg.device = device;
+            aq8_cfg.num_layers = 1;
+            aq8_cfg.batch_size = 1;
+            aq8_cfg.max_seq_len = 4096;
+            aq8_cfg.n_kv_heads = 2;
+            aq8_cfg.head_dim = 256;
+            aq8_cfg.prefer_native_q8_1_ring = false;
+
+            KVCacheConfig native_cfg = aq8_cfg;
+            native_cfg.prefer_native_q8_1_ring = true;
+
+            EXPECT_EQ(
+                aq8_cfg.estimateBytes(),
+                KVCacheMemoryEstimator::estimate(
+                    KVCacheFamily::AttentionOnly, 1, 1, 4096, 2, 256, "q8_1", device));
+            EXPECT_EQ(
+                native_cfg.estimateBytes(),
+                KVCacheMemoryEstimator::estimate(
+                    KVCacheFamily::Hybrid, 1, 1, 4096, 2, 256, "q8_1", device));
+            EXPECT_NE(aq8_cfg.estimateBytes(), native_cfg.estimateBytes());
+        }
+    }
+
 } // namespace llaminar2::test

@@ -9970,6 +9970,15 @@ namespace llaminar2::test::parity
                     "shifted-state restore path");
             }
 
+            struct PendingDeferredSerialRow final
+            {
+                size_t output_index = 0;
+                int32_t token = -1;
+                bool checkpoint_reference = false;
+                PrefixRuntimeStateSnapshot before;
+            };
+            std::optional<PendingDeferredSerialRow> pending_deferred;
+
             std::vector<int32_t> tokens;
             tokens.reserve(static_cast<size_t>(output_count));
             for (int output_index = 0;
@@ -9983,7 +9992,8 @@ namespace llaminar2::test::parity
                     .verifier_runs = before.mtp_verifier_runs,
                 };
 
-                if (checkpoint_reference_output_index &&
+                if (!pending_deferred &&
+                    checkpoint_reference_output_index &&
                     static_cast<size_t>(output_index) == *checkpoint_reference_output_index)
                 {
                     traceProductionParityMTPInputBoundary("serial_oracle", before);
@@ -10042,39 +10052,88 @@ namespace llaminar2::test::parity
                         "depth-zero transaction commit at output " +
                         std::to_string(output_index));
                 }
-                if (!result.is_complete &&
-                    after.current_position != before.current_position + 1)
-                {
-                    return fail(
-                        "one-token serial oracle did not advance exactly one "
-                        "main-model position at output " +
-                        std::to_string(output_index));
-                }
                 if (result.is_complete && output_index + 1 < output_count)
                 {
                     return fail(
                         "serial MTP oracle reached a stop token before the "
                         "requested trajectory was complete");
                 }
-                const ProductionParityMTPSerialOracleBoundary boundary{
-                    .output_index = static_cast<size_t>(output_index),
-                    .token = result.tokens.front(),
-                    .checkpoint_reference =
-                        checkpoint_reference_output_index &&
-                        static_cast<size_t>(output_index) == *checkpoint_reference_output_index,
-                    .before = before,
-                    .after = after,
-                };
-                if (!boundary.valid())
+                const bool is_checkpoint_reference =
+                    checkpoint_reference_output_index &&
+                    static_cast<size_t>(output_index) == *checkpoint_reference_output_index;
+                const bool deferred_initial_emit =
+                    !pending_deferred &&
+                    !result.is_complete &&
+                    activePrimaryDevice().is_gpu() &&
+                    after.current_position == before.current_position;
+                if (deferred_initial_emit)
                 {
-                    return fail(
-                        "serial MTP oracle produced an invalid typed boundary at "
-                        "output " + std::to_string(output_index));
+                    pending_deferred = PendingDeferredSerialRow{
+                        .output_index = static_cast<size_t>(output_index),
+                        .token = result.tokens.front(),
+                        .checkpoint_reference = is_checkpoint_reference,
+                        .before = before,
+                    };
                 }
-                const auto native_error = retainProductionParityNativeSerialRow(boundary);
-                if (!native_error.empty())
-                    return fail(native_error);
-                observeProductionParityMTPSerialOracleBoundary(boundary);
+                else
+                {
+                    if ((pending_deferred || !result.is_complete) &&
+                        after.current_position != before.current_position + 1)
+                    {
+                        return fail(
+                            "one-token serial oracle did not advance exactly one "
+                            "main-model position at output " +
+                            std::to_string(output_index));
+                    }
+                    const ProductionParityMTPSerialOracleBoundary boundary =
+                        pending_deferred
+                            ? ProductionParityMTPSerialOracleBoundary{
+                                  .output_index = pending_deferred->output_index,
+                                  .token = pending_deferred->token,
+                                  .checkpoint_reference = pending_deferred->checkpoint_reference,
+                                  .before = pending_deferred->before,
+                                  .after = after,
+                              }
+                            : ProductionParityMTPSerialOracleBoundary{
+                                  .output_index = static_cast<size_t>(output_index),
+                                  .token = result.tokens.front(),
+                                  .checkpoint_reference = is_checkpoint_reference,
+                                  .before = before,
+                                  .after = after,
+                              };
+                    if (!boundary.valid())
+                    {
+                        return fail(
+                            "serial MTP oracle produced an invalid typed boundary at "
+                            "output " + std::to_string(boundary.output_index));
+                    }
+                    const auto native_error = retainProductionParityNativeSerialRow(boundary);
+                    if (!native_error.empty())
+                        return fail(native_error);
+                    observeProductionParityMTPSerialOracleBoundary(boundary);
+                    if (pending_deferred)
+                    {
+                        if (!result.is_complete)
+                        {
+                            if (is_checkpoint_reference)
+                            {
+                                traceProductionParityMTPInputBoundary("serial_oracle", after);
+                                if (checkpoint_input)
+                                    *checkpoint_input = after;
+                            }
+                            pending_deferred = PendingDeferredSerialRow{
+                                .output_index = static_cast<size_t>(output_index),
+                                .token = result.tokens.front(),
+                                .checkpoint_reference = is_checkpoint_reference,
+                                .before = after,
+                            };
+                        }
+                        else
+                        {
+                            pending_deferred.reset();
+                        }
+                    }
+                }
                 tokens.push_back(result.tokens.front());
                 // Keep the ordinary serving lifecycle complete. In particular,
                 // consecutive oracle rows must deliver their maintenance
@@ -10086,6 +10145,50 @@ namespace llaminar2::test::parity
                                 std::to_string(output_index) + ": " +
                                 orch_runner_->lastError());
                 }
+            }
+
+            if (pending_deferred && pending_deferred->checkpoint_reference)
+            {
+                const PrefixRuntimeStateSnapshot before = activePrefixStateProbe();
+                struct DecodeBudgetReset final
+                {
+                    IOrchestrationRunner &runner;
+                    ~DecodeBudgetReset() { runner.setDecodeStepTokenBudget(0); }
+                } budget_reset{*orch_runner_};
+                orch_runner_->setDecodeStepTokenBudget(1);
+                activeClearSnapshots();
+                GenerationResult flush_result = orch_runner_->decodeStep();
+                if (!flush_result.success())
+                {
+                    return fail(
+                        "serial MTP oracle trailing commit failed for checkpoint output " +
+                        std::to_string(pending_deferred->output_index) + ": " +
+                        flush_result.error);
+                }
+                const PrefixRuntimeStateSnapshot after = activePrefixStateProbe();
+                if (after.current_position != before.current_position + 1)
+                {
+                    return fail(
+                        "serial MTP oracle trailing commit did not advance exactly one "
+                        "main-model position for checkpoint output " +
+                        std::to_string(pending_deferred->output_index));
+                }
+                const ProductionParityMTPSerialOracleBoundary boundary{
+                    .output_index = pending_deferred->output_index,
+                    .token = pending_deferred->token,
+                    .checkpoint_reference = true,
+                    .before = pending_deferred->before,
+                    .after = after,
+                };
+                if (!boundary.valid())
+                {
+                    return fail(
+                        "serial MTP oracle trailing commit produced an invalid typed boundary");
+                }
+                const auto native_error = retainProductionParityNativeSerialRow(boundary);
+                if (!native_error.empty())
+                    return fail(native_error);
+                observeProductionParityMTPSerialOracleBoundary(boundary);
             }
 
             activeDrainCompletedDecodeBoundaryMaintenanceDiagnostics();
@@ -10795,6 +10898,7 @@ namespace llaminar2::test::parity
                               : std::vector<float>{};
             };
             std::vector<std::vector<float>> serial_native_logits;
+            bool deferred_budget_one = false;
             for (int row = 0; row < total_tokens; ++row)
             {
                 activeClearSnapshots();
@@ -10805,10 +10909,34 @@ namespace llaminar2::test::parity
                 ASSERT_EQ(result.tokens.size(), 1u);
                 ASSERT_FALSE(result.is_complete);
                 serial.push_back(result.tokens.front());
-                serial_states.push_back(activePrefixStateProbe(probe));
-                serial_native_logits.push_back(native_logits());
+                const auto state = activePrefixStateProbe(probe);
+                const auto logits = native_logits();
+                if (row == 0 && activePrimaryDevice().is_gpu() &&
+                    state.current_position == serial_prefix->state.current_position)
+                {
+                    deferred_budget_one = true;
+                }
+                else
+                {
+                    serial_states.push_back(state);
+                    serial_native_logits.push_back(logits);
+                }
                 ASSERT_TRUE(orch_runner_->maybeApplyMoERebalance(1u))
                     << orch_runner_->lastError();
+            }
+            if (deferred_budget_one)
+            {
+                // One trailing budget-one commit flushes the final deferred
+                // serial token so serial_states[0..total_tokens-1] covers every
+                // committed frontier P+1..P+total_tokens.
+                activeClearSnapshots();
+                orch_runner_->setDecodeStepTokenBudget(1);
+                const auto flush_result = orch_runner_->decodeStep();
+                orch_runner_->setDecodeStepTokenBudget(0);
+                ASSERT_TRUE(flush_result.success()) << flush_result.error;
+                ASSERT_EQ(flush_result.tokens.size(), 1u);
+                serial_states.push_back(activePrefixStateProbe(probe));
+                serial_native_logits.push_back(native_logits());
             }
             const auto grouped_prefix =
                 restoreProductionParityCompletePrefixAtCurrentFingerprint(

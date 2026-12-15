@@ -147,22 +147,28 @@ ActivationBuffers Qwen4ExpPredictorBuilder::activationBuffers(BufferArena &arena
 }
 std::string Qwen4ExpPredictorBuilder::appendVocabulary(ComputeGraph &graph,BufferArena &arena,
     const Qwen4ExpPredictorContext &c,const Qwen4ExpPredictorGlobalBindings &globals,PreparedWeightStore &store,
-    int serial_partition_width,const std::string &head_ready)
+    int serial_partition_width,const std::string &head_ready,
+    std::optional<LMHeadStage::FusedShardLocalArgmax> fused_shard_local_argmax,
+    LMHeadShadowScreenPolicy lm_head_shadow_screen_policy,
+    const std::string &stage_name_override)
 {
     c.rows.requireCompactCPUQuery();
     if (head_ready.empty() || (serial_partition_width!=0 && !globals.selection().mirrored_head))
         throw std::invalid_argument("Dense0 vocabulary stage requires its dedicated HC read and canonical mirrored arithmetic policy");
     const auto &head=globals.head();
-    graph.addNode(c.prefix+"lm_head",ComputeStageFactory::createLMHead({.device_id=c.device,.mpi_ctx=c.mpi,
+    const std::string node_name = stage_name_override.empty() ? (c.prefix+"lm_head") : stage_name_override;
+    graph.addNode(node_name,ComputeStageFactory::createLMHead({.device_id=c.device,.mpi_ctx=c.mpi,
         .hidden_states=buffer(arena,BufferId::MTP_NORM_EMBEDDING,c.device).tensor,.lm_head_weight=head.tensor,
         .logits=buffer(arena,BufferId::MTP_LOGITS,c.device).tensor,.seq_len=c.rows.tokens().physicalRows(),
         .d_model=c.hidden,.vocab_size=globals.headRows(),.serial_equivalent_partition_width=serial_partition_width,
         .use_prefill_replay_row_offset=false,.compute_all_positions=true,
         .force_decode_equivalent_verifier_prefill=c.rows.tokens().physicalRows()>1,
+        .fused_shard_local_argmax=std::move(fused_shard_local_argmax),
+        .lm_head_shadow_screen_policy=lm_head_shadow_screen_policy,
         .input_buffer_id=BufferId::MTP_NORM_EMBEDDING,.output_buffer_id=BufferId::MTP_LOGITS,
         .prepared_ref=head.prepared,.prepared_store=&store}),c.device);
-    graph.addDependency(c.prefix+"lm_head",head_ready);
-    return c.prefix+"lm_head";
+    graph.addDependency(node_name,head_ready);
+    return node_name;
 }
 std::string Qwen4ExpPredictorBuilder::appendInputMix(ComputeGraph &graph,BufferArena &arena,
     const Qwen4ExpPredictorContext &c,const MTPDepthWeightBindings &weights,PreparedWeightStore &store,
@@ -209,10 +215,21 @@ std::string Qwen4ExpPredictorBuilder::appendInputMix(ComputeGraph &graph,BufferA
     auto concatenation=std::make_unique<Qwen4ExpBranchConcatStage>(Qwen4ExpBranchConcatStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.rows=c.rows.tokens(),.hidden_dim=c.hidden,
         .hidden=normalized_hidden,.embedding=normalized_embedding,.output=concat});
+    // Large shifted-prefill buckets (M > 16 tokens -> 4*M > 64 branch rows)
+    // populate the shifted predictor KV cache via ordinary fast prefill GEMM
+    // rather than small-M decode-equivalent GEMV, while Draft and small
+    // (M <= 16) shifted-prefill invocations retain exact serial-row arithmetic.
+    // Note: c.rows.branches() carries repeat_ == 4, which ROCm's
+    // activePrefillLiveRowsPtr() does not scale, so ordinary prefill leaves
+    // prefill_live_rows unset and executes over the bucket's physical rows.
+    const bool decode_equivalent_fc =
+        invocation == Qwen4ExpPredictorInvocation::Draft ||
+        c.rows.tokens().physicalRows() <= 16;
     auto projection=std::make_unique<GEMMArenaReshapeStage>(GEMMStage::Params{
         .device_id=c.device,.mpi_ctx=c.mpi,.B=fc.tensor(),
         .m=Qwen4ExpPredictorProjectionGeometry::perBranchRows(c.rows.tokens().physicalRows(),qwen4exp::kResidualBranches),.n=c.hidden,.k=c.hidden*2,
-        .force_decode_equivalent_verifier_prefill=true,.verifier_row_range=c.rows.branches(),
+        .force_decode_equivalent_verifier_prefill=decode_equivalent_fc,
+        .verifier_row_range=decode_equivalent_fc ? std::optional{c.rows.branches()} : std::nullopt,
         .prepared_ref=fc.ref(),.prepared_store=&store},std::move(input_view),std::move(output_view));
     // Constructor validation for every operation completes before adding any node.
     graph.addNode(c.prefix+"norm_hidden",std::move(hidden_norm),c.device);

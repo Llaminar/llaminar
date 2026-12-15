@@ -21,12 +21,30 @@
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/attention/AttentionExecutionPolicy.h"
 
+namespace llaminar2
+{
+class ActivationRotation;
+}
 namespace llaminar2::qwen4exp
 {
 inline constexpr int QwenSparseIndexHeads = 4; ///< Indexer query heads.
 inline constexpr int QwenSparseIndexDim = 128; ///< Indexer coordinates per head.
 inline constexpr int QwenSparsePool = 4; ///< Visible tokens per complete pool.
 inline constexpr int QwenSparseBlocks = 512; ///< Maximum selected complete pools.
+inline constexpr int kQwenSparsePhase2AMinBlockCapacity = 4097; ///< Minimum admitted pool capacity (>16K context) where Phase 2A int8x4 screening activates.
+
+/** @brief Whether `backend` implements Phase 2A exact `int8x4` (`sdot4`/`__dp4a`) QSA indexer screening. */
+constexpr bool supportsQwenSparseQ8Screening(DeviceType backend) noexcept
+{
+    return backend == DeviceType::ROCm || backend == DeviceType::CUDA;
+}
+
+/** @brief Whether `backend` with admitted `block_capacity` pools enables the Phase 2A Q8 screening sidecar. */
+constexpr bool usesQwenSparseQ8Screening(DeviceType backend, std::size_t block_capacity) noexcept
+{
+    return supportsQwenSparseQ8Screening(backend) &&
+           block_capacity >= static_cast<std::size_t>(kQwenSparsePhase2AMinBlockCapacity);
+}
 inline constexpr int QwenSparseFirstRankingLogicalRow = QwenSparsePool*(QwenSparseBlocks+1)-1; ///< First zero-based row that needs pool ranking.
 inline constexpr int QwenSparseSelected = 2051; ///< 2048 complete tokens plus tail.
 inline constexpr int QwenSparseQueryHeads = 24; ///< Core attention query heads.
@@ -102,6 +120,64 @@ struct QwenSparseSelectionObservation
 static_assert(sizeof(QwenSparseSelectionObservation) == 32);
 
 /**
+ * @brief Exact Track 50 aligned per-pool symmetric INT8 screening record (136 B).
+ *
+ * Emitted directly alongside FP32 `pooled_keys` during pool preparation. Both
+ * norm bounds are outward-rounded nonnegative IEEE-754 binary16 encodings
+ * (`0x7c00` +Inf on overflow or underflow-guard, forcing exact FP32 refinement).
+ * Storing outward-rounded `||k_hat||_2` in the 2-byte alignment tail avoids
+ * recomputing integer key norms during `sdot4` screening.
+ */
+struct alignas(8) QwenSparsePoolQ8Record
+{
+    std::int8_t codes[QwenSparseIndexDim]; ///< Symmetric nearest-even INT8 codes in [-127, 127].
+    float scale;                           ///< FP32 scale `max_abs / 127.0f` (`0.0f` for all-zero pool).
+    std::uint16_t residual_l2_hi;          ///< Outward-rounded FP16 upper bound on `||k - k_hat||_2`.
+    std::uint16_t proxy_l2_hi;             ///< Outward-rounded FP16 upper bound on `||k_hat||_2`.
+};
+static_assert(sizeof(QwenSparsePoolQ8Record) == 136 && alignof(QwenSparsePoolQ8Record) == 8);
+
+/** @brief Explicit decode screening query format for Track 76 zero-query-error indexing. */
+enum class QwenSparseDecodeScreenMode : std::uint8_t
+{
+    Auto,     ///< Backend-tuned empirically optimal exact decode dispatch (production default).
+    FP32,     ///< Exact FP32 Q x K8 (identically zero query quantization error + 16-subset Joint ReLU).
+    TwoSlice, ///< 2-slice Q8 (q = s1*q1 + s2*q2 + e2, exact int32 dots + gamma_3 combine guard + 16-subset Joint ReLU).
+    OneSlice  ///< 1-slice Q8 baseline (for matched A/B benchmarking and parity sweeps).
+};
+
+/**
+ * @brief Reject an unknown decode screening query mode before capture or enqueue.
+ * @param mode Closed Track 76 decode screening mode.
+ * @throws std::invalid_argument For an unknown enum representation.
+ */
+void validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode mode);
+
+/**
+ * @brief Per-row quantized query and 16-subset Joint ReLU outward certificates (896 B).
+ *
+ * Precomputed once per live ranking row from `prepared_query[row, 0..3, 0..127]`.
+ * Subset `mask in [0, 15]` sums head vectors `{h : (mask >> h) & 1}` so all 16
+ * ReLU support masks can be enclosed simultaneously without dead-head erasure hazards.
+ * Keeps `sizeof == 896` (exact 224 INT32 words) unchanged across 1-slice, FP32, and 2-slice modes.
+ */
+struct alignas(16) QwenSparseQueryQ8Meta
+{
+    std::int32_t q_packed[QwenSparseIndexHeads][QwenSparseIndexDim / 4]; ///< 4 heads x 32 packed int8x4 words (slice 1, 512 B).
+    float q_scale[QwenSparseIndexHeads];    ///< Per-head slice-1 symmetric FP32 scale (16 B).
+    float sub_q_l2[16];                     ///< Outward upper bound on `||q_S||_2` (64 B).
+    float sub_q_l1[16];                     ///< Outward upper bound on `||q_S||_1` (64 B).
+    float sub_u_l2[16];                     ///< Outward upper bound on `||u_S||_2` (reconstructed proxy norm, 64 B).
+    float sub_u_l1[16];                     ///< Outward upper bound on `||u_S||_1` (64 B).
+    float sub_eq_l2[16];                    ///< Outward upper bound on `||q_S - u_S||_2` (0 for FP32, e2 for 2-slice, e1 for 1-slice, 64 B).
+    float sum_q_l2;                         ///< Outward upper bound on `sum_{h=0..3} ||q_h||_2` for `gamma_14 A` (4 B).
+    std::uint32_t flags;                    ///< Bit 0: degenerate/nonfinite query scale (forces full FP32 refinement) (4 B).
+    float q2_scale[QwenSparseIndexHeads];   ///< Per-head slice-2 symmetric FP32 scale `||e_1||_inf / 127` (0 if inactive) (16 B).
+    std::uint32_t pad[6];                   ///< Pad to 896 B (16-byte aligned, exact 224 INT32 words) (24 B).
+};
+static_assert(sizeof(QwenSparseQueryQ8Meta) == 896 && alignof(QwenSparseQueryQ8Meta) == 16);
+
+/**
  * @brief Persistent indexer state and exclusive transaction scratch.
  *
  * Indexer projections and stored pools are FP32 containers whose values are
@@ -139,6 +215,36 @@ struct QwenSparseIndexer
     QwenSparsePoolSelection pool_selection = QwenSparsePoolSelection::Installed; ///< Explicit selector candidate; scores/arithmetic are unchanged.
     QwenSparseSelectionObservation *selection_observations = nullptr; ///< Optional original [row_capacity] diagnostics; no host mirror.
     QwenSparseQueryDemand query_demand = QwenSparseQueryDemand::AllLive; ///< Explicit admitted query work; unproved prefill retains complete query authorship.
+    /**
+     * @brief Exact 4-token linear commutation contract for pre-pooled raw indexer keys.
+     *
+     * When true, `raw_keys` stores:
+     *   - `[0 .. lead-1]` unpooled lead rows completing the prior partial block (`lead = min(live_rows, (4 - prefix%4) % 4)`),
+     *   - `[lead .. lead + full_blocks - 1]` already 4-token averaged keys for complete blocks starting at `(prefix + lead) / 4`,
+     *   - `[live_rows - tail .. live_rows - 1]` unpooled tail rows (`tail = (live_rows - lead) % 4`) for `CommitPartial`.
+     */
+    bool prepooled_raw_keys = false;
+    /**
+     * @brief Track 31B terminal-layer continuation lightcone (`594/595`).
+     *
+     * When true, `preparePools` still commits every complete 4-token pool across all
+     * `live_rows`, while `prepareQueries`, `scorePools`, and `selectPools` execute
+     * ONLY on `row = live_rows - 1` (0 differing bits on the terminal row).
+     */
+    bool terminal_row_only = false;
+    /**
+     * @brief Optional Track 50 per-pool 136 B symmetric INT8 screening sidecar `[block_capacity]`.
+     *
+     * When non-null, pool preparation emits exact 136 B records alongside FP32 `pooled_keys`.
+     * When both `pooled_keys_q8` and `query_q8_meta` are bound on ROCm ranking invocations
+     * (`block_capacity > 512`), the indexer executes exact `sdot4` interval screening and
+     * refines only ambiguous pools in exact FP32 `4+5+4+1` arithmetic (`memcmp == 0`).
+     */
+    QwenSparsePoolQ8Record *pooled_keys_q8 = nullptr;
+    /** @brief Optional per-row Q8 query and 16-subset Joint ReLU metadata scratch `[row_capacity]`. */
+    QwenSparseQueryQ8Meta *query_q8_meta = nullptr;
+    /** @brief Track 76 decode screening query format (`Auto` selects empirically optimal exact path). */
+    QwenSparseDecodeScreenMode decode_screen_mode = QwenSparseDecodeScreenMode::Auto;
 };
 
 /**
@@ -176,6 +282,8 @@ struct QwenSparseNativeBank
     const float *rotations[2]{}; ///< Canonical TQ encoding rotation [256,256] per local KV head, row-major.
     const float *anchor = nullptr; ///< Mandatory AQ8 request-local anchor [local_heads,256].
     QwenSparseNativeLayout layout = QwenSparseNativeLayout::TokenMajor; ///< Explicit native stride interpretation.
+    kv_hadamard::KVHadamardBasis q81_hadamard_basis = kv_hadamard::KVHadamardBasis::None; ///< Typed Q8_1 Hadamard basis stamped by cache authority.
+    int q81_hadamard_rotary_dim = 0; ///< SplitNoPE64 unrotated RoPE prefix width when q81_hadamard_basis == SplitNoPE64.
 };
 
 /** @brief Explicit canonical logical-row mapping source. */
@@ -242,6 +350,14 @@ struct QwenSparseAttention
     int query_head_start = 0; ///< First global Q head in this participant's contiguous shard.
     int kv_head_start = 0; ///< First global KV head stored in the native banks.
     QwenSparseAttentionArithmetic arithmetic = kDefaultQwenSparseAttentionArithmetic; ///< Sealed arithmetic, independent of row/context geometry.
+    const ActivationRotation *kv_rotation = nullptr; ///< Optional CPU Q16_1 randomized Hadamard rotation matching KVCacheAppendStage.
+    /**
+     * @brief Track 31B terminal-layer continuation lightcone (`594/595`).
+     *
+     * When true, computes selected attention ONLY for `row = live_rows - 1` into
+     * `output[last_r, :, :]` (0 differing FP32 bits on the terminal row).
+     */
+    bool terminal_row_only = false;
 };
 
 /** @brief Immutable captured preparation programs, selected only by admitted row capacity. */
@@ -362,6 +478,14 @@ public:
      */
     virtual void retainCandidates(const QwenSparseCandidateRetention &params,void *stream) const = 0;
 };
+/** @brief Opaque-stream ROCm Phase 2A Q8 pool re-quantization entry for backend-neutral callers. */
+void rocmQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, void *stream);
+/** @brief Opaque-stream CUDA Phase 2A Q8 pool re-quantization entry for backend-neutral callers. */
+void cudaQwenSparseQuantizePoolsRangeOnStream(
+    const float *pooled_keys, QwenSparsePoolQ8Record *pooled_keys_q8,
+    int first_block, int block_count, void *stream);
 /** @brief Construct the allocation-free CPU sparse primitive bundle during setup. */
 std::unique_ptr<IQwenSparseAttentionKernels> createCPUQwenSparseAttentionKernels();
 /** @brief Construct the allocation-free CUDA sparse primitive bundle during setup. */

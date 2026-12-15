@@ -13,6 +13,8 @@
 #include "OrchestrationConfig.h"
 #include "config/ActivationPrecisionPolicy.h"
 #include "config/ConfigValidator.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include "utils/Logger.h"
 #include <sstream>
@@ -863,6 +865,16 @@ namespace llaminar2
             }
         }
 
+        const auto continuation_it =
+            resolved_by_name.find(resolved_plan->continuation_domain);
+        const bool promotes_mi50_tensor_sharded =
+            resolved_plan->usesGFX906MI50Kernels() &&
+            resolved_plan->domains.size() == 1u &&
+            resolved_plan->routed_tiers.size() == 1u &&
+            continuation_it != resolved_by_name.end() &&
+            continuation_it->second->supportsRoutedExpertTensorSharding() &&
+            supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, false);
+
         for (const auto &requested : config.moe_routed_expert_plan->domains)
         {
             auto found = resolved_by_name.find(requested.name);
@@ -877,7 +889,7 @@ namespace llaminar2
                     requested.toExecutionDomainDefinition(),
                     found->second->toExecutionDomainDefinition(),
                     config.moe_routed_expert_plan->routed_tiers.size(),
-                    resolved_plan->usesGFX906MI50Kernels() && requested.name == resolved_plan->continuation_domain))
+                    promotes_mi50_tensor_sharded && requested.name == resolved_plan->continuation_domain))
             {
                 errors.push_back(
                     "Hardware binding changed non-location intent for MoE overlay domain '" +
@@ -910,7 +922,7 @@ namespace llaminar2
                     existing->toExecutionDomainDefinition(),
                     resolved_definition,
                     config.moe_routed_expert_plan->routed_tiers.size(),
-                    resolved_plan->usesGFX906MI50Kernels() && resolved.name == resolved_plan->continuation_domain))
+                    promotes_mi50_tensor_sharded && resolved.name == resolved_plan->continuation_domain))
             {
                 errors.push_back(
                     "Resolved MoE overlay domain '" + resolved.name +
@@ -1304,6 +1316,18 @@ namespace llaminar2
         {
             errors.push_back("MoE device initial maintenance period tokens must be >= -1");
         }
+        if (moe_startup_seeding)
+        {
+            const auto seed_errors = validateMoERoutedExpertStartupSeedingConfig(
+                *moe_startup_seeding, moe_rebalance.mode);
+            errors.insert(errors.end(), seed_errors.begin(), seed_errors.end());
+        }
+        if (mtp_draft_diet)
+        {
+            const std::string diet_err = validateMTPDraftDietConfig(*mtp_draft_diet);
+            if (!diet_err.empty())
+                errors.push_back(diet_err);
+        }
 
         // Validate precision strings
         {
@@ -1584,6 +1608,32 @@ namespace llaminar2
             << moe_rebalance.device_max_post_wave_load_spread_per_mille << "\n";
         oss << "    release_raw_expert_weights: "
             << (moe_rebalance.release_raw_expert_weights ? "true" : "false") << "\n";
+        if (moe_startup_seeding)
+        {
+            const auto &seed = *moe_startup_seeding;
+            oss << "    startup_seeding_mode: "
+                << moeRoutedExpertStartupSeedingModeToString(seed.mode) << "\n";
+            if (!seed.prior_path.empty())
+                oss << "    routing_prior_path: " << seed.prior_path << "\n";
+            if (!seed.export_prior_path.empty())
+            {
+                oss << "    routing_prior_export_path: " << seed.export_prior_path << "\n";
+                oss << "    routing_prior_domain_name: " << seed.export_domain_name << "\n";
+                oss << "    routing_prior_domain_weight: " << seed.export_domain_weight << "\n";
+            }
+        }
+        if (mtp_draft_diet)
+        {
+            const auto resolved = resolveEffectiveMTPDraftDiet(
+                mtp_draft_diet, mtpDraftDietPredictorExecutesOnCUDA(*this));
+            oss << "  mtp_draft_diet:\n";
+            oss << "    mode: " << mtpDraftDietModeToString(mtp_draft_diet->mode) << "\n";
+            oss << "    head: " << mtpDraftHeadModeToString(resolved.head_mode) << "\n";
+            oss << "    q4_predictor: " << (resolved.repack_predictor_q4_0 ? "true" : "false") << "\n";
+            oss << "    predictor_top_k: " << resolved.predictor_top_k << "\n";
+            oss << "    shortlist_size: " << resolved.shortlist_size << "\n";
+            oss << "    include_prompt_tokens: " << (resolved.include_prompt_tokens ? "true" : "false") << "\n";
+        }
 
         if (benchmark_mode || !benchmark_json_output_path.empty())
         {
@@ -1619,6 +1669,8 @@ namespace llaminar2
             << mtp.graph_capacity_draft_tokens << "\n";
         oss << "    max_request_batch: " << mtp.max_request_batch << "\n";
         oss << "    verify_mode: " << mtpVerifyModeToString(mtp.verify_mode) << "\n";
+        oss << "    sidecar_dense_policy: "
+            << mtpSidecarDensePolicyToString(mtp.sidecar_dense_policy) << "\n";
         oss << "    terminal_head_policy: "
             << mtpTerminalHeadPolicyToString(mtp.terminal_head_policy) << "\n";
         oss << "    depth_policy: " << mtpDepthPolicyModeToString(mtp.depth_policy.mode) << "\n";
@@ -1688,6 +1740,103 @@ namespace llaminar2
     OrchestrationConfig OrchestrationConfig::defaults()
     {
         return OrchestrationConfig{};
+    }
+
+    bool mtpDraftDietPredictorExecutesOnCUDA(const OrchestrationConfig &config) noexcept
+    {
+        const auto domains = config.executionDomainDefinitions();
+        const auto domainAllCUDA = [&](const std::string &name) -> bool
+        {
+            for (const auto &dom : domains)
+            {
+                if (dom.name != name)
+                    continue;
+                if (dom.participants.empty())
+                    return false;
+                for (const auto &p : dom.participants)
+                {
+                    if (p.device_type != DeviceType::CUDA)
+                        return false;
+                }
+                return true;
+            }
+            return false;
+        };
+
+        // 1. ExpertOverlay / TieredOverlay: blk.48 executes strictly on continuation_domain (e.g., CUDA:0,1).
+        if (config.moe_routed_expert_plan &&
+            !config.moe_routed_expert_plan->continuation_domain.empty())
+        {
+            return domainAllCUDA(config.moe_routed_expert_plan->continuation_domain);
+        }
+
+        // 2. Pipeline Parallelism: blk.48 executes on the terminal stage (maximum last_layer).
+        if (!config.pp_stage_definitions.empty())
+        {
+            const PPStageDefinition *terminal = &config.pp_stage_definitions.front();
+            for (const auto &stage : config.pp_stage_definitions)
+            {
+                if (stage.last_layer > terminal->last_layer ||
+                    (stage.last_layer == terminal->last_layer && stage.stage_id > terminal->stage_id))
+                {
+                    terminal = &stage;
+                }
+            }
+            return domainAllCUDA(terminal->domain_name);
+        }
+
+        // 3. Single/TP named domains without PP/Overlay.
+        if (!domains.empty())
+        {
+            bool any_participant = false;
+            for (const auto &dom : domains)
+            {
+                for (const auto &p : dom.participants)
+                {
+                    any_participant = true;
+                    if (p.device_type != DeviceType::CUDA)
+                        return false;
+                }
+            }
+            return any_participant;
+        }
+
+        // 4. Explicit TP / device-map / single-rank placement.
+        if (!config.tp_devices.empty())
+        {
+            for (const auto &dev : config.tp_devices)
+            {
+                if (dev.device_type != DeviceType::CUDA)
+                    return false;
+            }
+            return true;
+        }
+        if (!config.device_map.empty())
+        {
+            for (const auto &[rank, dev] : config.device_map)
+            {
+                (void)rank;
+                if (dev.device_type != DeviceType::CUDA)
+                    return false;
+            }
+            return true;
+        }
+        if (config.device_for_this_rank.has_value())
+        {
+            return config.device_for_this_rank->device_type == DeviceType::CUDA;
+        }
+
+        // 5. Pre-selection automatic planning constraints (`--only-backends`).
+        if (config.automatic_planning.only_backends.has_value())
+        {
+            for (const auto backend : *config.automatic_planning.only_backends)
+            {
+                if (backend == DeviceType::CUDA)
+                    return true;
+            }
+            return false;
+        }
+        return false;
     }
 
 } // namespace llaminar2

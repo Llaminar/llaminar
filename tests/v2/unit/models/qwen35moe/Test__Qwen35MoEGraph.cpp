@@ -5590,6 +5590,124 @@ TEST(Test__Qwen35MoEGraph, PrefillRuntimeTableDoesNotRegisterDecodeHistogramSync
         << "Decode runtime-table sync should fail fast when no producer stream was recorded";
 }
 
+TEST(Test__Qwen35MoEGraph,
+     ObserveMappedOverlayRegistersRootRuntimeHistogramSyncOnly)
+{
+    auto make_mapped_plan = [](bool same_node) {
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled = true;
+        plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan->continuation_domain = "gpu_hot";
+        plan->shared_expert_domain = "gpu_hot";
+        plan->residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan->owner_order = RoutedExpertOwnerOrder::Ordinal;
+        plan->authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+        plan->continuation_domain_spec.logical_root_participant = 0;
+
+        RoutedExpertDomain hot;
+        hot.name = "gpu_hot";
+        hot.scope = ExecutionDomainScope::RANK_LOCAL;
+        hot.owner_rank = 0;
+        hot.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        hot.participants = {
+            GlobalDeviceAddress{.hostname = "n0", .numa_node = 0, .device_type = DeviceType::CUDA, .device_ordinal = 0},
+            GlobalDeviceAddress{.hostname = "n0", .numa_node = 0, .device_type = DeviceType::CUDA, .device_ordinal = 1},
+        };
+        RoutedExpertDomain cold;
+        cold.name = "cpu_cold";
+        cold.scope = ExecutionDomainScope::SINGLE;
+        cold.owner_rank = 1;
+        cold.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        cold.participants = {
+            GlobalDeviceAddress{.hostname = same_node ? "n0" : "n1", .numa_node = 1, .device_type = DeviceType::CPU, .device_ordinal = 0},
+        };
+        plan->domains = {hot, cold};
+        plan->routed_tiers = {
+            RoutedExpertTier{.name = "tier_0", .domain = "gpu_hot", .priority = 0, .resolved_live_experts_per_layer = {2}},
+            RoutedExpertTier{.name = "tier_1", .domain = "cpu_cold", .priority = 1, .fallback = true, .resolved_live_experts_per_layer = {2}},
+        };
+        plan->placements = {
+            RoutedExpertLayerPlacement{.layer = 0, .routed_expert_tier = {0, 0, 1, 1}},
+        };
+        return plan;
+    };
+
+    auto run_case = [&](MoERebalanceRuntimeMode mode,
+                        bool same_node,
+                        int device_ordinal,
+                        int tp_device_idx) -> uint64_t {
+        const auto plan = make_mapped_plan(same_node);
+        const auto owner_map = std::make_shared<MoEExpertOwnerMap>(MoEExpertOwnerMap::build(*plan));
+        DecodeExpertHistogramConfig hist_config;
+        hist_config.num_layers = 1;
+        hist_config.num_experts = 4;
+        hist_config.top_k = 2;
+        hist_config.window_size = 16;
+        hist_config.placement_ownership = owner_map;
+        DecodeExpertHistogram histogram(hist_config);
+
+        auto authority = std::make_shared<MoEOverlayResidencyAuthority>(
+            MoEOverlayResidencyAuthority::Config{
+                .initial_plan = *plan,
+                .model_metadata = MoERoutedExpertModelMetadata{
+                    .num_layers = 1,
+                    .num_experts = 4,
+                    .d_model = 4,
+                    .routed_intermediate_size = 4,
+                    .shared_intermediate_size = 4,
+                    .has_shared_expert = true,
+                    .routed_quant_type = "F32",
+                    .shared_quant_type = "F32",
+                },
+                .maintenance_mode = mode,
+                .histogram = &histogram,
+                .perf_device = "CUDA/CPU",
+            });
+        auto mpi = std::make_shared<MockMPIContext>(/*rank=*/0, /*world_size=*/2);
+        mpi->set_topology(MockMPITopology::createSimple(
+            /*rank=*/0, /*world_size=*/2, /*ranks_per_node=*/same_node ? 2 : 1));
+
+        GraphConfig config = makeMoEConfig();
+        config.n_layers = 1;
+        config.total_n_layers = 1;
+        config.moe.num_experts = 4;
+        config.moe.top_k = 2;
+        config.tp_device_idx = tp_device_idx;
+        config.moe.rebalance_config.mode = mode;
+        config.moe.routed_expert_plan = plan;
+        config.moe.overlay_mpi_ctx = mpi;
+        config.moe.expert_overlay_residency_authority = authority;
+
+        TestableQwen35MoEGraph graph_builder(config, nullptr);
+        graph_builder.setDecodeHistogramForTesting(&histogram);
+
+        DeviceMoERuntimeTable table(
+            DeviceId::cuda(device_ordinal), /*num_layers=*/1, /*num_experts=*/4,
+            /*top_k=*/2, /*mirror_to_device=*/false);
+        auto *layer_state = table.deviceLayerState(0);
+        layer_state->decode_histogram[0] = 5;
+        layer_state->decode_histogram[2] = 3;
+        layer_state->decode_histogram[3] = 2;
+        int fake_stream = 0;
+        table.recordDecodeHistogramProducerStream(&fake_stream);
+
+        graph_builder.registerRuntimeTableHistogramSyncForTesting(
+            "cuda:" + std::to_string(device_ordinal), &table);
+        EXPECT_TRUE(histogram.syncRuntimeHistograms());
+        return histogram.activationCount(0, 0) + histogram.activationCount(0, 1) +
+               histogram.activationCount(0, 2) + histogram.activationCount(0, 3);
+    };
+
+    // Mapped Observe on continuation logical root drains exact counts once.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/true, 0, 0), 10u);
+    // TP sibling on the same mapped topology must NOT double-register.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/true, 1, 1), 0u);
+    // Dynamic mode must never attach a host runtime-table drain.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Dynamic, /*same_node=*/true, 0, 0), 0u);
+    // Cross-node host-boundary overlay already publishes via MoEExpertDispatchStage.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/false, 0, 0), 0u);
+}
+
 TEST(Test__Qwen35MoEGraph, RuntimeHistogramProducerPolicyIsSemanticNotPhysicalM)
 {
     EXPECT_EQ(

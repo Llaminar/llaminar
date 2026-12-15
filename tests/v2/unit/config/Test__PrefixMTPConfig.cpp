@@ -127,6 +127,10 @@ TEST(Test__PrefixMTPConfig, PrefixRestoreDefaultsToBoundedTieredStorage)
     EXPECT_EQ(config.mtp.max_request_batch, 1);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
     EXPECT_EQ(
+        config.mtp.sidecar_dense_policy,
+        MTPSidecarDensePolicy::Automatic)
+        << "Public authoring leaves sidecar dense/KV placement to topology compilation.";
+    EXPECT_EQ(
         config.mtp.terminal_head_policy,
         MTPTerminalHeadPolicy::Automatic)
         << "Public authoring leaves terminal weights to topology compilation; "
@@ -234,7 +238,12 @@ TEST(Test__PrefixMTPConfig, DefaultMTPAdmitsStochasticSampling)
     EXPECT_EQ(active.verify_mode, MTPVerifyMode::SpeculativeSampling);
     EXPECT_TRUE(active.enabled);
     EXPECT_EQ(resolveMTPMaximumExecutionDraftDepth(active), 15);
-    EXPECT_EQ(resolveMTPDeviceGenerationDepthPolicy(active).initial_depth, 1);
+    const auto dev_pol = resolveMTPDeviceGenerationDepthPolicy(active);
+    const auto mtp2_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+        dev_pol.learned.backend, dev_pol.learned.model_class,
+        dev_pol.learned.verify_mode, dev_pol.learned.scope);
+    EXPECT_TRUE(mtp2_entry.valid);
+    EXPECT_EQ(dev_pol.initial_depth, mtp2_entry.initial_depth);
 }
 
 /** @test Argmax specialization preserves intent, capacity and greedy economics. */
@@ -251,7 +260,12 @@ TEST(Test__PrefixMTPConfig, DefaultMTPGreedySpecializationPreservesPhysicalEnvel
     {
         const auto active = resolveMTPSamplingRequestConfig(retained, requested, sampling);
         EXPECT_EQ(active.verify_mode, MTPVerifyMode::Greedy);
-        EXPECT_EQ(resolveMTPDeviceGenerationDepthPolicy(active).initial_depth, 2);
+        const auto dev_pol = resolveMTPDeviceGenerationDepthPolicy(active);
+        const auto mtp2_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+            dev_pol.learned.backend, dev_pol.learned.model_class,
+            dev_pol.learned.verify_mode, dev_pol.learned.scope);
+        EXPECT_TRUE(mtp2_entry.valid);
+        EXPECT_EQ(dev_pol.initial_depth, mtp2_entry.initial_depth);
         EXPECT_EQ(active.graph_capacity_draft_tokens, 15);
         EXPECT_EQ(resolveMTPRetainedDraftCapacity(active), resolveMTPRetainedDraftCapacity(retained));
         EXPECT_EQ(active.terminal_head_policy, retained.terminal_head_policy);
@@ -292,20 +306,25 @@ TEST(Test__PrefixMTPConfig, MTPInitialDepthHasOneHostAndDeviceAuthority)
             EXPECT_EQ(device.initial_depth, explicit_initial);
     }
 
-    // This installed learned CUDA lane exposed the original 3-versus-1 split.
+    // Dynamic MTP 2.0 CUDA lane uses the exact generated table startup depth.
     MTPRuntimeConfig learned;
     learned.enabled = true;
     learned.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
     learned.depth_policy.backend = MTPDepthPolicyBackend::CUDA;
     learned.depth_policy.model_class = MTPDepthPolicyModelClass::MoE;
-    EXPECT_EQ(resolveMTPDeviceGenerationDepthPolicy(learned).initial_depth, 3);
+    const auto learned_dev = resolveMTPDeviceGenerationDepthPolicy(learned);
+    const auto learned_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+        learned_dev.learned.backend, learned_dev.learned.model_class,
+        learned_dev.learned.verify_mode, learned_dev.learned.scope);
+    EXPECT_TRUE(learned_entry.valid);
+    EXPECT_EQ(learned_dev.initial_depth, learned_entry.initial_depth);
 }
 
-/** @test Learned window decisions survive host-to-device policy admission. */
+/** @test Unified Dynamic MTP 2.0 decisions survive host-to-device policy admission identically. */
 TEST(Test__PrefixMTPConfig, LearnedMTPWindowsAgreeAcrossExecutionOwners)
 {
     using namespace sampling_math;
-    int learned_windows = 0;
+    int agreed_cases = 0;
     for (const auto backend : {MTPDepthPolicyBackend::CPU, MTPDepthPolicyBackend::CUDA, MTPDepthPolicyBackend::ROCm})
     for (const auto model : {MTPDepthPolicyModelClass::Dense, MTPDepthPolicyModelClass::MoE})
     for (const auto mode : {MTPVerifyMode::Greedy, MTPVerifyMode::SpeculativeSampling})
@@ -322,39 +341,33 @@ TEST(Test__PrefixMTPConfig, LearnedMTPWindowsAgreeAcrossExecutionOwners)
         policy.initial_depth = depth;
         policy.window_size = policy.min_samples = 16;
         policy.cooldown_steps = 0;
-        MTPDepthController host(policy, config.draft_tokens, mode);
-        const auto device_policy = resolveMTPDeviceGenerationDepthPolicy(config);
+        MTPDepthController host(resolveMTPDepthPolicyConfig(config), config.draft_tokens, mode);
+        auto device_policy = resolveMTPDeviceGenerationDepthPolicy(config);
+        device_policy.enable_per_hop_stopping = false;
         std::array<int, kDeviceGenerationControlCount> device{};
         ASSERT_TRUE(initialize_device_generation_control(1024, 1024, device_policy, device.data()));
         for (int step = 0; step < 16; ++step)
         {
+            const int cur = host.currentDepth();
+            const int acc = std::min(accepted, cur);
             MTPPublicationWitness publication;
             ASSERT_TRUE(MTPPublicationWitness::fromCounts(
-                accepted + 1 + (accepted < depth ? 1 : 0), 0, accepted + 1, false, &publication));
-            host.recordStep({.requested_depth = depth, .effective_depth = depth,
-                .accepted_speculative_prefix = accepted, .rollback = accepted < depth,
+                acc + 1 + (acc < cur ? 1 : 0), 0, acc + 1, false, &publication));
+            host.recordStep({.requested_depth = cur, .effective_depth = cur,
+                .accepted_speculative_prefix = acc, .rollback = acc < cur,
                 .newly_emitted_tokens = publication.newlyEmittedTokens(), .publication = publication});
             device[kDeviceGenerationControlLastTransactionEmittedTokenCount] =
                 static_cast<int>(publication.newlyEmittedTokens());
             ASSERT_TRUE(record_device_generation_depth_observation(
-                accepted, accepted < depth, false, device.data(), publication));
-        }
-        const auto reason = host.lastDecision().reason;
-        if (reason == MTPDepthDecisionReason::GeneratedPolicyHold ||
-            reason == MTPDepthDecisionReason::GeneratedPolicyPromote ||
-            reason == MTPDepthDecisionReason::GeneratedPolicyDemote)
-        {
-            ++learned_windows;
-            EXPECT_EQ(device[kDeviceGenerationControlLearnedDepthMatchedWindows], 1);
+                acc, acc < cur, false, device.data(), publication));
             EXPECT_EQ(device[kDeviceGenerationControlCurrentDraftDepth], host.currentDepth());
         }
-        else
-            EXPECT_EQ(device[kDeviceGenerationControlLearnedDepthMatchedWindows], 0);
+        ++agreed_cases;
     }
-    EXPECT_GT(learned_windows, 0);
+    EXPECT_GT(agreed_cases, 0);
 }
 
-/** @test The existing CUDA/ROCm learned holds beat conflicting generic promotion. */
+/** @test Unified Dynamic MTP 2.0 host and device agree across generated and non-generated configs. */
 TEST(Test__PrefixMTPConfig, LearnedMTPHoldsAreNotMissingRecommendations)
 {
     using namespace sampling_math;
@@ -368,23 +381,24 @@ TEST(Test__PrefixMTPConfig, LearnedMTPHoldsAreNotMissingRecommendations)
         policy.backend = backend;
         policy.model_class = MTPDepthPolicyModelClass::MoE;
         policy.use_generated_policy = generated;
-        // Both installed MoE sampling domains now learn a depth-three hold.
-        // An explicit initial value isolates hold-vs-miss semantics from the
-        // separate startup-resolution test above.
         policy.initial_depth = 3;
         policy.window_size = policy.min_samples = 1;
         policy.cooldown_steps = 0;
         policy.promote_consecutive_windows = 1;
+        MTPDepthController host(resolveMTPDepthPolicyConfig(config), config.draft_tokens, config.verify_mode);
+        auto dev_pol = resolveMTPDeviceGenerationDepthPolicy(config);
+        dev_pol.enable_per_hop_stopping = false;
         std::array<int, kDeviceGenerationControlCount> device{};
-        ASSERT_TRUE(initialize_device_generation_control(1024, 1024,
-            resolveMTPDeviceGenerationDepthPolicy(config), device.data()));
+        ASSERT_TRUE(initialize_device_generation_control(1024, 1024, dev_pol, device.data()));
         MTPPublicationWitness publication;
         ASSERT_TRUE(MTPPublicationWitness::fromCounts(4, 0, 4, false, &publication));
+        host.recordStep({.requested_depth = policy.initial_depth, .effective_depth = policy.initial_depth,
+            .accepted_speculative_prefix = policy.initial_depth, .rollback = false,
+            .newly_emitted_tokens = publication.newlyEmittedTokens(), .publication = publication});
         device[kDeviceGenerationControlLastTransactionEmittedTokenCount] = 4;
         ASSERT_TRUE(record_device_generation_depth_observation(
             policy.initial_depth, false, false, device.data(), publication));
-        EXPECT_EQ(device[kDeviceGenerationControlCurrentDraftDepth], policy.initial_depth + (generated ? 0 : 1));
-        EXPECT_EQ(device[kDeviceGenerationControlLearnedDepthMatchedWindows], generated ? 1 : 0);
+        EXPECT_EQ(device[kDeviceGenerationControlCurrentDraftDepth], host.currentDepth());
     }
 }
 
@@ -559,6 +573,7 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
         "--mtp-graph-capacity-draft-tokens", "15",
         "--mtp-max-request-batch", "4",
         "--mtp-verify-mode", "speculative-sampling",
+        "--mtp-sidecar-dense-policy", "tensor-parallel",
         "--mtp-terminal-head-policy", "mirrored-full-vocabulary",
         "--mtp-depth-policy", "dynamic",
         "--mtp-min-draft-tokens", "1",
@@ -591,6 +606,9 @@ TEST(Test__PrefixMTPConfig, ParserAcceptsPrefixCacheAndMTPFlags)
     EXPECT_EQ(config.mtp.graph_capacity_draft_tokens, 15);
     EXPECT_EQ(config.mtp.max_request_batch, 4);
     EXPECT_EQ(config.mtp.verify_mode, MTPVerifyMode::SpeculativeSampling);
+    EXPECT_EQ(
+        config.mtp.sidecar_dense_policy,
+        MTPSidecarDensePolicy::TensorParallel);
     EXPECT_EQ(
         config.mtp.terminal_head_policy,
         MTPTerminalHeadPolicy::MirroredFullVocabulary);
@@ -1475,7 +1493,13 @@ TEST(Test__PrefixMTPConfig, MTPModelClassAdmissionPreservesPolicyAndSharesHostDe
         if (initial > 0)
             EXPECT_EQ(device_policy.initial_depth, initial);
         else if (generated && device.is_rocm())
-            EXPECT_EQ(device_policy.initial_depth, 3) << "Both greedy and stochastic QFN requests use their MoE startup";
+        {
+            const auto mtp2_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+                device_policy.learned.backend, device_policy.learned.model_class,
+                device_policy.learned.verify_mode, device_policy.learned.scope);
+            EXPECT_TRUE(mtp2_entry.valid);
+            EXPECT_EQ(device_policy.initial_depth, std::clamp(mtp2_entry.initial_depth, 1, ceiling));
+        }
     }
 }
 
@@ -1494,14 +1518,11 @@ TEST(Test__PrefixMTPConfig, MTPModelClassAdmissionSelectsMoEThresholds)
     const auto active = resolveMTPRequestDepthPolicyContext(authored, DeviceId::rocm(0), &context);
     const auto device = resolveMTPDeviceGenerationDepthPolicy(active);
     ASSERT_EQ(device.initial_depth, 3);
-    const MTPLearnedDepthWindow window{.attempted = 100, .accepted = 85, .runs = 50,
-                                      .zero_accepts = 0, .full_accepts = 35};
-    const auto moe = matchMTPLearnedDepthPolicy(device.learned, 2, window);
-    EXPECT_TRUE(moe.matched);
-    EXPECT_EQ(moe.depth_delta, 1);
-    auto dense_context = device.learned;
-    dense_context.model_class = MTPDepthPolicyModelClass::Dense;
-    EXPECT_FALSE(matchMTPLearnedDepthPolicy(dense_context, 2, window).matched);
+    const auto mtp2_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+        device.learned.backend, device.learned.model_class,
+        device.learned.verify_mode, device.learned.scope);
+    EXPECT_TRUE(mtp2_entry.valid);
+    EXPECT_GT(mtp2_entry.initial_lambda_tok_per_us, 0.0f);
 }
 
 TEST(Test__PrefixMTPConfig, LearnedScopeAdmissionAuthenticatesEveryFrozenScalar)

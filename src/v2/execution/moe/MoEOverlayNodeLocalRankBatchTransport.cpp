@@ -1337,7 +1337,9 @@ namespace llaminar2
             const auto prefill_wire_policy =
                 (config.enable_gpu_prefill_fp16_wire &&
                  return_role == MoEOverlayActivationReturnRole::Ordinary)
-                    ? MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16
+                    ? (config.enable_gpu_decode_fixed_point_return
+                           ? MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles
+                           : MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)
                     : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
             if (prefill_wire_policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical)
                 nonce = fnv1a(nonce, &prefill_wire_policy, sizeof(prefill_wire_policy));

@@ -184,6 +184,7 @@ namespace llaminar2
         /** @brief Parse one real GGUF (including split metadata), failing on invalid input. */
         explicit PlanningModelSource(const std::string &model_path,
             const std::optional<SharedPredictorGGUFSource> &predictor = {},
+            bool predictor_repack_q4_0 = false,
             PlanningPairPublication publication = PlanningPairPublication::RecurrentOnly);
         /** @brief Retire the metadata loader before its factory and MPI context. */
         ~PlanningModelSource();

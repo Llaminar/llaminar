@@ -9,6 +9,7 @@
  * setup; failed recording never becomes execution evidence.
  */
 #include "QwenSparseAttentionStage.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 #include "../../../../kernels/KernelFactory.h"
@@ -142,6 +143,23 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
             else add(a.priorPartial,bytes(4,128),Access::Input,"prior_partial");
             add(a.pooledKeys,bytes(a.blockCapacity,128),Access::Input,"pooled_keys",true);
             add(a.pooledKeys,bytes(a.blockCapacity,128),Access::Output,"pooled_keys");
+            if (a.pooledKeysQ8) {
+                require(qwen4exp::supportsQwenSparseQ8Screening(device().type) &&
+                        a.pooledKeysQ8->buffer == BufferId::QFN_QSA_POOLED_KEYS_Q8 &&
+                        a.pooledKeysQ8->byteOffset % alignof(qwen4exp::QwenSparsePoolQ8Record) == 0,
+                    "QSA indexer Q8 pool sidecar requires a Phase 2A Q8-capable backend and aligned QFN_QSA_POOLED_KEYS_Q8 binding");
+                const auto q8PoolBytes = bytes(a.blockCapacity, sizeof(qwen4exp::QwenSparsePoolQ8Record) / 4);
+                add(*a.pooledKeysQ8, q8PoolBytes, Access::Input, "pooled_keys_q8", true);
+                add(*a.pooledKeysQ8, q8PoolBytes, Access::Output, "pooled_keys_q8");
+            }
+            if (a.queryQ8Meta) {
+                require(qwen4exp::supportsQwenSparseQ8Screening(device().type) && a.pooledKeysQ8.has_value() &&
+                        a.queryQ8Meta->buffer == BufferId::QFN_QSA_QUERY_Q8_META &&
+                        a.queryQ8Meta->byteOffset % alignof(qwen4exp::QwenSparseQueryQ8Meta) == 0,
+                    "QSA indexer Q8 query metadata requires a Phase 2A Q8-capable backend, paired Q8 pool sidecar, and 16B-aligned QFN_QSA_QUERY_Q8_META");
+                if (!noRanking)
+                    add(*a.queryQ8Meta, bytes(m, sizeof(qwen4exp::QwenSparseQueryQ8Meta) / 4), Access::Output, "query_q8_meta");
+            }
             if (!noRanking) addWeight(a.queryNorm,128,"query_norm");
             addWeight(a.keyNorm,128,"key_norm");
             if(a.rotarySource==qwen4exp::QwenSparseRotarySource::TablePlanes) {
@@ -161,6 +179,8 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
         },
         [&](const SelectedAttention &a) {
             qwen4exp::validateQwenSparseAttentionArithmetic(a.arithmetic,device().type);
+            if (a.native.cache.k_precision() == ActivationPrecision::Q8_1)
+                a.native.cache.configureQ81KeyCachePolicy(a.native.keyPolicy);
             if(a.executionPhase)require(*a.executionPhase==ForwardExecutionPhase::Prefill || *a.executionPhase==ForwardExecutionPhase::Decode,
                 "QSA selected stage requires a known original execution phase");
             const int decodeRows=qwen4exp::qwenSparseAttentionDecodeRowCapacity(a.retainedMtpCandidateRows);
@@ -171,6 +191,13 @@ QwenSparseAttentionStage::QwenSparseAttentionStage(Params params)
                 require(a.native.cache.k_precision()==ActivationPrecision::FP16 && a.native.cache.v_precision()==ActivationPrecision::FP16 &&
                     (!a.native.keyPolicy.transformsOnRead() || a.keyRotaryDim==64),
                     "QSA fp16_tile requires native FP16 K/V and the explicit 64-coordinate pre-RoPE policy");
+            if(a.kvRotation)
+                require(device().is_cpu() &&
+                    a.native.cache.k_precision()==ActivationPrecision::Q16_1 &&
+                    a.native.cache.v_precision()==ActivationPrecision::Q16_1 &&
+                    a.kvRotation->total_dim()==qwen4exp::QwenSparseHeadDim &&
+                    a.kvRotation->block_dim()==qwen4exp::QwenSparseHeadDim,
+                    "QSA kvRotation requires CPU Q16_1 native K/V banks with exact 256-dim rotation");
             require(a.queryHeads > 0 && a.kvHeads > 0 && a.queryHeadStart >= 0 && a.kvHeadStart >= 0 &&
                 a.queryHeadStart+a.queryHeads <= 24 && a.kvHeadStart+a.kvHeads <= 2 &&
                 a.queryHeadStart/12 >= a.kvHeadStart && (a.queryHeadStart+a.queryHeads-1)/12 < a.kvHeadStart+a.kvHeads,
@@ -400,7 +427,9 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.block_capacity=a.blockCapacity,
                 .position_capacity=a.positionCapacity,.rotary_dim=a.rotaryDim,.norm_epsilon=a.epsilon,.representation=a.representation,.rotary_source=a.rotarySource,.rope_theta=a.ropeTheta,.inverse_frequencies=indexerFrequencies_,
                 .transaction_prior=a.transactionPrior ? transactionPrior(*a.transactionPrior) : nullptr,
-                .pool_selection=a.poolSelection,.query_demand=a.queryDemand},stream);
+                .pool_selection=a.poolSelection,.query_demand=a.queryDemand,.prepooled_raw_keys=a.prepooledRawKeys,.terminal_row_only=a.terminalRowOnly,
+                .pooled_keys_q8=a.pooledKeysQ8 ? pointer<qwen4exp::QwenSparsePoolQ8Record>(*a.pooledKeysQ8,Access::Output) : nullptr,
+                .query_q8_meta=(!noRanking && a.queryQ8Meta) ? pointer<qwen4exp::QwenSparseQueryQ8Meta>(*a.queryQ8Meta,Access::Output) : nullptr},stream);
         },
         [&](const SelectedAttention &a) {
             auto kv = a.native.cache.acquireSparseAttentionNativeView(a.native.layer,a.native.sequence,
@@ -416,7 +445,8 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
                 .gpu_partials=a.gpuPartials ? pointer<qwen4exp::QwenSparseAttentionPartial>(*a.gpuPartials,Access::Output) : nullptr,
                 .observations=a.observations ? pointer<qwen4exp::QwenSparseAttentionObservation>(*a.observations,Access::Output) : nullptr,
                 .row_capacity=params_.rowCapacity,.token_capacity=params_.tokenCapacity,.query_heads=a.queryHeads,.kv_heads=a.kvHeads,
-                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic},stream);
+                .query_head_start=a.queryHeadStart,.kv_head_start=a.kvHeadStart,.arithmetic=a.arithmetic,.kv_rotation=a.kvRotation,
+                .terminal_row_only=a.terminalRowOnly},stream);
             if (device().is_cpu())
                 publishAttentionProgram("qsa", "attention_program_executions", "execute");
         },
@@ -434,6 +464,32 @@ bool QwenSparseAttentionStage::execute(IDeviceContext *context)
         }
     },params_.operation);
     return true;
+}
+
+void QwenSparseAttentionStage::enablePrepooledRawKeys()
+{
+    auto *indexer = std::get_if<Indexer>(&params_.operation);
+    require(indexer != nullptr && !indexer->transactionPrior.has_value() &&
+                indexer->representation == qwen4exp::QwenSparseScalar::FP32,
+            "QSA prepooled raw keys require an ordinary FP32 Indexer stage without verifier prior");
+    indexer->prepooledRawKeys = true;
+}
+
+void QwenSparseAttentionStage::enableTerminalRowOnly()
+{
+    if (auto *indexer = std::get_if<Indexer>(&params_.operation))
+    {
+        require(!indexer->transactionPrior.has_value(),
+                "QSA terminal-row-only indexer requires an ordinary prefill stage without verifier prior");
+        indexer->terminalRowOnly = true;
+        return;
+    }
+    if (auto *attention = std::get_if<SelectedAttention>(&params_.operation))
+    {
+        attention->terminalRowOnly = true;
+        return;
+    }
+    require(false, "QSA terminal-row-only mode requires an Indexer or SelectedAttention stage");
 }
 
 bool QwenSparseAttentionStage::hasVerifierStateCapture() const
@@ -574,6 +630,10 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
     if(indexer) {
         mix(static_cast<uint64_t>(device().type));mix(device().ordinal);
         mix(static_cast<uint64_t>(indexer->poolSelection));mix(static_cast<uint64_t>(indexer->queryDemand));mix(indexer->transactionPrior.has_value());
+        mix(static_cast<uint64_t>(indexer->prepooledRawKeys));
+        mix(static_cast<uint64_t>(indexer->terminalRowOnly));
+        mix(static_cast<uint64_t>(indexer->pooledKeysQ8.has_value()));
+        mix(static_cast<uint64_t>(indexer->queryQ8Meta.has_value()));
         mix(indexer->blockCapacity);mix(indexer->positionCapacity);mix(indexer->rotaryDim);
         mix(std::bit_cast<uint32_t>(indexer->epsilon));mix(std::bit_cast<uint32_t>(indexer->ropeTheta));
         mix(static_cast<uint64_t>(indexer->representation));mix(static_cast<uint64_t>(indexer->rotarySource));
@@ -598,6 +658,8 @@ uint64_t QwenSparseAttentionStage::graphCaptureVariantSignature() const
         mix(attention->queryHeadStart);mix(attention->kvHeadStart);
         mix(attention->keyPositionCapacity);mix(attention->keyRotaryDim);
         mix(static_cast<uint64_t>(attention->keyRotarySource));
+        mix(reinterpret_cast<std::uintptr_t>(attention->kvRotation));
+        mix(static_cast<uint64_t>(attention->terminalRowOnly));
         for(const auto& weight:weights_){mix(reinterpret_cast<std::uintptr_t>(weight.tensor));mix(weight.elements);}
     }
     if(retained) {
@@ -680,7 +742,9 @@ StageDumpInfo QwenSparseAttentionStage::buildDumpInfoImpl() const
         // The score bank is private workspace: neither its unwritten short-
         // context bytes nor its causal padding are semantic stage outputs.
         // Keep its arena/coherence contract, but never validate or snapshot it.
-        if (std::string_view(a.name) == "scores") continue;
+        if (std::string_view(a.name) == "scores" ||
+            std::string_view(a.name) == "pooled_keys_q8" ||
+            std::string_view(a.name) == "query_q8_meta") continue;
         const auto *base=static_cast<const std::byte *>(a.tensor->raw_data());
         const void *data=base ? base+a.offset : nullptr;
         std::size_t rows=1,columns=a.bytes/4;

@@ -1529,8 +1529,7 @@ namespace llaminar2
                 params_.lane.shared_dispatch_hidden_rows_fp32 != nullptr &&
                 params_.lane.shared_dispatch_consumer_count > 1u &&
                 params_.lane.shared_dispatch_consumer_count <= 32u &&
-                lanePrefillWirePolicy(params_.lane) ==
-                    MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+                moeOverlayWirePolicyUsesSharedSingleRowHidden(lanePrefillWirePolicy(params_.lane));
             launched =
                 moe_kernel_->consumeSingleRowMoEOverlayActivationDispatch(
                     packetLaunchContext(stream),
@@ -2744,8 +2743,7 @@ namespace llaminar2
         if (lanes.size() > 1u && lanes.size() <= 32u &&
             lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
             lanes.front().shared_dispatch_consumer_count == lanes.size() &&
-            lanePrefillWirePolicy(lanes.front()) ==
-                MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)
+            moeOverlayWirePolicyUsesSharedSingleRowHidden(lanePrefillWirePolicy(lanes.front())))
         {
             const bool uniform_shared_group = std::all_of(
                 lanes.begin(), lanes.end(),
@@ -2753,8 +2751,7 @@ namespace llaminar2
                     return lane.shared_dispatch_hidden_rows_fp32 ==
                                lanes.front().shared_dispatch_hidden_rows_fp32 &&
                            lane.shared_dispatch_consumer_count == lanes.size() &&
-                           lanePrefillWirePolicy(lane) ==
-                               MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+                           lanePrefillWirePolicy(lane) == lanePrefillWirePolicy(lanes.front());
                 });
             if (uniform_shared_group)
                 shared_single_row_hidden = lanes.front().shared_dispatch_hidden_rows_fp32;

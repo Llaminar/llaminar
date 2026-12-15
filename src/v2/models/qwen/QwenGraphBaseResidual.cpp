@@ -15,6 +15,7 @@
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #ifdef HAVE_ROCM
 #include "../qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
 #endif
 #include "../../loaders/PreparedWeightStore.h"
 #include "../../tensors/NativeQuantisedFormatInfo.h"
@@ -264,7 +265,8 @@ ResidualBlockRead QwenGraphBase::addBranchBlockRead(
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -365,12 +367,19 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
         throw std::invalid_argument("Dense0 KV-only HC read must retain its original rows and participant");
     const auto prepared_read=readWeights(predictor ? predictor->weights().fa_block.flash_next.attention :
         layerWeightBindingsForGraph(layer_idx).flash_next.attention,prepared_weight_store_,device);
+    // Large shifted-prefill buckets (rows > 16) use ordinary fast prefill GEMM
+    // with device-counted live rows on HC read_down while retaining exact
+    // TwoTermQ8 live-row correction on read_up; M <= 16 keeps exact decode-
+    // equivalent verifier arithmetic.
+    const bool predictor_decode_equivalent = predictor && rows <= 16;
     auto context=mixerContext(config_, mpi_ctx_.get(), prefix + "hc_attn_", prefix + "attn_norm",
         predictor ? predictor->rows().primitives() : modelExtensionRows(rows,device),device,
-        predictor ? std::optional{predictor->rows().tokens()} : std::nullopt);
-    if (predictor) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
+        predictor_decode_equivalent ? std::optional{predictor->rows().tokens()} : std::nullopt);
+    if (predictor_decode_equivalent) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
     else if (usesHCUpCorrection(config_,prepared_read.up))
-        context.upProjectionRows = singleRequestProjectionQueryRows(rows, device);
+        context.upProjectionRows = predictor
+            ? std::optional{predictor->rows().tokens()}
+            : singleRequestProjectionQueryRows(rows, device);
     if(!predictor&&config_.qfn_hc_norm_q8_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -399,7 +408,8 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
     }
     if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -462,7 +472,8 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
     }
     if(device.is_gpu()&&rows==1&&forward_input_construction_&&
        forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
-       forward_input_construction_->execution_role==ForwardExecutionRole::MainInference&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
        context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
        usesHCUpCorrection(config_,prepared_read.up)&&
        context.readExecution==Qwen4ExpHCReadExecution::Staged&&
@@ -483,11 +494,23 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         readBuffers(buffers_.layer_buffers, hidden, input_buffer_id,
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
-    if (device.is_gpu() && rows > 1 && forward_input_construction_ &&
-        forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
-        (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
-         forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition) &&
-        !dependency.empty())
+#ifdef HAVE_ROCM
+    if (device.is_rocm() && config_.usesMTPGroupedDecodeEquivalentRows() &&
+        lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
+    {
+        return terminal;
+    }
+#endif
+    const bool lower_tail_write_norm = !dependency.empty() && forward_input_construction_ &&
+        ((device.is_gpu() && rows > 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)) ||
+         (device.is_rocm() && rows == 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)));
+    if (lower_tail_write_norm)
     {
         (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);
     }

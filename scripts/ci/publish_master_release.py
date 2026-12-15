@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 ## @file publish_master_release.py
-# @brief Promote one PR-certified RC image pair after its merge to master.
-"""Promote one PR-certified RC image pair after its merge to master.
+# @brief Publish a vetted release tag on a certified master commit and alias its exact images.
+"""Publish a vetted release tag on a certified master commit and alias its exact images.
 
-The master merge may be a squash commit, so its commit ID need not equal the
-image's admitted develop source ID. Its *tree* must match exactly. Preflight, numerical panels, coding and benchmarks
-are revalidated from the successful PR run's compact artifacts before any
-image alias or GitHub release is written. Mutable master tags move last;
-date and full-master-SHA tags remain stable evidence of what was released.
+Full releases are vetted tags anchored directly on protected ``master`` history.
+Preflight, numerical panels, OpenCode stress and benchmarks are revalidated from
+the successful ``release-certification.yml`` run's compact artifacts before any
+release image tag or GitHub release is written. Mutable ``master`` tags stay
+bound to the certified runtime pair; version/date tags and full-SHA tags remain
+immutable evidence of what was released.
 """
 from __future__ import annotations
 
@@ -22,14 +23,17 @@ import sys
 
 from production_artifacts import digest, write_json
 import run_published_image_suite as suite
-from run_develop_image_gate import remote_image_id
-from wait_for_develop_image_gate import github_json
+from run_image_gate import remote_image_id
+from wait_for_master_image_gate import github_json
 from opencode_evidence import validate_matrix as validate_coding_matrix
-import release_candidate
+import release_source
 from release_accuracy_evidence import admit_accuracy
 
 ROOT = Path(__file__).resolve().parents[2]
 DATE_TAG = re.compile(r"(?P<day>\d{4}-\d{2}-\d{2})\.(?P<sequence>[1-9]\d*)")
+RELEASE_TAG = re.compile(
+    r"(?:v[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9._-]+)?|\d{4}-\d{2}-\d{2}\.[1-9]\d*)"
+)
 
 
 def git(*arguments: str) -> str:
@@ -37,99 +41,51 @@ def git(*arguments: str) -> str:
     return subprocess.check_output(["git", *arguments], cwd=ROOT, text=True).strip()
 
 
-def merged_rc_pr(repository: str, master_sha: str) -> dict:
-    """Find the merged RC PR by its exact master commit identity.
-
-    GitHub's commit-to-PR index may omit a newly created squash commit even
-    after the PR itself publishes ``merge_commit_sha``. The closed-PR listing
-    is a second view of the same typed merge identity, not a weaker match on
-    commit message text or branch names alone.
-    """
-    def matches(pr: dict) -> bool:
-        return (bool(pr.get("merged_at"))
-                and pr.get("merge_commit_sha") == master_sha
-                and release_candidate.is_rc(pr.get("head", {}).get("ref", ""))
-                and pr.get("base", {}).get("ref") == "master"
-                and pr.get("head", {}).get("repo", {}).get("full_name", "").lower()
-                == repository.lower())
-
-    matched = [pr for pr in github_json(f"repos/{repository}/commits/{master_sha}/pulls")
-               if matches(pr)]
-    if not matched:
-        # Only the exact merge SHA may admit a listing candidate. Stop once
-        # the recent closed-PR inventory ends; never guess from a squash title.
-        for page in range(1, 21):
-            candidates = github_json(f"repos/{repository}/pulls", "state=closed",
-                                     "base=master", "sort=updated", "direction=desc",
-                                     "per_page=100", f"page={page}")
-            matched.extend(pr for pr in candidates if matches(pr))
-            if matched or len(candidates) < 100:
-                break
-    if len(matched) != 1:
-        raise ValueError("master commit is not one merged same-repository rc/* PR")
-    return matched[0]
-
-
-def certified_pr_run(repository: str, number: int, rc_sha: str, rc_branch: str) -> dict:
-    """Find the successful PR workflow whose run-name pins both PR and head."""
-    title = f"master PR #{number} — {rc_sha}"
+def certified_release_run(repository: str, master_sha: str) -> dict:
+    """Find the successful release-certification.yml run for this exact master commit."""
+    title = f"release certification — {master_sha}"
     for page in range(1, 21):
         response = github_json(
-            f"repos/{repository}/actions/workflows/master-pr-certification.yml/runs",
-            "event=pull_request", f"branch={rc_branch}", "per_page=100", f"page={page}")
+            f"repos/{repository}/actions/workflows/release-certification.yml/runs",
+            "event=workflow_dispatch", "branch=master", "per_page=100", f"page={page}")
         runs = response.get("workflow_runs", [])
         matching = [run for run in runs if run.get("display_title") == title
-                    and run.get("event") == "pull_request"
-                    and run.get("head_branch") == rc_branch
+                    and run.get("event") == "workflow_dispatch"
+                    and run.get("head_branch") == "master"
                     and run.get("status") == "completed"
                     and run.get("conclusion") == "success"]
         if matching:
             return matching[0]
         if len(runs) < 100:
             break
-    raise ValueError("merged PR has no successful exact-RC preflight/accuracy/coding/benchmark gate")
+    raise ValueError("master commit has no successful release-certification preflight/accuracy/coding/benchmark run")
 
 
-def fetch_rc_head(pr: dict) -> None:
-    """Fetch the immutable PR head even after GitHub auto-deletes its RC branch.
-
-    Squash merges do not retain the head commit in master ancestry. GitHub's
-    read-only pull ref preserves the original source; the exact PR metadata SHA
-    must still match before any tree or lineage validation uses that object.
-    """
-    number = int(pr['number'])
-    if number <= 0:
-        raise ValueError('invalid merged RC pull-request identity')
-    subprocess.run(['git', 'fetch', '--no-tags', 'origin', f'refs/pull/{number}/head'], cwd=ROOT, check=True)
-    if git('rev-parse', 'FETCH_HEAD') != pr['head']['sha']:
-        raise ValueError('saved RC pull ref differs from the merged PR head')
-
-
-def download_proof(repository: str, run_id: int, number: int,
-                   rc_sha: str, output: Path) -> dict[str, Path]:
-    """Download all independently authenticated phases from one exact RC run."""
+def download_proof(repository: str, run_id: int, master_sha: str,
+                   output: Path) -> dict[str, Path]:
+    """Download all independently authenticated phases from one exact certification run."""
     result = {}
-    for lane in ('rc-source', 'preflight', 'accuracy', 'opencode', 'benchmarks', 'release-eligibility'):
+    for lane in ('source', 'preflight', 'accuracy', 'opencode', 'benchmarks', 'release-eligibility'):
         destination = output / lane
         destination.mkdir()
         subprocess.run(['gh', 'run', 'download', str(run_id), '--repo', repository,
-                        '--name', f'pr-{lane}-{number}-{rc_sha}', '--dir', str(destination)], check=True)
+                        '--name', f'release-{lane}-{master_sha}', '--dir', str(destination)], check=True)
         result[lane] = destination
     return result
 
 
 def validate_proof(preflight_directory: Path, benchmark_directory: Path,
-                   repository: str, rc_sha: str, master_tree: str, *, coding_directory: Path,
-                   accuracy_directory: Path, source_directory: Path, rc_branch: str) -> dict:
-    """Replay frozen lineage and the preflight → accuracy → stress → benchmark chain."""
+                   repository: str, master_sha: str, master_tree: str, *, coding_directory: Path,
+                   accuracy_directory: Path, source_directory: Path) -> dict:
+    """Replay master source lineage and the preflight → accuracy → stress → benchmark chain."""
     source = json.loads((source_directory / 'source.json').read_text())
-    develop_sha = release_candidate.validate(source, repository, rc_branch, rc_sha, master_tree)
+    admitted_sha = release_source.validate(source, repository, master_sha, master_tree)
     pair = json.loads((preflight_directory / 'images.json').read_text())
     suite.validate_pair(pair)
-    if (pair.get('repository', '').lower() != repository.lower() or pair.get('branch') != 'develop'
-            or pair['source']['revision'] != develop_sha or pair['source']['tree'] != master_tree
-            or pair.get('workflow_revision') != develop_sha):
-        raise ValueError('master tree or frozen RC source differs from certified image source')
+    if (pair.get('repository', '').lower() != repository.lower() or pair.get('branch') != 'master'
+            or pair['source']['revision'] != admitted_sha or pair['source']['tree'] != master_tree
+            or pair.get('workflow_revision') != admitted_sha):
+        raise ValueError('master tree or release source differs from certified image source')
     manifest, prerequisites = suite.admit_preflight(preflight_directory, pair)
     accuracy = admit_accuracy(accuracy_directory, preflight_directory, pair, manifest, prerequisites)
     coding = validate_coding_matrix(json.loads((coding_directory / 'opencode.json').read_text()),
@@ -139,41 +95,58 @@ def validate_proof(preflight_directory: Path, benchmark_directory: Path,
                 'opencode_digest': digest(coding)}
     if result.get('release_predecessors') != expected:
         raise ValueError('release benchmarks did not consume the completed accuracy and stress proof')
-    return {'rc_source': source, 'pair': pair, 'manifest': manifest, 'prerequisites': prerequisites,
+    return {'release_source': source, 'pair': pair, 'manifest': manifest, 'prerequisites': prerequisites,
             'preflight_receipt': json.loads((preflight_directory / 'preflight-receipt.json').read_text()),
             'accuracy': accuracy, 'benchmarks': reports, 'result': result, 'coding': coding,
             'accuracy_receipt': json.loads((accuracy_directory / 'accuracy-receipt.json').read_text())}
 
 
-def candidate_certificate(evidence: dict) -> dict:
-    """Bind all release phases to the same immutable RC and runtime image pair."""
-    return dict(schema='llaminar.release-candidate.v1', complete=True, passed=True,
-                rc_source=evidence['rc_source'], images_digest=digest(evidence['pair']),
-                manifest_digest=digest(evidence['manifest']), preflight_receipt_digest=digest(evidence['preflight_receipt']),
+def release_certificate(evidence: dict) -> dict:
+    """Bind all release phases to the same immutable master commit and runtime image pair."""
+    return dict(schema='llaminar.release-certificate.v2', complete=True, passed=True,
+                release_source=evidence['release_source'], images_digest=digest(evidence['pair']),
+                manifest_digest=digest(evidence['manifest']),
+                preflight_receipt_digest=digest(evidence['preflight_receipt']),
                 accuracy_receipt_digest=digest(evidence['accuracy_receipt']),
                 prerequisites_reports={isa: digest(evidence['prerequisites'][isa]) for isa in suite.ISAS},
                 accuracy_reports={isa: digest(evidence['accuracy'][isa]) for isa in suite.ISAS},
                 opencode_digest=digest(evidence['coding']), benchmark_result_digest=digest(evidence['result']))
 
 
-def release_tag(day: str, releases: list[dict], master_sha: str) -> tuple[str, str | None]:
-    """Choose the next date sequence; reuse only this commit's own draft."""
+def release_tag(day: str, releases: list[dict], master_sha: str,
+                explicit_tag: str | None = None) -> tuple[str, str | None]:
+    """Validate an explicit vetted tag or assign the next UTC date sequence."""
+    valid_releases = [r for r in releases if RELEASE_TAG.fullmatch(r.get("tag_name", ""))]
+    if explicit_tag is not None:
+        if not RELEASE_TAG.fullmatch(explicit_tag):
+            raise ValueError(f"unsupported release tag format: {explicit_tag}")
+        for release in valid_releases:
+            if release.get("tag_name") == explicit_tag:
+                if not release.get("draft"):
+                    raise ValueError(f"release tag already published: {explicit_tag}")
+                if release.get("target_commitish") != master_sha:
+                    raise ValueError(f"draft release tag {explicit_tag} targets a different master commit")
+                return explicit_tag, previous_release_tag(valid_releases, explicit_tag)
+        for release in valid_releases:
+            if release.get("target_commitish") == master_sha and not release.get("draft"):
+                raise ValueError("this master commit already has a published release")
+        return explicit_tag, previous_release_tag(valid_releases)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         raise ValueError("release day must use UTC YYYY-MM-DD")
-    dated = [release for release in releases if DATE_TAG.fullmatch(release.get("tag_name", ""))]
+    dated = [release for release in valid_releases if DATE_TAG.fullmatch(release.get("tag_name", ""))]
     for release in dated:
         if release.get("target_commitish") == master_sha:
             if not release.get("draft"):
                 raise ValueError("this master commit already has a published release")
-            return release["tag_name"], previous_release_tag(dated, release["tag_name"])
+            return release["tag_name"], previous_release_tag(valid_releases, release["tag_name"])
     sequence = max((int(match.group("sequence")) for release in dated
                     if (match := DATE_TAG.fullmatch(release["tag_name"]))
                     and match.group("day") == day), default=0) + 1
-    return f"{day}.{sequence}", previous_release_tag(dated)
+    return f"{day}.{sequence}", previous_release_tag(valid_releases)
 
 
 def previous_release_tag(releases: list[dict], exclude: str | None = None) -> str | None:
-    """Use the latest published dated release, never an abandoned draft."""
+    """Use the latest published release, never an abandoned draft."""
     published = [release for release in releases
                  if not release.get("draft") and release.get("tag_name") != exclude]
     if not published:
@@ -181,15 +154,15 @@ def previous_release_tag(releases: list[dict], exclude: str | None = None) -> st
     return max(published, key=lambda release: release.get("published_at") or "")["tag_name"]
 
 
-def master_image_tags(repository: str, master_sha: str, date_tag: str,
+def master_image_tags(repository: str, master_sha: str, tag: str,
                       isa: str) -> tuple[str, str, str]:
-    """Return dated, full-master-SHA and mutable branch tags for one ISA."""
+    """Return immutable release tag, full-master-SHA tag and mutable master tag for one ISA."""
     if isa not in suite.ISAS or not re.fullmatch(r"[0-9a-f]{40}", master_sha):
         raise ValueError("invalid master image identity")
     image = f"ghcr.io/{repository.lower()}"
     suffix = "-avx2" if isa == "AVX2" else ""
-    return (f"{image}:{date_tag}{suffix}",
-            f"{image}:master{suffix}-{master_sha}",
+    return (f"{image}:{tag}{suffix}",
+            f"{image}:master-{master_sha}{suffix}",
             f"{image}:master{suffix}")
 
 
@@ -209,13 +182,13 @@ def release_notes(tag: str, previous_tag: str | None, changes: list[str],
     base = f"https://github.com/{repository}/releases/download/{tag}"
     lines = [f"# Llaminar {tag}", "", "## Changes", ""]
     if previous_tag is None:
-        lines.append("Initial dated release of the RC snapshot proven on both shipping CPU ISAs.")
+        lines.append("Initial vetted release on master proven on both shipping CPU ISAs.")
     elif changes:
         lines.extend(f"- {subject}" for subject in changes)
     else:
         lines.append("No source changes since the preceding release.")
     lines.extend(["", "## Certification evidence", "",
-                  f"The [master PR certification run]({run_url}) passed complete production preflight, frozen-history PyTorch panels, OpenCode stress and benchmark gates.",
+                  f"The [master release certification run]({run_url}) passed complete production preflight, frozen-history PyTorch panels, OpenCode stress and benchmark gates.",
                   "The attached reports contain per-cell outcomes, throughput samples and exact image digests.", ""])
     for isa in suite.ISAS:
         measured = len(evidence["benchmarks"][isa]["cells"])
@@ -226,8 +199,8 @@ def release_notes(tag: str, previous_tag: str | None, changes: list[str],
         lines.append(f"- {isa} numerical accuracy: [panel rows]({base}/accuracy-rows-{isa.lower()}.csv), "
                      f"[prompt-balanced prefill/decode summaries]({base}/accuracy-summary-{isa.lower()}.csv), "
                      f"[complete accuracy evidence]({base}/accuracy-evidence-{isa.lower()}.zip).")
-    lines.append(f"- [Test run]({base}/test-run.json), [release eligibility]({base}/release-candidate.json), "
-                 f"[frozen RC source]({base}/rc-source.json).")
+    lines.append(f"- [Test run]({base}/test-run.json), [release certificate]({base}/release-certificate.json), "
+                 f"[master release source]({base}/release-source.json).")
     lines.extend([f"- [Benchmark numbers]({base}/benchmark-results.json) and "
                   f"[chart]({base}/benchmarks.svg).",
                   f"- {evidence['coding']['expected_jobs']} complete OpenCode app sessions: "
@@ -235,15 +208,15 @@ def release_notes(tag: str, previous_tag: str | None, changes: list[str],
                   "from engine/protocol correctness; tool errors must remain below 5%.",
                   "", "## Images", ""])
     for isa in suite.ISAS:
-        dated, pinned, mutable = master_image_tags(repository, master_sha, tag, isa)
+        tagged, pinned, mutable = master_image_tags(repository, master_sha, tag, isa)
         digest_ref = evidence["pair"]["images"][isa]["registry_ref"]
-        lines.append(f"- {isa}: `{dated}` · `{pinned}` · `{mutable}` · source `{digest_ref}`")
+        lines.append(f"- {isa}: `{tagged}` · `{pinned}` · `{mutable}` · source `{digest_ref}`")
     lines.extend(["", f"Master source tree: `{evidence['pair']['source']['tree']}`.", ""])
     return "\n".join(lines)
 
 
 def release_asset_sources(e2e: Path, benchmarks: Path, *, model_kld: bool = False) -> dict[str, Path]:
-    """Name the public evidence once for release upload and documentation."""
+    """Name the public evidence once for legacy release archive documentation."""
     sources = {
         "image-pair.json": e2e / "images.json",
         "matrix.json": e2e / "manifest.json",
@@ -254,23 +227,23 @@ def release_asset_sources(e2e: Path, benchmarks: Path, *, model_kld: bool = Fals
     for isa in suite.ISAS:
         sources[f"e2e-{isa.lower()}.json"] = e2e / isa.lower() / "e2e.json"
         sources[f"benchmark-{isa.lower()}.json"] = benchmarks / isa.lower() / "benchmarks.json"
-        # Historical display-only bundles need no invented numerical evidence.
-        # New releases require this pair through validate_proof before copying.
         if model_kld:
             sources[f"kld-{isa.lower()}.json"] = e2e / isa.lower() / 'kld/kld-canaries.json'
     return sources
 
 
-def release_candidate_asset_names() -> list[str]:
-    """Own the compact RC publication/download contract, including numerical CSVs."""
-    names = ['image-pair.json','matrix.json','all-cells.json','preflight-receipt.json',
-             'benchmark-results.json','benchmarks.svg','opencode.json','rc-source.json',
-             'release-candidate.json','accuracy-receipt.json','test-run.json']
+def release_asset_names(*, legacy_rc: bool = False) -> list[str]:
+    """Own the compact release publication/download contract, including numerical CSVs."""
+    source_name = 'rc-source.json' if legacy_rc else 'release-source.json'
+    cert_name = 'release-candidate.json' if legacy_rc else 'release-certificate.json'
+    names = ['image-pair.json', 'matrix.json', 'all-cells.json', 'preflight-receipt.json',
+             'benchmark-results.json', 'benchmarks.svg', 'opencode.json', source_name,
+             cert_name, 'accuracy-receipt.json', 'test-run.json']
     for isa in suite.ISAS:
-        suffix=isa.lower()
-        names.extend(f'{prefix}-{suffix}.{extension}' for prefix,extension in (
-            ('benchmark','json'),('production-preflight','json'),('accuracy-retirement','json'),
-            ('accuracy-rows','csv'),('accuracy-summary','csv'),('accuracy','json'),('accuracy-evidence','zip')))
+        suffix = isa.lower()
+        names.extend(f'{prefix}-{suffix}.{extension}' for prefix, extension in (
+            ('benchmark', 'json'), ('production-preflight', 'json'), ('accuracy-retirement', 'json'),
+            ('accuracy-rows', 'csv'), ('accuracy-summary', 'csv'), ('accuracy', 'json'), ('accuracy-evidence', 'zip')))
     return sorted(names)
 
 
@@ -286,8 +259,8 @@ def release_assets(preflight: Path, benchmarks: Path, coding: Path, accuracy: Pa
                'benchmark-results.json': benchmarks / 'results.json', 'benchmarks.svg': benchmarks / 'benchmarks.svg'}
     for isa in suite.ISAS:
         sources[f'benchmark-{isa.lower()}.json'] = benchmarks / isa.lower() / 'benchmarks.json'
-    sources.update({'opencode.json': coding / 'opencode.json', 'rc-source.json': source / 'source.json',
-                    'release-candidate.json': certificate / 'release-candidate.json',
+    sources.update({'opencode.json': coding / 'opencode.json', 'release-source.json': source / 'source.json',
+                    'release-certificate.json': certificate / 'release-certificate.json',
                     'accuracy-receipt.json': accuracy / 'accuracy-receipt.json'})
     for isa in suite.ISAS:
         sources[f'production-preflight-{isa.lower()}.json'] = preflight / 'prerequisites' / isa.lower() / 'prerequisites/prerequisites.json'
@@ -303,7 +276,6 @@ def release_assets(preflight: Path, benchmarks: Path, coding: Path, accuracy: Pa
     for name, path in sources.items():
         shutil.copyfile(path, assets / name)
     return sorted(assets.iterdir())
-
 
 
 def promote_tag(alias: str, image: dict, *, immutable: bool) -> None:
@@ -322,7 +294,7 @@ def promote_tag(alias: str, image: dict, *, immutable: bool) -> None:
 
 def publish(repository: str, master_sha: str, tag: str, notes: Path,
             assets: list[Path], evidence: dict, draft_exists: bool) -> None:
-    """Create a draft, promote immutable refs, attach proof, then move master."""
+    """Create a draft, promote immutable release refs, attach proof, then publish."""
     if draft_exists:
         subprocess.run(["gh", "release", "edit", tag, "--repo", repository,
                         "--notes-file", str(notes)], check=True)
@@ -332,24 +304,21 @@ def publish(repository: str, master_sha: str, tag: str, notes: Path,
                         "--notes-file", str(notes), "--draft"], check=True)
     for isa in suite.ISAS:
         image = evidence["pair"]["images"][isa]
-        dated, pinned, _ = master_image_tags(repository, master_sha, tag, isa)
-        promote_tag(dated, image, immutable=True)
+        tagged, pinned, _ = master_image_tags(repository, master_sha, tag, isa)
+        promote_tag(tagged, image, immutable=True)
         promote_tag(pinned, image, immutable=True)
     subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
                     "--clobber", *(str(asset) for asset in assets)], check=True)
-    for isa in suite.ISAS:
-        image = evidence["pair"]["images"][isa]
-        _, _, mutable = master_image_tags(repository, master_sha, tag, isa)
-        promote_tag(mutable, image, immutable=False)
     subprocess.run(["gh", "release", "edit", tag, "--repo", repository,
                     "--draft=false", "--latest"], check=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Resolve the merged PR, authenticate its proof and publish one release."""
+    """Authenticate a certified master commit's proof and publish one vetted release."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--master-sha", required=True)
+    parser.add_argument("--tag", help="Explicit vetted release tag (e.g. v1.0.0 or YYYY-MM-DD.N)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--plan-only", action="store_true",
                         help="validate and render without writing registry or GitHub release state")
@@ -363,33 +332,28 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("release output already exists; preserve evidence and choose a new path")
     args.output.mkdir(parents=True)
     if git("rev-parse", "HEAD") != args.master_sha:
-        raise ValueError("release checkout is not the pushed master commit")
+        raise ValueError("release checkout is not the requested master commit")
     master_tree = git("rev-parse", f"{args.master_sha}^{{tree}}")
-    pr = merged_rc_pr(args.repository, args.master_sha)
-    fetch_rc_head(pr)
-    head_sha = pr["head"]["sha"]
-    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        raise ValueError("merged RC PR has no full head revision")
-    run = certified_pr_run(args.repository, int(pr['number']), head_sha, pr['head']['ref'])
-    proof = download_proof(args.repository, int(run['id']), int(pr['number']), head_sha, args.output)
-    evidence = validate_proof(proof['preflight'], proof['benchmarks'], args.repository, head_sha, master_tree,
+    run = certified_release_run(args.repository, args.master_sha)
+    proof = download_proof(args.repository, int(run['id']), args.master_sha, args.output)
+    evidence = validate_proof(proof['preflight'], proof['benchmarks'], args.repository, args.master_sha, master_tree,
                               coding_directory=proof['opencode'], accuracy_directory=proof['accuracy'],
-                              source_directory=proof['rc-source'], rc_branch=pr['head']['ref'])
-    certificate = json.loads((proof['release-eligibility'] / 'release-candidate.json').read_text())
-    if certificate != candidate_certificate(evidence):
-        raise ValueError('merged RC differs from its successful release eligibility certificate')
+                              source_directory=proof['source'])
+    certificate = json.loads((proof['release-eligibility'] / 'release-certificate.json').read_text())
+    if certificate != release_certificate(evidence):
+        raise ValueError('master release proof differs from its successful release eligibility certificate')
     releases = github_json(f"repos/{args.repository}/releases", "per_page=100")
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    tag, previous = release_tag(date, releases, args.master_sha)
+    tag, previous = release_tag(date, releases, args.master_sha, explicit_tag=args.tag)
     changes = commit_changes(previous, args.master_sha)
     notes = args.output / "release-notes.md"
     notes.write_text(release_notes(tag, previous, changes, evidence,
                                    args.repository, run["html_url"], args.master_sha))
     assets = release_assets(proof['preflight'], proof['benchmarks'], proof['opencode'], proof['accuracy'],
-                            proof['rc-source'], proof['release-eligibility'], args.output)
-    receipt = {"schema": 1, "master_sha": args.master_sha, "master_tree": master_tree,
-               "source_sha": evidence['pair']['source']['revision'], "rc_sha": head_sha,
-               "rc_branch": pr['head']['ref'], "pr_number": pr["number"], "pr_run": run["id"],
+                            proof['source'], proof['release-eligibility'], args.output)
+    receipt = {"schema": 2, "master_sha": args.master_sha, "master_tree": master_tree,
+               "source_sha": evidence['pair']['source']['revision'],
+               "certification_run": run["id"],
                "tag": tag, "previous_tag": previous, "image_pair_digest": digest(evidence["pair"]),
                "benchmark_result_digest": digest(evidence["result"]),
                "coding_result_digest": digest(evidence['coding']),
@@ -400,8 +364,8 @@ def main(argv: list[str] | None = None) -> int:
     test_run = args.output / 'assets/test-run.json'
     write_json(test_run, {k: v for k, v in receipt.items() if k != 'published'})
     assets.append(test_run)
-    if {path.name for path in assets} != set(release_candidate_asset_names()):
-        raise ValueError("release asset inventory differs from the RC publication contract")
+    if {path.name for path in assets} != set(release_asset_names()):
+        raise ValueError("release asset inventory differs from the release publication contract")
     if not args.plan_only:
         draft_exists = any(release.get("tag_name") == tag and release.get("draft")
                            for release in releases)

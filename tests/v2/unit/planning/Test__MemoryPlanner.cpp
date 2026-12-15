@@ -731,7 +731,9 @@ TEST(Test__MemoryPlanner,
             profile.gdn_time_step_rank,
             profile.gdn_state_size,
             profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false);
     EXPECT_EQ(
         replicated->prefix_cache_staging_bytes(),
         main_prefix.totalBytes() + shifted_prefix.totalBytes() +
@@ -784,7 +786,8 @@ TEST(Test__MemoryPlanner,
     const auto plan = MemoryPlanner::plan(profile, {cfg});
     ASSERT_EQ(plan.devices.size(), 1u);
 
-    const HybridGDNStateGeometry geometry =
+    // Standard TP (both prefill and decode stay TP-local): single-bank local geometry, zero dead full banks.
+    const HybridGDNStateGeometry local_only_geometry =
         HybridGDNStateGeometry::resolve(
             profile.n_heads,
             /*local_head_start=*/10,
@@ -793,28 +796,28 @@ TEST(Test__MemoryPlanner,
             profile.gdn_time_step_rank,
             profile.gdn_state_size,
             profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size);
-    EXPECT_EQ(geometry.local_key_heads, 4);
-    EXPECT_EQ(geometry.local_value_heads, 12);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false);
+    EXPECT_EQ(local_only_geometry.local_key_heads, 4);
+    EXPECT_EQ(local_only_geometry.local_value_heads, 12);
+    EXPECT_TRUE(local_only_geometry.hasSingleBankGeometry());
     EXPECT_EQ(
         plan.devices.front().live_recurrent_state_bytes(),
-        geometry.deviceArenaBytes(
+        local_only_geometry.deviceArenaBytes(
             /*gdn_layers=*/48,
             cfg.batch_size));
 
-    const size_t device_checkpoint_payload =
-        geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
+    const size_t local_device_checkpoint_payload =
+        local_only_geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
     const size_t host_checkpoint_payload =
-        geometry.localPayloadBytes(/*gdn_layers=*/48);
+        local_only_geometry.localPayloadBytes(/*gdn_layers=*/48);
     const size_t terminal_hidden =
         static_cast<size_t>(profile.d_model) * sizeof(float);
-    ASSERT_GT(device_checkpoint_payload, host_checkpoint_payload)
-        << "TP-local and full banks must differ or this regression cannot "
-           "detect under-admission.";
     EXPECT_EQ(
         plan.devices.front().checkpoint_state_bytes(),
-        4ULL * (device_checkpoint_payload + terminal_hidden))
-        << "ROCm rollback admission must include every distinct device bank.";
+        4ULL * (local_device_checkpoint_payload + terminal_hidden))
+        << "Standard TP rollback admission owns only participant-local device banks.";
 
     DevicePlanConfig cuda_cfg = cfg;
     cuda_cfg.device = DeviceId::cuda(0);
@@ -824,6 +827,38 @@ TEST(Test__MemoryPlanner,
         cuda_plan.devices.front().checkpoint_state_bytes(),
         plan.devices.front().checkpoint_state_bytes())
         << "CUDA and ROCm serialize the same packed recurrent-state shape.";
+
+    // Phase-split replicated dense decode: retains distinct local + full device banks.
+    DevicePlanConfig replicated_cfg = cfg;
+    replicated_cfg.additional_weight_sets = {AdditionalPersistentWeightSet::ReplicatedDenseDecode};
+    const auto replicated_plan = MemoryPlanner::plan(profile, {replicated_cfg});
+    ASSERT_EQ(replicated_plan.devices.size(), 1u);
+    const HybridGDNStateGeometry dual_bank_geometry =
+        HybridGDNStateGeometry::resolve(
+            profile.n_heads,
+            /*local_head_start=*/10,
+            /*local_attention_heads=*/10,
+            profile.gdn_group_count,
+            profile.gdn_time_step_rank,
+            profile.gdn_state_size,
+            profile.gdn_inner_size,
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/true);
+    EXPECT_FALSE(dual_bank_geometry.hasSingleBankGeometry());
+    EXPECT_EQ(
+        replicated_plan.devices.front().live_recurrent_state_bytes(),
+        dual_bank_geometry.deviceArenaBytes(
+            /*gdn_layers=*/48,
+            replicated_cfg.batch_size));
+    const size_t dual_device_checkpoint_payload =
+        dual_bank_geometry.deviceSerializedPayloadBytes(/*gdn_layers=*/48);
+    ASSERT_GT(dual_device_checkpoint_payload, host_checkpoint_payload)
+        << "Phase-split replicated dense decode must retain distinct local and full banks.";
+    EXPECT_EQ(
+        replicated_plan.devices.front().checkpoint_state_bytes(),
+        4ULL * (dual_device_checkpoint_payload + terminal_hidden))
+        << "Replicated dense decode rollback admission must include both local and full device banks.";
 
     DevicePlanConfig cpu_cfg = cfg;
     cpu_cfg.device = DeviceId::cpu();
@@ -1503,10 +1538,10 @@ TEST(Test__MemoryPlanner, HybridQ8MainAndMTPUseTheirOwnCacheFamilies)
         const auto main = KVCacheMemoryEstimator::estimateGPULogicalBlock(
             KVCacheFamily::Hybrid, cfg.prefix_cache.block_size,
             profile.n_kv_heads, profile.head_dim, cfg.kv_precision, device);
-        const auto shifted = KVCacheMemoryEstimator::estimateGPULogicalBlock(
+        const auto attention_only = KVCacheMemoryEstimator::estimateGPULogicalBlock(
             KVCacheFamily::AttentionOnly, cfg.prefix_cache.block_size,
             profile.n_kv_heads, profile.head_dim, cfg.kv_precision, device);
-        EXPECT_NE(main.k_bytes, shifted.k_bytes);
+        EXPECT_NE(main.k_bytes, attention_only.k_bytes);
         size_t prefix_bytes = fa_layers * main.totalBytes();
         size_t kv_bytes = KVCacheMemoryEstimator::estimate(KVCacheFamily::Hybrid,
             fa_layers, 1, cfg.max_seq_len, profile.n_kv_heads,
@@ -1519,10 +1554,11 @@ TEST(Test__MemoryPlanner, HybridQ8MainAndMTPUseTheirOwnCacheFamilies)
                 profile.gdn_time_step_rank, profile.gdn_state_size,
                 profile.gdn_inner_size, profile.gdn_conv_kernel_size);
             const size_t recurrent = gdn.deviceSerializedPayloadBytes(48);
-            prefix_bytes += recurrent + shifted.totalBytes() +
+            // Hybrid MTP sidecar layers align with main_kv_family (KVCacheFamily::Hybrid).
+            prefix_bytes += recurrent + main.totalBytes() +
                 (profile.d_model + profile.vocab_size) * sizeof(float);
-            staging_bytes += recurrent + shifted.totalBytes();
-            kv_bytes += KVCacheMemoryEstimator::estimate(KVCacheFamily::AttentionOnly,
+            staging_bytes += recurrent + main.totalBytes();
+            kv_bytes += KVCacheMemoryEstimator::estimate(KVCacheFamily::Hybrid,
                 1, 1, cfg.max_seq_len, profile.n_kv_heads,
                 profile.head_dim, cfg.kv_precision, device);
         }
@@ -2179,10 +2215,12 @@ TEST(Test__MemoryPlanner, CapturedPipelineChannelAccountingIsExactAndBackendSymm
     const auto profile = createTestProfile();
     constexpr auto owner = PhysicalMemoryOwner::ActivationTransportStaging;
     for (const auto device : {DeviceId::cuda(1), DeviceId::rocm(3)})
+    for (const auto peer_type : {DeviceType::CUDA, DeviceType::ROCm})
     for (const int verifier_rows : {1, 2, 4, 16})
-    for (const auto sides : {std::vector{PipelineBoundarySide::EarlierDomain},
-             std::vector{PipelineBoundarySide::LaterDomain},
-             std::vector{PipelineBoundarySide::LaterDomain, PipelineBoundarySide::EarlierDomain}})
+    for (const auto sides : {std::vector{CapturedPipelineBoundary{PipelineBoundarySide::EarlierDomain, peer_type}},
+             std::vector{CapturedPipelineBoundary{PipelineBoundarySide::LaterDomain, peer_type}},
+             std::vector{CapturedPipelineBoundary{PipelineBoundarySide::LaterDomain, peer_type},
+                         CapturedPipelineBoundary{PipelineBoundarySide::EarlierDomain, peer_type}}})
     {
         DevicePlanConfig cfg;
         cfg.device = device;
@@ -2198,15 +2236,17 @@ TEST(Test__MemoryPlanner, CapturedPipelineChannelAccountingIsExactAndBackendSymm
         cfg.captured_pipeline_boundaries = sides;
         const auto plan = MemoryPlanner::plan(profile, {cfg});
         const auto geometry = PipelineTransferMemory::forRows(profile.d_model, 8, verifier_rows);
-        const bool owns_host = std::find(sides.begin(), sides.end(), PipelineBoundarySide::EarlierDomain) != sides.end();
+        size_t expected_host = 0u;
+        for (const auto &b : sides)
+            expected_host += geometry.hostBytesForBoundary(b, device.type);
         size_t host_bytes = 0, device_bytes = 0;
         for (const auto &row : plan.devices)
             (row.device().is_cpu() ? host_bytes : device_bytes) += row.bom().bytes(owner);
         EXPECT_EQ(device_bytes, geometry.device_bytes_per_boundary * sides.size());
-        EXPECT_EQ(host_bytes, owns_host ? geometry.host_bytes_per_boundary : 0);
+        EXPECT_EQ(host_bytes, expected_host);
         EXPECT_EQ(plan.physicalPlan().totalBytes() - before, device_bytes + host_bytes);
         EXPECT_EQ(geometry.activation_capacity_bytes, size_t(profile.d_model) * std::max(8, verifier_rows) * sizeof(float));
-        EXPECT_EQ(geometry.metadata_capacity_bytes, size_t(verifier_rows) * sizeof(int32_t));
+        EXPECT_EQ(geometry.metadata_capacity_bytes, std::max<size_t>(2u * size_t(verifier_rows) + 1u, 7u) * sizeof(int32_t));
 
         auto invalid = cfg;
         invalid.captured_pipeline_boundaries.push_back(sides.front());
@@ -2215,7 +2255,7 @@ TEST(Test__MemoryPlanner, CapturedPipelineChannelAccountingIsExactAndBackendSymm
         EXPECT_THROW(MemoryPlanner::plan(profile, {invalid}), std::invalid_argument);
         invalid = cfg; invalid.local_pipeline_backend = device.is_cuda() ? CollectiveBackendType::NCCL : CollectiveBackendType::RCCL;
         EXPECT_THROW(MemoryPlanner::plan(profile, {invalid}), std::invalid_argument);
-        if (owns_host)
+        if (expected_host > 0)
         {
             invalid = cfg; invalid.associated_host_memory.reset();
             EXPECT_THROW(MemoryPlanner::plan(profile, {invalid}), std::invalid_argument);
@@ -2231,9 +2271,9 @@ TEST(Test__MemoryPlanner, CapturedPipelineChannelAccountingIsExactAndBackendSymm
  * @brief Original rank PMAs admit only the CPU allocator that owns physical mapped pages.
  *
  * Replay both backend orders and original ranks through the actual planner and
- * materialization ledger. A receiver with zero host bytes has no CPU authority;
- * querying or claiming that absent allocator must remain a hard error rather
- * than manufacturing a second host budget or a zero-valued live ledger.
+ * materialization ledger. On heterogeneous CUDA<->ROCm boundaries, the CUDA
+ * endpoint owns both directional bounce mappings while the ROCm endpoint owns
+ * zero host bytes (no CPU authority, claiming must remain a hard error).
  */
 TEST(Test__MemoryPlanner, CapturedPipelineOriginalRankHostAuthorityLifecycle)
 {
@@ -2247,38 +2287,44 @@ TEST(Test__MemoryPlanner, CapturedPipelineOriginalRankHostAuthorityLifecycle)
         DevicePlanConfig cfg;
         cfg.world_rank = rank;
         cfg.device = (bool(rank) == reverse) ? DeviceId::cuda(1) : DeviceId::rocm(3);
+        const DeviceType peer_type = cfg.device.is_cuda() ? DeviceType::ROCm : DeviceType::CUDA;
         cfg.device_total_bytes = cfg.device_free_bytes = 64ull << 30;
         cfg.device_compute_units = 128;
         cfg.max_seq_len = 256;
         cfg.activation_seq_len = 8;
         cfg.associated_host_memory = PhysicalMemoryResource{.world_rank = rank, .device = DeviceId::cpu(),
             .total_bytes = 64ull << 30, .admission_available_bytes = 64ull << 30};
-        cfg.captured_pipeline_boundaries = {rank == 0 ? PipelineBoundarySide::EarlierDomain :
-            PipelineBoundarySide::LaterDomain};
+        const CapturedPipelineBoundary boundary{
+            rank == 0 ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain,
+            peer_type};
+        cfg.captured_pipeline_boundaries = {boundary};
         auto certificate = std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(
             MemoryPlanner::plan(profile, {cfg}).physicalPlan());
         PhysicalMemoryAuthority authority(certificate, rank);
         ASSERT_TRUE(authority.contains(cfg.device));
-        EXPECT_EQ(authority.contains(DeviceId::cpu()), rank == 0);
-        if (rank == 0)
+        const size_t expected_rank_host = geometry.hostBytesForBoundary(boundary, cfg.device.type);
+        EXPECT_EQ(expected_rank_host, cfg.device.is_cuda() ? geometry.host_bytes_per_boundary : 0u);
+        if (expected_rank_host > 0u)
         {
-            EXPECT_EQ(authority.plannedBytes(DeviceId::cpu(), owner), geometry.host_bytes_per_boundary);
+            ASSERT_TRUE(authority.contains(DeviceId::cpu()));
+            EXPECT_EQ(authority.plannedBytes(DeviceId::cpu(), owner), expected_rank_host);
             for (int replay = 0; replay != 3; ++replay)
             {
                 {
-                    auto lease = authority.claimNewAllocation(DeviceId::cpu(), owner, geometry.host_bytes_per_boundary);
+                    auto lease = authority.claimNewAllocation(DeviceId::cpu(), owner, expected_rank_host);
                     EXPECT_EQ(authority.claimedBytes(DeviceId::cpu(), owner,
-                        PhysicalMemoryMaterializationKind::NewAllocation), geometry.host_bytes_per_boundary);
+                        PhysicalMemoryMaterializationKind::NewAllocation), expected_rank_host);
                 }
                 EXPECT_EQ(authority.claimedBytes(DeviceId::cpu(), owner,
                     PhysicalMemoryMaterializationKind::NewAllocation), 0u);
             }
+            EXPECT_THROW(authority.claimNewAllocation(DeviceId::cpu(), owner, expected_rank_host + 1), std::logic_error);
         }
         else
         {
-            EXPECT_THROW(authority.claimedBytes(DeviceId::cpu(), owner,
-                PhysicalMemoryMaterializationKind::NewAllocation), std::out_of_range);
-            EXPECT_THROW(authority.claimNewAllocation(DeviceId::cpu(), owner, 1), std::out_of_range);
+            EXPECT_FALSE(authority.contains(DeviceId::cpu()));
+            EXPECT_THROW((void)authority.plannedBytes(DeviceId::cpu(), owner), std::out_of_range);
+            EXPECT_THROW((void)authority.claimNewAllocation(DeviceId::cpu(), owner, 1), std::out_of_range);
         }
         EXPECT_EQ(authority.plannedBytes(cfg.device, owner), geometry.device_bytes_per_boundary);
     }
@@ -3801,7 +3847,9 @@ TEST(Test__MemoryPlanner, NativeVocabularyPrefixAdmissionUsesPublishedRows)
         const auto recurrent = HybridGDNStateGeometry::resolve(profile.n_heads,
             0, 12, profile.gdn_group_count, profile.gdn_time_step_rank,
             profile.gdn_state_size, profile.gdn_inner_size,
-            profile.gdn_conv_kernel_size).deviceSerializedPayloadBytes(48);
+            profile.gdn_conv_kernel_size,
+            GDNRecurrenceStateLayout::KeyMajorValueContiguous,
+            /*retain_distinct_full_bank=*/false).deviceSerializedPayloadBytes(48);
         const size_t non_logit_payload = 16 * main_block.totalBytes() +
             shifted_block.totalBytes() + recurrent + profile.d_model * sizeof(float);
         for (const auto publication : {

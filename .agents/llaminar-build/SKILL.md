@@ -45,17 +45,19 @@ cmake -B build_v2_cpu -S src/v2 -G Ninja \
   -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
 ```
 
-## GPU Spill Guard & Deterministic Compilation
+## GPU Spill Guard, Kernel `.text` Bloat Guard & Deterministic Compilation
 
-Optimized `Release` and `Integration` builds reject memory spills in all project-owned CUDA/HIP kernels, including generated specializations and test targets. `cmake/GpuSpillGuard.cmake` owns this policy:
+Optimized `Release` and `Integration` builds reject memory spills and oversized machine-code (`.text`) bloat in all project-owned CUDA/HIP kernels, including generated specializations and test targets. `cmake/GpuSpillGuard.cmake` owns both policies:
 
-- **CUDA**: fatal `ptxas` spill warnings.
-- **HIP**: audits final per-architecture code-object spill counts and LLVM's final per-function stack-slot classifications after compilation or a `ccache` hit. Proven ROCm scalar-to-vector register-lane moves are reported, not rejected. Incomplete allocation evidence fails closed.
-- **Never disable the guard or add kernel allowlists.** Fix register pressure while retaining numerical correctness and measured performance. Intentional private storage and diagnostic call frames are distinct from register spills.
-- **Compile the complete shipping architecture set.** Spill results are architecture-specific; before publishing GPU kernel or compiler-resource changes, compile the full target set declared by the canonical image build, not only the locally installed GPU's target, and record the target set with validation evidence.
+- **CUDA**: fatal `ptxas` spill warnings, plus `scripts/build/gpu_text_guard.py` auditing extracted cubin ELF64 `.text.<kernel>` sizes (and optional `STACK`/`LOCAL` zero-private-memory budgets via `cuobjdump`) after compilation and `ccache` hits.
+- **HIP**: `scripts/build/gpu_spill_guard.py` audits final per-architecture code-object spill counts and LLVM's final per-function stack-slot classifications (reporting proven scalar-to-vector register-lane moves without rejecting them), wrapped by `scripts/build/gpu_text_guard.py` auditing every final AMDGPU kernel and device-helper `STT_FUNC` byte size (and optional zero-private-memory budgets) on both misses and `ccache` hits. Incomplete allocation or symbol evidence fails closed.
+- **Code-owned `.text` budgets (`cmake/gpu_kernel_text_budgets.json`)**: enforces tiered per-backend and per-source machine-code ceilings (`512 KB` default on HIP/CUDA, `832 KB` scoped ceiling for universal `*ShardGen.hip` multi-codebook shards, stricter L1I-fitted ceilings and optional zero-private-memory gates on hot compact TUs, plus `128 KB` L1I advisory notes). Targets may also declare strict `LLAMINAR_GPU_MAX_KERNEL_TEXT_BYTES` and `LLAMINAR_GPU_FORBID_PRIVATE_MEMORY` CMake properties. Keep `scripts/build/gpu_spill_guard.py` untouched when updating text budgets (its SHA-256 is pinned in prebuilt RCCL LTO artifact receipts).
+- **Never disable the guard or add kernel allowlists.** Fix register pressure and I-cache bloat (via persistent TU sharding, loop-rolled codegen, or compact specializations) while retaining numerical correctness and measured performance. Intentional private storage and diagnostic call frames are distinct from register spills unless a hot TU explicitly enables `forbid_private_memory`.
+- **Compile the complete shipping architecture set.** Spill and `.text` results are architecture-specific; before publishing GPU kernel or compiler-resource changes, compile the full target set declared by the canonical image build, not only the locally installed GPU's target, and record the target set with validation evidence.
 - **No nondeterministic `nvcc --split-compile`.** It partitions modules nondeterministically and can flip spill verdicts; it is forbidden on every project target. Use persistent translation-unit shards instead (and keep every compiled TU under `src/v2/` under 7,000 lines).
 - **Preflight proofs**:
-  - `GPUSpillCompilation` build dependencies prove spilling kernels/helpers fail while register-only moves and deliberate-local-memory kernels pass; preflight verifies the complete source/compiler/architecture-bound proof without requiring an SDK on installed test runners.
+  - `GPUSpillCompilation` build dependencies prove spilling kernels/helpers, oversized `.text` kernels, and forbidden-private-memory kernels fail while register-only moves and deliberate-local-memory kernels pass across both fresh compiles and `ccache` rebuilds; preflight verifies the complete source/compiler/architecture-bound proof without requiring an SDK on installed test runners.
+  - `V2_Integration_GPUKernelTextGuard` exercises device-free ELF64, AMDGPU symbol/note, CUDA cubin/resource, budget-rule resolution, and failed-object retirement contracts.
   - `V2_Integration_DeterministicGPUCompilation` verifies every CMake declaration and the build's actual device compile commands.
 
 ## SDK, OpenMP, CUDA Driver & ARM64 Rules

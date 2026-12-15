@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <set>
@@ -740,6 +741,37 @@ TEST(PlanningWeightServiceModel, LargeProjectionSamplesBoundRowsWithoutChangingK
                 bounded = true;
             }
     EXPECT_TRUE(bounded);
+}
+
+TEST(PlanningWeightServiceModel, EqualVolumeProjectionTiePrefersWiderSampledOutputRows)
+{
+    PlanningGGUFFixture file(false, false, GGUFTensorType::IQ2_S);
+    PlanningModelSource source(file.path());
+    auto profile = source.metadata().memoryProfile();
+    // Add an equal-volume transpose pair in Q8_0: narrow-N (320 x 10240) vs wide-N (10240 x 320).
+    // Calibration caps rows at 1024, so breaking equal-volume ties toward wider min(N, 1024)
+    // avoids skinny-N GPU wave starvation representing the entire format family.
+    profile.tensors.push_back({.name = "blk.0.hc_attn_down.weight", .native_bytes = 320ull * 10240 / 32 * 34,
+        .quant_type = "Q8_0", .elements = 320ull * 10240, .K = 10240, .layer_index = 0});
+    profile.tensors.push_back({.name = "blk.0.hc_attn_up.weight", .native_bytes = 10240ull * 320 / 32 * 34,
+        .quant_type = "Q8_0", .elements = 10240ull * 320, .K = 320, .layer_index = 0});
+    const auto selected = PlanningWeightServiceModel::samples(PlanningModelMetadata(profile, 2));
+    bool found_up = false;
+    for (const auto &sample : selected)
+        if (const auto *matrix = std::get_if<PlanningModelSampleRequest>(&sample))
+            if (matrix->tensor_name == "blk.0.hc_attn_up.weight")
+            {
+                const auto *rows = std::get_if<PlanningMatrixRows>(&matrix->selection);
+                ASSERT_NE(rows, nullptr);
+                EXPECT_EQ(rows->first, 0u);
+                EXPECT_EQ(rows->last, 1024u);
+                found_up = true;
+            }
+            else
+            {
+                EXPECT_NE(matrix->tensor_name, "blk.0.hc_attn_down.weight");
+            }
+    EXPECT_TRUE(found_up);
 }
 
 namespace
@@ -2714,4 +2746,839 @@ TEST(PlanningCommunicationService, NativeGatherWireRequiresBothProtocolsAndOrigi
     wire["observations"][0]["gather_phases"]=nlohmann::json::parse(original[owner])["observations"][0]["gather_phases"];
     const auto text=wire.dump();extra[physical_owner].assign(text.begin(),text.end());
     EXPECT_THROW(PlanningCommunicationService::acceptLocal(physical,cluster.world_size,borrow(extra)),std::invalid_argument);
+}
+
+/**
+ * @test Multi-GPU Apportioned expert tiers price E[max_i X_i] barrier makespan
+ *       instead of max_i E[X_i], while P=1 and TensorSharded remain unchanged.
+ */
+TEST(PlanningRequestCostModel, ApportionedTierBarrierMakespanStrictlyExceedsMeanForMultiGPU)
+{
+    // 1. Direct mathematical contract on planningApportionedTierMaxExpectation.
+    {
+        const std::array<int, 1> single{73};
+        const auto p1 = planningApportionedTierMaxExpectation(512, 10, single, 1);
+        EXPECT_NEAR(p1.routed_rows, 73.0 * 10.0 / 512.0, 1e-12);
+        EXPECT_NEAR(p1.nonempty_experts, p1.routed_rows, 1e-12);
+
+        const std::array<int, 4> empty{0, 0, 0, 0};
+        const auto z = planningApportionedTierMaxExpectation(512, 10, empty, 1);
+        EXPECT_DOUBLE_EQ(z.routed_rows, 0.0);
+        EXPECT_DOUBLE_EQ(z.nonempty_experts, 0.0);
+
+        // E=512, K=10, 4 GPUs x 73 experts (UD-Q4_K_XL ROCm tier): mean = 1.4258,
+        // Dubhashi-Ranjan negative-association bound ~2.58 (exact MC ~2.69).
+        const std::array<int, 4> q4_tier{73, 73, 73, 73};
+        const auto m1_q4 = planningApportionedTierMaxExpectation(512, 10, q4_tier, 1);
+        EXPECT_GT(m1_q4.routed_rows, 2.40);
+        EXPECT_LT(m1_q4.routed_rows, 2.80);
+        EXPECT_DOUBLE_EQ(m1_q4.nonempty_experts, m1_q4.routed_rows);
+
+        // E=512, K=10, 4 GPUs x 19 experts (UD-IQ1_S ROCm tier): mean = 0.371,
+        // negative-association bound ~0.98.
+        const std::array<int, 4> iq1_tier{19, 19, 19, 19};
+        const auto m1_iq1 = planningApportionedTierMaxExpectation(512, 10, iq1_tier, 1);
+        EXPECT_GT(m1_iq1.routed_rows, 0.85);
+        EXPECT_LT(m1_iq1.routed_rows, 1.15);
+
+        // Prefill M=256 (M*K = 2560 > 128 Normal-order-statistic regime):
+        // mean = 256 * 10 * 73 / 512 = 365.0; max across 4 GPUs strictly > 372.
+        const auto m256 = planningApportionedTierMaxExpectation(512, 10, q4_tier, 256);
+        EXPECT_GT(m256.routed_rows, 372.0);
+        EXPECT_LT(m256.routed_rows, 400.0);
+        EXPECT_LE(m256.nonempty_experts, 73.0);
+        EXPECT_GT(m256.nonempty_experts, 70.0);
+    }
+
+    // 2. End-to-end cost-model check: 2-GPU Apportioned charges strictly more
+    //    routed decode compute than uniform per-GPU mean (E[max] > max E[X]).
+    const auto cluster = requestInventory(true);
+    PlanningGGUFFixture file(true, false, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::Directory, 2, 16);
+    PlanningModelSource source(file.path());
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    const auto comm_plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{}, 256, 64, precision);
+    const auto encoded = nativeReceipts(comm_plan, cluster.world_size);
+    const auto observed = PlanningCommunicationService::acceptLocal(comm_plan, cluster.world_size, borrow(encoded));
+    const auto weights = requestWeights(source, cluster);
+    const PlanningRequestCostModel costs(source.metadata(), cluster, weights, requestArithmetic(cluster),
+        PlanningCommunicationCost(cluster, observed.native, {}, observed.host_device));
+
+    const auto services = planningHostServiceBudgets(cluster.world_size);
+    const auto tp_apportioned = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::Apportioned, services);
+    const auto tp_sharded = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::TensorSharded, services);
+
+    const auto est_app = costs.evaluate(tp_apportioned, {64, 16});
+    const auto est_shd = costs.evaluate(tp_sharded, {64, 16});
+    EXPECT_GT(est_app.decodeSecondsPerToken(), 0.0);
+    EXPECT_GT(est_shd.decodeSecondsPerToken(), 0.0);
+    const auto compiled = compilePlanningForwardWeightWork(source.metadata(), tp_apportioned, PlanningMainForwardPhase::Decode);
+    bool checked_routed = false;
+    for (const auto &participant : compiled)
+    {
+        if (participant.routed.empty()) continue;
+        const auto &routed = participant.routed.front();
+        ASSERT_EQ(routed.execution_shares.size(), 1u);
+        ASSERT_EQ(routed.execution_shares.front().execution(), PlanningExpertExecution::OwnedExperts);
+        const int owned = routed.execution_shares.front().experts();
+        const std::array<int, 2> pair_counts{owned, owned};
+        const auto barrier = planningApportionedTierMaxExpectation(routed.expert_count, routed.routes_per_token, pair_counts, 1);
+        const double mean_s = weights.expertSeconds(participant.discovery_rank, participant.device, routed, 1);
+        const double barrier_s = weights.expertSecondsForExpectation(participant.discovery_rank, participant.device, routed, 1, barrier);
+        EXPECT_GT(barrier_s, mean_s);
+        checked_routed = true;
+        break;
+    }
+    EXPECT_TRUE(checked_routed);
+}
+
+/**
+ * @test MTP tail draft hops sample predictor-only formats when MTP is active,
+ *       price predictor+LMHead x draft_hops on the tail stage, and flip PP stage
+ *       ordering toward the faster tail stage under --mtp even when sharded LMHead
+ *       alone favored the wider slower stage.
+ */
+TEST(PlanningRequestCostModel, MTPTailDraftHopsSamplePredictorFormatsAndPreferFasterTailStage)
+{
+    // 1. Draft-hop multiplier contract (Fixed vs Dynamic vs Disabled).
+    {
+        MTPRuntimeConfig cfg;
+        cfg.enabled = false;
+        EXPECT_DOUBLE_EQ(planningMTPDraftHopsPerToken(cfg), 0.0);
+
+        cfg.enabled = true;
+        cfg.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+        cfg.draft_tokens = 15;
+        EXPECT_DOUBLE_EQ(planningMTPDraftHopsPerToken(cfg), 15.0);
+
+        cfg.depth_policy.mode = MTPDepthPolicyMode::Dynamic;
+        cfg.depth_policy.min_depth = 1;
+        cfg.depth_policy.max_depth = 15;
+        cfg.depth_policy.initial_depth = 0;
+        EXPECT_NEAR(planningMTPDraftHopsPerToken(cfg), std::sqrt(15.0), 1e-12);
+
+        cfg.depth_policy.initial_depth = 6;
+        EXPECT_DOUBLE_EQ(planningMTPDraftHopsPerToken(cfg), 6.0);
+    }
+
+    // 2. Predictor-only format sampling: main layers use Q4_K while predictor blk.2 uses Q8_0.
+    //    Default samples(metadata) excludes blk.2; samples(metadata, true) captures Q8_0.
+    {
+        PlanningGGUFFixture file(true, true, GGUFTensorType::Q4_K, 256);
+        PlanningModelSource source(file.path());
+        auto profile = source.metadata().memoryProfile();
+        for (auto &tensor : profile.tensors)
+            if (tensor.layer_index == 2 && tensor.name.find("exps.weight") != std::string::npos)
+                tensor.quant_type = "Q8_0";
+        const PlanningModelMetadata mixed(std::move(profile), source.metadata().mainLayerCount());
+
+        const auto main_only = PlanningWeightServiceModel::samples(mixed);
+        const auto with_mtp = PlanningWeightServiceModel::samples(mixed, true);
+        EXPECT_GT(with_mtp.size(), main_only.size());
+        const bool has_predictor_sample = std::any_of(with_mtp.begin(), with_mtp.end(), [](const auto &sample) {
+            return std::visit([](const auto &req) {
+                if constexpr (std::is_same_v<std::decay_t<decltype(req)>, PlanningModelSampleRequest>)
+                    return req.tensor_name.starts_with("blk.2.");
+                else
+                    return req.gate.tensor_name.starts_with("blk.2.");
+            }, sample);
+        });
+        EXPECT_TRUE(has_predictor_sample);
+    }
+
+    // 3. End-to-end heterogeneous 2-stage PP (2xCUDA fast vs 4xROCm wider-but-slower):
+    //    With --mtp + VocabularySharded LMHead, ROCm->CUDA (fast CUDA tail) must strictly
+    //    beat CUDA->ROCm, emit mtp_draft_hops_per_tok in evidence, and retain the
+    //    "no assumed MTP acceptance" contract.
+    auto cluster = requestInventory(true);
+    cluster.world_size = 1;
+    cluster.ranks.resize(1);
+    auto &rank0 = cluster.ranks.front();
+    rank0.cpu_memory_bytes = rank0.cpu.memory_bytes = rank0.cpu.free_memory_bytes = 1ULL << 40;
+    for (auto &socket : rank0.cpu_socket_info) socket.memory_bytes = socket.available_memory_bytes = 1ULL << 40;
+    const auto cuda_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::CUDA; });
+    const auto rocm_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::ROCm; });
+    rank0.gpus.clear();
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = cuda_proto;
+        g.local_device_id = i;
+        g.uuid = "cuda-tail-fixture-" + std::to_string(i);
+        g.native_isa = "sm_86";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        auto g = rocm_proto;
+        g.local_device_id = i;
+        g.uuid = "rocm-head-fixture-" + std::to_string(i);
+        g.native_isa = "gfx906";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    rank0.p2p_cuda_count = 2; rank0.p2p_cuda.assign(4, true);
+    rank0.p2p_rocm_count = 4; rank0.p2p_rocm.assign(16, true);
+    cluster.buildNodeAggregations();
+
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 4, 8);
+    PlanningModelSource source(file.path());
+
+    std::map<DeviceId, double> factors;
+    for (int i = 0; i < 2; ++i) factors[DeviceId::cuda(i)] = 1.0;
+    for (int i = 0; i < 4; ++i) factors[DeviceId::rocm(i)] = 3.5;
+
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    const auto comm_plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{}, 256, 64, precision);
+    const auto comm_encoded = nativeReceipts(comm_plan, 1);
+    auto observed = PlanningCommunicationService::acceptLocal(comm_plan, 1, borrow(comm_encoded));
+    for (auto &service : observed.native)
+        if (service.sample.request.devices().front().is_rocm())
+        {
+            for (auto &phase : service.observation.phases)
+                for (auto &ep : phase.endpoints) ep.seconds_per_collective *= 4.0;
+            for (auto &gp : service.observation.gather_phases)
+                for (auto &ep : gp.endpoints) ep.seconds_per_collective *= 4.0;
+        }
+
+    const PlanningRequestCostModel costs(source.metadata(), cluster,
+        requestWeights(source, cluster, factors), requestArithmetic(cluster, factors),
+        PlanningCommunicationCost(cluster, observed.native, {}, observed.host_device));
+
+    const auto admitPP = [&](bool rocm_first, bool enable_mtp, MTPDepthPolicyMode mode, int draft_tokens) {
+        std::vector<std::string> args{
+            "llaminar2",
+            "--define-domain", "cuda_dom=cuda:0,cuda:1;scope=rank_local;backend=nccl;owner=0",
+            "--define-domain", "rocm_dom=rocm:0,rocm:1,rocm:2,rocm:3;scope=rank_local;backend=rccl;owner=0",
+            "--pp-stage", rocm_first ? "0=rocm_dom:0-1" : "0=cuda_dom:0-1",
+            "--pp-stage", rocm_first ? "1=cuda_dom:2-3" : "1=rocm_dom:2-3"};
+        std::vector<char *> argv;
+        for (auto &a : args) argv.push_back(a.data());
+        auto cfg = OrchestrationConfigParser{}.parseArgs(argv.size(), argv.data());
+        cfg.model_path = source.path();
+        cfg.max_seq_len = 8192;
+        cfg.prefill_max_bucket_size = 64;
+        cfg.mtp.enabled = enable_mtp;
+        cfg.mtp_activation_policy = enable_mtp ? MTPActivationPolicy::Enabled : MTPActivationPolicy::Disabled;
+        cfg.mtp.depth_policy.mode = mode;
+        cfg.mtp.draft_tokens = draft_tokens;
+        cfg.mtp.terminal_head_policy = MTPTerminalHeadPolicy::VocabularySharded;
+        return AdmittedOrchestrationCandidate::admit(
+            {OrchestrationStrategy::PipelineParallel, ExecutionRankMembership(cluster, {0}), std::move(cfg)}, source,
+            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+             .maximum_cached_prefill_buckets = 8, .retained_host_services = planningHostServiceBudgets(1),
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
+    };
+
+    const OrchestrationPlanningWorkload workload{64, 32};
+    for (const auto &[mode, draft_tokens] : std::vector<std::pair<MTPDepthPolicyMode, int>>{
+             {MTPDepthPolicyMode::Fixed, 15}, {MTPDepthPolicyMode::Dynamic, 15}})
+    {
+        const auto rocm_to_cuda = admitPP(/*rocm_first=*/true, /*enable_mtp=*/true, mode, draft_tokens);
+        const auto cuda_to_rocm = admitPP(/*rocm_first=*/false, /*enable_mtp=*/true, mode, draft_tokens);
+        const auto cost_rc = costs.evaluate(rocm_to_cuda, workload);
+        const auto cost_cr = costs.evaluate(cuda_to_rocm, workload);
+
+        EXPECT_LT(cost_rc.decodeSecondsPerToken(), cost_cr.decodeSecondsPerToken());
+        EXPECT_LT(cost_rc.requestSeconds(), cost_cr.requestSeconds());
+        EXPECT_NE(cost_rc.evidence().find("mtp_draft_hops_per_tok="), std::string::npos);
+        EXPECT_NE(cost_rc.evidence().find("mtp_draft_hop_compute_s="), std::string::npos);
+        EXPECT_NE(cost_rc.evidence().find("no assumed MTP acceptance"), std::string::npos);
+    }
+
+    const auto no_mtp = admitPP(/*rocm_first=*/true, /*enable_mtp=*/false, MTPDepthPolicyMode::Fixed, 15);
+    const auto no_mtp_cost = costs.evaluate(no_mtp, workload);
+    EXPECT_EQ(no_mtp_cost.evidence().find("mtp_draft_hops_per_tok="), std::string::npos);
+}
+
+/**
+ * @test MTP draft depth scales the tail predictor+LMHead hop term proportionally
+ *       to D while preserving the exact M=1 serial main-forward baseline.
+ */
+TEST(PlanningRequestCostModel, MTPDraftDepthScalesTailHopsOnSerialMainForwardBaseline)
+{
+    const auto cluster = requestInventory(false);
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+    PlanningModelSource source(file.path());
+    const PlanningRequestCostModel costs(source.metadata(), cluster,
+        requestWeights(source, cluster), requestArithmetic(cluster),
+        PlanningCommunicationCost(cluster, {}, {}));
+
+    const auto admitSingle = [&](bool enable_mtp, int draft_tokens) {
+        OrchestrationConfig cfg;
+        cfg.model_path = source.path();
+        cfg.max_seq_len = 8192;
+        cfg.prefill_max_bucket_size = 64;
+        cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+        cfg.automatic_planning.only_backends = std::vector{DeviceType::CUDA};
+        cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+        cfg.mtp.enabled = enable_mtp;
+        cfg.mtp_activation_policy = enable_mtp ? MTPActivationPolicy::Enabled : MTPActivationPolicy::Disabled;
+        cfg.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+        cfg.mtp.draft_tokens = draft_tokens;
+        std::optional<AdmittedOrchestrationCandidate> found;
+        visitAutomaticOrchestrationCandidates(cfg, source.metadata(), cluster, [&](auto candidate) {
+            if (found || candidate.membership.discoveryRanks() != std::vector<int>{0}) return;
+            found = AdmittedOrchestrationCandidate::admit(std::move(candidate), source,
+                {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+                 .maximum_cached_prefill_buckets = 8,
+                 .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
+        });
+        if (!found) throw std::logic_error("Expected SingleDevice MTP candidate");
+        return std::move(*found);
+    };
+
+    const auto extractMetric = [](const std::string &evidence, const std::string &key) {
+        const auto pos = evidence.find(key);
+        if (pos == std::string::npos) throw std::logic_error("Missing metric: " + key);
+        return std::stod(evidence.substr(pos + key.size()));
+    };
+
+    const OrchestrationPlanningWorkload workload{64, 16};
+    const auto c_nomtp = costs.evaluate(admitSingle(false, 0), workload);
+    const auto c_f7 = costs.evaluate(admitSingle(true, 7), workload);
+    const auto c_f15 = costs.evaluate(admitSingle(true, 15), workload);
+
+    const double hop_f7 = extractMetric(c_f7.evidence(), "mtp_draft_hop_compute_s=");
+    const double hop_f15 = extractMetric(c_f15.evidence(), "mtp_draft_hop_compute_s=");
+    const double delta_f7 = c_f7.decodeSecondsPerToken() - c_nomtp.decodeSecondsPerToken();
+    const double delta_f15 = c_f15.decodeSecondsPerToken() - c_nomtp.decodeSecondsPerToken();
+    EXPECT_GT(hop_f7, 0.0);
+    EXPECT_NEAR(hop_f7, hop_f15, 1e-12);
+    EXPECT_NEAR(delta_f15 / delta_f7, 15.0 / 7.0, 1e-12);
+    EXPECT_NEAR(delta_f7, 7.0 * hop_f7, 1e-4);
+    EXPECT_NEAR(delta_f15, 15.0 * hop_f15, 1e-4);
+    EXPECT_GT(c_f15.decodeSecondsPerToken(), c_f7.decodeSecondsPerToken());
+    EXPECT_GT(c_f7.decodeSecondsPerToken(), c_nomtp.decodeSecondsPerToken());
+}
+
+/**
+ * @test Large-matrix projections (ratio >> 1) and fused GPU layer/TensorSharded
+ *       expert volumes amortize per-invocation launch latency once rather than
+ *       multiplying tiny-slice calibration launch overhead by matrix/expert ratio.
+ */
+TEST(PlanningWeightServiceModel, LaunchAmortizedProjectionAndShardedExpertScaling)
+{
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+    PlanningModelSource source(file.path());
+    const auto cluster = requestInventory(true);
+    const DeviceId gpu = DeviceId::cuda(0);
+
+    // 1. Projection launch amortization: small sample (t_1 = 10 us, t_64 = 40 us,
+    //    3 timed invocations => 30 us / 120 us in receipt).
+    const auto selected = PlanningWeightServiceModel::samples(source.metadata(), true);
+    std::vector<PlanningKernelServiceCatalog> catalogs;
+    const PlanningModelSampleRequest *proj_req = nullptr;
+    const PlanningExpertSampleRequest *exp_req = nullptr;
+    for (const auto &sample : selected)
+    {
+        if (const auto *req = std::get_if<PlanningModelSampleRequest>(&sample))
+        {
+            const PlanningProjectionServicePlan plan(PlanningMatrixSamplePlan::resolve(source, *req), 64);
+            auto encoded = projectionReceipts(cluster, plan);
+            for (auto &receipt : encoded)
+            {
+                auto wire = nlohmann::json::parse(receipt);
+                for (auto &obs : wire.at("observations"))
+                {
+                    if (obs.at("backend").get<int>() == static_cast<int>(DeviceType::CPU)) continue;
+                    obs.at("phases")[0]["seconds"] = 3.0 * 10e-6;  // t_1 = 10 us (launch-heavy)
+                    obs.at("phases")[1]["seconds"] = 3.0 * 40e-6;  // t_64 = 40 us (fast streaming)
+                }
+                const auto text = wire.dump();
+                receipt.assign(text.begin(), text.end());
+            }
+            catalogs.push_back(PlanningKernelServiceCatalog::accept(cluster, AutomaticOrchestrationRequest{},
+                plan, borrow(encoded)));
+            if (!proj_req) proj_req = req;
+        }
+        else if (const auto *req = std::get_if<PlanningExpertSampleRequest>(&sample))
+        {
+            const auto plan = PlanningExpertSamplePlan::resolve(source, *req);
+            auto encoded = receipts(cluster, plan);
+            for (auto &receipt : encoded)
+            {
+                auto wire = nlohmann::json::parse(receipt);
+                for (auto &obs : wire.at("observations"))
+                {
+                    if (obs.at("backend").get<int>() == static_cast<int>(DeviceType::CPU)) continue;
+                    obs.at("phases")[0]["seconds"] = 3.0 * 48e-6;  // t_1 = 48 us (unfused 1-expert launch)
+                    obs.at("phases")[1]["seconds"] = 3.0 * 90e-6;  // t_8 = 90 us (fast streaming)
+                }
+                const auto text = wire.dump();
+                receipt.assign(text.begin(), text.end());
+            }
+            catalogs.push_back(PlanningKernelServiceCatalog::accept(cluster, AutomaticOrchestrationRequest{},
+                plan, borrow(encoded)));
+            if (!exp_req) exp_req = req;
+        }
+    }
+    ASSERT_NE(proj_req, nullptr);
+    ASSERT_NE(exp_req, nullptr);
+
+    // Very high memory bandwidth so compute/launch scaling is isolated cleanly.
+    const PlanningWeightServiceModel weights(memoryCatalog(cluster, 1e-9), std::move(catalogs));
+    int gpu_rank = -1;
+    for (const auto &obs : PlanningKernelServiceCatalog::observers(cluster, AutomaticOrchestrationRequest{}))
+        if (obs.device() == gpu) { gpu_rank = obs.discoveryRank(); break; }
+    ASSERT_GE(gpu_rank, 0);
+    const auto base_weight = sourceOperand(source, proj_req->tensor_name, gpu);
+    const auto &shape = *base_weight.geometry.matrix();
+    const double sample_elements = static_cast<double>(shape.rows) * shape.columns;
+    const double t1 = weights.projectionSeconds(gpu_rank, gpu, base_weight, 1);
+    EXPECT_NEAR(t1, 10e-6, 1e-7);
+
+    // Large matrix (100x sample rows, e.g. vocab-scale LMHead): launch latency must
+    // NOT be multiplied 100x (1000 us); must track prefill streaming rate (~62.5 us).
+    const double t_vocab = weights.projectionVolumeSeconds(gpu_rank, gpu, base_weight.executionFormat(),
+        base_weight.operand_precision, 100.0 * sample_elements, 100.0 * shape.rows + shape.columns, 1);
+    EXPECT_LT(t_vocab, 10.0 * t1);
+    EXPECT_NEAR(t_vocab, (100.0 / 64.0) * 40e-6, 1e-6);
+
+    // Fused layer volume (4 same-format matrices in one megakernel) strictly saves
+    // 3x standalone launch floor compared to 4 independent projectionSeconds calls.
+    const double t_fused4 = weights.projectionVolumeSeconds(gpu_rank, gpu, base_weight.executionFormat(),
+        base_weight.operand_precision, 4.0 * sample_elements, 4.0 * (shape.rows + shape.columns), 1);
+    EXPECT_LT(t_fused4, 2.0 * t1);
+    EXPECT_LT(t_fused4, 4.0 * t1);
+
+    // 2. TensorSharded GPU routed experts amortize 1-expert launch overhead across
+    //    all routed_rows in a fused megakernel, while OwnedExperts retains per-group scaling.
+    const auto sharded_cand = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::TensorSharded);
+    const auto apportioned_cand = requestCandidate(source, cluster, DeviceType::CUDA,
+        OrchestrationStrategy::TensorParallel, MoERebalanceRuntimeMode::Off,
+        RoutedExpertComputePolicy::Apportioned);
+    const auto sharded_work = compilePlanningForwardWeightWork(source.metadata(), sharded_cand, PlanningMainForwardPhase::Decode);
+    const auto apportioned_work = compilePlanningForwardWeightWork(source.metadata(), apportioned_cand, PlanningMainForwardPhase::Decode);
+    const PlanningRoutedExpertWeightWork *sharded_routed = nullptr;
+    const PlanningRoutedExpertWeightWork *apportioned_routed = nullptr;
+    int sharded_rank = gpu_rank;
+    int apportioned_rank = gpu_rank;
+    for (const auto &p : sharded_work) if (!p.routed.empty()) { sharded_routed = &p.routed.front(); sharded_rank = p.discovery_rank; break; }
+    for (const auto &p : apportioned_work) if (!p.routed.empty()) { apportioned_routed = &p.routed.front(); apportioned_rank = p.discovery_rank; break; }
+    ASSERT_NE(sharded_routed, nullptr);
+    ASSERT_NE(apportioned_routed, nullptr);
+    ASSERT_TRUE(sharded_routed->shard_work.has_value());
+    ASSERT_FALSE(apportioned_routed->shard_work.has_value());
+
+    const PlanningExpertWorkExpectation ten_routes{10.0, 10.0};
+    const double sharded_s = weights.expertSecondsForExpectation(gpu_rank, gpu, *sharded_routed, 1, ten_routes);
+    const double owned_s = weights.expertSecondsForExpectation(gpu_rank, gpu, *apportioned_routed, 1, ten_routes);
+    EXPECT_LT(sharded_s, 3.0 * 48e-6);  // Launch amortized once across 10 fused routes (~112.5 us)
+    EXPECT_GT(owned_s, 5.0 * 48e-6);    // Unamortized per-group scaling preserved
+}
+
+/**
+ * @test Multi-stage PP chunked prefill prices synchronous O(K) stage-pipeline
+ *       overlap instead of serial chunk summation, preserves exact serial cost
+ *       for single-chunk prompts, and favors balanced stage splits over skewed
+ *       splits under multi-chunk prompts.
+ */
+TEST(PlanningRequestCostModel, MultiStageChunkedPrefillPricesPipelineOverlapAndFavorsBalancedSplit)
+{
+    auto cluster = requestInventory(true);
+    cluster.world_size = 1;
+    cluster.ranks.resize(1);
+    auto &rank0 = cluster.ranks.front();
+    rank0.cpu_memory_bytes = rank0.cpu.memory_bytes = rank0.cpu.free_memory_bytes = 1ULL << 40;
+    for (auto &socket : rank0.cpu_socket_info) socket.memory_bytes = socket.available_memory_bytes = 1ULL << 40;
+    const auto cuda_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::CUDA; });
+    const auto rocm_proto = *std::find_if(rank0.gpus.begin(), rank0.gpus.end(),
+        [](const auto &g) { return g.type == DeviceType::ROCm; });
+    rank0.gpus.clear();
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = cuda_proto;
+        g.local_device_id = i;
+        g.uuid = "cuda-pp-pipe-fixture-" + std::to_string(i);
+        g.native_isa = "sm_86";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = rocm_proto;
+        g.local_device_id = i;
+        g.uuid = "rocm-pp-pipe-fixture-" + std::to_string(i);
+        g.native_isa = "gfx906";
+        g.memory_bytes = g.free_memory_bytes = 1ULL << 40;
+        rank0.gpus.push_back(std::move(g));
+    }
+    rank0.p2p_cuda_count = 2; rank0.p2p_cuda.assign(4, true);
+    rank0.p2p_rocm_count = 2; rank0.p2p_rocm.assign(4, true);
+    cluster.buildNodeAggregations();
+
+    // 4-layer MoE fixture with symmetric CUDA/ROCm speed so balanced 2/2 beats skewed 3/1
+    // whenever multiple prefill chunks overlap across the two PP stages.
+    PlanningGGUFFixture file(true, false, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 4, 8);
+    PlanningModelSource source(file.path());
+
+    std::map<DeviceId, double> factors;
+    for (int i = 0; i < 2; ++i) factors[DeviceId::cuda(i)] = 1.0;
+    for (int i = 0; i < 2; ++i) factors[DeviceId::rocm(i)] = 1.1; // Slight CUDA per-layer advantage
+
+    constexpr std::array precision{PlanningAllreducePrecision::FP32};
+    const auto comm_plan = PlanningCommunicationSamplePlan::resolve(cluster, AutomaticOrchestrationRequest{}, 256, 64, precision);
+    const auto comm_encoded = nativeReceipts(comm_plan, 1);
+    const auto observed = PlanningCommunicationService::acceptLocal(comm_plan, 1, borrow(comm_encoded));
+    const PlanningRequestCostModel costs(source.metadata(), cluster,
+        requestWeights(source, cluster, factors), requestArithmetic(cluster, factors),
+        PlanningCommunicationCost(cluster, observed.native, {}, observed.host_device));
+
+    const auto admitSplit = [&](int stage0_layers) {
+        std::vector<std::string> args{
+            "llaminar2",
+            "--define-domain", "cuda_dom=cuda:0,cuda:1;scope=rank_local;backend=nccl;owner=0",
+            "--define-domain", "rocm_dom=rocm:0,rocm:1;scope=rank_local;backend=rccl;owner=0",
+            "--pp-stage", "0=cuda_dom:0-" + std::to_string(stage0_layers - 1),
+            "--pp-stage", "1=rocm_dom:" + std::to_string(stage0_layers) + "-3"};
+        std::vector<char *> argv;
+        for (auto &a : args) argv.push_back(a.data());
+        auto cfg = OrchestrationConfigParser{}.parseArgs(argv.size(), argv.data());
+        cfg.model_path = source.path();
+        cfg.max_seq_len = 8192;
+        cfg.prefill_max_bucket_size = 64;
+        return AdmittedOrchestrationCandidate::admit(
+            {OrchestrationStrategy::PipelineParallel, ExecutionRankMembership(cluster, {0}), std::move(cfg)}, source,
+            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+             .maximum_cached_prefill_buckets = 8, .retained_host_services = planningHostServiceBudgets(1),
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
+    };
+
+    const auto extractMetric = [](const std::string &evidence, const std::string &key) {
+        const auto pos = evidence.find(key);
+        if (pos == std::string::npos) throw std::logic_error("Missing metric: " + key);
+        return std::stod(evidence.substr(pos + key.size()));
+    };
+
+    const auto balanced = admitSplit(2); // C2/R2
+    const auto skewed = admitSplit(3);   // C3/R1 (cheaper serially because CUDA is 1.1x faster!)
+
+    // 1. Single-chunk prefill (prompt=64, cap=64): zero pipeline overlap; skewed C3/R1
+    //    is strictly cheaper than balanced C2/R2 because 3*1.0 + 1*1.1 < 2*1.0 + 2*1.1.
+    const auto bal_1 = costs.evaluate(balanced, {64, 16});
+    const auto skw_1 = costs.evaluate(skewed, {64, 16});
+    EXPECT_LT(skw_1.prefillSeconds(), bal_1.prefillSeconds());
+
+    // 2. Multi-chunk prefill (prompt=1024, cap=64 => 16 full chunks):
+    //    exact synchronous pipeline formula (15 * bottleneck + 1-chunk serial) must hold,
+    //    pipelined prefill is strictly faster than 16x serial, and balanced C2/R2 beats skewed C3/R1!
+    const auto bal_16 = costs.evaluate(balanced, {1024, 16});
+    const auto skw_16 = costs.evaluate(skewed, {1024, 16});
+    EXPECT_NE(bal_16.evidence().find("prefill_pipeline_stages=2"), std::string::npos);
+    const double bal_bn = extractMetric(bal_16.evidence(), "prefill_pipeline_bottleneck_s=");
+    const double skw_bn = extractMetric(skw_16.evidence(), "prefill_pipeline_bottleneck_s=");
+    const double bal_serial_chunk =
+        (extractMetric(bal_16.evidence(), "prefill_compute_s=") +
+         extractMetric(bal_16.evidence(), "prefill_interconnect_s=")) / 16.0;
+    const double skw_serial_chunk =
+        (extractMetric(skw_16.evidence(), "prefill_compute_s=") +
+         extractMetric(skw_16.evidence(), "prefill_interconnect_s=")) / 16.0;
+    EXPECT_GT(bal_bn, 0.0);
+    EXPECT_LT(bal_bn, bal_serial_chunk);
+    // Evidence string formats scalars at default 6 significant digits (~1e-4 rounding on ~100s).
+    EXPECT_NEAR(bal_16.prefillSeconds(), 15.0 * bal_bn + bal_serial_chunk, 1e-3);
+    EXPECT_NEAR(skw_16.prefillSeconds(), 15.0 * skw_bn + skw_serial_chunk, 1e-3);
+    EXPECT_LT(bal_16.prefillSeconds(), 16.0 * bal_serial_chunk);
+    EXPECT_LT(bal_bn, skw_bn);
+    EXPECT_LT(bal_16.prefillSeconds(), skw_16.prefillSeconds());
+    EXPECT_LT(bal_16.requestSeconds(), skw_16.requestSeconds());
+
+    // 3. Partial tail chunk (prompt=1056 = 16*64 + 32): strictly between 16 chunks and 17 chunks.
+    const auto bal_16_tail = costs.evaluate(balanced, {1056, 16});
+    const auto bal_17 = costs.evaluate(balanced, {1088, 16});
+    EXPECT_GT(bal_16_tail.prefillSeconds(), bal_16.prefillSeconds());
+    EXPECT_LT(bal_16_tail.prefillSeconds(), bal_17.prefillSeconds());
+}
+
+/** @test Track 85 (S-stripe overlap & shared socket DDR floor) + Track 86 (capped Zipf prior,
+ *        skewed overlay expectation, LPT balance bound, and acceptance-adjusted MTP decode cost). */
+TEST(PlanningRequestCostModel, Track85StripingDDRAndTrack86SkewedOverlayLPTAndMTPAcceptance)
+{
+    // 1. Track 85 S-stripe overlap & shared socket DDR floor.
+    EXPECT_DOUBLE_EQ(planningStripedHostTransferSeconds(5.0, 4.0, 1), 9.0);
+    // 8 stripes on equal/asymmetric legs (e.g., two directions: (5+4)+(5+4) = 18 ms serial -> 11.875 ms striped!).
+    const double dir1 = planningStripedHostTransferSeconds(5.0, 4.0, 8); // 5 + 4/8 = 5.5
+    const double dir2 = planningStripedHostTransferSeconds(6.0, 3.0, 8); // 6 + 3/8 = 6.375
+    EXPECT_NEAR(dir1 + dir2, 11.875, 1e-12);
+    // Symmetric speedup limit 2 - 2/(S+1) -> approaches 2x as S grows.
+    EXPECT_NEAR(2.0 / planningStripedHostTransferSeconds(1.0, 1.0, 1000), 2000.0 / 1001.0, 1e-6);
+    // Shared socket DDR floor: 12 ms CPU, 880 MB CPU reads + 240 MB host DMA @ 80 GB/s => 14 ms!
+    EXPECT_NEAR(planningSharedSocketDDRFloorSeconds(0.012, 0.011875, 880e6, 240e6, 80e9), 0.014, 1e-12);
+
+    // 2. Track 86 Capped Zipf prior (E=512, top_k=10, s=0.90) matches exact Track 86 table!
+    const auto prior = planningCappedZipfPrior(512, 10, 0.90);
+    ASSERT_EQ(prior.size(), 512u);
+    double sum_all = 0.0, hit_128 = 0.0;
+    for (int i = 0; i < 512; ++i)
+    {
+        EXPECT_LE(prior[static_cast<size_t>(i)], 0.1 + 1e-12);
+        sum_all += prior[static_cast<size_t>(i)];
+        if (i < 128) hit_128 += prior[static_cast<size_t>(i)];
+    }
+    EXPECT_NEAR(sum_all, 1.0, 1e-12);
+    EXPECT_NEAR(hit_128, 0.7364, 5e-4);
+    const double rho = (1.0 - 128.0 / 512.0) / (1.0 - hit_128);
+    EXPECT_NEAR(rho, 2.845, 5e-3);
+
+    // Skewed tier expectation on hot 128 vs cold 384 experts sums to exact top_k * rows.
+    std::vector<int> hot_ids(128), cold_ids(384);
+    for (int i = 0; i < 128; ++i) hot_ids[static_cast<size_t>(i)] = i;
+    for (int i = 0; i < 384; ++i) cold_ids[static_cast<size_t>(i)] = 128 + i;
+    const auto hot_exp = planningSkewedTierExpectation(512, 10, prior, hot_ids, 16);
+    const auto cold_exp = planningSkewedTierExpectation(512, 10, prior, cold_ids, 16);
+    EXPECT_NEAR(hot_exp.routed_rows + cold_exp.routed_rows, 160.0, 1e-9);
+    EXPECT_GT(hot_exp.routed_rows, 117.0); // > 73% hit rate vs uniform 40.0!
+
+    // 3. Track 86 LPT expert partition satisfies max_i q_i <= Q/m + (1 - 1/m) * p_max and crushes contiguous ID peak/mean!
+    std::vector<double> hot_masses(prior.begin(), prior.begin() + 128);
+    const auto lpt = planningLptExpertPartition(hot_masses, 4);
+    ASSERT_EQ(lpt.participant_masses.size(), 4u);
+    const double q_mean = hit_128 / 4.0;
+    const double p_max = hot_masses.front();
+    for (const double q : lpt.participant_masses)
+        EXPECT_LE(q, q_mean + 0.75 * p_max + 1e-12);
+    EXPECT_NEAR(lpt.peak_to_mean_imbalance, 1.006, 0.01); // Track 86 table: 2.761 -> 1.006!
+
+    // 4. Track 86 Acceptance-adjusted MTP decode cost reproduces optimal depths 1, 2, 4, 12 on QFN TP2 roofline!
+    const auto verify_ms = [](int M) {
+        if (M <= 1) return 7.25;
+        if (M <= 8) return 7.25 + (14.78 - 7.25) * static_cast<double>(M - 1) / 7.0;
+        return 14.78 + (21.81 - 14.78) * static_cast<double>(M - 8) / 8.0;
+    };
+    const std::array<std::pair<double, int>, 4> expected_best{{{0.40, 1}, {0.60, 2}, {0.80, 4}, {0.95, 12}}};
+    for (const auto &[r, want_d] : expected_best)
+    {
+        const auto acc = PlanningMTPAcceptanceProfile::geometric(r, 15);
+        int best_d = 0;
+        double best_t = 1e9;
+        for (int D = 0; D <= 15; ++D)
+        {
+            const double t = planningEffectiveMTPSecondsPerToken(verify_ms(D + 1), D, 0.50, acc);
+            if (t < best_t) { best_t = t; best_d = D; }
+        }
+        EXPECT_EQ(best_d, want_d) << "r=" << r;
+    }
+
+    // 5. End-to-end PlanningRequestCostModel::evaluateCalibrated flips MTP below M=1 serial decode!
+    const auto cluster = requestInventory(false);
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 256, std::nullopt, 8,
+        PlanningGGUFFixture::Geometry::FullAttentionGraph, 2, 8);
+    PlanningModelSource source(file.path());
+    const PlanningRequestCostModel costs(source.metadata(), cluster,
+        requestWeights(source, cluster), requestArithmetic(cluster),
+        PlanningCommunicationCost(cluster, {}, {}));
+    OrchestrationConfig cfg;
+    cfg.model_path = source.path();
+    cfg.max_seq_len = 8192;
+    cfg.prefill_max_bucket_size = 64;
+    cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+    cfg.automatic_planning.only_backends = std::vector{DeviceType::CUDA};
+    cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::SingleDevice};
+    cfg.mtp.enabled = true;
+    cfg.mtp_activation_policy = MTPActivationPolicy::Enabled;
+    cfg.mtp.depth_policy.mode = MTPDepthPolicyMode::Fixed;
+    cfg.mtp.draft_tokens = 3;
+    std::optional<AdmittedOrchestrationCandidate> single_mtp;
+    visitAutomaticOrchestrationCandidates(cfg, source.metadata(), cluster, [&](auto cand) {
+        if (single_mtp || cand.membership.discoveryRanks() != std::vector<int>{0}) return;
+        single_mtp = AdmittedOrchestrationCandidate::admit(std::move(cand), source,
+            {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+             .maximum_cached_prefill_buckets = 8,
+             .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()});
+    });
+    ASSERT_TRUE(single_mtp.has_value());
+    const auto blind = costs.evaluate(*single_mtp, {64, 16});
+    PlanningRoutingCalibration cal;
+    cal.mtp_acceptance = PlanningMTPAcceptanceProfile::geometric(0.85, 15);
+    const auto effective = costs.evaluateCalibrated(*single_mtp, {64, 16}, cal);
+    EXPECT_LT(effective.decodeSecondsPerToken(), blind.decodeSecondsPerToken());
+    EXPECT_NE(effective.evidence().find("mtp_expected_emissions="), std::string::npos);
+}
+
+TEST(PlanningRequestCostModel, Track86MultiTierTensorShardedAndReplicatedSkewedPriorNoDoubleCount)
+{
+    auto cluster = requestInventory(true);
+    ASSERT_GE(cluster.ranks.size(), 1u);
+    cluster.ranks.resize(1);
+    cluster.world_size = 1;
+    auto &rank = cluster.ranks[0];
+    std::erase_if(rank.gpus, [](const auto &gpu) { return gpu.type != DeviceType::ROCm; });
+    ASSERT_EQ(rank.gpus.size(), 2u);
+    rank.p2p_cuda.clear();
+    rank.p2p_cuda_count = 0;
+    rank.p2p_rocm.assign(4, true);
+    rank.p2p_rocm_count = 2;
+    cluster.buildNodeAggregations();
+
+    PlanningGGUFFixture file(true, true, GGUFTensorType::Q8_0, 768);
+    PlanningModelSource source(file.path());
+    ASSERT_EQ(source.metadata().memoryProfile().expert_count, 8);
+
+    const auto parseEvidenceMetric = [](const std::string &evidence, const std::string &key) -> double {
+        const std::string needle = key + "=";
+        const std::size_t pos = evidence.find(needle);
+        EXPECT_NE(pos, std::string::npos) << "missing " << key << " in: " << evidence;
+        if (pos == std::string::npos) return -1.0;
+        const std::size_t end = evidence.find(';', pos + needle.size());
+        return std::stod(evidence.substr(pos + needle.size(),
+            end == std::string::npos ? std::string::npos : end - (pos + needle.size())));
+    };
+
+    for (const auto policy : {RoutedExpertComputePolicy::TensorSharded, RoutedExpertComputePolicy::Replicated})
+    {
+        SCOPED_TRACE(static_cast<int>(policy));
+        OrchestrationConfig request;
+        request.model_path = source.path();
+        request.max_seq_len = 8192;
+        request.prefill_max_bucket_size = 64;
+        request.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+        request.routed_expert_compute_policy = policy;
+        request.automatic_planning.only_backends = std::vector{DeviceType::ROCm, DeviceType::CPU};
+        request.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::ExpertOverlay};
+        request.automatic_planning.device_counts = {{DeviceType::ROCm, 2}, {DeviceType::CPU, 1}};
+
+        std::optional<AdmittedOrchestrationCandidate> admitted;
+        visitAutomaticOrchestrationCandidates(request, source.metadata(), cluster, [&](auto proposal)
+        {
+            if (admitted) return;
+            auto &plan = *proposal.config.moe_routed_expert_plan;
+            if (plan.routed_tiers.size() != 2 || plan.domains.size() != 2 ||
+                plan.domains[0].participants.size() != 2 || plan.domains[1].participants.size() != 1)
+                return;
+            // Pin Tier 0 (2xGPU) to H=3 hot experts (so Tier 1 CPU owns E-H=5 experts [3..7]).
+            // Under the old double-counting bug, 2*H=6 pushed Tier 1's prefix_offset to 6 and
+            // silently dropped experts [3..5] while halving Tier 0 mass!
+            plan.routed_tiers[0].max_experts_per_layer = 3;
+            if (policy == RoutedExpertComputePolicy::Replicated)
+            {
+                // Exercise BalancedReplicaAssignment on prefill + ReplicatedExperts on decode for Tier 0!
+                plan.domains[0].routed_phase_policy = RoutedExpertPhasePolicy::PrefillApportionedDecodeReplicated;
+                if (!proposal.config.domain_definitions.empty())
+                    proposal.config.domain_definitions[0].routed_phase_policy =
+                        RoutedExpertPhasePolicy::PrefillApportionedDecodeReplicated;
+            }
+            admitted.emplace(AdmittedOrchestrationCandidate::admit(std::move(proposal), source,
+                {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
+                 .maximum_cached_prefill_buckets = 8,
+                 .retained_host_services = planningHostServiceBudgets(cluster.world_size),
+                 .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()}));
+        });
+        ASSERT_TRUE(admitted) << "Expected 2xROCm Tier 0 + 1xCPU Tier 1 overlay candidate";
+
+        // Confirm exact execution share policies under test (ReplicatedExperts, BalancedReplicaAssignment, OwnedExperts).
+        for (const auto phase : {PlanningMainForwardPhase::Prefill, PlanningMainForwardPhase::Decode})
+        {
+            const auto work = compilePlanningForwardWeightWork(source.metadata(), *admitted, phase);
+            ASSERT_EQ(work.size(), 3u);
+            int gpu_shares = 0, cpu_shares = 0;
+            for (const auto &p : work)
+            {
+                ASSERT_FALSE(p.routed.empty());
+                const auto &sh = p.routed.front().execution_shares.front();
+                if (p.device.is_gpu())
+                {
+                    ++gpu_shares;
+                    EXPECT_EQ(sh.tierIndex(), 0);
+                    EXPECT_EQ(sh.experts(), 3);
+                    if (policy == RoutedExpertComputePolicy::Replicated && phase == PlanningMainForwardPhase::Prefill)
+                    {
+                        EXPECT_EQ(sh.execution(), PlanningExpertExecution::BalancedReplicaAssignment);
+                        EXPECT_EQ(sh.assignmentParticipants(), 2);
+                    }
+                    else
+                    {
+                        EXPECT_EQ(sh.execution(), PlanningExpertExecution::ReplicatedExperts);
+                        EXPECT_EQ(sh.assignmentParticipants(), 1);
+                    }
+                }
+                else
+                {
+                    ++cpu_shares;
+                    EXPECT_EQ(sh.tierIndex(), 1);
+                    EXPECT_EQ(sh.experts(), 5);
+                    if (policy == RoutedExpertComputePolicy::TensorSharded)
+                        EXPECT_EQ(sh.execution(), PlanningExpertExecution::OwnedExperts);
+                }
+            }
+            EXPECT_EQ(gpu_shares, 2);
+            EXPECT_EQ(cpu_shares, 1);
+        }
+
+        const AutomaticOrchestrationRequest constraints(request.automatic_planning);
+        const auto sample_plan = PlanningCommunicationSamplePlan::resolve(cluster, constraints, 256, 64,
+            std::array{PlanningAllreducePrecision::FP32}, policy);
+        const auto encoded = nativeReceipts(sample_plan, cluster.world_size);
+        const auto observations = PlanningCommunicationService::acceptLocal(sample_plan, cluster.world_size, borrow(encoded));
+        const PlanningRequestCostModel costs(source.metadata(), cluster, requestWeights(source, cluster),
+            requestArithmetic(cluster), PlanningCommunicationCost(cluster, observations.native, {}, observations.host_device));
+
+        const OrchestrationPlanningWorkload workload{64, 16};
+        const auto baseline = costs.evaluate(*admitted, workload);
+
+        // 1. Uniform prior (p_e = 1/8) must reproduce uncalibrated uniform baseline bit-for-bit
+        //    on BOTH prefill and decode (proving zero Tier-0 halving and zero Tier-1 dropped experts).
+        PlanningRoutingCalibration uniform_cal;
+        uniform_cal.expert_slot_probabilities.assign(8, 0.125);
+        const auto uniform_est = costs.evaluateCalibrated(*admitted, workload, uniform_cal);
+        EXPECT_NEAR(uniform_est.prefillSeconds(), baseline.prefillSeconds(), 1e-11);
+        EXPECT_NEAR(uniform_est.decodeSecondsPerToken(), baseline.decodeSecondsPerToken(), 1e-11);
+
+        // 2. Hot [0..2] prior vs Mid-band [3..5] prior (dropped under old prefix_offset=6 bug!) vs Tail [6..7] prior.
+        //    Note: top_k=2 -> max slot probability p_e <= 1/2 = 0.50.
+        PlanningRoutingCalibration hot_0_2_cal;
+        hot_0_2_cal.expert_slot_probabilities = {0.33, 0.33, 0.33, 0.002, 0.002, 0.002, 0.002, 0.002};
+        PlanningRoutingCalibration mid_3_5_cal;
+        mid_3_5_cal.expert_slot_probabilities = {0.002, 0.002, 0.002, 0.33, 0.33, 0.33, 0.002, 0.002};
+        PlanningRoutingCalibration tail_6_7_cal;
+        tail_6_7_cal.expert_slot_probabilities = {0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.494, 0.494};
+
+        const auto hot_est = costs.evaluateCalibrated(*admitted, workload, hot_0_2_cal);
+        const auto mid_est = costs.evaluateCalibrated(*admitted, workload, mid_3_5_cal);
+        const auto tail_est = costs.evaluateCalibrated(*admitted, workload, tail_6_7_cal);
+
+        const double uniform_pf_comm = parseEvidenceMetric(uniform_est.evidence(), "prefill_interconnect_s");
+        const double hot_pf_comm = parseEvidenceMetric(hot_est.evidence(), "prefill_interconnect_s");
+        const double mid_pf_comm = parseEvidenceMetric(mid_est.evidence(), "prefill_interconnect_s");
+        const double tail_pf_comm = parseEvidenceMetric(tail_est.evidence(), "prefill_interconnect_s");
+        const double uniform_pf_comp = parseEvidenceMetric(uniform_est.evidence(), "prefill_compute_s");
+        const double hot_pf_comp = parseEvidenceMetric(hot_est.evidence(), "prefill_compute_s");
+        const double mid_pf_comp = parseEvidenceMetric(mid_est.evidence(), "prefill_compute_s");
+        const double tail_pf_comp = parseEvidenceMetric(tail_est.evidence(), "prefill_compute_s");
+        const double hot_dec_comp = parseEvidenceMetric(hot_est.evidence(), "mean_decode_compute_s");
+        const double mid_dec_comp = parseEvidenceMetric(mid_est.evidence(), "mean_decode_compute_s");
+        const double tail_dec_comp = parseEvidenceMetric(tail_est.evidence(), "mean_decode_compute_s");
+
+        // Mid-band [3..5] lands in Tier 1 CPU [3..7] (NOT silently dropped!) -> strictly MORE CPU
+        // compute and overlay traffic than uniform (99.4% vs 62.5% Tier-1 mass) and matches tail [6..7]
+        // (~99.4% Tier-1 mass) on both prefill and decode!
+        EXPECT_GT(mid_pf_comm, uniform_pf_comm);
+        EXPECT_NEAR(mid_pf_comm, tail_pf_comm, 1e-6);
+        EXPECT_GT(mid_pf_comp, uniform_pf_comp);
+        EXPECT_GT(mid_pf_comp, hot_pf_comp);
+        EXPECT_NEAR(mid_pf_comp, tail_pf_comp, 1e-3);
+        EXPECT_GT(mid_dec_comp, hot_dec_comp);
+        EXPECT_NEAR(mid_dec_comp, tail_dec_comp, 1e-3);
+        // For Replicated (no mixed GPU1->GPU0 mapped shard gather), Hot [0..2] strictly reduces overlay interconnect too.
+        if (policy == RoutedExpertComputePolicy::Replicated)
+        {
+            EXPECT_LT(hot_pf_comm, uniform_pf_comm);
+            EXPECT_GT(mid_pf_comm, hot_pf_comm);
+        }
+        EXPECT_GT(mid_est.decodeSecondsPerToken(), hot_est.decodeSecondsPerToken());
+        EXPECT_GT(mid_est.prefillSeconds(), hot_est.prefillSeconds());
+    }
 }

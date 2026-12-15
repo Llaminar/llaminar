@@ -1107,6 +1107,116 @@ namespace llaminar2
             << "A graph-owned transfer directory without its maintenance workspace must fail admission.";
     }
 
+    /**
+     * @test Higher execution-frequency layers (e.g., learned speculative
+     *       predictor MoE layers) reach 100% preferred-tier residency before
+     *       main layers distribute remaining budget, in both static and dynamic
+     *       modes, while tight VRAM never exceeds BOM or breaks migration seed.
+     */
+    TEST(MoEOverlayCapacityResolver,
+         ExecutionFrequencyPriorityFillsPredictorBeforeMainLayersStaticAndDynamic)
+    {
+        constexpr int kLayers = 4;
+        constexpr int kExperts = 8;
+        auto model_manifest = manifest(
+            kLayers, native_quantised_formats::Q4_K, /*vary_geometry=*/false);
+        model_manifest[3].execution_frequency_weight = 2; // Predictor layer.
+        const auto footprints =
+            MoEOverlayCapacityResolver::preparedFootprints(model_manifest);
+
+        // Tier-0 budget fits 14 experts total across 4 layers:
+        //   8/8 (100%) on predictor layer 3 + 2/L evenly across main layers 0..2.
+        const auto make_input =
+            [&](const std::vector<int> &tier0_counts,
+                MoEOverlayInitialResidencyPolicy policy)
+        {
+            MoEOverlayCapacityResolverInput input;
+            input.num_experts = kExperts;
+            input.initial_residency_policy = policy;
+            input.layer_weight_manifest = model_manifest;
+            input.physical_budgets = {
+                exactBudget("fast-gpu", DeviceId::cuda(0), footprints, tier0_counts, 0),
+                exactBudget("slow-gpu0", DeviceId::rocm(0), footprints, {8, 8, 8, 8}, 0),
+                exactBudget("slow-gpu1", DeviceId::rocm(1), footprints, {8, 8, 8, 8}, 0),
+            };
+            input.tiers = {
+                tier(0, "tier0", 0, false, MoEOverlayLiveQuotaMode::Automatic,
+                     {participant(0, "fast-gpu", 0)}),
+                tier(1, "tier1", 1, true, MoEOverlayLiveQuotaMode::Automatic,
+                     {participant(1, "slow-gpu0", 0), participant(2, "slow-gpu1", 0)}),
+            };
+            return input;
+        };
+
+        for (const auto policy : {
+                 MoEOverlayInitialResidencyPolicy::PriorityFillOnly,
+                 MoEOverlayInitialResidencyPolicy::MigrationSourcePerParticipant})
+        {
+            const auto result = MoEOverlayCapacityResolver::resolve(
+                make_input({2, 2, 2, 8}, policy));
+            ASSERT_NE(result.tier(0), nullptr);
+            ASSERT_NE(result.tier(1), nullptr);
+            EXPECT_EQ(result.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{2, 2, 2, 8}));
+            EXPECT_EQ(result.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{6, 6, 6, 0}));
+
+            MoERoutedExpertPlacementPlan plan;
+            plan.enabled = true;
+            plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+            plan.continuation_domain = "d0";
+            plan.shared_expert_domain = "d0";
+            RoutedExpertDomain d0;
+            d0.name = "d0";
+            d0.scope = ExecutionDomainScope::SINGLE;
+            d0.participants = {GlobalDeviceAddress::cuda(0)};
+            d0.owner_rank = 0;
+            RoutedExpertDomain d1;
+            d1.name = "d1";
+            d1.scope = ExecutionDomainScope::RANK_LOCAL;
+            d1.participants = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)};
+            d1.owner_rank = 1;
+            plan.domains = {d0, d1};
+            plan.routed_tiers = {
+                RoutedExpertTier{.name = "tier0", .domain = "d0", .priority = 0},
+                RoutedExpertTier{.name = "tier1", .domain = "d1", .priority = 1, .fallback = true},
+            };
+            const auto bound =
+                MoEOverlayCapacityResolver::installResolvedQuotas(plan, result);
+            EXPECT_TRUE(bound.tierHasFrozenResidencyForLayer(0, 3));
+            EXPECT_FALSE(bound.tierHasFrozenResidencyForLayer(1, 3));
+            EXPECT_FALSE(bound.layerHasExternalTierResidency(3));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(0));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(1));
+            EXPECT_TRUE(bound.layerHasExternalTierResidency(2));
+        }
+
+        // Tight-VRAM safety: tier-0 holds only 6 experts total (< 8 needed to
+        // pin layer 3 to 100%). Static fills layer 3 to 6/8 within BOM; Dynamic
+        // preserves tier-0 & tier-1 migration source seeds on all 4 layers.
+        {
+            const auto static_tight = MoEOverlayCapacityResolver::resolve(
+                make_input({0, 0, 0, 6},
+                           MoEOverlayInitialResidencyPolicy::PriorityFillOnly));
+            EXPECT_EQ(static_tight.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{0, 0, 0, 6}));
+            EXPECT_EQ(static_tight.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{8, 8, 8, 2}));
+
+            // 6 experts on tier-0 in Dynamic: 1 seed on each of 4 layers (4 total)
+            // + 2 extra experts prioritized to layer 3 (total 3 on layer 3),
+            // leaving 5 on tier-1 (strictly >= 2 migration-source participants).
+            const auto dynamic_tight = MoEOverlayCapacityResolver::resolve(
+                make_input({1, 1, 1, 3},
+                           MoEOverlayInitialResidencyPolicy::
+                               MigrationSourcePerParticipant));
+            EXPECT_EQ(dynamic_tight.tier(0)->live_experts_per_layer,
+                      (std::vector<int>{1, 1, 1, 3}));
+            EXPECT_EQ(dynamic_tight.tier(1)->live_experts_per_layer,
+                      (std::vector<int>{7, 7, 7, 5}));
+        }
+    }
+
     TEST(MoEOverlayCapacityResolver, AutomaticTiersUseOnlyPriorityAcrossScrambledNamesAndOrder)
     {
         constexpr int kExperts = 6;

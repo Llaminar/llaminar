@@ -566,7 +566,9 @@ __device__ __forceinline__ float moe_native_quantised_dot_desc_range_dynamic(
     Apply(NATIVE_QUANTISED_Q8_0,NATIVE_QUANTISED_Q8_0) \
     Apply(NATIVE_QUANTISED_Q2_0,NATIVE_QUANTISED_Q2_0) \
     Apply(NATIVE_QUANTISED_IQ4_NL,NATIVE_QUANTISED_IQ4_XS_SOURCE) \
-    Apply(NATIVE_QUANTISED_IQ4_XS_SOURCE,NATIVE_QUANTISED_IQ4_NL)
+    Apply(NATIVE_QUANTISED_IQ4_XS_SOURCE,NATIVE_QUANTISED_IQ4_NL) \
+    Apply(NATIVE_QUANTISED_IQ2_S,NATIVE_QUANTISED_IQ2_XXS) \
+    Apply(NATIVE_QUANTISED_IQ2_XXS,NATIVE_QUANTISED_IQ2_S)
 
 /** @return Whether the emitted programs exactly cover the canonical supported compatibility matrix. */
 constexpr bool moePairedK32RegistryMatchesCanonical() noexcept

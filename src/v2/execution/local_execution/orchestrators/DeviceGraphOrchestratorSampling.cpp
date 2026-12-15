@@ -3,6 +3,9 @@
  * @brief DeviceGraphOrchestrator method shard (51042..55992).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "execution/mtp/MTPDraftDietConfig.h"
+#include "execution/mtp/MTPDraftShortlistBuilder.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 
 namespace llaminar2
 {
@@ -1415,7 +1418,19 @@ namespace llaminar2
     {
         if (!state_.device_id.is_gpu())
             return true;
-        const auto &depth_policy = request.depth_policy;
+        auto depth_policy = request.depth_policy;
+        // Mid-transaction per-hop stopping (Track 106) mutates CurrentDraftDepth
+        // between draft slots inside a single CUDA NativeConditionalGraph parent.
+        // Hosted ticket-selected branches (multi-stage pipelines and hosted
+        // ExpertOverlay) execute fixed per-transaction branch widths without
+        // per-slot conditional IF nodes, so per-hop stopping is strictly disabled
+        // whenever execution is not NativeConditionalGraph.
+        if (depth_policy.enable_per_hop_stopping &&
+            deviceGenerationExecutionPolicy(DeviceGenerationLoopTopology::DynamicDepth) !=
+                DeviceGenerationExecutionPolicy::NativeConditionalGraph)
+        {
+            depth_policy.enable_per_hop_stopping = false;
+        }
         if (mtp_depth_transaction_trace_dev_ &&
             (!sampling_math::validMTPDepthTransactionTraceAdmission(request.kind, request.request_count,
                 request.max_new_tokens) || depth_policy.isOrdinary() || depth_policy.isForwardOnly()))
@@ -1533,6 +1548,39 @@ namespace llaminar2
             !publishMTPRequestPenaltyPolicyOnDevice(stream, "device_generation_admission"))
             return false;
 
+        // A speculative continuation whose leading condition row was already
+        // emitted and counted in MTP_GENERATED_TOKEN_COUNTS (including a
+        // DeferredBudgetOneDirectEmit where direct-history publication cleared
+        // the policy bit) must enter the verifier with
+        // first_token_already_in_history = 1 so neither penalty evaluation nor
+        // history commit double-counts row zero.
+        if (!depth_policy.isOrdinary() && !depth_policy.isForwardOnly() &&
+            request.initial_leading_row_disposition ==
+                sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted &&
+            mtp_greedy_penalty_policy_dev_)
+        {
+            if (!arena_->prepareForRead(
+                    BufferId::MTP_GREEDY_PENALTY_POLICY, state_.device_id, stream) ||
+                !backend->enqueueConfigureMTPGreedyPenaltyPolicyDevice(
+                    mtp_greedy_penalty_policy_dev_,
+                    mtp_request_penalty_policy_.presence_penalty,
+                    mtp_request_penalty_policy_.frequency_penalty,
+                    /*first_token_already_in_history=*/true,
+                    state_.device_id.gpu_ordinal(),
+                    stream,
+                    mtp_request_penalty_policy_.repetition_penalty) ||
+                !publishPreparedArenaGraphInput(
+                    BufferId::MTP_GREEDY_PENALTY_POLICY,
+                    mtp_greedy_penalty_policy_dev_,
+                    stream,
+                    state_.device_id,
+                    "device_generation_admission_already_emitted"))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Could not synchronize AlreadyEmitted MTP penalty history bit");
+                return false;
+            }
+        }
+
         // Seed metadata is admitted once, never embedded as a graph scalar.
         // TransferEngine retains the tensor's host source through the exact
         // upload event. The existing reset edge retires all prior GPU readers;
@@ -1638,6 +1686,11 @@ namespace llaminar2
         device_generation_storage_.active_request_count =
             request.request_count;
         active_device_generation_admission_ = request;
+        active_device_generation_admission_->depth_policy = depth_policy;
+        const bool bind_prompt_suffix =
+            speculative && request.request_count == 1 && mtp_prompt_suffix_dev_ != nullptr;
+        const uint32_t *const ticket_suffix_active_device =
+            bind_prompt_suffix ? mtpPromptSuffixNextActiveFlagDevice() : nullptr;
         if ((speculative && (!mtp_committed_verifier_identity_dev_ ||
              !backend->memset(
                 mtp_committed_verifier_identity_dev_,
@@ -1664,15 +1717,29 @@ namespace llaminar2
                  .workspace_generation = generation,
                  .prior_tickets = device_generation_storage_.dispatch_tickets_device,
                  .forward_failure_policy = forward_failure_policy}) ||
-            !backend->enqueueInitializeDeviceGenerationDispatchTicket(
-                session_epoch_,
-                generation,
-                device_generation_storage_.control_device,
-                device_generation_storage_.control_stride,
-                request.request_count,
-                device_generation_storage_.dispatch_tickets_device,
-                state_.device_id.gpu_ordinal(),
-                stream) ||
+            (bind_prompt_suffix &&
+             !publishMTPPromptSuffixAutomatonOnDevice(
+                 stream, request, "device_generation_admission")) ||
+            !(ticket_suffix_active_device
+                  ? backend->enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+                        session_epoch_,
+                        generation,
+                        device_generation_storage_.control_device,
+                        device_generation_storage_.control_stride,
+                        request.request_count,
+                        ticket_suffix_active_device,
+                        device_generation_storage_.dispatch_tickets_device,
+                        state_.device_id.gpu_ordinal(),
+                        stream)
+                  : backend->enqueueInitializeDeviceGenerationDispatchTicket(
+                        session_epoch_,
+                        generation,
+                        device_generation_storage_.control_device,
+                        device_generation_storage_.control_stride,
+                        request.request_count,
+                        device_generation_storage_.dispatch_tickets_device,
+                        state_.device_id.gpu_ordinal(),
+                        stream)) ||
             !beginRetainedStorageAdmission(stream) ||
             !publishDeviceGenerationStateReady(
                 stream,
@@ -2033,14 +2100,31 @@ namespace llaminar2
         // Admission already published the genuine native ticket with maintenance=0.
         // Replaying the completed-transaction publisher here would read a prior
         // maintenance predicate and manufacture a predecessor boundary.
-        if ((!hosted_device_generation_cursor_.admissionTicketPending() &&
+        // A unified hosted MTP branch also embeds `loop.capture` as its final
+        // node on `scheduler_stream`, so no second graph launch is needed.
+        // When `loop.hosted_mapped_ticket_device_ptr` matches the active mapped
+        // host ticket alias, the publisher kernel already wrote the 64B ticket
+        // directly to host memory with `__threadfence_system()`, eliminating
+        // the per-step D2H copyBuffer submission on steady-state transactions.
+        const bool admission_ticket =
+            hosted_device_generation_cursor_.admissionTicketPending();
+        const bool need_ticket_publisher_launch =
+            !admission_ticket && !hosted_ticket_published_by_unified_branch_;
+        const bool mapped_host_ticket_published =
+            !admission_ticket &&
+            loop.hosted_mapped_ticket_device_ptr != nullptr &&
+            loop.hosted_mapped_ticket_device_ptr ==
+                device_generation_dispatch_ticket_host_scratch_->device_alias;
+        const bool need_ticket_d2h_copy = !mapped_host_ticket_published;
+        if ((need_ticket_publisher_launch &&
              !loop.capture->launchOnStream(scheduler_stream)) ||
-            !backend->deviceToHostOnStream(
-                device_generation_dispatch_ticket_host_scratch_->tickets,
-                device_generation_storage_.dispatch_tickets_device,
-                ticket_bytes,
-                state_.device_id.gpu_ordinal(),
-                scheduler_stream) ||
+            (need_ticket_d2h_copy &&
+             !backend->deviceToHostOnStream(
+                 device_generation_dispatch_ticket_host_scratch_->tickets,
+                 device_generation_storage_.dispatch_tickets_device,
+                 ticket_bytes,
+                 state_.device_id.gpu_ordinal(),
+                 scheduler_stream)) ||
             !backend->recordEvent(
                 device_generation_dispatch_ticket_ready_event_.get(),
                 state_.device_id.gpu_ordinal(),
@@ -2075,7 +2159,10 @@ namespace llaminar2
               std::to_string(
                   sampling_math::DeviceGenerationDispatchTicket::kWordCount)},
              {"authority", "immutable_scheduler_snapshot"},
-             {"state_payload", "false"}});
+             {"state_payload", "false"},
+             {"transport",
+              mapped_host_ticket_published ? "mapped_host_write"
+                                           : "d2h_copy"}});
         return true;
     }
 
@@ -2105,7 +2192,14 @@ namespace llaminar2
 
         if (!hosted_device_generation_cursor_.schedulerStarted())
         {
+            // Inherit and retire any externally scheduled accepted-state
+            // publication onto the retained controller stream (matching
+            // PipelineDeviceGeneration follower submission).
             if (loop.launched ||
+                !joinPublishedLiveStateHandoffs(
+                    loop.stream.get(),
+                    DeviceTimelineRole::DeviceGenerationController,
+                    "hosted_device_generation_ticket_scheduler") ||
                 !consumeDeviceGenerationStateReady(
                     loop.stream.get(),
                     DeviceTimelineRole::DeviceGenerationController,
@@ -2144,6 +2238,7 @@ namespace llaminar2
             // requests have not executed their initial sample externally, so
             // submit that complete retained boundary on the controller stream
             // before asking for ticket one. No token or KV data is observed.
+            bool initial_ticket_already_published = false;
             if (loop.ordinary_sampling_identity)
             {
                 if (!waitForDeviceResidentLogicalSequenceStateRowReuse(loop.stream.get(),
@@ -2168,40 +2263,54 @@ namespace llaminar2
                         std::terminate();
                     }
                 }
-                else if (loop.ordinary_hosted_forward)
+                else
                 {
-                    /*
-                     * ExpertOverlay deliberately has no monolithic local
-                     * hosted_transaction child: its retained forward enters a
-                     * rank-wide sparse graph group and must be replayed by all
-                     * participants together. RankOrchestrator has already
-                     * admitted that shared sequence and fans these calls out
-                     * on the persistent TP workers.
-                     */
-                    std::string replay_error;
-                    void *producer_stream = nullptr;
-                    const auto &sampler = loop.ordinary_children[
-                        OrdinaryGenerationGraphPlan::decode_sampler];
-                    if (!loop.ordinary_forward_identity || !sampler ||
-                        !replayHostedOrdinaryExpertOverlayTransaction(
-                            *loop.ordinary_forward_identity,
-                            sampler.get(),
-                            &producer_stream,
-                            &replay_error))
+                    if (loop.ordinary_early_next_token_initial_send &&
+                        !loop.ordinary_early_next_token_initial_send->launchOnStream(loop.stream.get()))
                     {
-                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial ExpertOverlay transaction failed: "
-                                  << replay_error);
+                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial early next-token send failed");
                         std::terminate();
                     }
-                }
-                else if (!loop.ordinary_children[
-                                 OrdinaryGenerationGraphPlan::hosted_transaction] ||
-                         !loop.ordinary_children[
-                              OrdinaryGenerationGraphPlan::hosted_transaction]
-                              ->launchOnStream(loop.stream.get()))
-                {
-                    LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial captured transaction failed");
-                    std::terminate();
+                    if (loop.ordinary_hosted_forward)
+                    {
+                        /*
+                         * ExpertOverlay deliberately has no monolithic local
+                         * hosted_transaction child: its retained forward enters a
+                         * rank-wide sparse graph group and must be replayed by all
+                         * participants together. RankOrchestrator has already
+                         * admitted that shared sequence and fans these calls out
+                         * on the persistent TP workers.
+                         */
+                        std::string replay_error;
+                        void *producer_stream = nullptr;
+                        const auto &sampler = loop.ordinary_children[
+                            OrdinaryGenerationGraphPlan::decode_sampler];
+                        if (!loop.ordinary_forward_identity || !sampler ||
+                            !replayHostedOrdinaryExpertOverlayTransaction(
+                                *loop.ordinary_forward_identity,
+                                sampler.get(),
+                                &producer_stream,
+                                &replay_error))
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial ExpertOverlay transaction failed: "
+                                      << replay_error);
+                            std::terminate();
+                        }
+                    }
+                    else if (!loop.ordinary_children[
+                                     OrdinaryGenerationGraphPlan::hosted_transaction] ||
+                             !loop.ordinary_children[
+                                  OrdinaryGenerationGraphPlan::hosted_transaction]
+                                  ->launchOnStream(loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Ordinary initial captured transaction failed");
+                        std::terminate();
+                    }
+                    else
+                    {
+                        initial_ticket_already_published =
+                            loop.ordinary_hosted_transaction_includes_ticket_publisher;
+                    }
                 }
             }
             loop.launched = true;
@@ -2216,7 +2325,11 @@ namespace llaminar2
                 LOG_ERROR("[DeviceGraphOrchestrator] Initial ordinary hosted transaction could not publish logical state");
                 std::terminate();
             }
-            if (!enqueueDeviceGenerationDispatchTicketObservation())
+            hosted_ticket_published_by_unified_branch_ = initial_ticket_already_published;
+            const bool observation_enqueued =
+                enqueueDeviceGenerationDispatchTicketObservation();
+            hosted_ticket_published_by_unified_branch_ = false;
+            if (!observation_enqueued)
                 return false;
             if (loop.read_ahead_resources)
                 PerfStatsCollector::addCounter("ngram", "read_ahead_complete_request_submissions", 1.0,
@@ -2414,13 +2527,28 @@ namespace llaminar2
             .next_iteration_admitted = ticket.complete == 0,
             .completed_iteration_word_nonzero = ticket.maintenance_due != 0,
             .selector = ticket.next_draft_depth,
+            .suffix_active = ticket.next_suffix_active != 0,
         };
         const std::span<const HostedDeviceGenerationFragment>
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
-        const size_t selected_fragment_count =
-            selection.countSelected(ordered_branch);
+        const auto *active_unified_branch =
+            (ticket.complete == 0 && loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool use_unified_branch = active_unified_branch != nullptr;
+        const size_t selected_fragment_count = use_unified_branch
+            ? ((ticket.maintenance_due != 0 ? 1u : 0u) +
+               active_unified_branch->chunks.size())
+            : selection.countSelected(ordered_branch);
         if (loop.ordinary_sampling_identity &&
             !waitForDeviceResidentLogicalSequenceStateRowReuse(
                 loop.stream.get(), "ordinary_hosted_transaction_writer"))
@@ -2473,11 +2601,212 @@ namespace llaminar2
             .next_iteration_admitted = ticket.complete == 0,
             .completed_iteration_word_nonzero = ticket.maintenance_due != 0,
             .selector = ticket.next_draft_depth,
+            .suffix_active = ticket.next_suffix_active != 0,
         };
         const std::span<const HostedDeviceGenerationFragment>
             ordered_branch(
                 loop.hosted_fragments.data() + branch_offset,
                 branch_count);
+        const auto *active_unified_branch =
+            (ticket.complete == 0 && loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool use_unified_branch = active_unified_branch != nullptr;
+        if (use_unified_branch)
+        {
+            const auto &unified = *active_unified_branch;
+            const size_t maintenance_offset =
+                (ticket.maintenance_due != 0) ? 1u : 0u;
+            bool submitted = false;
+            const char *submitted_name = "hosted_unified_transaction";
+            if (maintenance_offset == 1u && fragment_index == 0u)
+            {
+                const auto &maintenance = ordered_branch.back();
+                submitted_name = maintenance.name ? maintenance.name
+                                                  : "device_moe_maintenance";
+                submitted =
+                    maintenance.execution ==
+                        DeviceControlledLoopFragmentExecution::
+                            IfDeviceWordNonZero &&
+                    maintenance.capture &&
+                    maintenance.capture->launchOnStream(loop.stream.get());
+            }
+            else
+            {
+                const size_t chunk_index = fragment_index - maintenance_offset;
+                if (chunk_index >= unified.chunks.size() ||
+                    !unified.chunks[chunk_index])
+                {
+                    LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch chunk index out of bounds index="
+                              << chunk_index << " chunks=" << unified.chunks.size());
+                    return false;
+                }
+                const bool track_overlay_epoch =
+                    unified.includes_overlay_epoch_boundaries &&
+                    static_cast<bool>(moe_overlay_epoch_execution_binding_);
+                const bool is_first_chunk = (chunk_index == 0u);
+                const bool is_last_chunk =
+                    (chunk_index + 1u == unified.chunks.size());
+                IBackend *const backend = track_overlay_epoch
+                    ? getBackendFor(state_.device_id)
+                    : nullptr;
+                const int ordinal = state_.device_id.gpu_ordinal();
+                if (track_overlay_epoch && is_first_chunk)
+                {
+                    if (!backend || !moe_overlay_epoch_released_event_)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch lacks ExpertOverlay release event ownership");
+                        return false;
+                    }
+                    auto submission =
+                        moe_overlay_epoch_lease_lifecycle_->beginSubmission();
+                    const auto lease_state = submission.state();
+                    if (lease_state != MoEOverlayEpochLeaseState::Idle &&
+                        lease_state !=
+                            MoEOverlayEpochLeaseState::ReleasePublished)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch overlaps another ExpertOverlay lease phase lease_state="
+                                  << moeOverlayEpochLeaseStateName(lease_state));
+                        return false;
+                    }
+                    if (lease_state ==
+                        MoEOverlayEpochLeaseState::ReleasePublished)
+                    {
+                        void *const release_stream =
+                            submission.publishedReleaseProducerStream();
+                        if (!release_stream)
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch has no published ExpertOverlay release producer");
+                            return false;
+                        }
+                        if (release_stream != loop.stream.get() &&
+                            !backend->streamWaitEvent(
+                                loop.stream.get(),
+                                moe_overlay_epoch_released_event_.get(),
+                                ordinal))
+                        {
+                            LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not join prior ExpertOverlay release");
+                            return false;
+                        }
+                    }
+                    submitted = unified.chunks[chunk_index]->launchOnStream(
+                        loop.stream.get());
+                    if (!submitted)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch launch failed on chunk 0 depth="
+                                  << ticket.next_draft_depth);
+                        return false;
+                    }
+                    moe_overlay_epoch_acquire_producer_stream_ =
+                        loop.stream.get();
+                    if (!submission.commit(
+                            MoEOverlayEpochLeaseState::HostedParent))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not commit HostedParent lease");
+                        std::terminate();
+                    }
+                    PerfStatsCollector::addCounter(
+                        "moe_overlay_epoch",
+                        "hosted_parent_acquires",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"parent", "hosted_device_generation_unified_branch"},
+                         {"blocking", "false"}});
+                }
+                else
+                {
+                    if (track_overlay_epoch &&
+                        moe_overlay_epoch_lease_lifecycle_->load() !=
+                            MoEOverlayEpochLeaseState::HostedParent)
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch continuation chunk lost HostedParent lease");
+                        return false;
+                    }
+                    submitted = unified.chunks[chunk_index]->launchOnStream(
+                        loop.stream.get());
+                }
+
+                if (submitted && track_overlay_epoch && is_last_chunk)
+                {
+                    auto submission =
+                        moe_overlay_epoch_lease_lifecycle_->beginSubmission();
+                    if (submission.state() !=
+                            MoEOverlayEpochLeaseState::HostedParent ||
+                        !backend || !moe_overlay_epoch_released_event_ ||
+                        !backend->recordEvent(
+                            moe_overlay_epoch_released_event_.get(),
+                            ordinal,
+                            loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not publish ExpertOverlay release event");
+                        std::terminate();
+                    }
+                    moe_overlay_epoch_acquire_producer_stream_ = nullptr;
+                    if (!submission.publishRelease(loop.stream.get()))
+                    {
+                        LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted branch could not publish ExpertOverlay release receipt");
+                        std::terminate();
+                    }
+                    PerfStatsCollector::addCounter(
+                        "moe_overlay_epoch",
+                        "hosted_parent_releases",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"parent", "hosted_device_generation_unified_branch"},
+                         {"blocking", "false"}});
+                }
+                if (submitted && is_last_chunk)
+                {
+                    PerfStatsCollector::addCounter(
+                        "mtp",
+                        "hosted_unified_transaction_launches",
+                        1.0,
+                        "decode",
+                        state_.device_id.toString(),
+                        {{"depth", std::to_string(ticket.next_draft_depth)},
+                         {"chunks", std::to_string(unified.chunks.size())},
+                         {"flattened_fragments",
+                          std::to_string(unified.unconditional_fragment_count)},
+                         {"includes_ticket_publisher",
+                          unified.includes_ticket_publisher ? "true" : "false"},
+                         {"suffix_active",
+                          ticket.next_suffix_active != 0 ? "true" : "false"}});
+                }
+            }
+            if (!submitted)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted device-generation submission failed"
+                          << " device=" << state_.device_id.toString()
+                          << " fragment=" << submitted_name
+                          << " depth=" << ticket.next_draft_depth);
+                return false;
+            }
+            if (!loop.hosted_advance.recordSubmission(fragment_index))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Unified hosted fragment could not advance its exact ordinal cursor");
+                std::terminate();
+            }
+            PerfStatsCollector::addCounterWithSequence(
+                "mtp",
+                "hosted_device_generation_fragment_submissions",
+                1.0,
+                {static_cast<uint64_t>(ticket.transaction_count)},
+                "decode",
+                state_.device_id.toString(),
+                {{"depth", std::to_string(ticket.next_draft_depth)},
+                 {"fragment_index", std::to_string(fragment_index)},
+                 {"fragment", submitted_name}});
+            return true;
+        }
         const HostedDeviceGenerationFragment *const selected =
             selection.selectOrdinal(ordered_branch, fragment_index);
         if (!selected)
@@ -2644,6 +2973,29 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Ordinary hosted transaction could not publish logical state");
             std::terminate();
         }
+        const size_t branch_index =
+            static_cast<size_t>(ticket.next_draft_depth);
+        const auto *active_unified_branch =
+            (loop.hosted_unified_enabled &&
+             branch_index < loop.hosted_unified_branches.size())
+                ? ((ticket.next_suffix_active != 0 &&
+                    branch_index < loop.hosted_suffix_unified_branches.size() &&
+                    loop.hosted_suffix_unified_branches[branch_index].valid())
+                       ? &loop.hosted_suffix_unified_branches[branch_index]
+                       : (loop.hosted_unified_branches[branch_index].valid()
+                              ? &loop.hosted_unified_branches[branch_index]
+                              : nullptr))
+                : nullptr;
+        const bool used_unified_branch = active_unified_branch != nullptr;
+        const size_t reported_fragment_count =
+            (used_unified_branch || ticket.next_suffix_active != 0)
+                ? loop.hosted_advance.fragmentCount()
+                : loop.branch_fragment_counts[branch_index];
+        const bool ticket_already_published =
+            (used_unified_branch &&
+             active_unified_branch->includes_ticket_publisher) ||
+            (loop.ordinary_sampling_identity &&
+             loop.ordinary_hosted_transaction_includes_ticket_publisher);
         if (!loop.hosted_advance.finish() ||
             !hosted_device_generation_cursor_.finishAdvance(
                 ticket.transaction_count,
@@ -2653,12 +3005,16 @@ namespace llaminar2
             std::terminate();
         }
         last_device_generation_dispatch_ticket_.reset();
-        if (!enqueueDeviceGenerationDispatchTicketObservation())
+        hosted_ticket_published_by_unified_branch_ = ticket_already_published;
+        const bool observation_enqueued =
+            enqueueDeviceGenerationDispatchTicketObservation();
+        hosted_ticket_published_by_unified_branch_ = false;
+        if (!observation_enqueued)
             return false;
         PerfStatsCollector::Tags submission_tags{
             {"depth", std::to_string(ticket.next_draft_depth)},
             {"entry_source", ticket.transaction_count == 0 ? "native_continue_response_admission" : "committed_transaction_ticket"},
-            {"fragments", std::to_string(loop.branch_fragment_counts[static_cast<size_t>(ticket.next_draft_depth)])},
+            {"fragments", std::to_string(reported_fragment_count)},
             {"dynamic_depth_source", "device_controller_ticket"}};
         if (ticket.transaction_count == 0)
         {
@@ -2759,7 +3115,11 @@ namespace llaminar2
         }
 
         void *const loop_stream = loop.stream.get();
-        if (!consumeDeviceGenerationStateReady(
+        if (!joinPublishedLiveStateHandoffs(
+                loop_stream,
+                DeviceTimelineRole::DeviceGenerationController,
+                "device_generation_parent_loop") ||
+            !consumeDeviceGenerationStateReady(
                 loop_stream,
                 DeviceTimelineRole::DeviceGenerationController,
                 request_count,
@@ -2883,6 +3243,9 @@ namespace llaminar2
         sampling_math::MTPDiagnosticRecordStorage observation;
         if (!bytes || !backend->deviceToHostOnStream(&observation.depth_transaction_trace,
                 mtp_depth_transaction_trace_dev_, bytes, state_.device_id.gpu_ordinal(), result_stream) ||
+            !backend->deviceToHostOnStream(&observation.trace_with_mtp2.mtp2_calibration,
+                &mtp_diagnostic_record_storage_dev_->trace_with_mtp2.mtp2_calibration,
+                sizeof(sampling_math::MTP2CalibrationTail), state_.device_id.gpu_ordinal(), result_stream) ||
             !backend->recordEvent(device_generation_terminal_host_ready_event_.get(), state_.device_id.gpu_ordinal(), result_stream) ||
             !backend->waitForEvent(device_generation_terminal_host_ready_event_.get(), state_.device_id.gpu_ordinal()))
             return false;
@@ -2909,11 +3272,17 @@ namespace llaminar2
         int last_emitted = 0;
         bool model_stopped = false;
         if ((prior_leading != 0 && prior_leading != 1) || published < 0) return false;
+        const bool per_hop_stop =
+            trace.initial_control[sampling_math::kDeviceGenerationControlMtp2PerHopStopEnabled] != 0;
+        const int min_d = trace.initial_control[sampling_math::kDeviceGenerationControlMinimumDraftDepth];
+        const int max_d = trace.initial_control[sampling_math::kDeviceGenerationControlMaximumDraftDepth];
         for (int index = 0; index < records; ++index)
         {
             sampling_math::MTPDepthTransactionTraceValues v;
             if (!sampling_math::unpackMTPDepthTransactionTraceRecord(trace.records[index], &v) ||
-                v.host_observation || v.pre_depth != prior_depth || v.token_witness <= prior_response ||
+                v.host_observation ||
+                !(per_hop_stop ? (v.pre_depth >= min_d && v.pre_depth <= max_d) : (v.pre_depth == prior_depth)) ||
+                v.token_witness <= prior_response ||
                 v.token_witness > response_limit ||
                 v.evaluated_windows < prior_windows || v.evaluated_windows > prior_windows + 1)
                 return false;
@@ -2940,6 +3309,9 @@ namespace llaminar2
             last_emitted != control[sampling_math::kDeviceGenerationControlLastTransactionEmittedTokenCount])
             return false;
         publishMTPDepthTransactionFinal(control, state_.device_id.toString(), identity, "native_resident", lookup_mode);
+        publishMTP2CalibrationTail(
+            observation.trace_with_mtp2.mtp2_calibration,
+            state_.device_id.toString(), identity, "native_resident");
         return true;
     }
 
@@ -4950,6 +5322,262 @@ namespace llaminar2
         return true;
     }
 
+    void DeviceGraphOrchestrator::ensureMTPDraftShortlistSpecialTokensLoaded()
+    {
+        if (mtp_draft_shortlist_specials_loaded_)
+            return;
+        mtp_draft_shortlist_specials_loaded_ = true;
+        mtp_draft_shortlist_special_tokens_.clear();
+        auto model = std::dynamic_pointer_cast<ModelContext>(injected_model_ctx_);
+        if (!model)
+            return;
+        const auto &gguf = model->concreteLoader().getModel();
+        if (const auto it = gguf.metadata.find("tokenizer.ggml.token_type"); it != gguf.metadata.end())
+        {
+            try
+            {
+                const auto types = it->second.asInt64Array();
+                for (size_t id = 0; id < types.size(); ++id)
+                {
+                    if (types[id] != 1)
+                        mtp_draft_shortlist_special_tokens_.push_back(static_cast<int32_t>(id));
+                }
+            }
+            catch (const std::exception &)
+            {
+            }
+        }
+        for (const char *key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id",
+                                "tokenizer.ggml.padding_token_id"})
+        {
+            if (const auto it = gguf.metadata.find(key); it != gguf.metadata.end())
+            {
+                try
+                {
+                    const uint64_t v = it->second.asUInt64Checked();
+                    if (v < static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+                        mtp_draft_shortlist_special_tokens_.push_back(static_cast<int32_t>(v));
+                }
+                catch (const std::exception &)
+                {
+                }
+            }
+        }
+        std::sort(mtp_draft_shortlist_special_tokens_.begin(), mtp_draft_shortlist_special_tokens_.end());
+        mtp_draft_shortlist_special_tokens_.erase(
+            std::unique(mtp_draft_shortlist_special_tokens_.begin(), mtp_draft_shortlist_special_tokens_.end()),
+            mtp_draft_shortlist_special_tokens_.end());
+    }
+
+    void DeviceGraphOrchestrator::recordMTPDraftShortlistPromptTokens(
+        const int *tokens, int seq_len, bool replace)
+    {
+        if (replace)
+            mtp_draft_shortlist_prompt_tokens_.clear();
+        if (tokens && seq_len > 0)
+        {
+            mtp_draft_shortlist_prompt_tokens_.reserve(
+                mtp_draft_shortlist_prompt_tokens_.size() + static_cast<size_t>(seq_len));
+            for (int i = 0; i < seq_len; ++i)
+            {
+                if (tokens[i] >= 0)
+                    mtp_draft_shortlist_prompt_tokens_.push_back(static_cast<int32_t>(tokens[i]));
+            }
+        }
+        mtp_draft_shortlist_published_session_epoch_.reset();
+    }
+
+    int DeviceGraphOrchestrator::computeMTPDraftShortlistMinimumLiveExtra()
+    {
+        if (!graph_builder_)
+            return 0;
+        const auto &cfg = graph_builder_->config();
+        const auto diet = resolveEffectiveMTPDraftDiet(cfg.mtp_draft_diet);
+        if (!diet.usesShortlistDraftHead())
+            return 0;
+        ensureMTPDraftShortlistSpecialTokensLoaded();
+        const int vocab_offset = cfg.tp_device_idx * cfg.vocab_local;
+        const int vocab_local = cfg.vocab_local > 0 ? cfg.vocab_local : cfg.vocab_size;
+        const auto plan = buildMTPDraftShardShortlist(
+            vocab_offset, vocab_local, diet.shortlist_size,
+            mtp_draft_shortlist_special_tokens_, {}, kLMHeadDraftShortlistMaxExtraCols);
+        return plan.minimum_live_extra;
+    }
+
+    bool DeviceGraphOrchestrator::publishMTPDraftShortlistOnDevice(
+        void *producer_stream,
+        const char *producer)
+    {
+        if (!state_.device_id.is_gpu() || !graph_builder_)
+            return true;
+        const auto &cfg = graph_builder_->config();
+        const auto diet = resolveEffectiveMTPDraftDiet(cfg.mtp_draft_diet);
+        if (!diet.usesShortlistDraftHead())
+            return true;
+
+        DeviceWorkspaceManager *workspace =
+            workspace_allocator_ ? workspace_allocator_->getDeviceWorkspace(state_.device_id) : nullptr;
+        if (!workspace || !workspace->hasBuffer(kLMHeadDraftShortlistBufferName))
+            return true;
+
+        const uint64_t ws_id = workspace->id();
+        if (mtp_draft_shortlist_published_session_epoch_ &&
+            *mtp_draft_shortlist_published_session_epoch_ == session_epoch_ &&
+            mtp_draft_shortlist_published_workspace_id_ == ws_id)
+        {
+            return true;
+        }
+
+        IBackend *const backend = getBackendFor(state_.device_id);
+        void *dst_buf = workspace->getBuffer(kLMHeadDraftShortlistBufferName);
+        if (!producer_stream || !backend || !dst_buf)
+            return false;
+
+        ensureMTPDraftShortlistSpecialTokensLoaded();
+        const int vocab_offset = cfg.tp_device_idx * cfg.vocab_local;
+        const int vocab_local = cfg.vocab_local > 0 ? cfg.vocab_local : cfg.vocab_size;
+        const std::span<const int32_t> prompt_span =
+            diet.include_prompt_tokens
+                ? std::span<const int32_t>(mtp_draft_shortlist_prompt_tokens_)
+                : std::span<const int32_t>{};
+        const auto plan = buildMTPDraftShardShortlist(
+            vocab_offset, vocab_local, diet.shortlist_size,
+            mtp_draft_shortlist_special_tokens_, prompt_span, kLMHeadDraftShortlistMaxExtraCols);
+        const auto payload = plan.packDevicePayload();
+        const size_t bytes = payload.size() * sizeof(int32_t);
+        if (!backend->hostToDeviceOnStream(
+                dst_buf, payload.data(), bytes,
+                state_.device_id.gpu_ordinal(), producer_stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Could not publish Track 77 draft LMHead shortlist"
+                      << " producer=" << (producer ? producer : "unknown")
+                      << " bytes=" << bytes);
+            return false;
+        }
+
+        mtp_draft_shortlist_published_session_epoch_ = session_epoch_;
+        mtp_draft_shortlist_published_workspace_id_ = ws_id;
+        PerfStatsCollector::addCounter(
+            "mtp",
+            "draft_shortlist_publications",
+            1.0,
+            "request_admission",
+            state_.device_id.toString(),
+            {{"prefix_cols", std::to_string(plan.prefix_cols)},
+             {"extra_cols", std::to_string(plan.extra_local_cols.size())},
+             {"producer", producer ? producer : "unknown"}});
+        return true;
+    }
+
+    bool DeviceGraphOrchestrator::isMTPPromptSuffixEnabled() noexcept
+    {
+        const char *env = DebugEnv::envValue("LLAMINAR_MTP_PROMPT_SUFFIX");
+        if (!env || env[0] == '\0')
+            return true;
+        return !DebugEnv::isFalseyEnvValue(env);
+    }
+
+    bool DeviceGraphOrchestrator::publishMTPPromptSuffixAutomatonOnDevice(
+        void *producer_stream,
+        const DeviceGenerationAdmissionRequest &request,
+        const char *producer)
+    {
+        if (!state_.device_id.is_gpu() || !mtp_prompt_suffix_dev_ ||
+            !mtp_prompt_suffix_layout_.valid())
+        {
+            return true;
+        }
+        IBackend *const backend = getBackendFor(state_.device_id);
+        if (!backend || !producer_stream)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Device H-14 prompt-suffix admission requires valid backend and stream");
+            return false;
+        }
+
+        const bool is_continue =
+            request.kind == sampling_math::DeviceGenerationAdmissionKind::ContinueResponse;
+        const bool append_first =
+            !is_continue &&
+            request.initial_leading_row_disposition ==
+                sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted;
+        const bool enabled = isMTPPromptSuffixEnabled();
+        const int initial_depth =
+            std::max(1, request.depth_policy.initial_depth);
+
+        if (!is_continue)
+        {
+            const std::span<const int32_t> prompt_span(
+                mtp_draft_shortlist_prompt_tokens_.data(),
+                mtp_draft_shortlist_prompt_tokens_.size());
+            const size_t bytes = prompt_suffix::buildFlatPromptSuffixImage(
+                prompt_span,
+                mtp_prompt_suffix_layout_,
+                enabled,
+                initial_depth,
+                mtp_prompt_suffix_host_staging_);
+            if (!backend->hostToDeviceOnStream(
+                    mtp_prompt_suffix_dev_,
+                    mtp_prompt_suffix_host_staging_.data(),
+                    bytes,
+                    state_.device_id.gpu_ordinal(),
+                    producer_stream) ||
+                !publishPreparedArenaGraphInput(
+                    BufferId::MTP_PROMPT_SUFFIX_AUTOMATON,
+                    mtp_prompt_suffix_dev_,
+                    producer_stream,
+                    state_.device_id,
+                    producer ? producer : "prompt_suffix_admission"))
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Failed to upload flat H-14 prompt-suffix image on "
+                          << state_.device_id.toString()
+                          << " bytes=" << bytes);
+                return false;
+            }
+        }
+
+        const int32_t *first_condition_token_device = nullptr;
+        if (append_first || is_continue)
+        {
+            if (device_resident_logical_sequence_state_storage_.validFor(1))
+            {
+                (void)waitForDeviceResidentLogicalSequenceStateMailboxForObservation(
+                    producer_stream, "prompt_suffix_admission");
+                first_condition_token_device =
+                    device_resident_logical_sequence_state_storage_.next_condition_tokens_device;
+            }
+            if (!first_condition_token_device)
+            {
+                first_condition_token_device =
+                    static_cast<const int32_t *>(stochastic_target_sample_tokens_dev_);
+            }
+        }
+
+        // Fresh admission runs Transaction 0 externally (materializing/warming child graphs)
+        // before entering the captured parent loop, so keep Tx 0 neural (`allow_initial_probe=false`).
+        // ContinueResponse enters the retained loop directly without an external Tx 0, so probe
+        // immediately from the preserved committed frontier!
+        const bool allow_initial_probe =
+            is_continue && enabled &&
+            mtp_diagnostic_record_mode_ != sampling_math::MTPDiagnosticRecordMode::FirstTransaction;
+        if (!backend->enqueueInitializePromptSuffixAfterAdmission(
+                mtp_prompt_suffix_dev_,
+                first_condition_token_device,
+                device_generation_storage_.control_device,
+                stochastic_draft_sample_tokens_dev_,
+                mtp_max_draft_depth_,
+                append_first,
+                is_continue,
+                allow_initial_probe,
+                initial_depth,
+                state_.device_id.gpu_ordinal(),
+                producer_stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize device H-14 prompt-suffix automaton after admission");
+            return false;
+        }
+        return true;
+    }
+
     bool DeviceGraphOrchestrator::publishMTPRequestStopTokensOnDevice(
         void *producer_stream,
         const char *producer)
@@ -4959,6 +5587,10 @@ namespace llaminar2
         if (!state_.device_id.is_gpu())
         {
             return true;
+        }
+        if (!publishMTPDraftShortlistOnDevice(producer_stream, producer))
+        {
+            return false;
         }
         if (mtp_request_stop_tokens_published_session_epoch_ &&
             *mtp_request_stop_tokens_published_session_epoch_ ==

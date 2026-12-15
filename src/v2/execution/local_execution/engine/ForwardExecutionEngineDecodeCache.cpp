@@ -1233,6 +1233,7 @@ namespace llaminar2
                      effective_input.pipeline_activation_ownership == ForwardPipelineActivationOwnership::NativeGenerationParent)
                     ? config_.pipeline_forward_edges : nullptr,
                 .pipeline_activation_ownership = effective_input.pipeline_activation_ownership,
+                .skip_pipeline_next_token_producer = effective_input.skip_pipeline_next_token_producer,
                 .shifted_mtp_prefill_capture_identity =
                     effective_input.shifted_mtp_prefill
                         ? effective_input.shifted_mtp_prefill->capture_identity
@@ -1243,6 +1244,10 @@ namespace llaminar2
                     effective_input.mtp_main_terminal_hidden
                         ? effective_input.mtp_main_terminal_hidden
                               ->capture_identity
+                        : uint64_t{0},
+                .ordinary_compact_shard_argmax_capture_identity =
+                    effective_input.ordinary_compact_shard_argmax
+                        ? effective_input.ordinary_compact_shard_argmax->captureIdentity()
                         : uint64_t{0},
                 .standard_path = is_standard_path,
                 .pp_stage_enabled = config_.pp_stage_config.has_value(),

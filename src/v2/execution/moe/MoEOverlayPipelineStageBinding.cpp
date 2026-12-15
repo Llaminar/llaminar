@@ -50,10 +50,12 @@ namespace llaminar2
             throw std::invalid_argument("Pipeline expert binding requires exact stage and terminal MTP geometry");
 
         const auto snapshot = owners.authority->snapshot();
+        const bool stationary = owners.authority->stationaryTensorShardResidency().has_value();
         if (!snapshot || !snapshot->valid() ||
             owners.residency->initialEpoch() != snapshot->epoch ||
             !owners.authority->retainsHistogram(owners.histogram.get()) ||
-            (owners.authority->maintenanceMode() != MoERebalanceRuntimeMode::Off && !owners.histogram))
+            (stationary && owners.histogram) ||
+            (!stationary && owners.authority->maintenanceMode() != MoERebalanceRuntimeMode::Off && !owners.histogram))
             throw std::invalid_argument("Pipeline expert binding requires one initial residency and histogram authority");
         const auto &prepared_owners = owners.residency->initialOwnerMap();
         const auto &initial_owners = snapshot->originalOwnerMap();
@@ -198,6 +200,7 @@ namespace llaminar2
         if (child.moeOverlayAuthorityExecution() != this->plan()->authority_execution)
             throw std::logic_error("MoE pipeline child authority differs from its own admitted owner");
         const auto &no_peer = this->owners().authority->noPeerResidency();
+        const auto &stationary = this->owners().authority->stationaryTensorShardResidency();
         if (no_peer)
         {
             const auto &metadata = this->metadata();
@@ -205,6 +208,14 @@ namespace llaminar2
                 metadata.num_layers, metadata.num_experts);
             if (no_peer->authorityExecution() != this->plan()->authority_execution)
                 throw std::logic_error("MoE pipeline no-peer proof has a foreign authority locus");
+        }
+        else if (stationary)
+        {
+            // Stationary tensor-sharded cohorts own every routed expert
+            // permanently across their original domain; no migration or
+            // maintenance controller is installed, matching single-stage GPU TP.
+            if (this->owners().host_maintenance)
+                throw std::logic_error("Stationary tensor-sharded MoE pipeline stage cannot own host maintenance");
         }
         else if (owners_.authority->maintenanceMode() == MoERebalanceRuntimeMode::Dynamic)
         {

@@ -27,6 +27,7 @@
 namespace llaminar2
 {
     class IBackend;
+    class ILocalTPContext;
 
     /**
      * @brief Prepare serial-equivalent stochastic target rows for one geometry.
@@ -87,6 +88,21 @@ namespace llaminar2
             float *topk_partial_values_device = nullptr;
             int32_t *topk_partial_indices_device = nullptr;
             size_t topk_partial_capacity = 0;
+
+            /**
+             * Optional shard-local Zero-AllGather PeerPush distributed top-k/top-p
+             * binding (Wave-3 H-5). When populated, every participant scans only its
+             * `1/P` shard (`local_logits_device`) and merges `8*top_k` B/rank/row via
+             * PeerPush, producing bit-identical compact distributions with 1/P read
+             * bandwidth instead of redundantly scanning full-vocabulary logits.
+             */
+            ILocalTPContext *tp_ctx = nullptr;
+            const float *local_logits_device = nullptr;
+            int local_vocab_size = 0;
+            int local_logits_row_stride = 0;
+            int tp_participant = -1;
+            float min_p = 0.0F;
+            unsigned long long *distributed_payload_bytes_device = nullptr;
 
             std::string stage_name =
                 "mtp_stochastic_target_distribution";

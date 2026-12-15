@@ -1048,7 +1048,8 @@ namespace llaminar2
              * exist before capture; this stage provisions them itself rather than
              * relying on an earlier FusedQKV/GDN stage of the same graph.
              */
-            if (!cached_gate_gemm_->prepareFusedProjectionGraphCapture(2))
+            if (params_.device_id.is_gpu() &&
+                !cached_gate_gemm_->prepareFusedProjectionGraphCapture(2))
             {
                 LOG_ERROR("[SharedExpertFFNStage] Failed to provision fused gate/up "
                           "projection resources before graph capture"
@@ -2115,6 +2116,11 @@ namespace llaminar2
 
     bool MoECanonicalRouteReduceStage::execute(IDeviceContext *ctx)
     {
+        if (params_.node_local_shared_expert_output != nullptr)
+        {
+            LOG_ERROR("[MoECanonicalRouteReduceStage] Node-local shared-expert reduction requires fused CUDA Region-1/Region-2 megakernel lowering");
+            return false;
+        }
         const bool uses_node_local_exchange =
             params_.node_local_route_exchange != nullptr;
         if (!validMoENodeLocalRouteOwnership(params_.node_local_route_ownership) ||

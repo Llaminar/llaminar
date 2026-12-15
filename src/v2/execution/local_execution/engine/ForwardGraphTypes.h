@@ -281,9 +281,11 @@ namespace llaminar2
         const void *pipeline_forward_edges = nullptr; ///< Frozen transport/participant/bank owner; exact graph identity.
         ForwardPipelineActivationOwnership pipeline_activation_ownership =
             ForwardPipelineActivationOwnership::ForwardGraph; ///< Exact transport owner, independent of submission intent.
+        bool skip_pipeline_next_token_producer = false; ///< True when tail sampler publishes Kind::NextToken early.
         uint64_t shifted_mtp_prefill_capture_identity = 0; ///< Non-zero only when this capture embeds shifted MTP KV prefill.
         uint64_t mtp_main_terminal_logits_capture_identity = 0; ///< Exact canonical raw-logit publication bindings.
         uint64_t mtp_main_terminal_hidden_capture_identity = 0; ///< Non-zero when main decode publishes its MTP terminal row in-graph.
+        uint64_t ordinary_compact_shard_argmax_capture_identity = 0; ///< Non-zero when ordinary greedy TP decode reduces logits to 8B shard pairs.
         bool standard_path = true;
         bool pp_stage_enabled = false;
         int pp_first_layer = -1;
@@ -344,11 +346,14 @@ namespace llaminar2
                        other.device_prefill_chunk_capture_identity &&
                    pipeline_forward_edges == other.pipeline_forward_edges &&
                    pipeline_activation_ownership == other.pipeline_activation_ownership &&
+                   skip_pipeline_next_token_producer == other.skip_pipeline_next_token_producer &&
                    shifted_mtp_prefill_capture_identity ==
                        other.shifted_mtp_prefill_capture_identity &&
                    mtp_main_terminal_logits_capture_identity == other.mtp_main_terminal_logits_capture_identity &&
                    mtp_main_terminal_hidden_capture_identity ==
                        other.mtp_main_terminal_hidden_capture_identity &&
+                   ordinary_compact_shard_argmax_capture_identity ==
+                       other.ordinary_compact_shard_argmax_capture_identity &&
                    standard_path == other.standard_path &&
                    pp_stage_enabled == other.pp_stage_enabled &&
                    pp_first_layer == other.pp_first_layer &&
@@ -664,6 +669,8 @@ namespace llaminar2
             h ^= (std::hash<const void *>{}(sig.pipeline_forward_edges) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<int>{}(static_cast<int>(sig.pipeline_activation_ownership)) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<bool>{}(sig.skip_pipeline_next_token_producer) +
+                  0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(
                       sig.shifted_mtp_prefill_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
@@ -671,6 +678,8 @@ namespace llaminar2
                       sig.mtp_main_terminal_hidden_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<uint64_t>{}(sig.mtp_main_terminal_logits_capture_identity) +
+                  0x9e3779b9 + (h << 6) + (h >> 2));
+            h ^= (std::hash<uint64_t>{}(sig.ordinary_compact_shard_argmax_capture_identity) +
                   0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.standard_path) + 0x9e3779b9 + (h << 6) + (h >> 2));
             h ^= (std::hash<bool>{}(sig.pp_stage_enabled) + 0x9e3779b9 + (h << 6) + (h >> 2));
@@ -1309,15 +1318,14 @@ namespace llaminar2
                     (prefill_reset.ready_demoted > 0 || prefill_reset.initialized > 0);
 
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (stage)
                     {
                         if (lazy_prefill_only)
-                            node->stage->resetSessionStatePreservingLazyInitialization();
+                            stage->resetSessionStatePreservingLazyInitialization();
                         else
-                            node->stage->resetSessionStatePreservingCapturedReplay();
+                            stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -1351,11 +1359,10 @@ namespace llaminar2
 
             if (graph)
             {
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
-                        node->stage->resetSessionState();
+                    if (stage)
+                        stage->resetSessionState();
                 }
             }
 

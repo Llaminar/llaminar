@@ -243,6 +243,8 @@ namespace llaminar2
          * @param expected_cuda_arrival_sites Original declared live-update sites; ordinary graphs declare zero.
          * @param model_layer_count Optional distinct transformer/MTP layer count covered by the
          *        captured graph (falls back to `key.layer_count` when zero).
+         * @param enforce_per_layer_compute_node_budget Enforce Layer-2 `min(1024, 32 + 8*L)`
+         *        per-layer budget in addition to the unconditional Layer-1 `<= 1024` ceiling.
          * @return true only when recording, capture closure, and graph
          *         instantiation all succeed. A false body result leaves the entry
          *         Cold and is never retried through eager execution.
@@ -255,7 +257,8 @@ namespace llaminar2
             GraphCaptureDependencyLedger *dependency_ledger = nullptr,
             std::unique_ptr<StageTimeline> captured_stage_timeline = nullptr,
             std::size_t expected_cuda_arrival_sites = 0u,
-            std::size_t model_layer_count = 0u);
+            std::size_t model_layer_count = 0u,
+            bool enforce_per_layer_compute_node_budget = true);
 
         /// Return retained diagnostic captured-graph stage timeline for a ready entry, or nullptr.
         StageTimeline *capturedStageTimeline(const PrefillGraphCacheKey &key);

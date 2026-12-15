@@ -97,8 +97,12 @@ namespace llaminar2::test
                 layers, kAllExpertHistogramProductionSources, model.first_model_layer);
             for (int layer = 0; layer < layers; ++layer)
                 for (int tier = 0; tier < 2; ++tier)
+                {
+                    const bool active = plan.routed_tiers[static_cast<std::size_t>(tier)]
+                                            .resolved_live_experts_per_layer[static_cast<std::size_t>(layer)] > 0;
                     profile.costs.push_back({tier, model.first_model_layer + layer,
-                        prices[reverse ? 1 - tier : tier]});
+                        active ? prices[reverse ? 1 - tier : tier] : std::array<std::uint64_t, 3>{0, 0, 0}});
+                }
         }
 
         /** @return Same assignment problem, invoking the original >2-tier solver. */
@@ -117,10 +121,7 @@ namespace llaminar2::test
             result.plan.routed_tiers.push_back(unused);
             for (int layer = 0; layer < model.num_layers; ++layer)
             {
-                const auto source = std::find_if(profile.costs.begin(), profile.costs.end(),
-                    [&](const auto &row) { return row.layer == model.first_model_layer + layer; });
-                result.profile.costs.push_back({2, model.first_model_layer + layer,
-                    source->nanoseconds_per_activation});
+                result.profile.costs.push_back({2, model.first_model_layer + layer, {0, 0, 0}});
             }
             return result;
         }

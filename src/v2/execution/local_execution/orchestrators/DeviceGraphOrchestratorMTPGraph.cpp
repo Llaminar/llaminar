@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (22591..27487).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "../../../backends/GPUGraphComputeNodeBudget.h"
 
 namespace llaminar2
 {
@@ -1638,7 +1639,8 @@ namespace llaminar2
                           HostedDeviceGenerationFragment::Kind hosted_kind =
                               HostedDeviceGenerationFragment::Kind::
                                   CapturedLocal,
-                          int minimum_selector = -1) -> bool
+                          int minimum_selector = -1,
+                          bool skip_when_suffix_active = false) -> bool
         {
             if (!view || !view->capture)
             {
@@ -1671,6 +1673,7 @@ namespace llaminar2
                         .execution = execution,
                         .condition_word_device = condition_word_device,
                         .minimum_selector = minimum_selector,
+                        .skip_when_suffix_active = skip_when_suffix_active,
                     });
             }
             else
@@ -1691,7 +1694,8 @@ namespace llaminar2
                 HostedDeviceGenerationFragment::Kind kind,
                 const ComputeGraph *semantic_graph,
                 const ForwardGraphSignature *forward_signature,
-                const std::string &fragment_error) -> bool
+                const std::string &fragment_error,
+                bool skip_when_suffix_active = false) -> bool
         {
             if (!hosted_execution ||
                 (kind != HostedDeviceGenerationFragment::Kind::
@@ -1713,6 +1717,7 @@ namespace llaminar2
             fragment.name = fragment_name;
             fragment.kind = kind;
             fragment.semantic_graph = semantic_graph;
+            fragment.skip_when_suffix_active = skip_when_suffix_active;
             if (forward_signature)
                 fragment.forward_signature = *forward_signature;
             mtp_device_generation_loop_hosted_fragment_scratch_.push_back(
@@ -1795,7 +1800,18 @@ namespace llaminar2
                 }
             }
 
-            if (hosted_execution)
+            const bool hosted_remote_sidecar =
+                hosted_execution &&
+                (!moe_overlay_inference_transaction_coordinator_ ||
+                 mtpDraftRequiresRemoteMoEOverlay());
+            const uint32_t *const prompt_suffix_neural_gate =
+                (!hosted_execution && request_count == 1)
+                    ? mtpPromptSuffixNextNeuralFlagDevice()
+                    : nullptr;
+            const auto full_sidecar_execution = prompt_suffix_neural_gate
+                ? DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero
+                : DeviceControlledLoopFragmentExecution::Always;
+            if (hosted_remote_sidecar)
             {
                 const ComputeGraph *sidecar_graph = nullptr;
                 if (!validateHostedMTPSidecarReplay(
@@ -1809,7 +1825,8 @@ namespace llaminar2
                             MTPFullSidecarReplay,
                         sidecar_graph,
                         nullptr,
-                        fragment_error))
+                        fragment_error,
+                        /*skip_when_suffix_active=*/true))
                 {
                     return false;
                 }
@@ -1820,7 +1837,15 @@ namespace llaminar2
                     MTPSidecarCaptureRole::Full,
                     request_count,
                     &fragment_error);
-                if (!append("full sidecar", full_sidecar, fragment_error))
+                if (!append(
+                        "full sidecar",
+                        full_sidecar,
+                        fragment_error,
+                        full_sidecar_execution,
+                        prompt_suffix_neural_gate,
+                        HostedDeviceGenerationFragment::Kind::CapturedLocal,
+                        -1,
+                        /*skip_when_suffix_active=*/true))
                     return false;
             }
 
@@ -1831,15 +1856,23 @@ namespace llaminar2
                     compact_native_dynamic &&
                     slot_depth > minimum_draft_depth;
                 const auto slot_execution = selector_gated
-                    ? DeviceControlledLoopFragmentExecution::
-                          IfDeviceSelectorAtLeast
-                    : DeviceControlledLoopFragmentExecution::Always;
+                    ? (prompt_suffix_neural_gate
+                           ? DeviceControlledLoopFragmentExecution::
+                                 IfDeviceWordNonZeroAndSelectorAtLeast
+                           : DeviceControlledLoopFragmentExecution::
+                                 IfDeviceSelectorAtLeast)
+                    : (prompt_suffix_neural_gate
+                           ? DeviceControlledLoopFragmentExecution::
+                                 IfDeviceWordNonZero
+                           : DeviceControlledLoopFragmentExecution::Always);
+                const uint32_t *const slot_condition_word =
+                    prompt_suffix_neural_gate;
                 const int slot_minimum_selector =
                     selector_gated ? slot_depth : -1;
                 if (slot > 0)
                 {
                     fragment_error.clear();
-                    if (hosted_execution)
+                    if (hosted_remote_sidecar)
                     {
                         const ComputeGraph *sidecar_graph = nullptr;
                         if (!validateHostedMTPSidecarReplay(
@@ -1853,7 +1886,8 @@ namespace llaminar2
                                     MTPChainedSidecarReplay,
                                 sidecar_graph,
                                 nullptr,
-                                fragment_error))
+                                fragment_error,
+                                /*skip_when_suffix_active=*/true))
                         {
                             return false;
                         }
@@ -1870,10 +1904,11 @@ namespace llaminar2
                                 chained_sidecar,
                                 fragment_error,
                                 slot_execution,
-                                nullptr,
+                                slot_condition_word,
                                 HostedDeviceGenerationFragment::Kind::
                                     CapturedLocal,
-                                slot_minimum_selector))
+                                slot_minimum_selector,
+                                /*skip_when_suffix_active=*/true))
                         {
                             return false;
                         }
@@ -1890,9 +1925,10 @@ namespace llaminar2
                         draft_publication,
                         fragment_error,
                         slot_execution,
-                        nullptr,
+                        slot_condition_word,
                         HostedDeviceGenerationFragment::Kind::CapturedLocal,
-                        slot_minimum_selector))
+                        slot_minimum_selector,
+                        /*skip_when_suffix_active=*/true))
                 {
                     return false;
                 }
@@ -2203,10 +2239,129 @@ namespace llaminar2
                   mtp_device_generation_loop_fragment_scratch_.end(),
                   [](const DeviceControlledLoopFragment &fragment)
                   {
-                      return fragment.execution ==
-                             DeviceControlledLoopFragmentExecution::
-                                 IfDeviceSelectorAtLeast;
+                      return isSelectorThresholdConditional(fragment.execution);
                   }));
+
+        const uint32_t *const hosted_next_suffix_active_device =
+            (hosted_execution && request_count == 1)
+                ? mtpPromptSuffixNextActiveFlagDevice()
+                : nullptr;
+        struct UnifiedBranchPlan
+        {
+            std::vector<GPUOrderedTimelineStep> steps;
+            std::vector<const IGPUGraphCapture *> source_captures;
+            size_t unconditional_fragment_count = 0;
+        };
+        std::array<
+            UnifiedBranchPlan,
+            sampling_math::DeviceGenerationPolicy::kMaximumSupportedDraftDepth + 1>
+            unified_branch_plans{};
+        std::array<
+            UnifiedBranchPlan,
+            sampling_math::DeviceGenerationPolicy::kMaximumSupportedDraftDepth + 1>
+            suffix_unified_branch_plans{};
+        bool can_unify_hosted_branches =
+            hosted_execution &&
+            !moe_overlay_inference_transaction_coordinator_ &&
+            state_.device_id.is_rocm();
+        const bool build_suffix_unified_branches =
+            can_unify_hosted_branches && hosted_next_suffix_active_device != nullptr;
+        if (can_unify_hosted_branches)
+        {
+            for (int depth = minimum_draft_depth;
+                 depth <= maximum_draft_depth && can_unify_hosted_branches;
+                 ++depth)
+            {
+                const size_t branch_index = static_cast<size_t>(depth);
+                const size_t branch_offset = branch_offsets[branch_index];
+                const size_t branch_count = branch_fragment_counts[branch_index];
+                auto &plan = unified_branch_plans[branch_index];
+                auto &suffix_plan = suffix_unified_branch_plans[branch_index];
+                plan.steps.reserve(branch_count + 1u);
+                plan.source_captures.reserve(branch_count);
+                if (build_suffix_unified_branches)
+                {
+                    suffix_plan.steps.reserve(branch_count + 1u);
+                    suffix_plan.source_captures.reserve(branch_count);
+                }
+                for (size_t i = 0; i < branch_count; ++i)
+                {
+                    const auto &fragment =
+                        mtp_device_generation_loop_hosted_fragment_scratch_[branch_offset + i];
+                    if (fragment.execution != DeviceControlledLoopFragmentExecution::Always)
+                        continue;
+                    const IGPUGraphCapture *step_capture = nullptr;
+                    std::string template_error;
+                    switch (fragment.kind)
+                    {
+                    case HostedDeviceGenerationFragment::Kind::CapturedLocal:
+                    case HostedDeviceGenerationFragment::Kind::MoEOverlayEpochAcquire:
+                    case HostedDeviceGenerationFragment::Kind::MoEOverlayEpochRelease:
+                        step_capture = fragment.capture;
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPFullSidecarReplay:
+                        if (auto view = mtpSidecarDeviceLoopGraphTemplate(
+                                MTPSidecarCaptureRole::Full,
+                                request_count,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPChainedSidecarReplay:
+                        if (auto view = mtpSidecarDeviceLoopGraphTemplate(
+                                MTPSidecarCaptureRole::Chained,
+                                request_count,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    case HostedDeviceGenerationFragment::Kind::MTPGroupedVerifierReplay:
+                        if (auto view = mtpAllPositionVerifierDeviceLoopGraphTemplate(
+                                request_count,
+                                depth + 1,
+                                sampling_mode,
+                                &template_error))
+                        {
+                            step_capture = view->capture;
+                        }
+                        break;
+                    default:
+                        step_capture = nullptr;
+                        break;
+                    }
+                    if (!step_capture || !step_capture->hasExecutable() ||
+                        step_capture->nodeCount() == 0u)
+                    {
+                        can_unify_hosted_branches = false;
+                        break;
+                    }
+                    plan.steps.push_back(GPUOrderedTimelineStep{
+                        .name = fragment.name ? fragment.name : "hosted_fragment",
+                        .capture = step_capture,
+                    });
+                    plan.source_captures.push_back(step_capture);
+                    ++plan.unconditional_fragment_count;
+                    if (build_suffix_unified_branches &&
+                        !fragment.skip_when_suffix_active)
+                    {
+                        suffix_plan.steps.push_back(GPUOrderedTimelineStep{
+                            .name = fragment.name ? fragment.name : "hosted_fragment",
+                            .capture = step_capture,
+                        });
+                        suffix_plan.source_captures.push_back(step_capture);
+                        ++suffix_plan.unconditional_fragment_count;
+                    }
+                }
+                if (plan.unconditional_fragment_count == 0u ||
+                    (build_suffix_unified_branches &&
+                     suffix_plan.unconditional_fragment_count == 0u))
+                {
+                    can_unify_hosted_branches = false;
+                }
+            }
+        }
 
         const bool source_identity_matches = hosted_execution
             ? (loop.hosted_fragments.size() == expected_fragment_count &&
@@ -2229,6 +2384,81 @@ namespace llaminar2
                    {
                        return source.hasSameExecutionIdentity(candidate);
                    }));
+        IBackend *const hosted_backend =
+            hosted_execution ? getBackendFor(state_.device_id) : nullptr;
+        sampling_math::DeviceGenerationDispatchTicket *const
+            mapped_ticket_device_ptr =
+                (hosted_execution && hosted_backend &&
+                 hosted_backend->supportsMappedHostDispatchTicketPublication() &&
+                 device_generation_dispatch_ticket_host_scratch_ &&
+                 device_generation_dispatch_ticket_host_scratch_->canServe(
+                     request_count))
+                    ? device_generation_dispatch_ticket_host_scratch_
+                          ->device_alias
+                    : nullptr;
+        bool unified_identity_matches = true;
+        if (hosted_execution)
+        {
+            unified_identity_matches =
+                loop.hosted_unified_enabled == can_unify_hosted_branches &&
+                loop.hosted_ticket_maintenance_due == maintenance_due_device &&
+                loop.hosted_ticket_next_suffix_active ==
+                    hosted_next_suffix_active_device &&
+                loop.hosted_ticket_device_ptr ==
+                    device_generation_storage_.dispatch_tickets_device &&
+                loop.hosted_mapped_ticket_device_ptr ==
+                    mapped_ticket_device_ptr &&
+                loop.hosted_ticket_storage_boundary ==
+                    retained_storage_boundary_.get();
+            if (unified_identity_matches && can_unify_hosted_branches)
+            {
+                for (int depth = minimum_draft_depth;
+                     depth <= maximum_draft_depth;
+                     ++depth)
+                {
+                    const size_t branch_index = static_cast<size_t>(depth);
+                    const auto &existing =
+                        loop.hosted_unified_branches[branch_index];
+                    const auto &expected = unified_branch_plans[branch_index];
+                    if (!existing.valid() ||
+                        existing.unconditional_fragment_count !=
+                            expected.unconditional_fragment_count ||
+                        existing.includes_overlay_epoch_boundaries !=
+                            include_overlay_epoch_boundaries ||
+                        !existing.includes_ticket_publisher ||
+                        existing.ticket_publisher_capture != loop.capture.get() ||
+                        existing.source_captures != expected.source_captures)
+                    {
+                        unified_identity_matches = false;
+                        break;
+                    }
+                    const auto &existing_suffix =
+                        loop.hosted_suffix_unified_branches[branch_index];
+                    if (build_suffix_unified_branches)
+                    {
+                        const auto &expected_suffix =
+                            suffix_unified_branch_plans[branch_index];
+                        if (!existing_suffix.valid() ||
+                            existing_suffix.unconditional_fragment_count !=
+                                expected_suffix.unconditional_fragment_count ||
+                            existing_suffix.includes_overlay_epoch_boundaries !=
+                                include_overlay_epoch_boundaries ||
+                            !existing_suffix.includes_ticket_publisher ||
+                            existing_suffix.ticket_publisher_capture != loop.capture.get() ||
+                            existing_suffix.source_captures != expected_suffix.source_captures)
+                        {
+                            unified_identity_matches = false;
+                            break;
+                        }
+                    }
+                    else if (existing_suffix.valid())
+                    {
+                        unified_identity_matches = false;
+                        break;
+                    }
+                }
+            }
+        }
         if (loop.valid && loop.capture->hasExecutable() &&
             loop.workspace_generation == generation &&
             loop.request_count == request_count &&
@@ -2246,7 +2476,8 @@ namespace llaminar2
             loop.ticket_conditioned_fragment_count ==
                 ticket_conditioned_fragment_count &&
             loop.execution_kind == desired_execution_kind &&
-            source_identity_matches)
+            source_identity_matches &&
+            unified_identity_matches)
         {
             PerfStatsCollector::addCounter(
                 "mtp",
@@ -2382,11 +2613,122 @@ namespace llaminar2
             built = DeviceGenerationGraphProgram::ticketPublisher(
                 *loop.capture, context, *backend, state_.device_id, graph_control,
                 maintenance_due_device, device_generation_storage_.dispatch_tickets_device,
-                construction_error,retained_storage_boundary_.get());
+                construction_error, retained_storage_boundary_.get(),
+                mapped_ticket_device_ptr, hosted_next_suffix_active_device);
         }
         if (!built)
         {
             return fail(construction_error);
+        }
+
+        if (can_unify_hosted_branches)
+        {
+            /*
+             * Flatten each homogeneous ROCm hosted MTP branch into one ordered
+             * HIP graph executable on `loop.stream` (including the final
+             * dispatch-ticket publication node). When H-14 prompt-suffix is bound,
+             * also compile the parallel zero-sidecar suffix branch per depth so
+             * suffix bursts skip 100% of neural draft hops in one flat graph launch.
+             */
+            auto &context =
+                GPUDeviceContextPool::instance().getContext(state_.device_id);
+            auto compile_unified_branch =
+                [&](UnifiedBranchPlan &plan,
+                    MTPDeviceGenerationLoopGraphCache::HostedUnifiedBranchTransaction &compiled,
+                    int depth,
+                    const char *label) -> bool
+            {
+                plan.steps.push_back(GPUOrderedTimelineStep{
+                    .name = "dispatch_ticket_publisher",
+                    .capture = loop.capture.get(),
+                });
+
+                compiled.reset();
+                compiled.source_captures = std::move(plan.source_captures);
+                compiled.ticket_publisher_capture = loop.capture.get();
+                compiled.unconditional_fragment_count =
+                    plan.unconditional_fragment_count;
+                compiled.includes_overlay_epoch_boundaries =
+                    include_overlay_epoch_boundaries;
+                compiled.includes_ticket_publisher = true;
+
+                size_t step_offset = 0u;
+                while (step_offset < plan.steps.size())
+                {
+                    size_t chunk_end = step_offset;
+                    size_t chunk_compute_nodes = 0u;
+                    while (chunk_end < plan.steps.size())
+                    {
+                        const IGPUGraphCapture *const step_cap =
+                            plan.steps[chunk_end].capture;
+                        const size_t step_nodes =
+                            step_cap->computeNodeCount() > 0u
+                                ? step_cap->computeNodeCount()
+                                : step_cap->nodeCount();
+                        if (chunk_end > step_offset &&
+                            chunk_compute_nodes + step_nodes >
+                                kMaxRecordedGPUGraphComputeNodes)
+                        {
+                            break;
+                        }
+                        chunk_compute_nodes += step_nodes;
+                        ++chunk_end;
+                    }
+
+                    auto chunk = context.createGraphCapture(loop.stream.get());
+                    const std::span<const GPUOrderedTimelineStep> chunk_span(
+                        plan.steps.data() + step_offset,
+                        chunk_end - step_offset);
+                    if (!chunk ||
+                        !chunk->buildOrderedTimelineTransaction(chunk_span) ||
+                        !chunk->instantiate())
+                    {
+                        loop.invalidateGraph();
+                        return fail(
+                            std::string("hosted unified ") + label +
+                            " MTP branch graph compilation failed for depth " +
+                            std::to_string(depth));
+                    }
+                    compiled.chunks.push_back(std::move(chunk));
+                    step_offset = chunk_end;
+                }
+                return true;
+            };
+            for (int depth = minimum_draft_depth;
+                 depth <= maximum_draft_depth;
+                 ++depth)
+            {
+                const size_t branch_index = static_cast<size_t>(depth);
+                if (!compile_unified_branch(
+                        unified_branch_plans[branch_index],
+                        loop.hosted_unified_branches[branch_index],
+                        depth,
+                        "neural"))
+                {
+                    return false;
+                }
+                if (build_suffix_unified_branches &&
+                    !compile_unified_branch(
+                        suffix_unified_branch_plans[branch_index],
+                        loop.hosted_suffix_unified_branches[branch_index],
+                        depth,
+                        "prompt-suffix"))
+                {
+                    return false;
+                }
+            }
+            loop.hosted_unified_enabled = true;
+        }
+        if (hosted_execution)
+        {
+            loop.hosted_ticket_maintenance_due = maintenance_due_device;
+            loop.hosted_ticket_next_suffix_active =
+                hosted_next_suffix_active_device;
+            loop.hosted_ticket_device_ptr =
+                device_generation_storage_.dispatch_tickets_device;
+            loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
+            loop.hosted_ticket_storage_boundary =
+                retained_storage_boundary_.get();
         }
 
         loop.source_fragments.clear();
@@ -2990,6 +3332,18 @@ namespace llaminar2
         input.device = state_.device_id;
         input.terminal_hidden_buffer_id = terminal_hidden_buffer_id;
         input.kv_cache_only = kv_cache_only;
+        const bool use_compact_shard_argmax =
+            !kv_cache_only && use_device_condition_tokens &&
+            token_count == 1 && request_batch == 1 &&
+            shouldUseCompactMTPDraftShardArgmax();
+        input.compact_shard_argmax = use_compact_shard_argmax;
+        if (use_compact_shard_argmax)
+        {
+            input.argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_);
+            input.argmax_partial_indices_device = static_cast<int32_t *>(argmax_partial_idxs_dev_);
+            input.argmax_partial_capacity = argmax_partial_capacity_;
+            input.draft_shortlist_min_extra = computeMTPDraftShortlistMinimumLiveExtra();
+        }
 
         const uint64_t current_moe_placement_epoch = moePlacementEpoch();
         const bool sidecar_moe_epoch_sensitive = mtp_moe_sidecar && !kv_cache_only;
@@ -3013,13 +3367,16 @@ namespace llaminar2
         const bool moe_binding_changed =
             sidecar_cache.moe_epoch_sensitive != sidecar_moe_epoch_sensitive ||
             sidecar_cache.moe_placement_epoch != sidecar_moe_epoch_key;
+        const bool compact_shard_argmax_changed =
+            sidecar_cache.compact_shard_argmax != use_compact_shard_argmax;
         const bool needs_graph_rebuild =
             missing_cached_graph ||
             terminal_hidden_binding_changed ||
             graph_shape_changed ||
             token_binding_changed ||
             position_binding_changed ||
-            moe_binding_changed;
+            moe_binding_changed ||
+            compact_shard_argmax_changed;
 
         const bool rebuilt_graph = needs_graph_rebuild;
         if (needs_graph_rebuild)
@@ -3065,6 +3422,7 @@ namespace llaminar2
             sidecar_cache.first_seq_idx = first_seq_idx;
             sidecar_cache.uses_device_token_ids = use_device_condition_tokens;
             sidecar_cache.uses_device_position_ids = use_device_position_ids;
+            sidecar_cache.compact_shard_argmax = use_compact_shard_argmax;
             sidecar_cache.condition_token_slot = condition_token_slot;
             sidecar_cache.condition_token_device = condition_token_device;
             sidecar_cache.position_ids_device = effective_position_ids_device;
@@ -3235,7 +3593,8 @@ namespace llaminar2
             debugEnv().execution.gpu_graphs;
         const auto sidecar_epoch_ownership = moeOverlaySidecarEpochOwnership(
             sidecar_role,
-            static_cast<bool>(moe_overlay_inference_transaction_coordinator_));
+            static_cast<bool>(moe_overlay_inference_transaction_coordinator_) &&
+                mtpDraftRequiresRemoteMoEOverlay());
         const bool participates_in_overlay_graph_group =
             sidecar_epoch_ownership ==
             MoEOverlaySidecarEpochOwnership::GraphSequence;

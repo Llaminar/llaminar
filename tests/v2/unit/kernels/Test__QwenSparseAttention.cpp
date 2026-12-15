@@ -9,6 +9,8 @@
  * Canonical consumer-local compact KV slices additionally cover every logical
  * degree1..8; these are CPU operation tests, not multi-device model certification.
  */
+#include "kernels/cpu/attention/CPUQwenSparseFP32Program.h"
+#include "kernels/cpu/rotation/ActivationRotation.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseMath.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
@@ -16,11 +18,14 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <limits>
 #include <omp.h>
+#include "utils/OpenMPUtils.h"
 
 namespace llaminar2::qwen4exp
 {
@@ -850,6 +855,794 @@ TEST(QwenSparseAttention, ProvenNoRankingRejectsCrossingReplayBeforePublication)
         EXPECT_EQ(f.pools,pools);EXPECT_EQ(f.selected,selected);EXPECT_EQ(f.count,count);
         f.p.query_demand=static_cast<QwenSparseQueryDemand>(255);
         EXPECT_THROW(validateQwenSparseSelection(f.p),std::invalid_argument);
+    }
+}
+
+/**
+ * @test Formally proven IEEE-754 running-anchor skips and contractive-gate joint rounding-cell
+ * certificates (`BF16`, `FP16`, and `SingleQ8` 32-coord dual scale+code certificate), including
+ * every formally refuted adversarial boundary witness (`-9.7042`, `257/256 ± 2^-28`, `3/2 ± 2^-28`).
+ */
+TEST(QwenSparseAttention, RunningAnchorAndContractiveGateRoundingCertificates)
+{
+    using namespace detail;
+    // 1. Running-anchor IEEE-754 thresholds + negative witness (-9.7042 -> 0x0400 minimum normal!).
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-9.7042f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::PostRoundFTZ),
+              RunningAnchorTileSkip::None);
+    EXPECT_EQ(encodeHalf(std::exp(-9.7042f)), 0x0400u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-9.71f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::PostRoundFTZ),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-17.33f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(encodeHalf(std::exp(-17.33f)), 0x0000u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-12.48f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualClassic2m7),
+              RunningAnchorTileSkip::SkipPV);
+    EXPECT_EQ(encodeHalf(0.0078125f * std::exp(-12.48f)), 0x0000u);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-21.5f, 0.0f, 1.0f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::SkipFull);
+    // Rejects invalid L < 1.0f or tileTokens > 64 or nonfinite inputs.
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-30.0f, 0.0f, 0.5f, 64, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::None);
+    EXPECT_EQ(classifyRunningAnchorTileSkip(-30.0f, 0.0f, 1.0f, 65, RunningAnchorFP16Mode::GradualUnscaled),
+              RunningAnchorTileSkip::None);
+
+    // 2. Refuted BF16 boundary witness: 257/256 sits on the exact BF16 midpoint (margin == 0),
+    //    and adjacent FP32 values (257/256 +/- 2^-23) split across BF16 words 0x3f80 vs 0x3f81!
+    const float bfMid = 257.0f / 256.0f;
+    const float bfMidMinus = std::nextafterf(bfMid, 0.0f);
+    const float bfMidPlus  = std::nextafterf(bfMid, 2.0f);
+    EXPECT_EQ(openCellMarginBF16(bfMid), 0.0);
+    EXPECT_NE(encodeBF16(bfMidMinus), encodeBF16(bfMidPlus));
+    EXPECT_LE(openCellMarginBF16(bfMidMinus), std::ldexp(1.0, -22));
+
+    // 3. Refuted unit-scale SingleQ8 boundary witness: 3/2 +/- 2^-22 crosses code 1 -> 2,
+    //    AND scale-word shift when amax perturbation exceeds 0.5 ULP of amax*(1/127) rejects!
+    {
+        float x[32]{};
+        float delta[32]{};
+        x[0] = 127.0f; // fixes scale = 127 * (1/127) = 1.0f
+        x[1] = std::nextafterf(1.5f, 0.0f);
+        delta[1] = 1.0e-5f; // crosses 1.5!
+        EXPECT_FALSE(certifySingleQ8Group32(x, delta));
+        // Interior coordinate 1.25f with perturbation 1e-5 (>> FP32 half-ULP) MUST certify!
+        x[1] = 1.25f;
+        delta[1] = 1.0e-5f;
+        EXPECT_TRUE(certifySingleQ8Group32(x, delta));
+        // Perturbing amax enough to change the 32-bit scale word MUST fail Certificate 1!
+        delta[0] = 1.0e-4f;
+        EXPECT_FALSE(certifySingleQ8Group32(x, delta));
+    }
+
+    // 4. Multi-tile contractive-gate joint omission replay across BF16, FP16, and SingleQ8 (0 diff bits!).
+    // 1 hot retained tile (Z_R = 64.0) + 3 cold omitted tiles (gaps -10, -12, -14, n=64 each, |V|<=2).
+    const double zR = 64.0;
+    const double wOmit = 64.0 * (std::exp(-10.0) + std::exp(-12.0) + std::exp(-14.0));
+    float yRetained[32]{}, gate[32]{}, gatedRetained[32]{}, gatedFull[32]{}, radii[32]{};
+    std::uint32_t rng = 0x2468ace1u;
+    for (int d = 0; d < 32; ++d)
+    {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const double yr = (double(int(rng & 255u) - 128) / 64.0);
+        const double vOmit = (double(int((rng >> 8) & 255u) - 128) / 128.0);
+        const double g = (double(int((rng >> 16) & 255u) - 128) / 32.0); // gate in [-4, 4]
+        const double sig = 1.0 / (1.0 + std::exp(-g));
+        const double yFull = (zR * yr + wOmit * vOmit) / (zR + wOmit);
+        yRetained[d] = static_cast<float>(yr);
+        gate[d] = static_cast<float>(g);
+        gatedRetained[d] = static_cast<float>(sig * yr);
+        gatedFull[d] = static_cast<float>(sig * yFull);
+        const double mDev = std::fabs(yr) + 1.0; // |V_omit| <= 1.0
+        radii[d] = static_cast<float>(gatedMultiTileOmissionRadius(g, zR, wOmit, mDev) * (1.0 + 1e-6) + 1e-7);
+    }
+    // Verify BF16 & FP16 open-cell certificates match bit-for-bit whenever certified.
+    int bfCert = 0, fp16Cert = 0;
+    for (int d = 0; d < 32; ++d)
+    {
+        if (static_cast<double>(radii[d]) < openCellMarginBF16(gatedRetained[d]))
+        {
+            ++bfCert;
+            EXPECT_EQ(encodeBF16(gatedRetained[d]), encodeBF16(gatedFull[d]));
+        }
+        if (static_cast<double>(radii[d]) < openCellMarginFP16(gatedRetained[d]))
+        {
+            ++fp16Cert;
+            EXPECT_EQ(encodeHalf(gatedRetained[d]), encodeHalf(gatedFull[d]));
+        }
+    }
+    EXPECT_GT(bfCert, 20);
+    EXPECT_GT(fp16Cert, 15);
+
+    // SingleQ8 32-coord dual certificate on a group where scale is anchored (amax = 2.0f, delta_amax small -> 0 diff bits!).
+    float q8Ret[32]{}, q8Full[32]{}, q8Delta[32]{};
+    const double wSmall = 64.0 * std::exp(-18.0);
+    for (int d = 0; d < 32; ++d)
+    {
+        const double yr = (d == 0) ? 2.0 : (0.125 * double((d % 15) - 7));
+        const double vOmit = (d & 1) ? 0.5 : -0.5;
+        const double g = (d == 0) ? 0.0 : -1.0; // sigma(0)=0.5, sigma(-1)=0.2689
+        const double sig = 1.0 / (1.0 + std::exp(-g));
+        const double yFull = (zR * yr + wSmall * vOmit) / (zR + wSmall);
+        q8Ret[d] = static_cast<float>(sig * yr);
+        q8Full[d] = static_cast<float>(sig * yFull);
+        q8Delta[d] = static_cast<float>(gatedMultiTileOmissionRadius(g, zR, wSmall, std::fabs(yr) + 0.5) * 1.01 + 1e-10);
+    }
+    ASSERT_TRUE(certifySingleQ8Group32(q8Ret, q8Delta));
+    auto encodeQ8 = [](const float v[32], std::uint32_t &scaleBits, std::array<std::int8_t, 32> &codes) {
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+        scaleBits = floatBits(amax * (1.0f / 127.0f));
+        const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        for (int i = 0; i < 32; ++i)
+            codes[i] = static_cast<std::int8_t>(std::clamp(int(std::rintf(v[i] * inv)), -127, 127));
+    };
+    std::uint32_t sRet = 0, sFull = 0;
+    std::array<std::int8_t, 32> cRet{}, cFull{};
+    encodeQ8(q8Ret, sRet, cRet);
+    encodeQ8(q8Full, sFull, cFull);
+    EXPECT_EQ(sRet, sFull); // Exact 32-bit FP32 scale word match!
+    EXPECT_EQ(cRet, cFull); // Exact all-32 int8 codes match!
+}
+
+/**
+ * @test Straddling chunks across v=2051 skip dead R=max(0,2051-p) index-Q rows on CPU
+ * while preserving mandatory K preparation and bit-exact selected IDs & pooled keys.
+ */
+TEST(QwenSparseAttention, DeadVLe2051StraddlingChunkRankingOnlyParity)
+{
+    ThreadPolicy workers;
+    omp_set_num_threads(4);
+    constexpr int rows = 64, tokens = 2560;
+    for (const int prefix : {2048, 2049, 2050, 2051, 2052})
+    {
+        SCOPED_TRACE(::testing::Message() << "prefix=" << prefix);
+        SparseFixture allLive(prefix, rows, tokens, 13);
+        SparseFixture rankingOnly(prefix, rows, tokens, 13);
+        allLive.p.query_demand = QwenSparseQueryDemand::AllLive;
+        rankingOnly.p.query_demand = QwenSparseQueryDemand::RankingOnly;
+        allLive.p.pool_selection = rankingOnly.p.pool_selection = QwenSparsePoolSelection::Bounded512_512;
+
+        const int deadRows = std::max(0, std::min(rows, QwenSparseFirstRankingLogicalRow - prefix));
+        const std::uint32_t poisonBits = 0x7fc44000u + static_cast<unsigned>(prefix);
+        float poison{};
+        std::memcpy(&poison, &poisonBits, sizeof(poison));
+        for (int r = 0; r < deadRows; ++r)
+            std::fill_n(rankingOnly.query.data() + std::size_t(r) * 512, 512, std::numeric_limits<float>::quiet_NaN());
+        std::fill(rankingOnly.prepared.begin(), rankingOnly.prepared.end(), poison);
+
+        ASSERT_NO_THROW(cpuQwenSparseIndexer(allLive.p));
+        ASSERT_NO_THROW(cpuQwenSparseIndexer(rankingOnly.p));
+
+        for (int r = 0; r < deadRows; ++r)
+            for (int d = 0; d < 512; ++d)
+                ASSERT_EQ(detail::floatBits(rankingOnly.prepared[std::size_t(r) * 512 + d]), poisonBits)
+                    << "Dead row " << r << " touched at prefix=" << prefix;
+        for (int r = deadRows; r < rows; ++r)
+            ASSERT_EQ(std::memcmp(allLive.prepared.data() + std::size_t(r) * 512,
+                                  rankingOnly.prepared.data() + std::size_t(r) * 512, 512 * sizeof(float)), 0);
+        ASSERT_EQ(std::memcmp(allLive.pools.data(), rankingOnly.pools.data(), allLive.pools.size() * sizeof(float)), 0);
+        ASSERT_EQ(allLive.selected, rankingOnly.selected);
+        ASSERT_EQ(allLive.count, rankingOnly.count);
+    }
+}
+
+/**
+ * @test CPU explicit Q16_1 randomized Hadamard rotation exactness witness (seed=42, D=256).
+ * @details Reproduces the Track 5 basis-mismatch witness (q = 16 e_19, k_0 = +q, k_1 = -q,
+ * v_0 = +4 e_67, v_1 = -4 e_67, gate = 0.75f). Previously CPU QSA treated only TQ4/TQ8 as
+ * rotated, causing a 17.0 logit error and 0.0625 cosine when KVCacheAppendStage rotated Q16_1
+ * K/V via ActivationRotation(256, 256, 42). With symmetric query rotation before Q.K and
+ * inverse value rotation before the coordinatewise sigmoid gate, BOTH rotated and unrotated
+ * Q16_1 match the exact analytic FP32 output with 0.0 error and 1.0000 cosine, and unsupported
+ * codecs/dimensions/GPU partials fail hard before execution.
+ */
+TEST(QwenSparseAttention, Q16RotationBasisSymmetricExactnessSeed42Witness)
+{
+    ThreadPolicy workers;
+    omp_set_num_threads(2);
+    const ActivationRotation rot(256, 256, 42);
+    constexpr int blockSize = 32;
+    constexpr std::size_t blocksPerHead = 256 / blockSize;
+    constexpr std::size_t blockBytes = 8 + 2 * blockSize;
+    constexpr std::size_t headBytes = blocksPerHead * blockBytes;
+
+    auto packQ16 = [&](const float src[256], unsigned char *dst) {
+        for (int b = 0; b < 256 / blockSize; ++b)
+        {
+            float amax = 0.0f;
+            for (int i = 0; i < blockSize; ++i)
+                amax = std::max(amax, std::fabs(src[b * blockSize + i]));
+            // Exact binary scale when amax is a power of 2 or 0 -> zero quantization error on witness!
+            const float d = amax > 0.0f ? (amax / 1024.0f) : 0.0f;
+            const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+            auto *blk = dst + std::size_t(b) * blockBytes;
+            float sum = 0.0f;
+            auto *qs = reinterpret_cast<std::int16_t *>(blk + 8);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const int q = static_cast<int>(std::lround(src[b * blockSize + i] * inv));
+                qs[i] = static_cast<std::int16_t>(std::clamp(q, -32767, 32767));
+                sum += static_cast<float>(qs[i]) * d;
+            }
+            std::memcpy(blk, &d, sizeof(float));
+            std::memcpy(blk + 4, &sum, sizeof(float));
+        }
+    };
+
+    std::array<float, 256> q{}, k0{}, k1{}, v0{}, v1{};
+    q[19] = 16.0f;
+    k0[19] = 16.0f;  k1[19] = -16.0f;
+    v0[67] = 4.0f;   v1[67] = -4.0f;
+
+    // Exact analytic FP32 output: logit_0 = +16, logit_1 = -16, gate = sigma(0.75)
+    const double p0 = 1.0 / (1.0 + std::exp(-32.0));
+    const double p1 = 1.0 - p0;
+    const double sig = 1.0 / (1.0 + std::exp(-0.75));
+    std::array<float, 256> expected{};
+    expected[67] = static_cast<float>((p0 * 4.0 + p1 * (-4.0)) * sig);
+
+    auto runCase = [&](bool rotated) -> std::vector<float> {
+        std::vector<unsigned char> kStorage(2 * headBytes, 0), vStorage(2 * headBytes, 0);
+        auto k0w = k0, k1w = k1, v0w = v0, v1w = v1;
+        if (rotated)
+        {
+            rot.rotate_inplace(k0w.data(), 256);
+            rot.rotate_inplace(k1w.data(), 256);
+            rot.rotate_inplace(v0w.data(), 256);
+            rot.rotate_inplace(v1w.data(), 256);
+        }
+        packQ16(k0w.data(), kStorage.data());
+        packQ16(k1w.data(), kStorage.data() + headBytes);
+        packQ16(v0w.data(), vStorage.data());
+        packQ16(v1w.data(), vStorage.data() + headBytes);
+
+        QwenSparseReplay replay{1, 1, 0};
+        std::vector<std::int32_t> selected(QwenSparseSelected, 0);
+        selected[0] = 0; selected[1] = 1;
+        std::int32_t count = 2;
+        std::vector<float> query(12 * 256, 0.0f), gate(12 * 256, 0.75f), output(12 * 256, -99.0f);
+        for (int h = 0; h < 12; ++h)
+            std::copy_n(q.data(), 256, query.data() + std::size_t(h) * 256);
+
+        QwenSparseNativeBank kBank{kStorage.data(), headBytes, headBytes, TensorType::Q16_1, blockSize};
+        QwenSparseNativeBank vBank{vStorage.data(), headBytes, headBytes, TensorType::Q16_1, blockSize};
+        QwenSparseAttention attn{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = kBank, .values = vBank},
+            .selected = selected.data(), .selected_count = &count,
+            .gate = gate.data(), .output = output.data(),
+            .row_capacity = 1, .token_capacity = 2,
+            .query_heads = 12, .kv_heads = 1,
+            .kv_rotation = rotated ? &rot : nullptr
+        };
+        cpuQwenSparseAttention(attn);
+        return output;
+    };
+
+    for (const bool rotated : {false, true})
+    {
+        SCOPED_TRACE(rotated ? "rotated_q16_1" : "unrotated_q16_1");
+        const auto out = runCase(rotated);
+        for (int h = 0; h < 12; ++h)
+        {
+            double maxErr = 0.0, dot = 0.0, nOut = 0.0, nExp = 0.0;
+            for (int d = 0; d < 256; ++d)
+            {
+                const double a = out[std::size_t(h) * 256 + d];
+                const double e = expected[d];
+                maxErr = std::max(maxErr, std::fabs(a - e));
+                dot += a * e;
+                nOut += a * a;
+                nExp += e * e;
+            }
+            const double cosine = dot / (std::sqrt(nOut) * std::sqrt(nExp));
+            EXPECT_LT(maxErr, 1.0e-5) << "head=" << h;
+            EXPECT_GT(cosine, 0.999999) << "head=" << h;
+        }
+    }
+
+    // Hard-rejection checks: non-Q16_1 codec, wrong block dim, and GPU partials MUST throw!
+    {
+        QwenSparseReplay replay{1, 1, 0};
+        std::vector<std::int32_t> selected(QwenSparseSelected, 0);
+        selected[0] = 0; selected[1] = 1;
+        std::int32_t count = 2;
+        std::vector<float> query(256, 0.0f), out(256, 0.0f);
+        test::NativeCodecFixture fp16(TensorType::FP16, 4);
+        QwenSparseAttention badCodec{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = fp16.bank(), .values = fp16.bank()},
+            .selected = selected.data(), .selected_count = &count,
+            .output = out.data(), .row_capacity = 1, .token_capacity = 4,
+            .query_heads = 1, .kv_heads = 1, .kv_rotation = &rot
+        };
+        EXPECT_THROW(cpuQwenSparseAttention(badCodec), std::invalid_argument);
+
+        test::NativeCodecFixture q16(TensorType::Q16_1, 4);
+        const ActivationRotation wrongDim(256, 128, 42);
+        QwenSparseAttention badDim{
+            .replay = &replay, .query = query.data(),
+            .kv = {.keys = q16.bank(), .values = q16.bank()},
+            .selected = selected.data(), .selected_count = &count,
+            .output = out.data(), .row_capacity = 1, .token_capacity = 4,
+            .query_heads = 1, .kv_heads = 1, .kv_rotation = &wrongDim
+        };
+        EXPECT_THROW(cpuQwenSparseAttention(badDim), std::invalid_argument);
+
+        QwenSparseAttentionPartial fakePartial{};
+        QwenSparseAttention gpuRejected = badDim;
+        gpuRejected.kv_rotation = &rot;
+        gpuRejected.gpu_partials = &fakePartial;
+        EXPECT_THROW(validateQwenSparseAttention(gpuRejected), std::invalid_argument);
+    }
+}
+
+/**
+ * @test M=1 CPU OpenMP pool sharding is 0/0 bit-exact across P in {1, 2, 3, 4, 8, 16}.
+ * @details Covers cutoff ties (including the exact 0x3fb504f7/0x3fb504f8 * 0x3db504f3
+ * tie witness), odd P, empty shards (blocks=513 with P=16), dirty padded capacity
+ * (row_capacity=4, live_rows=1), all representations (FP32/FP16/BF16), standalone
+ * cpuQwenSparseIndexer/cpuQwenSparseSelectPools, and retained OpenMP teams via
+ * createCPUQwenSparseAttentionKernels()->indexer(...).
+ */
+TEST(QwenSparseAttention, CPUIndexerM1OpenMPPoolShardingBitExactAcrossWorkers)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+
+    // 1. Full indexer sweep across representations, prefix lengths (513 blocks = empty shards, 1024 blocks),
+    //    row_capacity=1 and padded row_capacity=4 with live_rows=1, standalone and inside retained team!
+    for (const auto repr : {QwenSparseScalar::FP32, QwenSparseScalar::FP16, QwenSparseScalar::BF16})
+    {
+        for (const int prefix : {2052, 4101}) // blocks = 513 (empty shards for P=16) and 1025
+        {
+            for (const int rowCap : {1, 4})
+            {
+                SCOPED_TRACE(::testing::Message() << "repr=" << int(repr) << " prefix=" << prefix << " cap=" << rowCap);
+                const int tokenCap = prefix + rowCap + 16;
+                SparseFixture ref(prefix, rowCap, tokenCap, 11);
+                ref.replay = {prefix, 1, 11};
+                ref.p.representation = repr;
+                std::fill(ref.scores.begin(), ref.scores.end(), -99.0f);
+                std::fill(ref.selected.begin(), ref.selected.end(), -77);
+                std::fill(ref.count.begin(), ref.count.end(), -88);
+                omp_set_num_threads(1);
+                cpuQwenSparseIndexer(ref.p);
+
+                // Also compute attention output on P=1 reference for end-to-end 0-diff-bit check!
+                test::NativeCodecFixture kvRef(TensorType::FP16, tokenCap);
+                std::vector<float> qCore(std::size_t(rowCap) * 256, 0.125f), outRef(std::size_t(rowCap) * 256, -5.0f);
+                QwenSparseAttention attnRef{
+                    .replay = &ref.replay, .query = qCore.data(),
+                    .kv = {.keys = kvRef.bank(), .values = kvRef.bank()},
+                    .selected = ref.selected.data(), .selected_count = ref.count.data(),
+                    .output = outRef.data(), .row_capacity = rowCap, .token_capacity = tokenCap,
+                    .query_heads = 1, .kv_heads = 1
+                };
+                cpuQwenSparseAttention(attnRef);
+
+                for (const int P : {2, 3, 4, 8, 16})
+                {
+                    for (const bool inTeam : {false, true})
+                    {
+                        SCOPED_TRACE(::testing::Message() << "P=" << P << " inTeam=" << inTeam);
+                        SparseFixture got(prefix, rowCap, tokenCap, 11);
+                        got.replay = {prefix, 1, 11};
+                        got.p.representation = repr;
+                        std::fill(got.scores.begin(), got.scores.end(), -123.0f);
+                        std::fill(got.selected.begin(), got.selected.end(), -77);
+                        std::fill(got.count.begin(), got.count.end(), -88);
+                        omp_set_num_threads(P);
+                        if (inTeam)
+                        {
+                            #pragma omp parallel num_threads(P)
+                            {
+                                kernels->indexer(got.p, nullptr);
+                            }
+                        }
+                        else
+                        {
+                            cpuQwenSparseIndexer(got.p);
+                        }
+                        ASSERT_EQ(got.count, ref.count);
+                        ASSERT_EQ(got.selected, ref.selected);
+                        const int blocks = (prefix + 1) / QwenSparsePool;
+                        ASSERT_EQ(std::memcmp(got.scores.data(), ref.scores.data(), std::size_t(blocks) * sizeof(float)), 0);
+                        ASSERT_EQ(std::memcmp(got.pools.data(), ref.pools.data(), ref.pools.size() * sizeof(float)), 0);
+
+                        std::vector<float> outGot(std::size_t(rowCap) * 256, -9.0f);
+                        QwenSparseAttention attnGot = attnRef;
+                        attnGot.replay = &got.replay;
+                        attnGot.selected = got.selected.data();
+                        attnGot.selected_count = got.count.data();
+                        attnGot.output = outGot.data();
+                        cpuQwenSparseAttention(attnGot);
+                        ASSERT_EQ(std::memcmp(outGot.data(), outRef.data(), 256 * sizeof(float)), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Adversarial cutoff-tie witness on cpuQwenSparseSelectPools:
+    //    Includes 0x3fb504f7 * 0x3db504f3 == 0x3fb504f8 * 0x3db504f3 exact tie cluster across shards!
+    {
+        constexpr int blocks = 2048, prefix = blocks * 4 + 2, tokenCap = prefix + 8;
+        constexpr int blockCap = (tokenCap + 3) / 4;
+        const float tieA = detail::bitsFloat(0x3fb504f7u) * detail::bitsFloat(0x3db504f3u);
+        const float tieB = detail::bitsFloat(0x3fb504f8u) * detail::bitsFloat(0x3db504f3u);
+        ASSERT_EQ(detail::floatBits(tieA), detail::floatBits(tieB)); // Confirmed tie witness!
+        std::vector<float> scores(blockCap, 0.0f);
+        for (int b = 0; b < blocks; ++b)
+        {
+            if (b % 7 == 0) scores[b] = tieA + 1.0f;       // ~293 strict winners
+            else if (b % 2 == 0) scores[b] = tieA;         // ~877 tied at cutoff (tieA == tieB)
+            else scores[b] = tieB;                         // interleaved exact tie across shards
+        }
+        QwenSparseReplay replay{prefix, 1, 0};
+        std::vector<std::int32_t> selRef(QwenSparseSelected, -77), cntRef(1, -1);
+        QwenSparseIndexer pRef{};
+        pRef.replay = &replay; pRef.scores = scores.data();
+        pRef.selected = selRef.data(); pRef.selected_count = cntRef.data();
+        pRef.row_capacity = 1; pRef.token_capacity = tokenCap; pRef.block_capacity = blockCap;
+        omp_set_num_threads(1);
+        cpuQwenSparseSelectPools(pRef);
+
+        for (const int P : {2, 3, 4, 8, 16})
+        {
+            std::vector<std::int32_t> selGot(QwenSparseSelected, -77), cntGot(1, -1);
+            QwenSparseIndexer pGot = pRef;
+            pGot.selected = selGot.data(); pGot.selected_count = cntGot.data();
+            omp_set_num_threads(P);
+            cpuQwenSparseSelectPools(pGot);
+            ASSERT_EQ(cntGot, cntRef) << "P=" << P;
+            ASSERT_EQ(selGot, selRef) << "P=" << P;
+        }
+    }
+}
+
+/** @test Release CPU M=1 64K indexer OpenMP pool-sharding scaling benchmark (P = 1, 2, 4, 8, 16). */
+TEST(QwenSparseAttention, DISABLED_CPUIndexerM1Scaling64KPerf)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+    constexpr int prefix = 65535, tokenCap = 65536;
+    SparseFixture f(prefix, 1, tokenCap, 0);
+    f.replay = {prefix, 1, 0};
+    f.p.representation = QwenSparseScalar::FP32;
+    f.p.pool_selection = QwenSparsePoolSelection::Installed;
+
+    double baseUs = 0.0;
+    for (const int P : {1, 2, 4, 8, 16})
+    {
+        omp_set_num_threads(P);
+        // Warm up inside retained team (mirrors production CPU decode).
+        #pragma omp parallel num_threads(P)
+        {
+            for (int w = 0; w < 5; ++w) kernels->indexer(f.p, nullptr);
+        }
+        constexpr int iters = 30;
+        const auto t0 = std::chrono::steady_clock::now();
+        #pragma omp parallel num_threads(P)
+        {
+            for (int it = 0; it < iters; ++it) kernels->indexer(f.p, nullptr);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(iters);
+        if (P == 1) baseUs = us;
+        std::printf("[CPU-Indexer-M1-64K] P=%2d: %.2f us (%.2fx vs P=1)\n", P, us, baseUs / us);
+    }
+}
+
+/**
+ * @test Multi-row shared-pool CPU QSA indexer (`M in {2, 4, 8, 12, 16}`) is 0/0 bit-exact
+ *       across worker counts `P in {1, 3, 4, 8, 28}` and matches serial M=1 row replay.
+ * @details Covers the 2051 ranking boundary straddle (`prefix=2044, live_rows=12`), long-context
+ *          grouped decode (`prefix=4100, live_rows=8/16`), padded dirty `row_capacity > live_rows`,
+ *          all representations (FP32/FP16/BF16), and multi-row cutoff ties under O(B) DeepSelect.
+ */
+TEST(QwenSparseAttention, CPUIndexerMultiRowSharedPoolBitExactAcrossWorkers)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+
+    struct Case { int prefix; int liveRows; int rowCap; QwenSparseScalar repr; };
+    const std::vector<Case> cases = {
+        {2044, 12, 16, QwenSparseScalar::FP32}, // straddles 2051 boundary (rows 0..6 non-ranking, 7..11 ranking)
+        {4100, 4, 8, QwenSparseScalar::FP16},   // grouped MTP M=4 with dirty padding
+        {4100, 8, 8, QwenSparseScalar::BF16},   // grouped MTP f7 (M=8)
+        {4101, 16, 16, QwenSparseScalar::FP32}, // grouped MTP f15 (M=16) with nonzero tail
+    };
+
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(::testing::Message() << "prefix=" << c.prefix << " live=" << c.liveRows
+                                          << " cap=" << c.rowCap << " repr=" << int(c.repr));
+        const int tokenCap = c.prefix + c.rowCap + 16;
+        SparseFixture ref(c.prefix, c.rowCap, tokenCap, 17);
+        ref.replay = {c.prefix, c.liveRows, 17};
+        ref.p.representation = c.repr;
+        std::fill(ref.scores.begin(), ref.scores.end(), -99.0f);
+        std::fill(ref.selected.begin(), ref.selected.end(), -77);
+        std::fill(ref.count.begin(), ref.count.end(), -88);
+        omp_set_num_threads(1);
+        cpuQwenSparseIndexer(ref.p);
+
+        for (const int P : {3, 4, 8, 28})
+        {
+            // Standalone multi-row call
+            SparseFixture got(c.prefix, c.rowCap, tokenCap, 17);
+            got.replay = ref.replay;
+            got.p.representation = c.repr;
+            std::fill(got.scores.begin(), got.scores.end(), -55.0f);
+            std::fill(got.selected.begin(), got.selected.end(), -44);
+            std::fill(got.count.begin(), got.count.end(), -33);
+            omp_set_num_threads(P);
+            cpuQwenSparseIndexer(got.p);
+
+            ASSERT_EQ(got.count, ref.count) << "standalone P=" << P;
+            for (int r = 0; r < c.liveRows; ++r)
+            {
+                const int blocks = (c.prefix + r + 1) / QwenSparsePool;
+                if (blocks > QwenSparseBlocks)
+                {
+                    const auto off = std::size_t(r) * std::size_t(ref.p.block_capacity);
+                    ASSERT_EQ(std::memcmp(got.scores.data() + off, ref.scores.data() + off,
+                                          std::size_t(blocks) * sizeof(float)), 0)
+                        << "scores mismatch standalone row=" << r << " P=" << P;
+                }
+                const auto selOff = std::size_t(r) * QwenSparseSelected;
+                ASSERT_EQ(std::memcmp(got.selected.data() + selOff, ref.selected.data() + selOff,
+                                      std::size_t(ref.count[r]) * sizeof(std::int32_t)), 0)
+                    << "selected mismatch standalone row=" << r << " P=" << P;
+            }
+
+            // Inside retained OpenMP team via IQwenSparseAttentionKernels::indexer
+            SparseFixture team(c.prefix, c.rowCap, tokenCap, 17);
+            team.replay = ref.replay;
+            team.p.representation = c.repr;
+            std::fill(team.scores.begin(), team.scores.end(), -22.0f);
+            std::fill(team.selected.begin(), team.selected.end(), -11);
+            std::fill(team.count.begin(), team.count.end(), -66);
+            OMP_LAYER_PARALLEL({ kernels->indexer(team.p, nullptr); });
+            ASSERT_EQ(team.count, ref.count) << "retained team P=" << P;
+            for (int r = 0; r < c.liveRows; ++r)
+            {
+                const int blocks = (c.prefix + r + 1) / QwenSparsePool;
+                if (blocks > QwenSparseBlocks)
+                {
+                    const auto off = std::size_t(r) * std::size_t(ref.p.block_capacity);
+                    ASSERT_EQ(std::memcmp(team.scores.data() + off, ref.scores.data() + off,
+                                          std::size_t(blocks) * sizeof(float)), 0)
+                        << "scores mismatch team row=" << r << " P=" << P;
+                }
+                const auto selOff = std::size_t(r) * QwenSparseSelected;
+                ASSERT_EQ(std::memcmp(team.selected.data() + selOff, ref.selected.data() + selOff,
+                                      std::size_t(ref.count[r]) * sizeof(std::int32_t)), 0)
+                    << "selected mismatch team row=" << r << " P=" << P;
+            }
+        }
+    }
+
+    // Multi-row exact cutoff tie regression (0x3fb504f7/0x3fb504f8 * 0x3db504f3) under O(B) DeepSelect
+    {
+        constexpr int rows = 4, blocks = 2048, prefix = blocks * 4, tokenCap = prefix + rows + 4;
+        constexpr int blockCap = (tokenCap + 3) / 4;
+        const float tieA = detail::bitsFloat(0x3fb504f7u) * detail::bitsFloat(0x3db504f3u);
+        const float tieB = detail::bitsFloat(0x3fb504f8u) * detail::bitsFloat(0x3db504f3u);
+        ASSERT_EQ(detail::floatBits(tieA), detail::floatBits(tieB));
+        std::vector<float> scores(std::size_t(rows) * blockCap, 0.0f);
+        for (int r = 0; r < rows; ++r)
+        {
+            for (int b = 0; b < blocks + 1; ++b)
+            {
+                const float s = ((b + r) % 7 == 0) ? (tieA + 1.0f) : (((b + r) & 1) ? tieA : tieB);
+                scores[std::size_t(r) * blockCap + b] = s;
+            }
+        }
+        QwenSparseReplay replay{prefix, rows, 0};
+        std::vector<std::int32_t> selRef(std::size_t(rows) * QwenSparseSelected, -1), cntRef(rows, -1);
+        QwenSparseIndexer pRef{};
+        pRef.replay = &replay; pRef.scores = scores.data();
+        pRef.selected = selRef.data(); pRef.selected_count = cntRef.data();
+        pRef.row_capacity = rows; pRef.token_capacity = tokenCap; pRef.block_capacity = blockCap;
+        omp_set_num_threads(1);
+        cpuQwenSparseSelectPools(pRef);
+
+        // Verify lower IDs won every cutoff tie in strict ascending chronological order.
+        for (int r = 0; r < rows; ++r)
+        {
+            const int vis = prefix + r + 1;
+            const int blks = vis / QwenSparsePool;
+            std::vector<int> expected;
+            expected.reserve(blks);
+            for (int b = 0; b < blks; ++b) expected.push_back(b);
+            std::partial_sort(expected.begin(), expected.begin() + QwenSparseBlocks, expected.end(),
+                              [&](int a, int b) {
+                                  const float sa = scores[std::size_t(r) * blockCap + a];
+                                  const float sb = scores[std::size_t(r) * blockCap + b];
+                                  return sa > sb || (sa == sb && a < b);
+                              });
+            std::sort(expected.begin(), expected.begin() + QwenSparseBlocks);
+            for (int i = 0; i < QwenSparseBlocks; ++i)
+                EXPECT_EQ(selRef[std::size_t(r) * QwenSparseSelected + i * 4], expected[i] * 4)
+                    << "tie winner mismatch row=" << r << " idx=" << i;
+        }
+    }
+}
+
+/**
+ * @test CPU FP32 indexer rounding enclosures (`CPUQwenSparseFP32Program.h`) use exact ISA depth
+ *       (17 for AVX-512, 24 for AVX2/NEON vs unsound GPU depth 14) and soundly enclose both
+ *       adversarial cancellation dots and the Layer-47 `0x40e74af7` sub-ULP tie witness.
+ */
+TEST(QwenSparseAttention, CPUFP32IndexerEnclosuresSoundAcrossISAsAndL47TieWitness)
+{
+    using namespace ::llaminar2::cpu::qsa_native;
+
+    // 1. Exact depth ordering matching QSACertifiedQuantizedIndex.lean (qfn_qsa_optimizations.md §2).
+    EXPECT_EQ(fp32IndexerDotDepth(ISALevel::AVX512), 12);
+    EXPECT_EQ(fp32IndexerTotalDepth(ISALevel::AVX512), 17);
+    EXPECT_EQ(fp32IndexerDotDepth(ISALevel::AVX2), 19);
+    EXPECT_EQ(fp32IndexerTotalDepth(ISALevel::AVX2), 24);
+    EXPECT_EQ(fp32IndexerDotDepth(ISALevel::NEON), 19);
+    EXPECT_EQ(fp32IndexerTotalDepth(ISALevel::NEON), 24);
+    EXPECT_EQ(fp32IndexerTotalDepth(ISALevel::Scalar), 0);
+
+    const float gamma14 = fp32OutwardGamma(14);
+    const float gamma17 = fp32OutwardGamma(17);
+    const float gamma24 = fp32OutwardGamma(24);
+    EXPECT_GT(gamma14, 0.0f);
+    EXPECT_LT(gamma14, gamma17);
+    EXPECT_LT(gamma17, gamma24);
+
+    // 2. Test enclosure soundness across every supported compiled native ISA on this CPU.
+    std::vector<ISALevel> testISAs;
+#if LLAMINAR_COMPILED_WITH_NEON
+    testISAs.push_back(ISALevel::NEON);
+#endif
+#if defined(__AVX2__)
+    if (isNativeCPUExecutionISAPair(compiledCPUISALevel(), ISALevel::AVX2))
+        testISAs.push_back(ISALevel::AVX2);
+#endif
+#if defined(__AVX512F__)
+    if (isNativeCPUExecutionISAPair(compiledCPUISALevel(), ISALevel::AVX512))
+        testISAs.push_back(ISALevel::AVX512);
+#endif
+    ASSERT_FALSE(testISAs.empty());
+
+    // Construct L47 sub-ULP tie-reversal witness around 0x40e74af7 plus high-cancellation vectors.
+    const float targetScore = detail::bitsFloat(0x40e74af7u);
+    const float alpha = targetScore * std::sqrt(128.0f) / 512.0f;
+
+    for (const ISALevel isa : testISAs)
+    {
+        SCOPED_TRACE(::testing::Message() << "isa=" << static_cast<int>(isa));
+        for (int pattern = 0; pattern < 4; ++pattern)
+        {
+            std::array<float, 4 * 128> q{};
+            std::array<float, 128> k{};
+            for (int d = 0; d < 128; ++d)
+            {
+                if (pattern == 0)
+                {
+                    // Exact L47 0x40e74af7 tie-boundary scale
+                    k[d] = (d & 1) ? alpha : -alpha;
+                    for (int h = 0; h < 4; ++h) q[h * 128 + d] = (d & 1) ? 1.0f : -1.0f;
+                }
+                else if (pattern == 1)
+                {
+                    // Near-cancellation alternating magnitude (tests FMA+fold depth sensitivity)
+                    k[d] = (d & 1) ? 1.00012207f : -1.0f;
+                    for (int h = 0; h < 4; ++h)
+                        q[h * 128 + d] = ((d % 3) == 0 ? 3.5f : 1.25f) * ((d & 1) ? 1.0f : 1.0f);
+                }
+                else if (pattern == 2)
+                {
+                    // Heavy cancellation with tiny positive residual right around ReLU 0
+                    k[d] = (d < 64) ? 1024.0f : -1024.0f + (d == 127 ? 1.0e-3f : 0.0f);
+                    for (int h = 0; h < 4; ++h) q[h * 128 + d] = 1.0f + 1.0e-4f * float((d + h) % 17);
+                }
+                else
+                {
+                    // Asymmetric mixed-sign heads (some positive, some ReLU-clamped to 0)
+                    k[d] = std::sin(float(d + 1) * 0.37f) * 2.5f;
+                    for (int h = 0; h < 4; ++h)
+                        q[h * 128 + d] = std::cos(float(d * (h + 1) + 3) * 0.29f) * (h == 2 ? -2.0f : 1.5f);
+                }
+            }
+
+            float exactCenter[4]{}, zeroRadius[4]{0, 0, 0, 0}, absMass[4]{};
+            float actualSum = 0.0f;
+            for (int h = 0; h < 4; ++h)
+            {
+                double exactDot = 0.0, exactAbs = 0.0;
+                for (int d = 0; d < 128; ++d)
+                {
+                    const double qd = static_cast<double>(q[h * 128 + d]);
+                    const double kd = static_cast<double>(k[d]);
+                    exactDot += qd * kd;
+                    exactAbs += std::fabs(qd * kd);
+                }
+                exactCenter[h] = static_cast<float>(exactDot);
+                // Add the 0.5-ULP cast error of exactCenter into zeroRadius so center+radius encloses real dot!
+                zeroRadius[h] = static_cast<float>(std::fabs(exactDot - static_cast<double>(exactCenter[h]))) * 1.0001f;
+                absMass[h] = static_cast<float>(exactAbs * (1.0 + 0x1.0p-20));
+                const float nativeDot = dot<128>(q.data() + h * 128, k.data(), isa);
+                actualSum += std::max(0.0f, nativeDot);
+            }
+            const float actualScore = actualSum * 0.08838834764831844055f;
+            const auto enc = encloseIndexerScore(exactCenter, zeroRadius, absMass, isa);
+            EXPECT_LE(enc.lo, actualScore) << "pattern=" << pattern;
+            EXPECT_GE(enc.hi, actualScore) << "pattern=" << pattern;
+            // Enclosure must remain mathematically tight (bounded by 2*gamma_total * weighted |q|.|k|).
+            const double totalAbsMass =
+                static_cast<double>(absMass[0]) + static_cast<double>(absMass[1]) +
+                static_cast<double>(absMass[2]) + static_cast<double>(absMass[3]);
+            const float expectedWidthCeil = static_cast<float>(
+                2.5 * fp32OutwardGamma(fp32IndexerTotalDepth(isa)) * totalAbsMass * 0.08838835 + 1.0e-3);
+            EXPECT_TRUE(std::isfinite(enc.hi)) << "pattern=" << pattern;
+            EXPECT_LE(enc.hi - enc.lo, expectedWidthCeil) << "pattern=" << pattern;
+        }
+    }
+}
+
+/** @test Track 76 decode screen mode enum validation and zero-ABI-churn record sizes (136 B / 896 B). */
+TEST(QwenSparseAttention, Track76DecodeScreenModeContractAndABI)
+{
+    static_assert(sizeof(QwenSparsePoolQ8Record) == 136u && alignof(QwenSparsePoolQ8Record) == 8u);
+    static_assert(sizeof(QwenSparseQueryQ8Meta) == 896u && alignof(QwenSparseQueryQ8Meta) == 16u);
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::Auto));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::FP32));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::TwoSlice));
+    EXPECT_NO_THROW(validateQwenSparseDecodeScreenMode(QwenSparseDecodeScreenMode::OneSlice));
+    EXPECT_THROW(validateQwenSparseDecodeScreenMode(static_cast<QwenSparseDecodeScreenMode>(4)), std::invalid_argument);
+    EXPECT_THROW(validateQwenSparseDecodeScreenMode(static_cast<QwenSparseDecodeScreenMode>(255)), std::invalid_argument);
+
+    SparseFixture f(16, 2, 64, 0);
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::FP32;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::TwoSlice;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = QwenSparseDecodeScreenMode::OneSlice;
+    EXPECT_NO_THROW(validateQwenSparseIndexer(f.p));
+    f.p.decode_screen_mode = static_cast<QwenSparseDecodeScreenMode>(99);
+    EXPECT_THROW(validateQwenSparseIndexer(f.p), std::invalid_argument);
+}
+
+/** @test Release CPU M=8/16 64K multi-row shared-pool indexer scaling benchmark. */
+TEST(QwenSparseAttention, DISABLED_CPUIndexerMultiRow64KPerf)
+{
+    ThreadPolicy restoreWorkers;
+    auto kernels = createCPUQwenSparseAttentionKernels();
+    for (const int M : {4, 8, 16})
+    {
+        constexpr int prefix = 65536 - 16;
+        constexpr int tokenCap = 65536;
+        SparseFixture f(prefix, M, tokenCap, 0);
+        f.replay = {prefix, M, 0};
+        f.p.representation = QwenSparseScalar::FP32;
+        f.p.pool_selection = QwenSparsePoolSelection::Installed;
+
+        double baseUs = 0.0;
+        for (const int P : {1, 4, 8, 16, 28})
+        {
+            omp_set_num_threads(P);
+            #pragma omp parallel num_threads(P)
+            {
+                for (int w = 0; w < 3; ++w) kernels->indexer(f.p, nullptr);
+            }
+            constexpr int iters = 15;
+            const auto t0 = std::chrono::steady_clock::now();
+            #pragma omp parallel num_threads(P)
+            {
+                for (int it = 0; it < iters; ++it) kernels->indexer(f.p, nullptr);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(iters);
+            if (P == 1) baseUs = us;
+            std::printf("[CPU-Indexer-M%d-64K] P=%2d: %.2f us (%.2fx vs P=1, %.2f us/row)\n",
+                        M, P, us, baseUs / us, us / double(M));
+        }
     }
 }
 } // namespace llaminar2::qwen4exp

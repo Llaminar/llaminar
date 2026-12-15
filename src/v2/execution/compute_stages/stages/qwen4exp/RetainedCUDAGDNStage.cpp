@@ -146,7 +146,7 @@ namespace
                     c.seq_len == 1 && c.request_count == 1 && c.kernel_size == 4 &&
                     c.channels == columns_[0] && (columns_[0] & 7) == 0 &&
                     c.input == outputs_[0].tensor && c.output && c.output_buffer_id && c.weight &&
-                    !c.request_seq_lens_device && c.verifier_state_capture_rows == 0 &&
+                    c.verifier_state_capture_rows == 0 &&
                     c.speculative_state_slot_rows == 0 && (raw_qk || prepared_qk) &&
                     dynamic_cast<const CUDAShortConvolution *>(c.kernel) != nullptr,
                 "Retained CUDA GDN requires exact ordinary M1 CUDA ShortConv1d");
@@ -159,7 +159,7 @@ namespace
                     r.Q == c.output && r.K == c.output && r.V == c.output &&
                     r.alpha == outputs_[2].tensor && r.beta == outputs_[3].tensor &&
                     r.A_log && r.dt_bias && r.output && r.output_buffer_id &&
-                    !r.request_seq_lens_device && !r.gpu_retained_workspace &&
+                    !r.gpu_retained_workspace &&
                     r.verifier_state_capture_rows == 0 && r.speculative_state_slot_rows == 0 &&
                     dynamic_cast<const CUDAGatedDeltaNet *>(r.kernel) != nullptr,
                 "Retained CUDA GDN requires exact ordinary M1 CUDA GDNRecurrence");
@@ -311,10 +311,10 @@ namespace
             for (std::size_t i = 2; i < engines_.size(); ++i)
             {
                 ContiguousFloatingPointWeightDescriptor view;
-                require(engines_[i]->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE &&
-                        engines_[i]->exportContiguousFloatingPointWeights(view) && view.valid() &&
-                        view.type == TensorType::FP16 && view.n == columns_[i] && view.k == kHidden,
-                    "Retained CUDA GDN requires the original FP16RNE alpha/beta subgroup");
+                require(engines_[i]->exportContiguousFloatingPointWeights(view) && view.valid() &&
+                        (view.type == TensorType::FP16 || view.type == TensorType::BF16 || view.type == TensorType::FP32) &&
+                        view.n == columns_[i] && view.k == kHidden,
+                    "Retained CUDA GDN requires contiguous FP16/BF16/FP32 alpha/beta subgroup");
                 half_weights_[i - 2] = view;
             }
 
@@ -374,12 +374,21 @@ namespace
                 columns_[0], kHidden);
             inv.z = bindNativeProjection(engines_[1], static_cast<float *>(outputs_[1].tensor->gpu_data_ptr()),
                 columns_[1], kHidden);
+            const auto resolveCtrlType = [](const ContiguousFloatingPointWeightDescriptor &w, ITensorGemm *eng) {
+                if (w.type == TensorType::BF16) return native::CUDARetainedGDNControlType::BF16;
+                if (w.type == TensorType::FP32) return native::CUDARetainedGDNControlType::FP32;
+                return (eng->floatingActivationOperandPrecision() == FloatingActivationOperandPrecision::FP16RNE)
+                    ? native::CUDARetainedGDNControlType::FP16RNE
+                    : native::CUDARetainedGDNControlType::FP16;
+            };
             inv.half = {
-                static_cast<const std::uint16_t *>(half_weights_[0].data),
-                static_cast<const std::uint16_t *>(half_weights_[1].data),
+                half_weights_[0].data,
+                half_weights_[1].data,
                 static_cast<float *>(outputs_[2].tensor->gpu_data_ptr()),
                 static_cast<float *>(outputs_[3].tensor->gpu_data_ptr()),
-                columns_[2]};
+                columns_[2],
+                resolveCtrlType(half_weights_[0], engines_[2]),
+                resolveCtrlType(half_weights_[1], engines_[3])};
             inv.conv_weight = weightPtr(c.weight);
             inv.conv_bias = c.bias ? weightPtr(c.bias) : nullptr;
             inv.conv_state = conv_state_;
@@ -723,7 +732,7 @@ void lowerRetainedCUDAGDN(ComputeGraph &graph, const std::string &gdnProjectionN
         cp.seq_len != 1 || cp.request_count != 1 || cp.kernel_size != 4 ||
         cp.channels != params.n_qkv || (params.n_qkv & 7) != 0 ||
         cp.input != params.output_qkv || !cp.output || !cp.output_buffer_id || !cp.weight ||
-        cp.request_seq_lens_device || cp.verifier_state_capture_rows != 0 ||
+        cp.verifier_state_capture_rows != 0 ||
         cp.speculative_state_slot_rows != 0 || (!raw_qk && !prep_qk) ||
         dynamic_cast<const CUDAShortConvolution *>(cp.kernel) == nullptr ||
         rp.seq_len != 1 || rp.request_count != 1 || rp.d_k != 128 || rp.d_v != 128 ||
@@ -734,7 +743,7 @@ void lowerRetainedCUDAGDN(ComputeGraph &graph, const std::string &gdnProjectionN
         rp.Q != cp.output || rp.K != cp.output || rp.V != cp.output ||
         rp.alpha != params.output_a || rp.beta != params.output_b ||
         !rp.A_log || !rp.dt_bias || !rp.output || !rp.output_buffer_id ||
-        rp.request_seq_lens_device || rp.gpu_retained_workspace ||
+        rp.gpu_retained_workspace ||
         rp.verifier_state_capture_rows != 0 || rp.speculative_state_slot_rows != 0 ||
         dynamic_cast<const CUDAGatedDeltaNet *>(rp.kernel) == nullptr ||
         gn.seq_len != 1 || gn.feature_dim != params.n_z || gn.norm_dim != 128 ||

@@ -23,6 +23,7 @@
 #include "execution/compute_stages/stages/GDNRecurrenceStage.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/compute_stages/stages/ShortConv1dStage.h"
+#include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -33,6 +34,11 @@
 #include "kernels/rocm/gdn/ROCmGatedDeltaNet.h"
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.h"
+namespace llaminar2::rocm::retained_prefill_gdn
+{
+    hipError_t prepareROCmRetainedPrefillGDN(
+        const PrefillGDNInvocation &invocation, int device, PrefillGDNAdmission &admission, bool reserve_coresidency);
+}
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
@@ -148,9 +154,10 @@ namespace
         ShortConv1dStage::Params conv;
         GDNRecurrenceStage::Params rec;
         GEMMStage::Params out_proj;
+        bool reserve_coresidency = false;
     };
 
-    class RetainedROCmPrefillGDNStage final : public IComputeStage, public IWorkspaceConsumer
+    class RetainedROCmPrefillGDNStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
     {
     public:
         explicit RetainedROCmPrefillGDNStage(PrefillGDNDeclaration decl)
@@ -161,6 +168,40 @@ namespace
                 decl_.low_rank > 0 && (decl_.low_rank % 32) == 0,
                 "RetainedROCmPrefillGDN requires valid ROCm prefill geometry");
 
+            hc_prefix_desc_ = PrefillHCPrefixDescriptor{
+                .site_kind = PrefillSPHCSiteKind::GDN,
+                .device = decl_.device,
+                .row_capacity = decl_.row_capacity,
+                .hidden = decl_.hidden,
+                .low_rank = decl_.low_rank,
+                .hc_eps = decl_.hc_eps,
+                .hc_rows = decl_.hc_rows,
+                .prev_write = decl_.prev_write,
+                .branch_norm = decl_.branch_norm,
+                .injection = decl_.injection,
+                .hc_down = decl_.hc_down,
+                .hc_up = decl_.hc_up,
+                .read = decl_.read,
+                .iq4nl_hc_fast = false,
+            };
+            rebuildPorts();
+        }
+
+        const PrefillHCPrefixDescriptor &hcPrefixDescriptor() const noexcept override { return *hc_prefix_desc_; }
+        bool canSkipHCPrefix() const noexcept override { return !admission_.has_value() && !skip_hc_prefix_; }
+        void enableSkipHCPrefix() override
+        {
+            require(!admission_.has_value() && !skip_hc_prefix_,
+                "RetainedROCmPrefillGDN skip_hc_prefix must be enabled cold once");
+            skip_hc_prefix_ = true;
+            rebuildPorts();
+        }
+
+        void rebuildPorts()
+        {
+            inputs_.clear();
+            outputs_.clear();
+            weights_.clear();
             auto addInput = [&](TensorBase *t, BufferId id, std::size_t elems) {
                 require(t && t->native_type() == TensorType::FP32, "RetainedROCmPrefillGDN input must be FP32");
                 if (std::none_of(inputs_.begin(), inputs_.end(), [&](const Port &p) { return p.tensor == t; }))
@@ -176,30 +217,37 @@ namespace
             const std::size_t H = static_cast<std::size_t>(decl_.hidden);
             const std::size_t R = static_cast<std::size_t>(decl_.low_rank);
 
-            if (decl_.prev_write)
+            if (skip_hc_prefix_)
             {
-                addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, M * 4u * H);
-                addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, M * H);
-                addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, M * 4u);
-                addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, M * 4u * H);
+                addInput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
             }
             else
             {
-                addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, M * 4u * H);
+                if (decl_.prev_write)
+                {
+                    addInput(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, M * 4u * H);
+                    addInput(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, M * H);
+                    addInput(decl_.prev_write->gateLogits.tensor, decl_.prev_write->gateLogits.buffer, M * 4u);
+                    addOutput(decl_.prev_write->output.tensor, decl_.prev_write->output.buffer, M * 4u * H);
+                }
+                else
+                {
+                    addInput(decl_.branch_norm.input.tensor, decl_.branch_norm.input.buffer, M * 4u * H);
+                }
+                addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, M * 4u * H);
+                if (decl_.injection)
+                {
+                    addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, M * 4u);
+                }
+                addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, M * R);
+                if (decl_.hc_up.hc_residual_down)
+                {
+                    addOutput(decl_.hc_up.hc_residual_down->activated,
+                        decl_.hc_up.hc_residual_down->buffer, M * R);
+                }
+                addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
+                addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
             }
-            addOutput(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, M * 4u * H);
-            if (decl_.injection)
-            {
-                addOutput(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, M * 4u);
-            }
-            addOutput(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, M * R);
-            if (decl_.hc_up.hc_residual_down)
-            {
-                addOutput(decl_.hc_up.hc_residual_down->activated,
-                    decl_.hc_up.hc_residual_down->buffer, M * R);
-            }
-            addOutput(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, M * 4u * H);
-            addOutput(decl_.read.output.tensor, decl_.read.output.buffer, M * H);
 
             addOutput(dynamic_cast<TensorBase *>(decl_.gdn_proj.output_qkv), *decl_.gdn_proj.output_qkv_buffer_id,
                 M * static_cast<std::size_t>(decl_.gdn_proj.n_qkv));
@@ -369,6 +417,7 @@ namespace
             inv.hidden = decl_.hidden;
             inv.low_rank = decl_.low_rank;
             inv.hc_eps = decl_.hc_eps;
+            inv.skip_hc_prefix = skip_hc_prefix_;
 
             if (decl_.prev_write)
             {
@@ -395,9 +444,10 @@ namespace
 
             require(exportOperand(eng_down_, decl_.low_rank, 4 * decl_.hidden, false, inv.hc_down),
                 "RetainedROCmPrefillGDN unsupported HC down weight encoding");
-            inv.raw_down_out = mptr(decl_.hc_down.C);
-            inv.activated_down_out = decl_.hc_up.hc_residual_down
-                ? mptr(decl_.hc_up.hc_residual_down->activated) : inv.raw_down_out;
+            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+            inv.raw_down_out = nullptr;
+            inv.activated_down_out = nullptr;
 
             require(exportOperand(eng_up_, 4 * decl_.hidden, decl_.low_rank, false, inv.hc_up),
                 "RetainedROCmPrefillGDN unsupported HC up weight encoding");
@@ -445,7 +495,7 @@ namespace
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillGDNAdmission admitted{};
-            require(native::prepareROCmRetainedPrefillGDN(inv, device().ordinal, admitted) == hipSuccess,
+            require(native::prepareROCmRetainedPrefillGDN(inv, device().ordinal, admitted, decl_.reserve_coresidency) == hipSuccess,
                 "RetainedROCmPrefillGDN native admission failed");
 
             TransferEngine::instance().initializeWorkspaceMetadata(
@@ -500,6 +550,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.rec.n_heads));
             mix(decl_.prev_write.has_value() ? 1ull : 0ull);
             mix(decl_.injection.has_value() ? 1ull : 0ull);
+            mix(skip_hc_prefix_ ? 1ull : 0ull);
             if (admission_)
             {
                 validateStorage(stream_);
@@ -577,6 +628,8 @@ namespace
         }
 
         PrefillGDNDeclaration decl_;
+        std::optional<PrefillHCPrefixDescriptor> hc_prefix_desc_;
+        bool skip_hc_prefix_ = false;
         std::vector<Port> inputs_;
         std::vector<Port> outputs_;
         std::vector<ITensor *> weights_;
@@ -629,7 +682,8 @@ namespace
 bool lowerRetainedROCmPrefillGDN(
     ComputeGraph &graph,
     const std::string &gdnProjectionName,
-    const std::string &previousInputBoundary)
+    const std::string &previousInputBoundary,
+    bool reserveCoresidency)
 {
     using Primitive = Qwen4ExpPrimitiveStage;
     const auto *target = graph.getNode(gdnProjectionName);
@@ -853,6 +907,7 @@ bool lowerRetainedROCmPrefillGDN(
         .conv = cp,
         .rec = rp,
         .out_proj = op,
+        .reserve_coresidency = reserveCoresidency,
     };
 
     auto replacement = std::make_unique<RetainedROCmPrefillGDNStage>(std::move(decl));
@@ -882,7 +937,7 @@ bool lowerRetainedROCmPrefillGDN(
 #else
 namespace llaminar2
 {
-bool lowerRetainedROCmPrefillGDN(ComputeGraph &, const std::string &, const std::string &)
+bool lowerRetainedROCmPrefillGDN(ComputeGraph &, const std::string &, const std::string &, bool)
 {
     return false;
 }

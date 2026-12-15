@@ -121,8 +121,10 @@ namespace llaminar2
                 if (!format)
                     return false;
                 const auto sourceBlock = nativeQuantisedSourceBlockElements(*format);
-                const auto grain = static_cast<std::size_t>(std::lcm(sourceBlock, 32));
-                if (tensor.K == 0 || tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
+                const auto cutBlock = nativeQuantisedPreparedCutElements(*format);
+                const auto grain = static_cast<std::size_t>(std::lcm(cutBlock, 32));
+                if (tensor.K == 0 || tensor.K % sourceBlock != 0 ||
+                    tensor.K % degree != 0 || (tensor.K / degree) % grain != 0)
                     return false;
             }
             return foundDown;
@@ -136,7 +138,16 @@ namespace llaminar2
         // an expert moves between CPU and GPU. Coarse tiles would change that tree.
         if (hasIdenticalNativeMixedTierCuts(plan, model))
             return GPUExpertIntermediateTiling::BalancedNativeK32;
-        return qfnGPUExpertPreferredIntermediateGrain(plan.usesGFX906MI50Kernels() ? 32 : 128) == 32
+        const bool stationary_cuda_qfn =
+            model.flash_next.has_value() &&
+            hasStationaryTensorShardTopology(plan) &&
+            std::all_of(plan.domains.begin(), plan.domains.end(), [](const auto& domain) {
+                return !domain.participants.empty() &&
+                    std::all_of(domain.participants.begin(), domain.participants.end(),
+                        [](const auto& member) { return member.toLocalDeviceId().is_cuda(); });
+            });
+        return qfnGPUExpertPreferredIntermediateGrain(
+            (plan.usesGFX906MI50Kernels() || stationary_cuda_qfn) ? 32 : 128) == 32
             ? GPUExpertIntermediateTiling::BalancedNativeK32 : GPUExpertIntermediateTiling::Coarse128;
     }
 
@@ -189,7 +200,18 @@ namespace llaminar2
                     whole_model && config.pp_degree == 1 && config.cpu_layers == 0 &&
                     supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false),
                 compute);
-            if (bound->usesGFX906MI50Kernels() && compute == Compute::Automatic)
+            const auto bound_continuation = std::find_if(bound->domains.begin(), bound->domains.end(),
+                [&](const auto &domain) { return domain.name == bound->continuation_domain; });
+            // Only single-tier homogeneous MI50 cohorts under TensorSharded-compatible maintenance
+            // may promote Automatic -> TensorSharded; multi-tier TieredOverlay continuations
+            // already froze observed_route_transport = MappedSparse for Apportioned ownership.
+            const bool allow_mi50_tensor_sharded =
+                bound->usesGFX906MI50Kernels() && compute == Compute::Automatic &&
+                bound->domains.size() == 1 && bound->routed_tiers.size() == 1 &&
+                bound_continuation != bound->domains.end() &&
+                bound_continuation->supportsRoutedExpertTensorSharding() &&
+                supportsGPUIntermediateShardMaintenance(config.moe_rebalance.mode, /*mapped_ticket=*/false);
+            if (allow_mi50_tensor_sharded)
             {
                 for (auto &domain : bound->domains)
                     if (domain.name == bound->continuation_domain)
@@ -503,6 +525,7 @@ namespace llaminar2
                 }))
                 throw std::invalid_argument("MoE prepared global stages require original rank-local devices or a real cross-rank CPU domain");
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             if (rank_plan.runtime.routed_expert_compute_policy == RoutedExpertComputePolicy::Automatic)
                 rank_plan.runtime.routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
@@ -600,6 +623,7 @@ namespace llaminar2
             requireValid(rank_plan.validate(), "Pipeline plan validation failed");
             requirePipelineGeometry(rank_plan, model);
             config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+            config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
             config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
             // The parent only coordinates stages. Retain Automatic as authored
             // configuration intent so resolving the result again derives the
@@ -679,6 +703,7 @@ namespace llaminar2
             rank_plan.runtime.routed_expert_compute_policy = config.routed_expert_compute_policy;
         }
         config.mtp.depth_defaults_profile = rank_plan.runtime.mtp.depth_defaults_profile;
+        config.mtp.sidecar_dense_policy = rank_plan.runtime.mtp.sidecar_dense_policy;
         config.mtp.terminal_head_policy = rank_plan.runtime.mtp.terminal_head_policy;
         std::optional<MoEExpertOverlayExecutionPlan> overlay_execution;
         if (config.moe_routed_expert_plan && config.moe_routed_expert_plan->usesExpertOverlayAuthority())

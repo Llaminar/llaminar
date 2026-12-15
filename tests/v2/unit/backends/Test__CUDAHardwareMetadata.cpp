@@ -191,6 +191,41 @@ namespace llaminar2::test
         EXPECT_THROW((void)policy::selectCUDAFlashDecodeSplitEnvelope(changed, -1, 28), std::invalid_argument);
     }
 
+    /** @test GQA decode split envelope saturates all SMs on high-GQA shapes while respecting workspace bounds. */
+    TEST(CUDAHardwareMetadata, GQADecodeSplitEnvelopeSaturatesSMsWithinWorkspaceContract)
+    {
+        namespace policy = cuda::fa2_policy;
+        auto rtx3090 = cudaRecords(1).front();
+        rtx3090.sm_count = 82;
+
+        // 12:1 TP=2 and 6:1 TP=4 (HD256, long-context >4K): 1 subgroup -> 82 splits = 1 full SM wave.
+        EXPECT_EQ(policy::selectGQADecodeSubgroup(12, 1), 12);
+        EXPECT_EQ(policy::selectGQADecodeSubgroup(6, 1), 6);
+        EXPECT_EQ(policy::selectGQADecodeSubgroup(8, 1), 8);
+        EXPECT_EQ(policy::selectGQADecodeSubgroupForSplits(12, 1, 82), 12);
+        EXPECT_EQ(policy::selectGQADecodeSubgroupForSplits(12, 1, 27), 4);
+        EXPECT_EQ(policy::selectGQADecodeSubgroupForSplits(8, 1, 27), 4);
+        EXPECT_EQ(policy::selectGQADecodeSubgroupForSplits(6, 1, 27), 6);
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 12, 1, 256), 82);
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 6, 1, 256), 82);
+        // Short-context (<=4096, L2-resident): stays on canonical 27-split envelope (0B extra workspace, 0-ULP).
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 4096, 12, 1, 256), 27);
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 4096, 6, 1, 256), 32);
+        // 24:2 TP=1 (HD256): 2 subgroups -> 41 splits (82 CTAs = 1 full SM wave).
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 24, 2, 256), 41);
+        // 32:4 TP=2 (HD128): 4 subgroups, 2 CTAs/SM -> 41 splits (164 CTAs).
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 32, 4, 128), 41);
+        // Non-GQA (12:12), unsupported head_dim (96), and replicated TP=8 (3:2) stay on canonical <=32 policy.
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 12, 12, 256), 27);
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 12, 1, 96), 27);
+        EXPECT_LE(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(rtx3090, 65536, 3, 2, 256, 3, 12), 32);
+        // Bounded by kMaximumCUDAGQADecodeSplits (128) even on >128-SM GPUs.
+        auto huge = rtx3090;
+        huge.sm_count = 256;
+        EXPECT_EQ(policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(huge, 65536, 12, 1, 256),
+                  attention_workspace::kMaximumCUDAGQADecodeSplits);
+    }
+
     /** @test Physical records cannot silently change the installed kernel's warp/thread contract. */
     TEST(CUDAHardwareMetadata, ActualAttentionBindingRejectsIncompatibleOrMissingLimits)
     {

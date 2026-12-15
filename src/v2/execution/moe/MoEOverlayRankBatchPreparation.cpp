@@ -182,6 +182,18 @@ std::shared_ptr<MoEOverlayRankBatchTransportRegistry> prepareOriginalMoEOverlayR
                                 channel.target_lanes.begin(),
                                 channel.target_lanes.end(),
                                 [](const auto &lane) { return lane.device.is_gpu(); });
+                        const bool all_overlay_participants_gpu =
+                            !owner_map.participants().empty() &&
+                            std::all_of(
+                                owner_map.participants().begin(),
+                                owner_map.participants().end(),
+                                [](const auto &p) { return p.device.is_gpu(); });
+                        const bool gpu_decode_fixed_point_return =
+                            gpu_to_gpu_prefill_fp16 &&
+                            all_overlay_participants_gpu &&
+                            placement.observed_route_transport.has_value() &&
+                            placement.observed_route_transport->decode ==
+                                MoEOverlayNodeLocalRouteTransport::MappedSparse;
 
                         auto transport_config = MoEOverlayRankBatchTransportConfig{
                                 .mpi_ctx = overlay_context,
@@ -221,6 +233,7 @@ std::shared_ptr<MoEOverlayRankBatchTransportRegistry> prepareOriginalMoEOverlayR
                                 .local_lanes = local_lanes,
                                 .original_cpu_joint_owners=input.original_cpu_joint_owners,
                                 .enable_gpu_prefill_fp16_wire = gpu_to_gpu_prefill_fp16,
+                                .enable_gpu_decode_fixed_point_return = gpu_decode_fixed_point_return,
                             };
                         auto transport = same_rank ?
                             createMoEOverlayRankLocalGPUActivationTransport(std::move(transport_config)) :

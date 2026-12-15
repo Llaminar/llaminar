@@ -11,6 +11,12 @@
 #pragma once
 #include "ROCmFullNativeHCFFN.h"
 #include "ROCmFastFullNativeHCFFN.h"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
+
+#include <iomanip>
+#include <sstream>
 
 namespace llaminar2::rocm {
 /** @copydoc fullNativeHCFFNKernelFunction */
@@ -137,14 +143,36 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
         throw std::invalid_argument("Full native HC/FFN requires a declared HC grid policy");
     const unsigned grid=static_cast<unsigned>(std::min(useful,std::uint64_t(bound)));
     if(!grid)throw std::invalid_argument("Full native HC/FFN has no admitted useful resident grid");
+    const bool allow_compat_compact = isFastFullNativeHCFFNCompatFunction(function);
     if(uses_fast) {
-        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes,allow_compat_compact)) {
             auto compact_adm=NativeCooperativeKernelBoundary<NativeCooperativeBackend::ROCm>::prepare(
                 device,compact_fn,1024,dynamic_bytes,generation,NativeResidentLaunchPolicy::Ordinary);
             if(compact_adm.maximumGrid()>=grid) {
                 admission=std::move(compact_adm);
             }
         }
+    }
+    const bool hit_compat_layer = !uses_fast || isFastFullNativeHCFFNCompatFunction(admission.function());
+    if (hit_compat_layer) {
+        const auto& exec = args.suffix.ffn.execution;
+        const std::string masks =
+            llaminar2::kernels::formatCompatHexMask(exec.routed_gate) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.routed_down) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.shared_gate) + "/" +
+            llaminar2::kernels::formatCompatHexMask(exec.shared_down);
+        llaminar2::kernels::warnGeneralCompatDispatch(
+            "ROCmFullNativeHCFFN",
+            llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+            "routed_gate/routed_down/shared_gate/shared_down=" + masks,
+            uses_fast ? "compat_dynamic" : "generic_family",
+            "grid=" + std::to_string(grid));
+        PerfStatsCollector::Tags tags;
+        tags.emplace("masks", masks);
+        tags.emplace("path", uses_fast ? "compat_dynamic" : "generic_family");
+        PerfStatsCollector::addCounter(
+            "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
+            "ROCm:" + std::to_string(device.ordinal), std::move(tags));
     }
     args.prefix.hc.resident_grid=grid;args.suffix.ffn.resident_grid=grid;
     ResidentMoEFFNProgramEvidence evidence{.kind=ResidentMoEFFNLaunchKind::OrdinaryResident,.device=device,.generation=generation};
@@ -174,7 +202,8 @@ void launchFullNativeHCFFN(const PreparedMoEFFNProgram& program,const FullNative
         ? fastFullNativeHCFFNDynamicBytes(args,base_dynamic_bytes,hardware.lds_per_block-sizeof(FullNativeHCFFNShared))
         : base_dynamic_bytes;
     if(program.uses_fast_full_entry_) {
-        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes)) {
+        const bool allow_compat_compact = isFastFullNativeHCFFNCompatFunction(expected_function);
+        if(const void* compact_fn=selectFullNativeHCFFNCompactKernelFunction(args,grid,dynamic_bytes,allow_compat_compact)) {
             if(program.evidence_.entries[0].function==compact_fn)
                 expected_function=compact_fn;
         }

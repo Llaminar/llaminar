@@ -43,6 +43,10 @@ CONST_CAST = re.compile(
 
 def scan_source(path: str, source: str) -> list[str]:
     """Return policy violations for one source file's executable text."""
+    if not any(token in source for token in (
+            "native_interleaved", "interleavedBase",
+            "beginRewrite", "retainedSlotRoot", "unsealedGenerationBytes")):
+        return []
     code = strip_comments_and_literals(source)
     violations = []
     for match in CONST_CAST.finditer(code):

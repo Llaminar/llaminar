@@ -942,6 +942,10 @@ namespace llaminar2
                             config.routed_projection_workspace = routedProjectionWorkspaceOwnership(shard_path);
                             if (shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
                                 config.routed_expert_compact_buffer_lifetime = RoutedExpertCompactBufferLifetime::NoCompactEndpoint;
+                            config.cuda_qfn_persistent_megakernels =
+                                device.is_cuda() &&
+                                profile.flash_next.has_value() &&
+                                hasStationaryTensorShardTopology(overlay_plan);
                             config.local_gpu_expert_kernel_policy = overlay_plan.local_gpu_expert_kernel_policy;
                             config.gpu_expert_intermediate_tiling = overlay_plan.gpu_expert_intermediate_tiling;
                             if (domain.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
@@ -1655,7 +1659,10 @@ namespace llaminar2
             }
 
             const auto policy_workspace = rank_plan.runtime.moe_rebalance.mode == MoERebalanceRuntimeMode::Dynamic
-                ? declareMoEOverlayDynamicPolicyWorkspace(*input.overlay_plan, static_cast<std::uint32_t>(profile.expert_count))
+                ? declareMoEOverlayDynamicPolicyWorkspace(
+                      *input.overlay_plan,
+                      static_cast<std::uint32_t>(profile.expert_count),
+                      static_cast<std::uint32_t>(family.routedLayerCapacity()))
                 : std::optional<MoEOverlayDynamicPolicyWorkspaceDeclaration>{};
             for (const DeviceId device : resource_devices)
             {
@@ -1669,6 +1676,35 @@ namespace llaminar2
                         config.execution_role == DeviceExecutionMemoryRole::ContinuationGraph; });
                 if (!device.is_cuda() || continuation == result.device_inputs.end())
                     captured_inventory.cuda_arrival_owners = {};
+                if (device.is_gpu() && continuation == result.device_inputs.end() &&
+                    endpoint_devices.contains(device) &&
+                    input.activation_batch_inventory &&
+                    profile.flash_next &&
+                    input.overlay_plan &&
+                    input.overlay_plan->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident)
+                {
+                    // Pure RoutedExpertParticipant GPU followers never instantiate
+                    // trunk main-forward, verifier, MTP sidecar, or controller graphs;
+                    // they retain exactly one mapped follower graph per distinct
+                    // (graph_family_ordinal, physical_rows) shape plus optional dynamic
+                    // finite-epoch helpers (added below).
+                    std::set<std::pair<std::size_t, int>> follower_shapes;
+                    for (const auto &source : input.activation_batch_inventory->sources())
+                    {
+                        if (source.physical_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.physical_rows);
+                        if (source.maximum_rows > 0)
+                            follower_shapes.emplace(source.family_ordinal, source.maximum_rows);
+                    }
+                    for (const int rows : input.activation_prefill_graph_rows)
+                    {
+                        if (rows > 0)
+                            follower_shapes.emplace(0u, rows);
+                    }
+                    captured_inventory = CapturedGraphExecutableInventory{};
+                    captured_inventory.auxiliary_executable_count =
+                        std::max<std::size_t>(follower_shapes.size(), input.activation_graph_family_count);
+                }
                 if (device.is_gpu() && continuation != result.device_inputs.end())
                 {
                     const auto query_programs = profile.sparseQueryProgramCount();
@@ -1686,6 +1722,12 @@ namespace llaminar2
                     if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.auxiliary_executable_count)
                         throw std::overflow_error("ExpertOverlay ordinary native owner inventory overflows");
                     captured_inventory.auxiliary_executable_count += ordinary;
+                    if (captured_inventory.bounded_megakernel_executable_count > 0u)
+                    {
+                        if (ordinary > std::numeric_limits<std::size_t>::max() - captured_inventory.bounded_megakernel_executable_count)
+                            throw std::overflow_error("ExpertOverlay bounded megakernel ordinary owner inventory overflows");
+                        captured_inventory.bounded_megakernel_executable_count += ordinary;
+                    }
                     // The copy source is itself executable, and the standalone
                     // cadence imports it without retiring either owner. Native
                     // generation/follower parents already pay their base slots.

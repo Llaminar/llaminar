@@ -10,6 +10,7 @@
  */
 
 #include "KVCacheAppendStage.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "../ComputeStageUtils.h"
 #include "../../local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/DebugEnv.h"
@@ -605,19 +606,51 @@ namespace llaminar2
                     cache_v_precision == ActivationPrecision::Q8_1)
                 {
                     const auto conv_start = std::chrono::high_resolution_clock::now();
+                    const auto hpol = params_.kv_cache->q81HadamardPolicy();
+                    const int head_dim = (hpol.head_dim > 0) ? hpol.head_dim : params_.head_dim;
 
-                    auto k_q8 = Q8_1Tensor::quantize_from_fp32(
-                        k_slice->data(),
-                        {static_cast<size_t>(seq_len), kv_dim});
-                    auto v_q8 = Q8_1Tensor::quantize_from_fp32(
-                        v_slice->data(),
-                        {static_cast<size_t>(seq_len), kv_dim});
-
-                    if (!k_q8 || !v_q8)
+                    auto k_q8 = std::make_shared<Q8_1Tensor>(
+                        std::vector<size_t>{static_cast<size_t>(seq_len), kv_dim});
+                    auto v_q8 = std::make_shared<Q8_1Tensor>(
+                        std::vector<size_t>{static_cast<size_t>(seq_len), kv_dim});
+                    if (!k_q8 || !v_q8 || !k_q8->mutable_typed_data() || !v_q8->mutable_typed_data())
                     {
-                        LOG_ERROR("[KVCacheAppendStage] Failed to quantize batched K/V slices to Q8_1");
+                        LOG_ERROR("[KVCacheAppendStage] Failed to allocate batched Q8_1 slices");
                         return false;
                     }
+                    if (head_dim > 0 && (head_dim % 32) == 0 && (kv_dim % static_cast<size_t>(head_dim)) == 0)
+                    {
+                        const size_t n_heads_local = kv_dim / static_cast<size_t>(head_dim);
+                        const size_t bph = static_cast<size_t>(head_dim) / Q8_1Block::BLOCK_SIZE;
+                        const size_t total_heads = static_cast<size_t>(seq_len) * n_heads_local;
+                        std::vector<float> rot_scratch(static_cast<size_t>(head_dim));
+                        Q8_1Block *k_dst = k_q8->mutable_typed_data();
+                        Q8_1Block *v_dst = v_q8->mutable_typed_data();
+                        const float *k_src = k_slice->data();
+                        const float *v_src = v_slice->data();
+                        for (size_t h = 0; h < total_heads; ++h)
+                        {
+                            kv_hadamard::quantizeHeadToQ81Host(
+                                k_src + h * static_cast<size_t>(head_dim), k_dst + h * bph,
+                                rot_scratch.data(), head_dim, hpol.k_basis, hpol.rotary_dim);
+                            kv_hadamard::quantizeHeadToQ81Host(
+                                v_src + h * static_cast<size_t>(head_dim), v_dst + h * bph,
+                                rot_scratch.data(), head_dim, hpol.v_basis, 0);
+                        }
+                    }
+                    else
+                    {
+                        k_q8 = Q8_1Tensor::quantize_from_fp32(
+                            k_slice->data(), {static_cast<size_t>(seq_len), kv_dim});
+                        v_q8 = Q8_1Tensor::quantize_from_fp32(
+                            v_slice->data(), {static_cast<size_t>(seq_len), kv_dim});
+                        if (!k_q8 || !v_q8)
+                        {
+                            LOG_ERROR("[KVCacheAppendStage] Failed to quantize batched K/V slices to Q8_1");
+                            return false;
+                        }
+                    }
+                    params_.kv_cache->markQ81DataWritten();
 
                     const auto conv_end = std::chrono::high_resolution_clock::now();
                     const uint64_t conv_ns = static_cast<uint64_t>(
@@ -938,27 +971,65 @@ namespace llaminar2
                 return false;
             }
 
-            const size_t total_elements = static_cast<size_t>(total_tokens) * kv_dim;
-            const size_t total_blocks = (total_elements + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-
-            // Decode path hot loop: tiny workloads benefit from direct quantization
-            // over both K and V in one loop to reduce helper/dispatch overhead.
-            if (total_blocks <= 32)
+            const auto hpol = params_.kv_cache->q81HadamardPolicy();
+            const int head_dim = (hpol.head_dim > 0) ? hpol.head_dim : params_.head_dim;
+            Q8_1Block *k_blocks = q8_k_scratch_->mutable_typed_data();
+            Q8_1Block *v_blocks = q8_v_scratch_->mutable_typed_data();
+            if (!k_blocks || !v_blocks)
             {
-                Q8_1Block *k_blocks = q8_k_scratch_->mutable_typed_data();
-                Q8_1Block *v_blocks = q8_v_scratch_->mutable_typed_data();
-                if (!k_blocks || !v_blocks)
-                {
-                    LOG_ERROR("[KVCacheAppendStage] Failed to access mutable Q8_1 scratch blocks");
-                    return false;
-                }
+                LOG_ERROR("[KVCacheAppendStage] Failed to access mutable Q8_1 scratch blocks");
+                return false;
+            }
 
-                for (size_t block_idx = 0; block_idx < total_blocks; ++block_idx)
+            if (head_dim > 0 && (head_dim % 32) == 0 && (kv_dim % static_cast<size_t>(head_dim)) == 0)
+            {
+                const size_t n_heads_local = kv_dim / static_cast<size_t>(head_dim);
+                const size_t bph = static_cast<size_t>(head_dim) / Q8_1Block::BLOCK_SIZE;
+                const size_t total_heads = static_cast<size_t>(total_tokens) * n_heads_local;
+                auto quantize_heads = [&]()
                 {
-                    const size_t offset = block_idx * Q8_1Block::BLOCK_SIZE;
-                    const int count = static_cast<int>(std::min<size_t>(Q8_1Block::BLOCK_SIZE, total_elements - offset));
-                    simd::quantize_single_block(k_fp32 + offset, k_blocks[block_idx], count);
-                    simd::quantize_single_block(v_fp32 + offset, v_blocks[block_idx], count);
+                    alignas(64) float stack_scratch[512];
+                    std::vector<float> heap_scratch;
+                    float *rot_buf = stack_scratch;
+                    if (head_dim > 512)
+                    {
+                        heap_scratch.resize(static_cast<size_t>(head_dim));
+                        rot_buf = heap_scratch.data();
+                    }
+#pragma omp for schedule(static)
+                    for (size_t h = 0; h < total_heads; ++h)
+                    {
+                        kv_hadamard::quantizeHeadToQ81Host(
+                            k_fp32 + h * static_cast<size_t>(head_dim), k_blocks + h * bph,
+                            rot_buf, head_dim, hpol.k_basis, hpol.rotary_dim);
+                        kv_hadamard::quantizeHeadToQ81Host(
+                            v_fp32 + h * static_cast<size_t>(head_dim), v_blocks + h * bph,
+                            rot_buf, head_dim, hpol.v_basis, 0);
+                    }
+                };
+                if (total_heads <= 8)
+                {
+                    alignas(64) float stack_scratch[512];
+                    std::vector<float> heap_scratch;
+                    float *rot_buf = stack_scratch;
+                    if (head_dim > 512)
+                    {
+                        heap_scratch.resize(static_cast<size_t>(head_dim));
+                        rot_buf = heap_scratch.data();
+                    }
+                    for (size_t h = 0; h < total_heads; ++h)
+                    {
+                        kv_hadamard::quantizeHeadToQ81Host(
+                            k_fp32 + h * static_cast<size_t>(head_dim), k_blocks + h * bph,
+                            rot_buf, head_dim, hpol.k_basis, hpol.rotary_dim);
+                        kv_hadamard::quantizeHeadToQ81Host(
+                            v_fp32 + h * static_cast<size_t>(head_dim), v_blocks + h * bph,
+                            rot_buf, head_dim, hpol.v_basis, 0);
+                    }
+                }
+                else
+                {
+                    OMP_WORKSHARE_REGION(quantize_heads);
                 }
             }
             else
@@ -970,6 +1041,7 @@ namespace llaminar2
                     return false;
                 }
             }
+            params_.kv_cache->markQ81DataWritten();
 
             const auto conv_end = std::chrono::high_resolution_clock::now();
             const uint64_t conv_ns = static_cast<uint64_t>(

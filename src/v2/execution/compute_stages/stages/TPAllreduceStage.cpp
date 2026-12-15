@@ -178,12 +178,31 @@ namespace llaminar2
                 return "fp32";
             const size_t logical_row_elements =
                 params.tensor ? params.tensor->cols() : 0;
+            if (params.tensor)
+            {
+                switch (params.tensor->native_type())
+                {
+                case TensorType::FP32:
+                    // Mirror LocalTPContext's exact conversion gate: only FP16
+                    // narrows an FP32 sum on GPU; explicit "bf16" submits FP32.
+                    return std::string(resolvedFP32SumTransportPrecision(
+                        true,
+                        requested_precision,
+                        effective_count,
+                        logical_row_elements,
+                        debugEnv().allreduce_fp16_min_elements));
+                case TensorType::FP16:
+                    return "fp16";
+                case TensorType::BF16:
+                    return "bf16";
+                default:
+                    break;
+                }
+            }
             const size_t decision_elements =
                 batchInvariantAllreduceDecisionElements(
                     effective_count, logical_row_elements);
             if (requested_precision == "fp16" &&
-                params.tensor &&
-                params.tensor->native_type() == TensorType::FP32 &&
                 decision_elements < debugEnv().allreduce_fp16_min_elements)
             {
                 return "fp32";
@@ -199,11 +218,6 @@ namespace llaminar2
             const std::string transport_precision =
                 effectiveTransportPrecision(params, effective_count);
             if (transport_precision == "fp16" && params.tensor &&
-                params.tensor->native_type() == TensorType::FP32)
-            {
-                return sizeof(uint16_t);
-            }
-            if (transport_precision == "bf16" && params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
                 return sizeof(uint16_t);
@@ -941,8 +955,11 @@ namespace llaminar2
         if (!columns || effective_count % columns)
             throw std::logic_error("Canonical TP reduction requires complete logical rows");
         const std::size_t rows = effective_count / columns;
-        const bool native_push = params_.device_id.is_rocm() &&
-            useNativeRankOrderedPush(local_tp->hasRankOrderedPeerPush(), rows, columns);
+        const std::size_t max_native_elements =
+            params_.device_id.is_cuda() ? (rankOrderedPushMaxElements / 2u) : rankOrderedPushMaxElements;
+        const bool native_push = params_.device_id.is_gpu() &&
+            useNativeRankOrderedPush(local_tp->hasRankOrderedPeerPush(), rows, columns) &&
+            rows <= max_native_elements / columns;
         const bool gathered = native_push
             ? local_tp->rankOrderedFP32OnStream(tensor_data, rank_banks, tensor_data,
                 params_.live_rows ? *params_.live_rows :
@@ -1081,6 +1098,28 @@ namespace llaminar2
 
     TPLocalRootedCollectiveStage::~TPLocalRootedCollectiveStage() = default;
 
+    bool TPLocalRootedCollectiveStage::broadcastUsesFP16Transport() const noexcept
+    {
+        if (params_.mapped_dense_publication_exchange ||
+            params_.operation != TPLocalRootedCollectiveOperation::Broadcast ||
+            !params_.device_id.is_gpu() ||
+            params_.dtype != CollectiveDataType::FLOAT32 ||
+            !params_.tensor ||
+            params_.tensor->native_type() != TensorType::FP32)
+        {
+            return false;
+        }
+        const std::string requested_precision =
+            params_.precision.empty()
+                ? debugEnv().allreduce_precision
+                : params_.precision;
+        return fp32SumUsesFP16Transport(
+            requested_precision,
+            params_.count,
+            params_.tensor->cols(),
+            debugEnv().allreduce_fp16_min_elements);
+    }
+
     TPLocalRootedCollectiveTensorRole
     TPLocalRootedCollectiveStage::tensorRole() const noexcept
     {
@@ -1113,6 +1152,16 @@ namespace llaminar2
                       << " tp_ctx=" << (params_.tp_ctx != nullptr)
                       << " tensor=" << (params_.tensor != nullptr)
                       << " count=" << params_.count
+                      << " participant=" << params_.participant_device_index
+                      << " root=" << params_.root_device_index);
+            return false;
+        }
+        if (params_.direct_p2p_overlapped_exchange)
+        {
+            LOG_ERROR("TPLocalRootedCollectiveStage: direct_p2p_overlapped_exchange broadcast was not lowered"
+                      << " stage=" << (params_.stage_name.empty()
+                                             ? "(none)"
+                                             : params_.stage_name)
                       << " participant=" << params_.participant_device_index
                       << " root=" << params_.root_device_index);
             return false;
@@ -1243,6 +1292,7 @@ namespace llaminar2
         }
 
         bool success = false;
+        bool broadcast_modified_root = false;
         switch (params_.operation)
         {
         case TPLocalRootedCollectiveOperation::ReduceSum:
@@ -1258,16 +1308,37 @@ namespace llaminar2
                 params_.stage_name);
             break;
         case TPLocalRootedCollectiveOperation::Broadcast:
-            success = params_.tp_ctx->broadcastRawOnStream(
-                buffer,
-                buffer,
-                params_.count,
-                params_.dtype,
-                params_.root_device_index,
-                params_.participant_device_index,
-                stream,
-                params_.stage_name);
+        {
+            if (broadcastUsesFP16Transport())
+            {
+                success = params_.tp_ctx->broadcastFP32ViaFP16OnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+                if (success &&
+                    params_.participant_device_index == params_.root_device_index)
+                {
+                    broadcast_modified_root = true;
+                }
+            }
+            else
+            {
+                success = params_.tp_ctx->broadcastRawOnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.dtype,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+            }
             break;
+        }
         }
 
         if (!success)
@@ -1323,7 +1394,8 @@ namespace llaminar2
         const auto role = tensorRole();
         if (role == TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
             role ==
-                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+            broadcast_modified_root)
         {
             execution.publish(params_.tensor);
         }
@@ -1351,6 +1423,8 @@ namespace llaminar2
 
     bool TPLocalRootedCollectiveStage::isGraphCapturable() const
     {
+        if (params_.direct_p2p_overlapped_exchange)
+            return false;
         const bool mapped_contract_complete =
             !params_.mapped_dense_publication_exchange ||
             (params_.operation ==
@@ -1388,8 +1462,17 @@ namespace llaminar2
                 requirements.addInout("tensor", shape, type);
                 break;
             case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
                 requirements.addInput("tensor", shape, type);
+                break;
+            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+                if (broadcastUsesFP16Transport())
+                {
+                    requirements.addInout("tensor", shape, type);
+                }
+                else
+                {
+                    requirements.addInput("tensor", shape, type);
+                }
                 break;
             case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
                 requirements.addOutput("tensor", shape, type);
@@ -1411,8 +1494,17 @@ namespace llaminar2
             contract.addPreallocatedInOut(*params_.tensor_buffer_id);
             break;
         case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
             contract.addInput(*params_.tensor_buffer_id);
+            break;
+        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+            if (broadcastUsesFP16Transport())
+            {
+                contract.addPreallocatedInOut(*params_.tensor_buffer_id);
+            }
+            else
+            {
+                contract.addInput(*params_.tensor_buffer_id);
+            }
             break;
         case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
             contract.addOutput(*params_.tensor_buffer_id);
@@ -1439,7 +1531,10 @@ namespace llaminar2
             if (role ==
                     TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
                 role ==
-                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+                (role ==
+                     TPLocalRootedCollectiveTensorRole::BroadcastRootInput &&
+                 broadcastUsesFP16Transport()))
             {
                 info.addOutput(
                     "tensor",
@@ -1544,8 +1639,9 @@ namespace llaminar2
                 "tp_rooted_collective_bom"))
             return;
 
-        const size_t element_bytes =
-            collectiveDataTypeBytesForStats(params_.dtype);
+        const size_t element_bytes = broadcastUsesFP16Transport()
+            ? sizeof(uint16_t)
+            : collectiveDataTypeBytesForStats(params_.dtype);
         const PerfStatsCollector::Tags tags{
             {"stage", params_.stage_name.empty()
                           ? "unnamed"

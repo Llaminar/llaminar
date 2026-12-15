@@ -525,6 +525,56 @@ namespace llaminar2
         }
 
         /**
+         * @brief Return whether @p tier_index can hold routed experts on @p model_layer.
+         *
+         * Per-layer resolved tier quotas are immutable across both static and
+         * dynamic ExpertOverlay execution: dynamic rebalancing preserves each
+         * tier's per-layer capacity quota and never moves an expert into a
+         * tier whose frozen quota for @p model_layer is zero. When quotas have
+         * not yet been resolved, this predicate conservatively returns true.
+         */
+        [[nodiscard]] bool tierHasFrozenResidencyForLayer(
+            std::size_t tier_index,
+            int model_layer) const noexcept
+        {
+            if (tier_index >= routed_tiers.size())
+                return false;
+            const auto &quotas =
+                routed_tiers[tier_index].resolved_live_experts_per_layer;
+            if (quotas.empty())
+                return true;
+            if (model_layer < first_model_layer)
+                return false;
+            const std::size_t offset =
+                static_cast<std::size_t>(model_layer - first_model_layer);
+            if (offset >= quotas.size())
+                return false;
+            return quotas[offset] > 0;
+        }
+
+        /**
+         * @brief Return whether any non-continuation tier holds frozen quota on @p model_layer.
+         *
+         * A layer whose experts are 100% resident in the continuation tier
+         * (frozen quota zero on every external tier) needs no remote sparse
+         * dispatch/return stages or follower graph transactions.
+         */
+        [[nodiscard]] bool layerHasExternalTierResidency(
+            int model_layer) const noexcept
+        {
+            for (std::size_t tier_index = 0;
+                 tier_index < routed_tiers.size();
+                 ++tier_index)
+            {
+                if (routed_tiers[tier_index].domain == continuation_domain)
+                    continue;
+                if (tierHasFrozenResidencyForLayer(tier_index, model_layer))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * @brief Find the final routed layer in a semantic layer interval.
          *
          * Placement storage may retain auxiliary NextN/MTP layers after the

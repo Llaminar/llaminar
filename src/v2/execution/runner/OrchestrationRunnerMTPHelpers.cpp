@@ -638,6 +638,30 @@ namespace llaminar2
             // owns exactly one fresh measured request before collector reset.
             publishMTPDepthTransactionRecord(record, static_cast<int>(mtp_stats_.verifier_runs),
                 runner_->primaryDeviceId().toString(), "benchmark_single_request", "cpu_host");
+            if (!budget_limited && !publication.modelStopped())
+            {
+                const auto &q15 = mtp_depth_controller_->lastDraftConfidencesQ15();
+                std::string q_csv;
+                const int played = std::min<int>(
+                    effective_depth, static_cast<int>(q15.size()));
+                for (int h = 0; h < played; ++h)
+                {
+                    if (h) q_csv.push_back(',');
+                    q_csv += std::to_string(q15[static_cast<size_t>(h)]);
+                }
+                PerfStatsCollector::addCounter(
+                    "mtp",
+                    "depth_transaction_trace.cpu_mtp2_conf",
+                    1.0,
+                    "decode",
+                    runner_->primaryDeviceId().toString(),
+                    {{"diagnostic", "untimed_depth_transaction_trace_v3"},
+                     {"authority", "cpu_host"},
+                     {"transaction_count", std::to_string(mtp_stats_.verifier_runs)},
+                     {"played_depth", std::to_string(played)},
+                     {"accepted_prefix", std::to_string(accepted_speculative_prefix)},
+                     {"draft_conf_q15", std::move(q_csv)}});
+            }
         }
         if (decision.evaluated)
         {
@@ -2567,6 +2591,7 @@ namespace llaminar2
 
     GenerationResult OrchestrationRunner::decodeStep()
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (debugEnv().runtime_debug.mtp_depth_transaction_trace &&
@@ -3434,6 +3459,7 @@ namespace llaminar2
 
     GenerationResult OrchestrationRunner::forceDecodeToken(int32_t token)
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (host_sparse_query_admission_)
@@ -4211,6 +4237,7 @@ namespace llaminar2
         int max_new_tokens,
         const SamplingParams &sampling)
     {
+        request_state_clean_ = false;
         GenerationResult result;
 
         if (!initialization_lifecycle_.readyForInference())
@@ -4349,6 +4376,8 @@ namespace llaminar2
 
     MoEOptimizationMovementTopology OrchestrationRunner::moeOptimizationMovementTopology() const
     {
+        if (global_pipeline_movement_topology_)
+            return *global_pipeline_movement_topology_;
         if (!moe_pipeline_prepared_plan_)
             return describeMoEOptimizationMovementTopology(config_.moe_routed_expert_plan.get());
         const auto &prepared = moe_pipeline_prepared_plan_->stages();
@@ -4507,6 +4536,7 @@ namespace llaminar2
     bool OrchestrationRunner::maybeApplyMoERebalance(
         uint64_t committed_tokens)
     {
+        request_state_clean_ = false;
         if (committed_tokens == 0u)
         {
             return setError(
@@ -4642,13 +4672,15 @@ namespace llaminar2
             if (!runner_ || moe_pipeline_stage_bindings_.empty() ||
                 moe_pipeline_stage_bindings_.size() != moe_pipeline_prepared_plan_->stages().size())
                 return setError("MoE pipeline progress lost its complete stage ownership");
-            const bool all_no_peer = std::all_of(moe_pipeline_stage_bindings_.begin(),
+            const bool all_stationary_or_no_peer = std::all_of(moe_pipeline_stage_bindings_.begin(),
                 moe_pipeline_stage_bindings_.end(), [](const auto &binding) {
-                    return binding && binding->owners().authority->noPeerResidency().has_value();
+                    return binding &&
+                        (binding->owners().authority->noPeerResidency().has_value() ||
+                         binding->owners().authority->stationaryTensorShardResidency().has_value());
                 });
             // All-zero topology work needs no participant fan-out, scheduler
             // ticket, host mirror, or per-token evidence publication.
-            if (all_no_peer) return true;
+            if (all_stationary_or_no_peer) return true;
             return runner_ && runner_->maybeApplyDecodeBoundaryMaintenance(committed_tokens);
         }
 

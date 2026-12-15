@@ -492,14 +492,20 @@ namespace llaminar2
         case MoEOverlayDeviceControllerTransactionKind::DynamicPlacement:
         {
             const bool has_movement = !entries.empty();
-            const bool measured_cost_fits =
-                header.projected_transfer_and_repack_ns <=
-                    std::numeric_limits<std::uint64_t>::max() -
-                        header.projected_inference_interference_ns;
-            const std::uint64_t measured_cost = measured_cost_fits
-                ? header.projected_transfer_and_repack_ns +
-                      header.projected_inference_interference_ns
-                : std::numeric_limits<std::uint64_t>::max();
+            const bool async_pricing =
+                (header.economy_flags &
+                 moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u;
+            const bool measured_cost_fits = async_pricing
+                ? true
+                : (header.projected_transfer_and_repack_ns <=
+                   std::numeric_limits<std::uint64_t>::max() -
+                       header.projected_inference_interference_ns);
+            const std::uint64_t measured_cost = async_pricing
+                ? header.projected_inference_interference_ns
+                : (measured_cost_fits
+                       ? header.projected_transfer_and_repack_ns +
+                             header.projected_inference_interference_ns
+                       : std::numeric_limits<std::uint64_t>::max());
             const bool measured_economy_is_coherent = has_movement
                 ? measured_cost_fits &&
                       header.projected_service_gain_ns > measured_cost &&

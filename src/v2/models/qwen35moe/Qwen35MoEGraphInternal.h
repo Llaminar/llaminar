@@ -912,7 +912,7 @@ namespace llaminar2
                         device_table->overlayPlacementSource(),
                         layer_idx,
                         num_experts,
-                        top_k,
+                        device_table->overlayPlacementSource()->topK(),
                         d_model,
                         expert_intermediate,
                         expert_mask,
@@ -1200,7 +1200,7 @@ namespace llaminar2
                         device_table->overlayPlacementSource(),
                         layer_idx,
                         num_experts,
-                        top_k,
+                        device_table->overlayPlacementSource()->topK(),
                         d_model,
                         expert_intermediate,
                         topology_policy,
@@ -2483,6 +2483,7 @@ namespace llaminar2
         ComputeGraph &graph;
         bool mtp_sidecar_context;
         int mtp_depth_idx;
+        int effective_top_k;
         const std::string &prefix;
         std::string &ffn_terminal;
         int total_tokens;

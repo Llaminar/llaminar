@@ -3052,7 +3052,8 @@ TEST_F(CachedGraphReplayExecutionTest, CUDAMoEArrivalFinalOwnersFitNativePool)
             SCOPED_TRACE(static_cast<int>(role));
             ASSERT_NO_FATAL_FAILURE(proveCUDAMoEArrivalPool(*gpu_ctx_, device, scope, owner, role, mixed_families, 1u));
         }
-        for (const std::size_t sites : {64u, 1024u})
+        // Each arrival site records 2 compute nodes (producer + arrival); 512 sites = 1024 hard ceiling.
+        for (const std::size_t sites : {64u, 512u})
         {
             SCOPED_TRACE(sites);
             ASSERT_NO_FATAL_FAILURE(proveCUDAMoEArrivalPool(*gpu_ctx_, device, scope,
@@ -3081,7 +3082,8 @@ TEST_F(CachedGraphReplayExecutionTest,
     ASSERT_NE(gpu_ctx_, nullptr);
     ASSERT_NE(device_ctx_, nullptr);
 
-    constexpr size_t kCheckpointCount = 1525u;
+    // Match the Layer-1 1,024-compute-node graph ceiling (64 MiB device arena, 1 bulk D2H).
+    constexpr size_t kCheckpointCount = 1024u;
     constexpr size_t kElementsPerCheckpoint = 16u * 1024u;
     constexpr size_t kExpectedArenaBytes =
         kCheckpointCount * kElementsPerCheckpoint * sizeof(float);

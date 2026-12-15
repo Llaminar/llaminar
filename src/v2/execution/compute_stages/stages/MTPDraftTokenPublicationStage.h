@@ -77,6 +77,12 @@ namespace llaminar2
             float *argmax_partial_values_device = nullptr;
             int32_t *argmax_partial_indices_device = nullptr;
             int argmax_partial_capacity = 0;
+            /** Non-zero (>=2) when logits_row_device carries gathered shard-argmax pairs instead of full logits. */
+            int shard_argmax_participants = 0;
+            /** Float stride per participant in gathered shard-argmax buffer (2 = pair, 4 = top2 confidence quad). */
+            int shard_argmax_pair_stride = 2;
+            /** Optional persistent resident generation-control row for Dynamic MTP 2.0 per-hop stopping & Q15 telemetry. */
+            int32_t *generation_control_device = nullptr;
 
             /*
              * Optional transaction-zero evidence.  These bindings are all

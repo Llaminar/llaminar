@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator method shard (32478..37247).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "../../../collective/DistributedStochasticSamplerGPU.h"
+#include "../../../collective/ILocalTPContext.h"
 
 namespace llaminar2
 {
@@ -1211,6 +1213,19 @@ namespace llaminar2
         stage_params.argmax_partial_capacity = argmax_partial_capacity_;
 
         const bool retain_first_transaction_draft_diagnostics = mtp_diagnostic_record_mode_ == sampling_math::MTPDiagnosticRecordMode::FirstTransaction;
+        stage_params.shard_argmax_participants =
+            (!apply_penalties && !retain_first_transaction_draft_diagnostics &&
+             row == 0 && shouldUseCompactMTPDraftShardArgmax())
+                ? graph_builder_->config().tp_ctx->degree()
+                : 0;
+        stage_params.shard_argmax_pair_stride =
+            (stage_params.shard_argmax_participants >= 2 && state_.device_id.is_cuda()) ? 4 : 2;
+        if (row == 0 && device_generation_storage_.validFor(1) &&
+            device_generation_storage_.control_device != nullptr)
+        {
+            stage_params.generation_control_device =
+                device_generation_storage_.control_device;
+        }
         if (retain_first_transaction_draft_diagnostics)
         {
             if (!mtp_first_transaction_diagnostic_dev_ ||
@@ -2044,6 +2059,38 @@ namespace llaminar2
             static_cast<int32_t *>(stochastic_topk_partial_idxs_dev_);
         stage_params.topk_partial_capacity =
             stochastic_topk_partial_capacity_;
+        if (graph_builder_ &&
+            graph_builder_->config().hasNativeLocalVocabularyGather() &&
+            state_.all_position_logits_local &&
+            state_.all_position_logits_local->deviceValid() &&
+            state_.all_position_logits_local->gpu_data_ptr())
+        {
+            auto *local_tp = dynamic_cast<ILocalTPContext *>(
+                graph_builder_->config().tp_ctx);
+            const int participant = graph_builder_->config().tp_device_idx;
+            const int local_vocab = graph_builder_->config().vocab_local;
+            const auto &local_shape = state_.all_position_logits_local->shape();
+            PeerPushBinding peer_push{};
+            if (local_tp && local_tp->degree() > 1 &&
+                participant >= 0 && participant < local_tp->degree() &&
+                local_vocab > 0 &&
+                local_vocab * local_tp->degree() == vocab_size &&
+                local_shape.size() >= 2 &&
+                row_count <= static_cast<int>(local_shape[0]) &&
+                local_shape[1] == static_cast<size_t>(local_vocab) &&
+                local_tp->exportPeerPushBinding(participant, peer_push) &&
+                canUseDistributedStochasticPeerPush(
+                    peer_push, row_count, state_.device_id.is_rocm()))
+            {
+                stage_params.tp_ctx = local_tp;
+                stage_params.local_logits_device =
+                    static_cast<const float *>(
+                        state_.all_position_logits_local->gpu_data_ptr());
+                stage_params.local_vocab_size = local_vocab;
+                stage_params.local_logits_row_stride = local_vocab;
+                stage_params.tp_participant = participant;
+            }
+        }
 
         auto &cache = mtpStochasticTargetDistributionCache(row_count);
         if (cache.valid && cache.graph && cache.stage &&

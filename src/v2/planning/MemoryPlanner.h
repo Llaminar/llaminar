@@ -115,6 +115,8 @@ resolveAdditionalPersistentWeightSets(
 {
     const bool mirrored_mtp_head =
         mtpTerminalHeadIsMirrored(mtp.terminal_head_policy);
+    const bool replicated_mtp_sidecar =
+        mtpSidecarDenseIsReplicated(mtp.sidecar_dense_policy);
     if (tensor_parallel_degree <= 1)
         return {};
     if (denseParallelPolicyReplicatesDecode(policy))
@@ -131,9 +133,7 @@ resolveAdditionalPersistentWeightSets(
         sets.push_back(
             AdditionalPersistentWeightSet::MirroredMTPTerminalHead);
     }
-    if (retainsMTPGraphCapacity(mtp) &&
-        mtp.sidecar_dense_policy ==
-            MTPSidecarDensePolicy::ReplicatedPerParticipant)
+    if (retainsMTPGraphCapacity(mtp) && replicated_mtp_sidecar)
     {
         sets.push_back(
             AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense);
@@ -450,8 +450,8 @@ struct DevicePlanConfig
     /** Native local PP lifecycle resources, independent of TP weight sharding. */
     std::optional<CollectiveBackendType> local_pipeline_backend;
 
-    /** Adjacent heterogeneous edges owned by this domain leader, never by TP nonleaders. */
-    std::vector<PipelineBoundarySide> captured_pipeline_boundaries;
+    /** Adjacent heterogeneous/cross-rank edges owned by this domain leader, never by TP nonleaders. */
+    std::vector<CapturedPipelineBoundary> captured_pipeline_boundaries;
     /** Actual receiving TP member's original live-prefix fanout bank, independent of channel leadership. */
     bool pipeline_native_activation_fanout = false;
     bool native_pipeline_maintenance_budget = false; ///< Original all-stage MTP cadence demand; separate derived scalar storage only.
@@ -642,6 +642,8 @@ struct DevicePlanConfig
 
     /** Exact model-weight authority installed on this device. */
     DeviceWeightResidency weight_residency;
+    /// Stationary TensorSharded CUDA QFN lowers all routed/GDN/QSA stages into persistent megakernels.
+    bool cuda_qfn_persistent_megakernels = false;
 
     /** Alternate physical weight views retained concurrently with the primary set. */
     std::vector<AdditionalPersistentWeightSet> additional_weight_sets;

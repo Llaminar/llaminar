@@ -119,10 +119,14 @@ namespace llaminar2::test
             std::optional<std::array<GGUFTensorType,3>> routed_types = std::nullopt,
             std::optional<MoEDimensions> dimensions = std::nullopt,
             std::optional<GGUFTensorType> shared_up_type = std::nullopt,
-            std::optional<GGUFTensorType> shared_down_type = std::nullopt)
+            std::optional<GGUFTensorType> shared_down_type = std::nullopt,
+            uint32_t vocab_size = 320,
+            GGUFTensorType output_type = GGUFTensorType::F32)
         {
             if (GGUFTensorInfo{.type = expert_type}.getTypeSize() == 0 ||
-                GGUFTensorInfo{.type = shared_type}.getTypeSize() == 0)
+                GGUFTensorInfo{.type = shared_type}.getTypeSize() == 0 ||
+                GGUFTensorInfo{.type = output_type}.getTypeSize() == 0 ||
+                vocab_size == 0)
                 throw std::invalid_argument("Planning fixture requires a supported GGUF format");
             for (auto type : {shared_up_type, shared_down_type})
                 if (type && GGUFTensorInfo{.type=*type}.getTypeSize() == 0)
@@ -136,7 +140,7 @@ namespace llaminar2::test
             const int descriptor = ::mkstemps(path_.data(), 5);
             if (descriptor < 0) throw std::runtime_error("Cannot create planning GGUF fixture");
             ::close(descriptor);
-            try { write(moe, mtp, expert_type, expert_width, gdn_projection, attention_heads, geometry, main_layers,expert_count,shared_type,routed_types,dimensions,shared_up_type,shared_down_type); }
+            try { write(moe, mtp, expert_type, expert_width, gdn_projection, attention_heads, geometry, main_layers,expert_count,shared_type,routed_types,dimensions,shared_up_type,shared_down_type,vocab_size,output_type); }
             catch (...) { remove(); throw; }
         }
         /** @brief Remove only this fixture's file, including during exception unwinding. */
@@ -171,7 +175,7 @@ namespace llaminar2::test
             std::optional<GGUFTensorType> gdn_projection, uint32_t attention_heads, Geometry geometry, uint32_t main_layers,uint32_t expert_count,
             GGUFTensorType shared_type, std::optional<std::array<GGUFTensorType,3>> routed_types,
             std::optional<MoEDimensions> dimensions,std::optional<GGUFTensorType> shared_up_type,
-            std::optional<GGUFTensorType> shared_down_type)
+            std::optional<GGUFTensorType> shared_down_type, uint32_t vocab_size, GGUFTensorType output_type)
         {
             if(expert_count==0)throw std::invalid_argument("Planning fixture requires positive original expert count");
             const uint32_t hidden_columns=dimensions?dimensions->hidden_columns:256;
@@ -186,7 +190,8 @@ namespace llaminar2::test
                 throw std::invalid_argument("Planning fixture requires a bounded positive main-layer count");
             const int layers = static_cast<int>(main_layers) + (mtp ? 1 : 0);
             std::vector<Tensor> tensors{
-                {"token_embd.weight", {hidden_columns, 320}}, {"output.weight", {hidden_columns, 320}},
+                {"token_embd.weight", {hidden_columns, vocab_size}, output_type},
+                {"output.weight", {hidden_columns, vocab_size}, output_type},
                 {"output_norm.weight", {hidden_columns}}};
             for (int layer = 0; layer < layers; ++layer)
             {
@@ -236,7 +241,7 @@ namespace llaminar2::test
                 {arch + ".embedding_length", hidden_columns},
                 {arch + ".feed_forward_length", moe && geometry == Geometry::FullAttentionGraph ? expert_width : 2u*hidden_columns},
                 {arch + ".attention.head_count", attention_heads}, {arch + ".attention.head_count_kv", 2},
-                {arch + ".context_length", 1024}, {"tokenizer.ggml.token_count", 320},
+                {arch + ".context_length", 1024}, {"tokenizer.ggml.token_count", vocab_size},
                 {arch + ".expert_count", moe ? expert_count : 0u},
                 {arch + ".expert_used_count", moe ? (dimensions?dimensions->top_k:std::min(2u,expert_count)) : 0u},
                 {arch + ".expert_feed_forward_length", moe ? expert_width : 0u},

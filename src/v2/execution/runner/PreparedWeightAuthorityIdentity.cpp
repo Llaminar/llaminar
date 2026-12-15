@@ -19,6 +19,7 @@
 #include "execution/local_execution/graph/RetainedHostServiceDeclarations.h"
 #include "execution/moe/MoEOverlayHostServiceContract.h"
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include <algorithm>
 #include <stdexcept>
 #include "planning/MoEPipelineMemoryAdmission.h"
@@ -116,6 +117,7 @@ namespace llaminar2
         current.attention_participants=original.attention_participants;
         current.cpu_serial_expert_storage=std::move(cpu_storage);
         current.retained_host_services=original.retained_host_services;
+        current.lm_head_shadow_screen_policy=original.lm_head_shadow_screen_policy;
     }
 
     /**
@@ -228,6 +230,31 @@ namespace llaminar2
             append_ints(placement.routed_expert_tier);
         }
         out << '}';
+        if (plan->placements.empty() && plan->initial_layer_order_overrides.empty() &&
+            plan->routed_tiers.size() >= 2u)
+        {
+            const auto resolved_prior = resolveMoERoutedExpertRoutingPriorPath(
+                config.model_path, config.moe_startup_seeding);
+            if (resolved_prior)
+            {
+                const auto mode = config.moe_startup_seeding
+                    ? config.moe_startup_seeding->mode
+                    : MoERoutedExpertStartupSeedingMode::BalancedDomainUnion;
+                out << ";startup_seeding=" << static_cast<int>(mode)
+                    << ',' << static_cast<int>(resolved_prior->source) << ',';
+                append_string(resolved_prior->path);
+            }
+            else if (config.moe_startup_seeding &&
+                     config.moe_startup_seeding->mode ==
+                         MoERoutedExpertStartupSeedingMode::Disabled)
+            {
+                out << ";startup_seeding=disabled";
+            }
+        }
+        out << ';'
+            << formatMTPDraftDietWeightIdentity(
+                   config.mtp_draft_diet,
+                   mtpDraftDietPredictorExecutesOnCUDA(config));
 
         const auto graph_candidates =
             segmentedPrefillGraphRowCandidates(

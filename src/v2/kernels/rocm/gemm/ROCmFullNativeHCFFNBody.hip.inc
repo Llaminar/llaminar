@@ -41,7 +41,7 @@ __global__ __launch_bounds__(1024,1) void fullNativeHCFFNKernel(
     ResidentGridBarrierFor<FullNativeHCFFNBarrierLayout::prefix_phases> prefix_grid{prefix.barrier_state};
     // Cold admission bounds every positive grid and captures that exact byte
     // extent. Only live ownership and data-dependent work execute on the device.
-    fullNativeHCFFNPrefix(prefix,prefix_grid,shared.hc,dynamic_storage,prefix_bytes);
+    fullNativeHCFFNPrefix<decltype(prefix_grid),false,false,false,true>(prefix,prefix_grid,shared.hc,dynamic_storage,prefix_bytes);
     // Prefix publication and local reader retirement have completed. Both LDS
     // regions are now phase-exclusive; no additive per-phase storage is needed.
     ResidentGridBarrier suffix_grid{suffix.barrier_state};
@@ -62,7 +62,7 @@ __global__ __launch_bounds__(1024,1) void persistentHCReadKernel1024(
     __shared__ FullNativeHCFFNPrefixScratch local;
     extern __shared__ __align__(16) unsigned char dynamic_storage[];
     ResidentGridBarrierFor<FullNativeHCFFNBarrierLayout::prefix_phases> grid{prefix.barrier_state};
-    fullNativeHCFFNPrefix<decltype(grid),false,true>(prefix,grid,local,dynamic_storage,prefix_bytes);
+    fullNativeHCFFNPrefix<decltype(grid),false,true,false,true>(prefix,grid,local,dynamic_storage,prefix_bytes);
 }
 #endif
 }

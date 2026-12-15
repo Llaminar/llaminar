@@ -26,6 +26,7 @@ namespace llaminar2::cuda_native_quantised
     __device__ uint64_t d_iq2xs_grid[512];
     __device__ uint64_t d_iq2xxs_grid[256];
     __device__ uint64_t d_iq1s_grid[2048];
+    __device__ uint16_t d_iq1s_ternary_grid[2048];
 }
 
 /**

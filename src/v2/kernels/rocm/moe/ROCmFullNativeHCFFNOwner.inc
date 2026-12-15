@@ -207,7 +207,8 @@ void validateFullNativeHCFFNStorage(const rocm::FullNativeHCFFNPrefixArgs& prefi
     for(const auto value:public_prefix)prefix_reads.push_back(value);
     const auto source=[&](const DeviceNativeQuantisedMatrixDesc& matrix) {
         const auto blocks=std::size_t(matrix.n)*matrix.blocks_per_row;
-        prefix_reads.push_back(span(matrix.payload,blocks,32));prefix_reads.push_back(span(matrix.scales,blocks,sizeof(std::uint16_t)));
+        const std::size_t payload_bpb=matrix.codebook_id==4u?16u:32u;
+        prefix_reads.push_back(span(matrix.payload,blocks,payload_bpb));prefix_reads.push_back(span(matrix.scales,blocks,sizeof(std::uint16_t)));
     };
     source(hc.down_weights);source(hc.up.weights);
     if(hc.injection.weights) {

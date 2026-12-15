@@ -372,13 +372,6 @@ namespace
             grouped_indices_are_route_slots ? (source_index / top_k) : source_index;
         if (token < 0 || token >= max_tokens)
         {
-            if (col == 0)
-            {
-                printf("grouped_prefill_invalid_scatter_token slot=%d index=%d token=%d "
-                       "max_tokens=%d top_k=%d route_slot_mode=%d\\n",
-                       slot, source_index, token, max_tokens, top_k,
-                       grouped_indices_are_route_slots);
-            }
             FAIL_FAST_INCOMPLETE_LLEP_TRANSFER(
                 "grouped prefill scatter references an invalid destination token");
             return;
@@ -605,7 +598,7 @@ namespace
             scales_A_blockwise + static_cast<size_t>(source_row) * blocks_per_row;
         float gate_partial = 0.0f;
         float up_partial = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (Pitch > 0 && llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut)
         {
             moe_iq4_interleaved_gate_up<Pitch, Packets>(
@@ -983,7 +976,7 @@ namespace
         float *__restrict__ route_rows,
         int first_slot, int N, int K, int num_experts)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (WideGrid)
         {
             N = kWideVerifierDownN;
@@ -1011,7 +1004,7 @@ namespace
         {
             const auto *codes = activation_codes + static_cast<size_t>(grouped_slot) * K;
             const auto *scales = activation_scales + static_cast<size_t>(grouped_slot) * blocks;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (WideGrid)
                 sum = native_quantised_moe_fixed_down<CodebookId, FixedReduction, kTileN>(
                     descriptors[expert], column, codes, scales);

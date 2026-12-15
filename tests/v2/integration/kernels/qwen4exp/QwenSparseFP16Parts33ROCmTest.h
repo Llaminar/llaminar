@@ -39,11 +39,12 @@ struct FP16Run33 final:FixedRun
      */
     void record(){
         const bool transform=args.kv.key_policy.encoding==attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform;
+        const bool grouped512=!transform && args.row_capacity>=2;
         const int groups=(args.query_head_start%6+args.query_heads+5)/6;
         require(partials.size==std::size_t(args.row_capacity)*args.query_heads*33 && args.gpu_partials==partials.data,"Wrong diagnostic partial capacity or authority");
         capture.record([&]{rocmQwenSparseAttention(args,capture.stream);},
-            transform?"selectedAttentionFP16TilesILb1ELi33EE":"selectedAttentionFP16TilesILb0ELi33EE",
-            "reduceAttentionPartitionsILNS_10TensorTypeE2ELi33EE",dim3(args.row_capacity,groups,33),dim3(args.row_capacity,args.query_heads,1),transform?384:1024,256,
+            transform?"selectedAttentionFP16TilesILb1ELi33EE":(grouped512?"selectedAttentionFP16Tiles33_512T":"selectedAttentionFP16TilesILb0ELi33EE"),
+            "reduceAttentionPartitionsFP16_33",dim3(args.row_capacity,groups,33),dim3(args.row_capacity,args.query_heads,1),transform?384:(grouped512?512:1024),256,
             transform?"virtual33_pre_rotary":"virtual33_post_rotary");
     }
 };
@@ -586,7 +587,7 @@ TEST(ROCmQwenSparseAttention,FP16Phase33MergeWideCounters)
             std::vector<hipGraphNode_t> nodes(n);check(hipGraphGetNodes(run.capture.graph,nodes.data(),&n));
             hipKernelNodeParams params{};int found=0;
             for(auto node:nodes){const auto metadata=inspectObservationKernel(node,stream);
-                if(metadata.name.find("reduceAttentionPartitionsILNS_10TensorTypeE2ELi33EE")!=std::string::npos){
+                if(metadata.name.find("reduceAttentionPartitionsFP16_33")!=std::string::npos){
                     check(hipGraphKernelNodeGetParams(node,&params));++found;}}
             require(found==1 && params.gridDim.x==2 && params.gridDim.y==1 && params.gridDim.z==1 &&
                 params.blockDim.x==256 && params.blockDim.y==1 && params.blockDim.z==1,"Wide-counter merge geometry differs");
@@ -610,12 +611,13 @@ TEST(ROCmQwenSparseAttention,FP16Phase33MergeWideCounters)
         FP16Run33 run(caseArgs,f.stream);
         if(!observed)run.args.observations=nullptr;
         run.record();MergeOnly merge(f.stream);merge.record(run);
-        // Keep every original authored case. Additional 513/705/768/769 cases
-        // authenticate the new 12-record prefix and its upper transition. These
+        // Keep every original authored case. `reduceAttentionPartitionsFP16_33` folds
+        // the exact live `activeParts = (selected + 63) >> 6` prefix without touching
+        // empty trailing tiles (so `513 -> 9` and `769 -> 13` exact active tiles). These
         // deliberately nonzero banks test structural prefix/counter behavior;
         // valid producer emptiness is proved by the signed-zero test above.
         for(const auto [fold,selected]:{std::pair{33,2049},std::pair{8,449},
-            std::pair{12,513},std::pair{12,705},std::pair{12,768},std::pair{16,769},
+            std::pair{9,513},std::pair{12,705},std::pair{12,768},std::pair{13,769},
             std::pair{16,961},std::pair{32,1985},std::pair{33,2049}})for(bool zeroCounters:{false,true}){
             SCOPED_TRACE(::testing::Message()<<"fold="<<fold<<" selected="<<selected<<" zero_counters="<<zeroCounters);
             std::vector<std::int32_t> counts(2,selected);f.count.upload(counts.data(),f.stream);

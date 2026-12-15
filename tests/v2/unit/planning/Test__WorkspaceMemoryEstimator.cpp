@@ -487,6 +487,7 @@ size_t rocmAttentionDescriptorBytes(
         .partial_output_floor_bytes = family.partial_output_bytes,
         .partial_m_floor_bytes = family.partial_m_bytes,
         .partial_l_floor_bytes = family.partial_l_bytes,
+        .include_split_done_counters = true,
     }).total_bytes_with_alignment();
 }
 
@@ -927,8 +928,17 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t removed_unadmitted_summaries =
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.max_context_rows) -
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.resident_graph_rows);
-    const std::size_t runtime_serial_family_bytes = 199837188ULL - removed_unadmitted_summaries;
-    const std::size_t aligned_canonical_admission_bytes = 199837440ULL - removed_unadmitted_summaries;
+    // Account for ROCm's SerialGraphFamily buffers declared by Attention
+    // (SPLIT_DONE_COUNTERS = 16 * 14 * 4 = 896B) and LMHeadStage
+    // (ROCM_LM_HEAD_ARGMAX_COMPLETION = 256B aligned).
+    constexpr std::size_t rocm_split_done_counters_bytes = 896ULL;
+    constexpr std::size_t lm_head_argmax_completion_bytes = 256ULL;
+    const std::size_t serial_family_control_bytes =
+        rocm_split_done_counters_bytes + lm_head_argmax_completion_bytes;
+    const std::size_t runtime_serial_family_bytes =
+        199837188ULL + serial_family_control_bytes - removed_unadmitted_summaries;
+    const std::size_t aligned_canonical_admission_bytes =
+        199837440ULL + serial_family_control_bytes - removed_unadmitted_summaries;
     const std::size_t admitted =
         WorkspaceMemoryEstimator::estimate(profile, geometry);
     EXPECT_EQ(admitted, aligned_canonical_admission_bytes);

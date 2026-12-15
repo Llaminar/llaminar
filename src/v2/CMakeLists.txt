@@ -43,6 +43,10 @@ endif()
 # The build type flags are picked up by the compiler setup during project()
 project(llaminar2 LANGUAGES C CXX)
 
+# Always export the complete compilation database so build-contract and SDK-binding
+# tests audit every C/CXX/CUDA/HIP and secondary-envelope command reliably.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # Repository checkout root: the single authority for repository-relative paths
 # (external/ dependencies and test sources) in this directory and tests/v2, in
 # every backend configuration.
@@ -393,6 +397,7 @@ if(HAVE_CUDA)
         # Eight independent objects expose real Ninja parallelism; the dispatch
         # TU preserves the single public ABI and contains no device templates.
         kernels/cuda/gemm/CUDANativeQuantisedGemvDispatch.cu
+        kernels/cuda/gemm/CUDALMHeadShadowScreen.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvDispatchHeuristic.cpp
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedGemvShard1.cu
@@ -442,9 +447,13 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDAVectorAddKernels.cu      # Vector add kernels (for collective reductions)
         kernels/cuda/ops/CUDATPRankOrderedReductionKernels.cu # Batch-invariant rank-ordered TP sums
         kernels/cuda/ops/CUDAPeerPushReductionKernels.cu # Register-resident CUDA direct P2P reductions & streaming broadcasts
+        kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/cuda/ops/CUDAVocabDirectAllGatherKernels.cu # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/cuda/ops/CUDADistributedStochasticSamplerKernels.cu # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
         kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
         kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
+        kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
         # Flash Attention 2 and Flash Decoding are physically sharded by family
@@ -484,6 +493,44 @@ if(HAVE_CUDA)
         kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
         kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
         kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
         kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
@@ -493,6 +540,9 @@ if(HAVE_CUDA)
         kernels/cuda/attention/CUDAQwen4ExpBranchConcat.cu
         # MoE (Mixture of Experts) kernels
         kernels/cuda/moe/CUDAMoEKernels.cu            # MoE grouped decode, floating MoE, rank bank, retained HC/FFN
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard0.cu      # Resident CUDA mapped follower megakernel (K-quants/legacy/Q8_0/bridge)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard1.cu      # Resident CUDA mapped follower megakernel (IQ1/IQ2/IQ3/IQ4/mixed)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShardCompat.cu # Resident CUDA mapped follower megakernel (19-codebook compat)
         kernels/cuda/moe/CUDARetainedHCFFNSuffixShard0.cu # Sharded CUDA retained FFN suffix (K/legacy/ExpandedInt8Min)
         kernels/cuda/moe/CUDARetainedHCFFNSuffixShard1.cu # Sharded CUDA retained FFN suffix (IQ codebooks)
         kernels/cuda/moe/CUDAMoEGroupedPrefillLaunchKernels.cu # MoE grouped prefill launch kernels
@@ -750,6 +800,7 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI direct/blockwise/LDS/prefill GEMV/GEMM kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI_fused.hip # INT8 VNNI fused/scatter/self-reduce/batched GEMV kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip         # NativeQuantised M=1 GEMV + policy/IQ fanout
+        kernels/rocm/gemm/ROCmLMHeadShadowScreen.hip                  # Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen (0-ULP)
         kernels/rocm/gemm/ROCmGemvKernel_native_quantised_small_m.hip # NativeQuantised small-M & batched verifier GEMV
         kernels/rocm/gemm/ROCmMoEGroupedDecodeKernels.hip             # NativeQuantised grouped MoE decode kernels
         kernels/rocm/gemm/ROCmResidentMoEFFNShard0.hip                # Resident MoE FFN shard 0 (groups 1..8)
@@ -802,6 +853,7 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K + Logit penalty kernels for GPU-side sampling
         kernels/rocm/ops/ROCmSamplingSpeculativeKernels.hip   # Speculative verify + processed-logit sampling kernels
         kernels/rocm/ops/ROCmSamplingGenerationControlKernels.hip # Device generation control, commit boundary, rebalance tickets
+        kernels/rocm/ops/ROCmPromptSuffixKernels.hip          # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/rocm/ops/ROCmFusedOpsKernels.hip              # Fused Residual+RMSNorm, Fused SwiGLU+Quant kernels
         kernels/rocm/ops/ROCmCastKernels.hip                  # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/rocm/ops/ROCmTPKVStateKernels.hip             # TP-local K/V state deinterleave for phase-split decode caches
@@ -817,6 +869,9 @@ if(HAVE_ROCM)
         kernels/rocm/attention/ROCmQwen4ExpPLERetained.hip
         kernels/rocm/attention/ROCmQwen4ExpBranchConcat.hip
         kernels/rocm/ops/ROCmPeerPushReductionKernels.hip # Lossless small-payload direct peer reduction
+        kernels/rocm/ops/ROCmPeerPushRowShardedKernels.hip # Row-sharded ROCm PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/rocm/ops/ROCmVocabDirectAllGatherKernels.hip # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/rocm/ops/ROCmDistributedStochasticSamplerKernels.hip # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/rocm/ops/ROCmTPRankOrderedReductionKernels.hip # Batch-invariant rank-ordered TP sums
         # MoE (Mixture of Experts) kernels
         kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
@@ -827,16 +882,74 @@ if(HAVE_ROCM)
         kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
         kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6Out.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQd.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
         kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1b.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQa.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQb.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQc.hip
         kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard2.hip
         kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
         kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard1.hip
+        kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.hip
         kernels/rocm/moe/ROCmMoEOverlayActivationPacketKernels.hip # Device-owned node-local sparse activation packets
         kernels/rocm/moe/ROCmMoEOverlayDeviceControllerKernels.hip # Node-local sole-controller lifecycle
         backends/rocm/PlanningGPUClockMarker.hip # Bounded startup fixed-clock timing
@@ -1632,17 +1745,33 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/GDNProjectionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.cpp
     execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCROCmBridge.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCCUDABridge.cpp
+    execution/compute_stages/stages/qwen4exp/TPSequenceParallelHCCollectiveStages.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp
     execution/compute_stages/stages/GDNLiveStateAllGatherStage.cpp
     execution/compute_stages/stages/TPKVCacheStateAllGatherStage.cpp
     execution/compute_stages/stages/NativeAllGatherStage.cpp
     execution/compute_stages/stages/NativeVocabularyAllGatherStage.cpp
+    execution/compute_stages/stages/ShardLocalArgmaxStage.cpp
     execution/compute_stages/stages/TPColumnReduceScatterStage.cpp
     execution/compute_stages/stages/MoEProjectionPipeline.cpp
     execution/compute_stages/stages/MoERoutingPipeline.cpp
@@ -1675,6 +1804,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/DecodeExpertHistogram.cpp
     execution/moe/NativeMoEMovementArchive.cpp
     execution/moe/MoERoutedExpertPlacementPlanner.cpp
+    execution/moe/MoERoutedExpertStartupSeeding.cpp
     execution/moe/MoEOverlayEconomyProfileComposer.cpp
     execution/moe/MoEOverlayEconomyCalibrationPlanner.cpp
     execution/moe/MoEOverlayCPUServiceMeasurement.cpp
@@ -1803,6 +1933,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/mtp/MTPSpecStatePublisher.cpp
     execution/mtp/MTPSpecTransactionDriver.cpp
     execution/mtp/MTPSpecDecodeTransaction.cpp
+    execution/mtp/MTPPromptSuffixAutomaton.cpp
     execution/mtp/MTPRejectionSampler.cpp
     execution/mtp/MTPWeightManifest.cpp
     execution/runner/MTPVerifierForwardExecutor.cpp
@@ -1867,6 +1998,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/MultiDomainOrchestrator.cpp
     execution/local_execution/orchestrators/LogitsGatherer.cpp
     execution/local_execution/orchestrators/DeviceSampler.cpp
+    execution/sampling/DistributedStochasticSampler.cpp
     execution/local_execution/orchestrators/RankOrchestrator.cpp
     execution/local_execution/orchestrators/RankOrchestratorForward.cpp
     execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
@@ -1963,6 +2095,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningAdmissionPreparation.cpp
     planning/PlanningMemoryQuoteReuse.cpp
     planning/PlanningPublication.cpp
+    collective/backends/CollectiveProviderPreload.cpp
     planning/PlanningHostServiceEvidence.cpp
     planning/PlanningNativeContextEvidence.cpp
     planning/ResolvedRankOrchestration.cpp

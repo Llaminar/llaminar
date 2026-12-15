@@ -172,17 +172,41 @@ TEST(Test__CUDAWorkspaceMemoryEstimator, ContinuationIncludesCompactQuantizedPro
             invocation.compact_routed_expert_token_rows = rows;
             const auto combined_bytes = WorkspaceMemoryEstimator::estimate(value, invocation);
 
-            auto direct = MoEWorkspaceBuffers::cudaMoE(rows, 2048, 512, 256, 8);
-            direct.merge(cuda::quantized_gemm_workspace::projectionRequirements(rows, 512, 2048, 0, codebooks));
-            direct.merge(cuda::quantized_gemm_workspace::projectionRequirements(rows, 2048, 512, 0, codebooks));
-            cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(
-                direct, rows, std::vector<int>(16, 512), 2048);
-            auto combined = direct;
-            combined.merge(MoEWorkspaceBuffers::cudaMoE(rows * 8, 2048, 512, 256, 1));
-            combined.merge(cuda::quantized_gemm_workspace::projectionRequirements(rows * 8, 512, 2048, 0, codebooks));
-            combined.merge(cuda::quantized_gemm_workspace::projectionRequirements(rows * 8, 2048, 512, 0, codebooks));
-            EXPECT_EQ(combined_bytes - direct_bytes,
-                combined.total_bytes_with_alignment() - direct.total_bytes_with_alignment())
+            const auto hardware =
+                cuda::NativeQuantisedWorkspaceHardware::checked(0, 82);
+            const auto mergeFiltered = [](WorkspaceRequirements& dst, WorkspaceRequirements src,
+                                          WorkspaceExecutionRegime dropped) {
+                std::erase_if(src.buffers, [dropped](const WorkspaceDescriptor& desc) {
+                    return desc.regime == dropped;
+                });
+                dst.merge(src);
+            };
+            const auto gemmBytes = [&](int prefill_proj_rows, int decode_proj_rows) -> size_t {
+                WorkspaceRequirements prefill;
+                WorkspaceRequirements decode;
+                for (auto [n, k] : std::array<std::pair<int, int>, 2>{{{512, 2048}, {2048, 512}}}) {
+                    mergeFiltered(prefill,
+                        cuda::quantized_gemm_workspace::projectionRequirements(
+                            prefill_proj_rows, n, k, hardware, codebooks),
+                        WorkspaceExecutionRegime::CompactDecodeOnly);
+                    mergeFiltered(decode,
+                        cuda::quantized_gemm_workspace::projectionRequirements(
+                            decode_proj_rows, n, k, hardware, codebooks),
+                        WorkspaceExecutionRegime::PrefillOnly);
+                }
+                WorkspaceRequirements fused;
+                cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(
+                    fused, /*compact_decode_rows=*/1, std::vector<int>(16, 512), 2048);
+                mergeFiltered(decode, std::move(fused), WorkspaceExecutionRegime::PrefillOnly);
+                return std::max(prefill.total_bytes_with_alignment(), decode.total_bytes_with_alignment());
+            };
+            auto direct_moe = MoEWorkspaceBuffers::cudaMoE(rows, 2048, 512, 256, 8);
+            auto combined_moe = direct_moe;
+            combined_moe.merge(MoEWorkspaceBuffers::cudaMoE(rows * 8, 2048, 512, 256, 1));
+            const size_t expected_delta =
+                (combined_moe.total_bytes_with_alignment() - direct_moe.total_bytes_with_alignment()) +
+                (gemmBytes(rows * 8, rows * 8) - gemmBytes(rows, /*compact_decode_rows=*/1));
+            EXPECT_EQ(combined_bytes - direct_bytes, expected_delta)
                 << format << " rows=" << rows;
         }
     }

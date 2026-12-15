@@ -9,8 +9,12 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/common/GeneralCompatDispatchWarning.h"
+#include "utils/Logger.h"
+#include "utils/PerfStatsCollector.h"
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -46,7 +50,7 @@ namespace llaminar2::rocm::fast_full_hc_ffn
 
         FastWeightedGridBarrier grid{args.prefix.barrier_state};
         grid.validateEntry();
-        fastHCPrefixPhase(args.prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
+        fastHCPrefixPhase<FastWeightedGridBarrier, false, true>(args.prefix, grid, shared.hc, dynamic_storage, dynamic_bytes);
 
         const unsigned tid = threadIdx.x;
         const unsigned bid = blockIdx.x;
@@ -205,6 +209,25 @@ namespace llaminar2::rocm
         const void *suffix_fn = fastMappedFFNSuffixKernelFunction(suffix_args.execution);
         if (!suffix_fn)
             throw std::invalid_argument("ROCm mapped retained HC/FFN has no compiled fast suffix for execution masks");
+        if (isFastMappedFFNSuffixCompatFunction(suffix_fn))
+        {
+            const auto &exec = suffix_args.execution;
+            const std::string masks =
+                llaminar2::kernels::formatCompatHexMask(exec.routed_gate) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.routed_down) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.shared_gate) + "/" +
+                llaminar2::kernels::formatCompatHexMask(exec.shared_down);
+            llaminar2::kernels::warnGeneralCompatDispatch(
+                "ROCmMappedRetainedHCFFN",
+                llaminar2::kernels::formatCompatDeviceLabel("ROCm", device.ordinal),
+                "routed_gate/routed_down/shared_gate/shared_down=" + masks);
+            PerfStatsCollector::Tags tags;
+            tags.emplace("masks", masks);
+            tags.emplace("path", "mapped_compat_dynamic");
+            PerfStatsCollector::addCounter(
+                "forward_graph", "rocm_hcffn_compat_codebook_dispatches", 1.0, "prepare",
+                "ROCm:" + std::to_string(device.ordinal), std::move(tags));
+        }
 
         const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
         const std::size_t static_lds_cap = std::max(

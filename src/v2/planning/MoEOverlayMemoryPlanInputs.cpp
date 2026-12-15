@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <set>
 #include "execution/moe/MoEExpertOwnerMap.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEOverlayNoPeerResidency.h"
 
 namespace llaminar2
@@ -623,6 +624,69 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         request.model_graph_topology_variant_count,
         family_count + graph_owners.generalAuxiliaryExecutableSlotCount(),
         graph_owners.boundedHelperExecutableSlotCount());
+    // Rank-local CUDA QFN models execute every main forward via persistent
+    // megakernels strictly bounded to <= 448 native nodes (enforced at capture
+    // time by validateExecutableMemoryClass on both Stationary TensorShard and
+    // DeviceResident TieredOverlay topologies).
+    const bool stationary_tensor_shard = hasStationaryTensorShardTopology(*overlay);
+    const bool cuda_mapped_device_resident_overlay =
+        !stationary_tensor_shard &&
+        overlay->authority_execution == MoEOverlayAuthorityExecutionKind::DeviceResident &&
+        hasCUDAMappedRetainedM1OverlayTopology(*overlay);
+    if (request.model.flash_next &&
+        (stationary_tensor_shard || cuda_mapped_device_resident_overlay) &&
+        request.execution.ownsContinuationGraph())
+    {
+        const auto continuation = std::find_if(
+            request.execution.domains.begin(), request.execution.domains.end(),
+            [&](const auto &domain) { return domain.name == request.execution.base_model_domain; });
+        const bool all_cuda_continuation =
+            continuation != request.execution.domains.end() &&
+            !continuation->participants.empty() &&
+            std::all_of(continuation->participants.begin(), continuation->participants.end(),
+                [](const auto &member) { return member.local_device.is_cuda(); });
+        if (all_cuda_continuation)
+        {
+            const std::size_t model_execs =
+                graph_identities * request.model_graph_topology_variant_count;
+            const std::size_t micro_helper_slots =
+                captured.resident_executables.bounded_helper_executable_count;
+            if (stationary_tensor_shard)
+            {
+                // Stationary TensorSharded CUDA QFN executes all routed layers
+                // locally in persistent megakernels and never instantiates overlay
+                // activation-channel transport graphs (`family_count`).
+                // 1L QFN MTP sidecars (Full/Chained/KVOnly) capture <= 40 flat kernel/copy
+                // nodes with zero control/child nodes (measured 0.29 MiB/graph on sm_86)
+                // and are capture-enforced as BoundedFlatHelper (2 MiB/slot, 7x margin).
+                const std::size_t sidecar_slots = graph_owners.sidecarGraphSlots();
+                captured.resident_executables.auxiliary_executable_count -=
+                    (family_count + sidecar_slots);
+                captured.resident_executables.bounded_helper_executable_count += sidecar_slots;
+            }
+            else
+            {
+                // DeviceResident TieredOverlay CUDA QFN continuation executes all
+                // main forwards (prefill 325-377 nodes, verifier 275-307 nodes,
+                // decode/condition 267-314 nodes, all <= 448) as capture-enforced
+                // BoundedMegakernel graphs, and never instantiates follower
+                // activation-channel graphs (`family_count`). Keep sidecar_slots
+                // in General to match kv_cache_only capture class conservatively.
+                captured.resident_executables.auxiliary_executable_count -= family_count;
+            }
+            captured.resident_executables.bounded_micro_helper_executable_count =
+                micro_helper_slots;
+            // Conditional generation parents import only persistent megakernel
+            // children (measured <= 377 nodes <= 448 on sm_86), so all remaining
+            // auxiliary controller graphs belong in BoundedMegakernel.
+            const std::size_t bounded_aux =
+                graph_owners.samplerHelperGraphSlots() +
+                graph_owners.speculativePublicationGraphSlots() +
+                graph_owners.generationParentGraphSlots();
+            captured.resident_executables.bounded_megakernel_executable_count =
+                model_execs + bounded_aux;
+        }
+    }
 
     captured.resident_executables.cuda_arrival_owners = cudaContinuationArrivalOwners(
         request, *batch_inventory, graph_owners, generation.domain(), parent_role);

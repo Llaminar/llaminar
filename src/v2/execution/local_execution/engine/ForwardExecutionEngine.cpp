@@ -1070,7 +1070,9 @@ namespace llaminar2
                     std::move(captured_stage_timeline),
                     native_arrival_sites,
                     countDistinctModelLayersInComputeGraph(
-                        forward_cache.graph->getExecutionOrder())))
+                        forward_cache.graph->getExecutionOrder()),
+                    forward_cache.graph->computeNodeBudgetMode() ==
+                        GraphComputeNodeBudgetMode::PersistentMegakernelPerLayer))
             {
                 LOG_ERROR(
                     "[ForwardExecutionEngine] Mandatory prefill graph capture transaction failed for seq_len="

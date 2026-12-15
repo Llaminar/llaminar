@@ -2333,7 +2333,8 @@ namespace llaminar2
             const IMPIContext *mpi_ctx = nullptr,
             int device_idx = -1,
             int head_start = 0,
-            int gqa_n_rep = 0)
+            int gqa_n_rep = 0,
+            const attention::AttentionExecutionPolicy &execution_policy = {})
         {
             (void)Q;
             (void)K;
@@ -2352,6 +2353,7 @@ namespace llaminar2
             (void)device_idx;
             (void)head_start;
             (void)gqa_n_rep;
+            (void)execution_policy;
             return false;
         }
 

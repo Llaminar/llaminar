@@ -299,6 +299,12 @@ namespace llaminar
                 /// KV entries for full-attention layers and manages GDN state for GDN layers.
                 const ::llaminar2::HybridKVCacheConfig *hybrid_config = nullptr;
 
+                /// When true on GPU with Q8_1 precision, construct native linear Hadamard Q8_1
+                /// ring storage (`CUDARingKVCache<Q8_1>` / `ROCmRingKVCache<Q8_1>`) rather than
+                /// `AQ8-K/Q8_1-V` TurboQuant storage. Used by hybrid-model MTP shifted sidecars
+                /// (`blk.48`) so their storage codec and PMA BOM match the primary hybrid KV cache.
+                bool prefer_native_q8_1_ring = false;
+
                 /**
                  * @brief Check if this config requests a hybrid (FA+GDN) cache
                  * @return true if hybrid_config is non-null

@@ -177,10 +177,9 @@ constexpr int native_quantised_verifier_rows_per_tile(int m, int base_waves = 0,
         return NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE;
     if (m <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
         return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
-    // Use 8-row tiles when DirectOutput (kb == 1) already saturates the GPU
-    // (>= 8 waves/CU on 60 CUs, e.g. LM_HEAD: 438 -> 265 us, 1.65x faster!).
-    // Split-K / smaller-N projections keep 4-row tiles for higher wave occupancy.
-    if (kb == 1 && base_waves >= 480)
+    // Use 8-row tiles whenever the column/K grid already saturates the GPU
+    // (>= 8 waves/CU on 60 CUs, e.g. LM_HEAD & PLE_VAL), reading weights ONCE for M<=8!
+    if (base_waves >= 480)
         return NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE;
     return NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
 }
@@ -787,6 +786,1819 @@ __global__ void gemv_native_quantised_small_m_kernel_t(
     }
 }
 
+/**
+ * @brief Single-launch decode-equivalent body folding serial-M1 K partitions in-kernel.
+ *
+ * Used when M exceeds the fixed small-M partial-scratch capacity (for example,
+ * shifted MTP prefill projections with M=512..2048 or deeper verifier sweeps).
+ * Preserves the exact ascending-KB serial-M1 FP32 accumulation order with zero
+ * intermediate global partial buffers and a single GPU graph compute node.
+ */
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+namespace
+{
+using SmallMSlcRsrc = __amdgpu_buffer_rsrc_t;
+
+__device__ __forceinline__ SmallMSlcRsrc small_m_make_slc_rsrc(const void* ptr) noexcept
+{
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
+    const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
+    void* const uptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+    return __builtin_amdgcn_make_buffer_rsrc(uptr, 0, 0xFFFFFFFFu, 0x00020000u);
+}
+
+__device__ __forceinline__ uint4 small_m_slc_load4(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x4 = int __attribute__((ext_vector_type(4)));
+    const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2);
+    return make_uint4(
+        static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]),
+        static_cast<uint32_t>(v[2]), static_cast<uint32_t>(v[3]));
+}
+
+__device__ __forceinline__ uint4 small_m_nt_load4(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x4 = int __attribute__((ext_vector_type(4)));
+    const i32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, static_cast<int>(voff), static_cast<int>(soff), 3);
+    return make_uint4(
+        static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]),
+        static_cast<uint32_t>(v[2]), static_cast<uint32_t>(v[3]));
+}
+
+/** @brief Streaming glc|slc (aux=3) 12B load for 100%-coalesced Q6_K 32x2 payloads (zero over-read). */
+__device__ __forceinline__ uint3 small_m_nt_load3(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using u32x3 = uint32_t __attribute__((ext_vector_type(3)));
+    const u32x3 v = __builtin_amdgcn_raw_buffer_load_b96(rsrc, static_cast<int>(voff), static_cast<int>(soff), 3);
+    return make_uint3(v[0], v[1], v[2]);
+}
+
+__device__ __forceinline__ uint2 small_m_slc_load2(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x2 = int __attribute__((ext_vector_type(2)));
+    const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2);
+    return make_uint2(static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]));
+}
+
+/** @brief Streaming glc|slc (aux=3) 8B load for 100%-coalesced Q6_K 64x1 payloads. */
+__device__ __forceinline__ uint2 small_m_nt_load2(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    using i32x2 = int __attribute__((ext_vector_type(2)));
+    const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, static_cast<int>(voff), static_cast<int>(soff), 3);
+    return make_uint2(static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]));
+}
+
+__device__ __forceinline__ uint16_t small_m_slc_load16(SmallMSlcRsrc rsrc, uint32_t voff, uint32_t soff = 0u) noexcept
+{
+    return static_cast<uint16_t>(
+        __builtin_amdgcn_raw_buffer_load_b16(rsrc, static_cast<int>(voff), static_cast<int>(soff), 2));
+}
+
+struct SmallMSmemI8
+{
+    int4 lo;
+    int4 hi;
+};
+
+/** @brief Wave-uniform 32B activation load via single `s_load_dwordx8` from a direct pointer (Scalar K-Cache, 0 VMEM). */
+__device__ __forceinline__ SmallMSmemI8 small_m_smem_load_a8_ptr(const int8_t* __restrict__ ptr) noexcept
+{
+    using RawConstI8 = int __attribute__((ext_vector_type(8)));
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
+    const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
+    const auto* cptr = reinterpret_cast<const RawConstI8 __attribute__((address_space(4)))*>(
+        static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+    const RawConstI8 v = *cptr;
+    return {make_int4(v[0], v[1], v[2], v[3]), make_int4(v[4], v[5], v[6], v[7])};
+}
+
+/** @brief Wave-uniform FP32 activation block scale load via `s_load_dword` from a direct pointer (Scalar K-Cache). */
+__device__ __forceinline__ float small_m_smem_load_f32_ptr(const float* __restrict__ ptr) noexcept
+{
+    const std::uintptr_t u = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u));
+    const std::uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(u >> 32u));
+    const auto* cptr = reinterpret_cast<const float __attribute__((address_space(4)))*>(
+        static_cast<std::uintptr_t>(lo) | (static_cast<std::uintptr_t>(hi) << 32u));
+    return *cptr;
+}
+
+__device__ __forceinline__ uint32_t small_m_q6_expand_qh(uint32_t packed_fields) noexcept
+{
+    const uint32_t sep_nib = (packed_fields | (packed_fields << 12)) & 0x000F000Fu;
+    const uint32_t sel = (sep_nib * 0x00000041u) & 0x03030303u;
+    return __builtin_amdgcn_perm(0u, 0x1000F0E0u, sel);
+}
+} // namespace
+#endif
+
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool WithBias, bool Fold>
+__device__ __forceinline__ void gemv_native_quantised_small_m_fused_kb_body(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMProjection projection,
+    unsigned K,
+    unsigned kblocks,
+    unsigned active_m,
+    unsigned row_base,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+    static_assert(NATIVE_QUANTISEDGroupedMoESupported<FMT>::value,
+                  "fused-KB small-M native-quantised requires a supported format");
+    const unsigned N = projection.n;
+    const unsigned n_base = projection.column_base;
+    __builtin_assume(N > 0);
+    __builtin_assume(K > 0);
+    __builtin_assume(kblocks > 0);
+    const unsigned blocks_per_row = K / 32;
+    const unsigned b_per = (blocks_per_row + kblocks - 1) / kblocks;
+
+    float resolved_bias = 0.0f;
+    if constexpr (WithBias)
+    {
+        if (projection.bias)
+            resolved_bias = projection.bias[min(n_base, N - 1)];
+    }
+
+    const unsigned n = min(n_base, N - 1);
+    const uint8_t* payload_base = projection.payload;
+    const auto meta = projection.meta;
+
+    float total[ROWS_PER_TILE];
+    #pragma unroll
+    for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+        total[tile_row] = 0.0f;
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    if constexpr (!WithBias && (FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_Q6_K))
+    {
+        constexpr unsigned kPayBytes = (FMT == NATIVE_QUANTISED_Q6_K) ? 24u : 32u;
+        const uint64_t total_pay_bytes = static_cast<uint64_t>(blocks_per_row) * static_cast<uint64_t>(N) * kPayBytes;
+        if (__builtin_expect(total_pay_bytes < 0x7F000000ull, 1))
+        {
+            // 1-superblock (8 K-blocks = 2.3 KB LDS!) activation staging + slc-only 2-in-flight Ping-Pong A/B!
+            // Keeps MI50 L1D coalesced, bypasses 4 MB L2, and runs identically across M = 2..16!
+            __shared__ alignas(16) int4 s_a[ROWS_PER_TILE * 16];
+            __shared__ float s_sc[ROWS_PER_TILE * 8];
+            const unsigned tid = threadIdx.x;
+            const unsigned tile_rows_live = (row_base < active_m)
+                ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+            const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(payload_base);
+            const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(meta.primary);
+            const auto* sec_base = static_cast<const uint16_t*>(meta.secondary);
+            const SmallMSlcRsrc r_sec = (FMT == NATIVE_QUANTISED_Q6_K && sec_base)
+                ? small_m_make_slc_rsrc(sec_base) : r_pri;
+            const bool is_coded = (FMT == NATIVE_QUANTISED_Q6_K) && meta.coded();
+            const uint32_t sb_phase = meta.superblock_phase;
+            const uint32_t step_w = static_cast<uint32_t>(N) * kPayBytes;
+            const uint32_t step_sc = static_cast<uint32_t>(N) * 2u;
+            const uint32_t voff_w = static_cast<uint32_t>(n) * kPayBytes;
+            const uint32_t voff_w1 = voff_w + 16u;
+            const uint32_t voff_sc = static_cast<uint32_t>(n) * 2u;
+
+            #pragma unroll 1
+            for (unsigned kb = 0; kb < kblocks; ++kb)
+            {
+                const unsigned b_start = kb * b_per;
+                const unsigned b_end = min(b_start + b_per, blocks_per_row);
+                float part[ROWS_PER_TILE];
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                    part[r] = 0.0f;
+
+                uint32_t sb_cached = 0xFFFFFFFFu;
+                uint16_t d_cached = 0u;
+
+                #pragma unroll 1
+                for (unsigned cb0 = b_start; cb0 < b_end; cb0 += 8u)
+                {
+                    const unsigned cb1 = min(cb0 + 8u, b_end);
+                    const unsigned cblks = cb1 - cb0;
+                    const unsigned vec_cnt = tile_rows_live * (cblks << 1);
+                    const unsigned cvecs = cblks << 1;
+                    for (unsigned idx = tid; idx < vec_cnt; idx += TILE_N)
+                    {
+                        const unsigned rr = idx / cvecs;
+                        const unsigned vv = idx - rr * cvecs;
+                        const size_t src_off = static_cast<size_t>(row_base + rr) * static_cast<size_t>(K) +
+                                               static_cast<size_t>(cb0) * 32u + static_cast<size_t>(vv) * 16u;
+                        s_a[rr * 16u + vv] = *reinterpret_cast<const int4*>(d_A_int8 + src_off);
+                    }
+                    const unsigned sc_cnt = tile_rows_live * cblks;
+                    for (unsigned idx = tid; idx < sc_cnt; idx += TILE_N)
+                    {
+                        const unsigned rr = idx / cblks;
+                        const unsigned bb = idx - rr * cblks;
+                        s_sc[rr * 8u + bb] = d_scale_A_blockwise[
+                            static_cast<size_t>(row_base + rr) * static_cast<size_t>(blocks_per_row) + cb0 + bb];
+                    }
+                    __syncthreads();
+
+                    if constexpr (FMT == NATIVE_QUANTISED_Q6_K)
+                    {
+                        struct Q6Raw { uint4 ql; uint2 qh; uint16_t pri; uint16_t sec; };
+                        auto fetch6 = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw {
+                            const uint32_t soff_w = b * step_w;
+                            const uint32_t soff_sc = b * step_sc;
+                            Q6Raw r;
+                            r.ql = small_m_slc_load4(r_pay, voff_w, soff_w);
+                            r.qh = small_m_slc_load2(r_pay, voff_w1, soff_w);
+                            if (is_coded)
+                            {
+                                r.sec = small_m_slc_load16(r_pri, voff_sc, soff_sc);
+                                const uint32_t sb = (b + sb_phase) >> 3;
+                                if (sb != sb_cached)
+                                {
+                                    sb_cached = sb;
+                                    d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
+                                }
+                                r.pri = d_cached;
+                            }
+                            else
+                            {
+                                r.pri = small_m_slc_load16(r_pri, voff_sc, soff_sc);
+                                r.sec = small_m_slc_load16(r_sec, voff_sc, soff_sc);
+                            }
+                            return r;
+                        };
+                        auto consume6 = [&](unsigned lb, const Q6Raw& raw) __attribute__((always_inline)) {
+                            int32_t dlo[ROWS_PER_TILE];
+                            {
+                                const int32_t w0 = static_cast<int32_t>((raw.ql.x & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.x & 0xFFu));
+                                const int32_t w1 = static_cast<int32_t>((raw.ql.y & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.x >> 8) & 0xFFu));
+                                const int32_t w2 = static_cast<int32_t>((raw.ql.z & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.x >> 16) & 0xFFu));
+                                const int32_t w3 = static_cast<int32_t>((raw.ql.w & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.x >> 24));
+                                #pragma unroll
+                                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                                {
+                                    if (static_cast<unsigned>(r) < tile_rows_live)
+                                    {
+                                        const int4 a0 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1)];
+                                        int32_t dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.x, w0, 0);
+                                        dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.y, w1, dv);
+                                        dv = ::llaminar2::rocm_integer_contract::signedDot4(a0.z, w2, dv);
+                                        dlo[r] = ::llaminar2::rocm_integer_contract::signedDot4(a0.w, w3, dv);
+                                    }
+                                }
+                            }
+                            {
+                                const int32_t w4 = static_cast<int32_t>(((raw.ql.x >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.y & 0xFFu));
+                                const int32_t w5 = static_cast<int32_t>(((raw.ql.y >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.y >> 8) & 0xFFu));
+                                const int32_t w6 = static_cast<int32_t>(((raw.ql.z >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh((raw.qh.y >> 16) & 0xFFu));
+                                const int32_t w7 = static_cast<int32_t>(((raw.ql.w >> 4) & 0x0F0F0F0Fu) | small_m_q6_expand_qh(raw.qh.y >> 24));
+                                const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+                                #pragma unroll
+                                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                                {
+                                    if (static_cast<unsigned>(r) < tile_rows_live)
+                                    {
+                                        const int4 a1 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1) + 1u];
+                                        int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.x, w4, 0);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.y, w5, dhi);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.z, w6, dhi);
+                                        dhi = ::llaminar2::rocm_integer_contract::signedDot4(a1.w, w7, dhi);
+                                        part[r] = rocm_native_quantised_commit_dual_scale_block(
+                                            part[r], dlo[r], dhi, ws.low, ws.high, s_sc[static_cast<unsigned>(r) * 8u + lb]);
+                                    }
+                                }
+                            }
+                        };
+                        // 1-in-flight slc-only Q6_K keeps VGPRs low (0B spills) and MI50 L1D <= 12.3 KB at 8 waves/CU!
+                        #pragma unroll 1
+                        for (unsigned b = cb0; b < cb1; ++b)
+                            consume6(b - cb0, fetch6(b));
+                    }
+                    else
+                    {
+                        struct Q8Raw { uint4 p0; uint4 p1; uint16_t sc; };
+                        auto fetch8 = [&](unsigned b) __attribute__((always_inline)) -> Q8Raw {
+                            const uint32_t soff_w = b * step_w;
+                            const uint32_t soff_sc = b * step_sc;
+                            return {small_m_slc_load4(r_pay, voff_w, soff_w),
+                                    small_m_slc_load4(r_pay, voff_w1, soff_w),
+                                    small_m_slc_load16(r_pri, voff_sc, soff_sc)};
+                        };
+                        auto consume8 = [&](unsigned lb, const Q8Raw& raw) __attribute__((always_inline)) {
+                            const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
+                            #pragma unroll
+                            for (int r = 0; r < ROWS_PER_TILE; ++r)
+                            {
+                                if (static_cast<unsigned>(r) < tile_rows_live)
+                                {
+                                    const int4 a0 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1)];
+                                    const int4 a1 = s_a[static_cast<unsigned>(r) * 16u + (lb << 1) + 1u];
+                                    int32_t d = ::llaminar2::rocm_integer_contract::signedDot4(a0.x, static_cast<int32_t>(raw.p0.x), 0);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.y, static_cast<int32_t>(raw.p0.y), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.z, static_cast<int32_t>(raw.p0.z), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a0.w, static_cast<int32_t>(raw.p0.w), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.x, static_cast<int32_t>(raw.p1.x), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.y, static_cast<int32_t>(raw.p1.y), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.z, static_cast<int32_t>(raw.p1.z), d);
+                                    d = ::llaminar2::rocm_integer_contract::signedDot4(a1.w, static_cast<int32_t>(raw.p1.w), d);
+                                    part[r] = rocm_native_quantised_commit_single_scale_block(
+                                        part[r], d, ws, s_sc[static_cast<unsigned>(r) * 8u + lb]);
+                                }
+                            }
+                        };
+                        Q8Raw rA = fetch8(cb0);
+                        unsigned b = cb0;
+                        if (cb0 + 1u < cb1)
+                        {
+                            Q8Raw rB = fetch8(cb0 + 1u);
+                            #pragma unroll 1
+                            for (; b + 1u < cb1; b += 2u)
+                            {
+                                consume8(b - cb0, rA);
+                                if (b + 2u < cb1) rA = fetch8(b + 2u);
+                                consume8(b + 1u - cb0, rB);
+                                if (b + 3u < cb1) rB = fetch8(b + 3u);
+                            }
+                        }
+                        if (b < cb1)
+                            consume8(b - cb0, rA);
+                    }
+                    __syncthreads();
+                }
+
+                if (kblocks == 1)
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                        total[r] = part[r];
+                }
+                else
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                }
+            }
+
+            if (n_base < N)
+            {
+                float* out_base = projection.output;
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                {
+                    const unsigned row = row_base + r;
+                    if (row >= active_m)
+                        continue;
+                    const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                    float value = total[r];
+                    if constexpr (Fold)
+                        value = destination_fold.applyUpdate(value, out_base, out_idx, static_cast<int>(n_base));
+                    out_base[out_idx] = value;
+                }
+            }
+            return;
+        }
+    }
+#endif
+
+    #pragma unroll 1
+    for (unsigned kb = 0; kb < kblocks; ++kb)
+    {
+        const unsigned b_start = kb * b_per;
+        const unsigned b_end = min(b_start + b_per, blocks_per_row);
+        float part[ROWS_PER_TILE];
+        #pragma unroll
+        for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+            part[tile_row] = 0.0f;
+
+        for (unsigned b = b_start; b < b_end; ++b)
+        {
+            int32_t packed_groups[8];
+            const auto address = ::llaminar2::rocm_native_metadata::blockAddress(meta, b, n, N);
+            const uint8_t* payload = payload_base + address.linear * NATIVE_QUANTISEDTraits<FMT>::payload_bytes;
+            moe_decode_native_quantised_groups<FMT>(payload, packed_groups);
+            const auto words = native_quantised_block_words<FMT>(meta, address);
+
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+            {
+                const unsigned row = row_base + tile_row;
+                if (row >= active_m)
+                    continue;
+                native_quantised_small_m_accumulate_row<FMT>(
+                    part[tile_row], d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise,
+                    row, K, blocks_per_row, b, packed_groups, payload, words);
+            }
+        }
+
+        if (kblocks == 1)
+        {
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+                total[tile_row] = part[tile_row];
+        }
+        else
+        {
+            #pragma unroll
+            for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+                total[tile_row] = rocm_native_quantised_accumulate_rn(total[tile_row], part[tile_row]);
+        }
+    }
+
+    if (n_base < N)
+    {
+        float* out_base = projection.output;
+        #pragma unroll
+        for (int tile_row = 0; tile_row < ROWS_PER_TILE; ++tile_row)
+        {
+            const unsigned row = row_base + tile_row;
+            if (row >= active_m)
+                continue;
+            const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+            float value = total[tile_row];
+            if constexpr (WithBias)
+                value = value + resolved_bias;
+            if constexpr (Fold)
+                value = destination_fold.applyUpdate(value, out_base, out_idx, static_cast<int>(n_base));
+            out_base[out_idx] = value;
+        }
+    }
+}
+
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool HasWork, bool Fold>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N, int K, int kblocks,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const NativeQuantisedSmallMProjection projection{
+        static_cast<unsigned>(N),
+        blockIdx.x * TILE_N + threadIdx.x,
+        d_payload,
+        d_meta,
+        nullptr,
+        d_C_fp32,
+        nullptr};
+    while (rowWork.next(row_first, active_m))
+    {
+        gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, FMT, false, Fold>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection,
+            static_cast<unsigned>(K), static_cast<unsigned>(kblocks),
+            static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), destination_fold);
+    }
+}
+
+/**
+ * @brief Hardware-SPI single-wave `64x1` coalesced-LDS SMEM-A Q6_K fused-KB kernel (`M = 2..16`).
+ *
+ * Launches one wave64 (`64` threads) per live 64-column tile (`grid.x = ceil(N / 64)`), letting the
+ * hardware SPI saturate all CUs evenly with zero orphan tail-wave cliffs across arbitrary `N`, TP
+ * widths, and CU counts. Full tiles issue one 64B-aligned `buffer_load_dwordx4` (`1,024 B`) plus
+ * one 64B-aligned `buffer_load_dwordx2` (`512 B`) into a 16B-aligned 1,536 B LDS scratch via
+ * `ds_write_b128` + `ds_write_b64` and `3x ds_read_b64` (zero barriers, zero cache-line straddles),
+ * paired with a 1 KB `s_qh_lut[256]` and 1-row-ahead software-pipelined `s_load_dwordx8` activation
+ * prefetch (`2,560 B` LDS/CTA, `0B` spills/private, `0-ULP` parity with canonical serial M=1).
+ */
+template <int ROWS_PER_TILE, bool Coded, bool SingleKB, bool HasWork, bool Fold>
+__global__ __launch_bounds__(64)
+void gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N_in, int K_in, int kblocks_in,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    (void)d_sum_A_blockwise;
+    const unsigned N = static_cast<unsigned>(N_in);
+    const unsigned K = static_cast<unsigned>(K_in);
+    const unsigned kblocks = static_cast<unsigned>(kblocks_in);
+    const unsigned blocks_per_row = K >> 5;
+    const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
+
+    const unsigned lane = threadIdx.x & 63u;
+    const unsigned tile = blockIdx.x;
+    const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (tile >= total_tiles64)
+        return;
+
+    __shared__ __align__(16) uint32_t s_w[384];
+    __shared__ uint32_t s_qh_lut[256];
+    #pragma unroll
+    for (unsigned i = lane; i < 256u; i += 64u)
+        s_qh_lut[i] = small_m_q6_expand_qh(i);
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
+    const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
+    const auto* sec_base = static_cast<const uint16_t*>(d_meta.secondary);
+    const SmallMSlcRsrc r_sec = sec_base ? small_m_make_slc_rsrc(sec_base) : r_pri;
+    const uint32_t sb_phase = d_meta.superblock_phase;
+    const uint32_t step_w = N * 24u;
+    const uint32_t step_sc = N * 2u;
+
+    const unsigned col0 = tile << 6;
+    const unsigned n_base = col0 + lane;
+    const unsigned n = (n_base < N) ? n_base : (N - 1u);
+    const bool full = (col0 + 64u <= N);
+    const uint32_t c_base = col0 * 24u;
+    const uint32_t cv_lo = full ? (c_base + (lane << 4)) : (n * 24u);
+    const uint32_t cv_hi = full ? (c_base + 1024u + (lane << 3)) : (n * 24u + 16u);
+    const uint32_t voff_sc = n * 2u;
+
+    // Stage `ProjectionRowWork` spans in LDS before entering the K-loop so ZERO cursor
+    // SGPRs stay live across decoder lifetimes (eliminates 90+ SGPR spills on HasWork=true).
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+        int rf, am;
+        while (rowWork.next(rf, am))
+        {
+            if (hw_span_count >= 16)
+                __builtin_trap();
+            if (lane == 0u)
+            {
+                s_hw_first[hw_span_count] = rf;
+                s_hw_end[hw_span_count] = am;
+            }
+            ++hw_span_count;
+        }
+        if (hw_span_count == 0)
+            return;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
+    int row_first, active_m_i;
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    while (nextSpan())
+    {
+        const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
+        const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
+        const unsigned tile_rows_live = (row_base < active_m)
+            ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+        if (tile_rows_live == 0u)
+            continue;
+        const unsigned max_live_offset = tile_rows_live - 1u;
+        // Bit r is 1 iff advancing from row r to row r+1 stays within tile_rows_live (1 SGPR total).
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
+
+        float part[ROWS_PER_TILE];
+        float total[SingleKB ? 1 : ROWS_PER_TILE];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_TILE; ++r)
+        {
+            part[r] = 0.0f;
+            if constexpr (!SingleKB)
+                total[r] = 0.0f;
+        }
+
+        uint32_t pw = 0u;
+        uint32_t ps = 0u;
+        uint32_t sb_cached = 0xFFFFFFFFu;
+        uint16_t d_cached = 0u;
+        unsigned in_part = 0u;
+        unsigned completed_parts = 0u;
+
+        struct Q6Raw64 { uint4 w0; uint2 w1; uint16_t pri; uint16_t sec; };
+        auto fetchW = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw64 {
+            Q6Raw64 q;
+            q.w0 = small_m_nt_load4(r_pay, cv_lo, pw);
+            q.w1 = small_m_nt_load2(r_pay, cv_hi, pw);
+            if constexpr (Coded)
+            {
+                q.sec = small_m_slc_load16(r_pri, voff_sc, ps);
+                const uint32_t sb = static_cast<uint32_t>(
+                    __builtin_amdgcn_readfirstlane(static_cast<int>((b + sb_phase) >> 3)));
+                if (sb != sb_cached)
+                {
+                    sb_cached = sb;
+                    d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
+                }
+                q.pri = d_cached;
+            }
+            else
+            {
+                q.pri = small_m_slc_load16(r_pri, voff_sc, ps);
+                q.sec = small_m_slc_load16(r_sec, voff_sc, ps);
+            }
+            pw += step_w;
+            ps += step_sc;
+            return q;
+        };
+
+        auto consumeW = [&](unsigned b, const Q6Raw64& raw) __attribute__((always_inline)) {
+            uint32_t ql0, ql1, ql2, ql3, qh0, qh1;
+            if (full)
+            {
+                using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+                using RawU32x2 = uint32_t __attribute__((ext_vector_type(2)));
+                reinterpret_cast<RawU32x4*>(s_w)[lane] = {raw.w0.x, raw.w0.y, raw.w0.z, raw.w0.w};
+                reinterpret_cast<RawU32x2*>(s_w + 256u)[lane] = {raw.w1.x, raw.w1.y};
+                asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                const RawU32x2* rp2 = reinterpret_cast<const RawU32x2*>(s_w) + lane * 3u;
+                const RawU32x2 t0 = rp2[0];
+                const RawU32x2 t1 = rp2[1];
+                const RawU32x2 t2 = rp2[2];
+                ql0 = t0[0]; ql1 = t0[1]; ql2 = t1[0]; ql3 = t1[1]; qh0 = t2[0]; qh1 = t2[1];
+            }
+            else
+            {
+                ql0 = raw.w0.x; ql1 = raw.w0.y; ql2 = raw.w0.z; ql3 = raw.w0.w;
+                qh0 = raw.w1.x; qh1 = raw.w1.y;
+            }
+
+            const int32_t w0 = static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | s_qh_lut[qh0 & 0xFFu]);
+            const int32_t w1 = static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 8) & 0xFFu]);
+            const int32_t w2 = static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 16) & 0xFFu]);
+            const int32_t w3 = static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | s_qh_lut[qh0 >> 24]);
+            const int32_t w4 = static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 & 0xFFu]);
+            const int32_t w5 = static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 8) & 0xFFu]);
+            const int32_t w6 = static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 16) & 0xFFu]);
+            const int32_t w7 = static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 >> 24]);
+            const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+
+            // 1-row-ahead software-pipelined SMEM-A via direct advancing row pointers: hides row r+1's
+            // s_load_dwordx8 latency behind row r's 8x v_dot4 + dual-scale FP32 commit. Opaque `m`
+            // keeps LLVM from LICM-hoisting 30 per-row stride SGPRs out of the K-loop (SS=0).
+            const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+            const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+            uint32_t m = row_step_mask;
+            asm volatile("" : "+s"(m));
+            SmallMSmemI8 a_cur = small_m_smem_load_a8_ptr(a_ptr);
+            float as_cur = small_m_smem_load_f32_ptr(as_ptr);
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            {
+                SmallMSmemI8 a_nxt;
+                float as_nxt = 0.0f;
+                if (r + 1 < ROWS_PER_TILE)
+                {
+                    const bool adv = (m & 1u) != 0u;
+                    m >>= 1;
+                    a_ptr += adv ? K : 0u;
+                    as_ptr += adv ? blocks_per_row : 0u;
+                    a_nxt = small_m_smem_load_a8_ptr(a_ptr);
+                    as_nxt = small_m_smem_load_f32_ptr(as_ptr);
+                }
+
+                // Interleave dlo/dhi accumulators to hide 4-cycle Vega20 v_dot4 RAW latency (bit-exact).
+                int32_t dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.x, w0, 0);
+                int32_t dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.x, w4, 0);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.y, w1, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.y, w5, dhi);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.z, w2, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.z, w6, dhi);
+                dlo = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.lo.w, w3, dlo);
+                dhi = ::llaminar2::rocm_integer_contract::signedDot4(a_cur.hi.w, w7, dhi);
+                part[r] = rocm_native_quantised_commit_dual_scale_block(
+                    part[r], dlo, dhi, ws.low, ws.high, as_cur);
+
+                asm volatile("" : "+v"(part[r]) :: "memory");
+                if (r + 1 < ROWS_PER_TILE)
+                {
+                    a_cur = a_nxt;
+                    as_cur = as_nxt;
+                }
+            }
+
+            if constexpr (!SingleKB)
+            {
+                // SingleKB == false is dispatched exclusively for kblocks > 1.
+                ++in_part;
+                if (in_part == b_per || b + 1u == blocks_per_row)
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                    {
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                        part[r] = 0.0f;
+                    }
+                    in_part = 0u;
+                    ++completed_parts;
+                }
+            }
+        };
+
+        if (blocks_per_row > 0u)
+        {
+            Q6Raw64 cur = fetchW(0u);
+            #pragma unroll 1
+            for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
+            {
+                const Q6Raw64 nxt = fetchW(b + 1u);
+                consumeW(b, cur);
+                cur = nxt;
+            }
+            consumeW(blocks_per_row - 1u, cur);
+        }
+
+        if constexpr (!SingleKB)
+        {
+            if (kblocks > 1u && completed_parts < kblocks)
+            {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                    total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+            }
+        }
+
+        if (n_base < N)
+        {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            {
+                if (static_cast<unsigned>(r) >= tile_rows_live)
+                    break;
+                const unsigned row = row_base + static_cast<unsigned>(r);
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                float value;
+                if constexpr (SingleKB)
+                    value = part[r];
+                else
+                    value = total[r];
+                if constexpr (Fold)
+                    value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = value;
+            }
+        }
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C_fp32;
+    (void)d_scale_A_blockwise; (void)d_sum_A_blockwise;
+    (void)N_in; (void)K_in; (void)kblocks_in; (void)rows; (void)work; (void)destination_fold;
+    __builtin_trap();
+#endif
+}
+
+/**
+ * @brief Hardware-SPI single-wave `64x1` coalesced-LDS SMEM-A Q8_0 fused-KB kernel (`M = 2..16`).
+ *
+ * Launches one wave64 (`64` threads) per live 64-column tile (`grid.x = ceil(N / 64)`), letting the
+ * hardware SPI keep all CUs 100% fed with zero tail-wave cliffs and zero SGPR spills across arbitrary
+ * `N`, TP widths, and CU counts. Uses two 100%-coalesced `buffer_load_dwordx4` (`2 x 1,024 B`) into
+ * a 16B-aligned 2 KB LDS scratch via `2x ds_write_b128` + `2x ds_read_b128` (zero barriers), paired
+ * with 2-row SMEM-A Scalar K-Cache windows (`0B` spills/private, `0-ULP` parity with serial M=1).
+ */
+template <int ROWS_PER_TILE, bool SingleKB, bool HasWork, bool Fold>
+__global__ __launch_bounds__(64)
+void gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N_in, int K_in, int kblocks_in,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    (void)d_sum_A_blockwise;
+    const unsigned N = static_cast<unsigned>(N_in);
+    const unsigned K = static_cast<unsigned>(K_in);
+    const unsigned kblocks = static_cast<unsigned>(kblocks_in);
+    const unsigned blocks_per_row = K >> 5;
+    const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
+
+    const unsigned lane = threadIdx.x & 63u;
+    const unsigned tile = blockIdx.x;
+    const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (tile >= total_tiles64)
+        return;
+
+    const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
+    const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
+    const uint32_t step_w = N * 32u;
+    const uint32_t step_sc = N * 2u;
+
+    constexpr bool TotalInLds = (!SingleKB && ROWS_PER_TILE == 16);
+    __shared__ __align__(16) uint32_t s_w[512];
+    __shared__ float s_total[TotalInLds ? (ROWS_PER_TILE * 64) : 1];
+
+    const unsigned col0 = tile << 6;
+    const unsigned n_base = col0 + lane;
+    const unsigned n = (n_base < N) ? n_base : (N - 1u);
+    const unsigned c_lo = min(col0 + (lane >> 1), N - 1u);
+    const unsigned c_hi = min(col0 + 32u + (lane >> 1), N - 1u);
+    const uint32_t cv0 = c_lo * 32u + ((lane & 1u) << 4);
+    const uint32_t cv1 = c_hi * 32u + ((lane & 1u) << 4);
+    const uint32_t voff_sc = n * 2u;
+
+    // Stage `ProjectionRowWork` spans in LDS before entering the K-loop so ZERO cursor
+    // SGPRs stay live across decoder lifetimes (eliminates 90+ SGPR spills on HasWork=true).
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+        int rf, am;
+        while (rowWork.next(rf, am))
+        {
+            if (hw_span_count >= 16)
+                __builtin_trap();
+            if (lane == 0u)
+            {
+                s_hw_first[hw_span_count] = rf;
+                s_hw_end[hw_span_count] = am;
+            }
+            ++hw_span_count;
+        }
+        if (hw_span_count == 0)
+            return;
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
+    int row_first, active_m_i;
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    while (nextSpan())
+    {
+        const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
+        const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
+        const unsigned tile_rows_live = (row_base < active_m)
+            ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+        if (tile_rows_live == 0u)
+            continue;
+        const unsigned max_live_offset = tile_rows_live - 1u;
+        // Bit r is 1 iff advancing from row r to row r+1 stays within tile_rows_live (1 SGPR total).
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
+
+        float part[ROWS_PER_TILE];
+        float total[(SingleKB || TotalInLds) ? 1 : ROWS_PER_TILE];
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_TILE; ++r)
+        {
+            part[r] = 0.0f;
+            if constexpr (TotalInLds)
+                s_total[static_cast<unsigned>(r) * 64u + lane] = 0.0f;
+            else if constexpr (!SingleKB)
+                total[r] = 0.0f;
+        }
+        unsigned in_part = 0u;
+        unsigned completed_parts = 0u;
+        uint32_t pw = 0u;
+        uint32_t ps = 0u;
+
+        struct Q8Raw64
+        {
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0, b1, b2, b3;
+            uint16_t sc;
+        };
+        auto fetchW = [&]() __attribute__((always_inline)) -> Q8Raw64 {
+            const uint4 w0 = small_m_nt_load4(r_pay, cv0, pw);
+            const uint4 w1 = small_m_nt_load4(r_pay, cv1, pw);
+            const uint16_t sc = small_m_slc_load16(r_pri, voff_sc, ps);
+            pw += step_w;
+            ps += step_sc;
+            return Q8Raw64{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, sc};
+        };
+
+        auto consumeW = [&](unsigned b, const Q8Raw64& raw) __attribute__((always_inline)) {
+            using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+            reinterpret_cast<RawU32x4*>(s_w)[lane] = {raw.a0, raw.a1, raw.a2, raw.a3};
+            reinterpret_cast<RawU32x4*>(s_w + 256u)[lane] = {raw.b0, raw.b1, raw.b2, raw.b3};
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            const RawU32x4* r4 = reinterpret_cast<const RawU32x4*>(s_w) + (lane << 1);
+            const RawU32x4 wl = r4[0];
+            const RawU32x4 wh = r4[1];
+            const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
+            // Pair two rows per SMEM fetch window via direct advancing row pointers to overlap
+            // K-cache latency with v_dot4. Opaque `m` prevents LLVM from LICM-hoisting 30 per-row
+            // stride SGPRs out of the K-loop (keeps S<=60, SS=0 across M=2..16).
+            static_assert((ROWS_PER_TILE % 2) == 0, "64x1 small-M requires even ROWS_PER_TILE");
+            const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+            const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+            uint32_t m = row_step_mask;
+            asm volatile("" : "+s"(m));
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; r += 2)
+            {
+                const SmallMSmemI8 a0 = small_m_smem_load_a8_ptr(a_ptr);
+                const float as0 = small_m_smem_load_f32_ptr(as_ptr);
+                const bool adv0 = (m & 1u) != 0u;
+                m >>= 1;
+                a_ptr += adv0 ? K : 0u;
+                as_ptr += adv0 ? blocks_per_row : 0u;
+                const SmallMSmemI8 a1 = small_m_smem_load_a8_ptr(a_ptr);
+                const float as1 = small_m_smem_load_f32_ptr(as_ptr);
+                if (r + 2 < ROWS_PER_TILE)
+                {
+                    const bool adv1 = (m & 1u) != 0u;
+                    m >>= 1;
+                    a_ptr += adv1 ? K : 0u;
+                    as_ptr += adv1 ? blocks_per_row : 0u;
+                }
+
+                // Interleave row pair d0/d1 dot4 chains to hide 4-cycle Vega20 v_dot4 RAW latency.
+                int32_t d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, static_cast<int32_t>(wl[0]), 0);
+                int32_t d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, static_cast<int32_t>(wl[0]), 0);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, static_cast<int32_t>(wl[1]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, static_cast<int32_t>(wl[1]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, static_cast<int32_t>(wl[2]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, static_cast<int32_t>(wl[2]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, static_cast<int32_t>(wl[3]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, static_cast<int32_t>(wl[3]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, static_cast<int32_t>(wh[0]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, static_cast<int32_t>(wh[0]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, static_cast<int32_t>(wh[1]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, static_cast<int32_t>(wh[1]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, static_cast<int32_t>(wh[2]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, static_cast<int32_t>(wh[2]), d1);
+                d0 = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, static_cast<int32_t>(wh[3]), d0);
+                d1 = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, static_cast<int32_t>(wh[3]), d1);
+                part[r] = rocm_native_quantised_commit_single_scale_block(part[r], d0, ws, as0);
+                part[r + 1] = rocm_native_quantised_commit_single_scale_block(part[r + 1], d1, ws, as1);
+
+                asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]));
+            }
+            if constexpr (!SingleKB)
+            {
+                // SingleKB == false is dispatched exclusively for kblocks > 1.
+                ++in_part;
+                if (in_part == b_per || b + 1u == blocks_per_row)
+                {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; ++r)
+                    {
+                        if constexpr (TotalInLds)
+                        {
+                            const unsigned idx = static_cast<unsigned>(r) * 64u + lane;
+                            s_total[idx] = rocm_native_quantised_accumulate_rn(s_total[idx], part[r]);
+                        }
+                        else
+                        {
+                            total[r] = rocm_native_quantised_accumulate_rn(total[r], part[r]);
+                        }
+                        part[r] = 0.0f;
+                    }
+                    in_part = 0u;
+                    ++completed_parts;
+                }
+            }
+        };
+
+        if (blocks_per_row > 0u)
+        {
+            Q8Raw64 cur = fetchW();
+            #pragma unroll 1
+            for (unsigned b = 0u; b + 1u < blocks_per_row; ++b)
+            {
+                const Q8Raw64 nxt = fetchW();
+                consumeW(b, cur);
+                cur = nxt;
+            }
+            consumeW(blocks_per_row - 1u, cur);
+        }
+
+        if constexpr (!SingleKB)
+        {
+            if (kblocks > 1u && completed_parts < kblocks)
+            {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                {
+                    if constexpr (TotalInLds)
+                    {
+                        const unsigned idx = static_cast<unsigned>(r) * 64u + lane;
+                        s_total[idx] = rocm_native_quantised_accumulate_rn(s_total[idx], 0.0f);
+                    }
+                    else
+                    {
+                        total[r] = rocm_native_quantised_accumulate_rn(total[r], 0.0f);
+                    }
+                }
+            }
+        }
+
+        if (n_base < N)
+        {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+            {
+                if (static_cast<unsigned>(r) >= tile_rows_live)
+                    break;
+                const unsigned row = row_base + static_cast<unsigned>(r);
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                float value;
+                if constexpr (SingleKB)
+                    value = part[r];
+                else if constexpr (TotalInLds)
+                    value = s_total[static_cast<unsigned>(r) * 64u + lane];
+                else
+                    value = total[r];
+                if constexpr (Fold)
+                    value = destination_fold.applyUpdate(value, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = value;
+            }
+        }
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C_fp32;
+    (void)d_scale_A_blockwise; (void)d_sum_A_blockwise;
+    (void)N_in; (void)K_in; (void)kblocks_in; (void)rows; (void)work; (void)destination_fold;
+    __builtin_trap();
+#endif
+}
+
+/**
+ * @brief Persistent CU-grid 16-wave (1 wave per K-partition) GFX906 small-M Q8_0 kernel
+ *        (`M = 4..16`, `2 <= kb <= 16`, arbitrary `total_tiles64 >= 32`).
+ *
+ * Uses a CU-sized persistent tile grid (`min(total_tiles64, compute_units)` CTAs x `1024T`) with
+ * coalesced `cv0/cv1` `s_w` staging, 2-row interleaved `v_dot4` + post-issue SMEM prefetch
+ * (`accPairFixSM`), and single-pass `Fold16` (`64 KB` 16-slot when `!HasWork`, `61.4 KB` 15-slot
+ * self-owned when `HasWork`), keeping `V <= 56, PRIV = 0` (`4 waves/SIMD = 16 waves/CU`) and strict
+ * `0-ULP` ascending `p = 0..kb-1` reduction equivalence across `N = 2560`, `10240`, `62080`, `248320`.
+ */
+template <int ROWS_PER_TILE, bool HasWork, bool Fold>
+__global__ __launch_bounds__(1024, 1)
+void gemv_native_quantised_small_m_q8_64x16w_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N_in, int K_in, int kblocks_in,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    (void)d_sum_A_blockwise;
+    static_assert((ROWS_PER_TILE % 2) == 0 && ROWS_PER_TILE <= 16);
+    const unsigned N = static_cast<unsigned>(N_in);
+    const unsigned K = static_cast<unsigned>(K_in);
+    const unsigned kblocks = static_cast<unsigned>(kblocks_in);
+    const unsigned blocks_per_row = K >> 5;
+    const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+    const unsigned lane = tid & 63u;
+    const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (blockIdx.x >= total_tiles64)
+        return;
+
+    constexpr bool kUse15SlotFold = (ROWS_PER_TILE == 16) && HasWork;
+    constexpr int kFoldSlots = kUse15SlotFold ? 15 : 16;
+    union alignas(16) SharedBank
+    {
+        uint32_t s_w[16][512];                        // 32,768 B (2 KB/wave, zero inter-wave barriers in K-loop)
+        float s_fold[ROWS_PER_TILE][kFoldSlots][64];  // 65,536 B (16x16 !HasWork) / 61,440 B (16x15 HasWork) / <=32,768 B (M<=8)
+    };
+    __shared__ SharedBank sh;
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+
+    const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
+    const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
+    const uint32_t step_w = N * 32u;
+    const uint32_t step_sc = N * 2u;
+
+    const unsigned b_start = wave * b_per;
+    const unsigned b_end = (wave < kblocks && b_start < blocks_per_row)
+        ? min(b_start + b_per, blocks_per_row) : b_start;
+
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        if (wave == 0u)
+        {
+            auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+            int rf, am;
+            while (rowWork.next(rf, am))
+            {
+                if (hw_span_count >= 16)
+                    __builtin_trap();
+                if (lane == 0u)
+                {
+                    s_hw_first[hw_span_count] = rf;
+                    s_hw_end[hw_span_count] = am;
+                }
+                ++hw_span_count;
+            }
+        }
+        __shared__ int s_hw_cnt;
+        if (tid == 0u)
+            s_hw_cnt = hw_span_count;
+        __syncthreads();
+        hw_span_count = __builtin_amdgcn_readfirstlane(s_hw_cnt);
+        if (hw_span_count == 0)
+            return;
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
+    int row_first, active_m_i;
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    uint32_t* const my_sw = sh.s_w[wave];
+    const unsigned grid_x = gridDim.x;
+
+    while (nextSpan())
+    {
+        const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
+        const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
+        const unsigned tile_rows_live = (row_base < active_m)
+            ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+        if (tile_rows_live == 0u)
+            continue;
+        const unsigned max_live_offset = tile_rows_live - 1u;
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
+
+        #pragma unroll 1
+        for (unsigned tile = blockIdx.x; tile < total_tiles64; tile += grid_x)
+        {
+            const unsigned col0 = tile << 6;
+            const unsigned n_base = col0 + lane;
+            const unsigned c_lo = min(col0 + (lane >> 1), N - 1u);
+            const unsigned c_hi = min(col0 + 32u + (lane >> 1), N - 1u);
+            const uint32_t cv0 = c_lo * 32u + ((lane & 1u) << 4);
+            const uint32_t cv1 = c_hi * 32u + ((lane & 1u) << 4);
+            const uint32_t voff_sc = ((n_base < N) ? n_base : (N - 1u)) * 2u;
+
+            float part[ROWS_PER_TILE];
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+                part[r] = 0.0f;
+
+            if (b_start < b_end)
+            {
+                uint32_t pw = b_start * step_w;
+                uint32_t ps = b_start * step_sc;
+                struct Q8Raw { uint32_t a0, a1, a2, a3, b0, b1, b2, b3; uint16_t sc; };
+                auto fetchW = [&]() __attribute__((always_inline)) -> Q8Raw {
+                    const uint4 w0 = small_m_nt_load4(r_pay, cv0, pw);
+                    const uint4 w1 = small_m_nt_load4(r_pay, cv1, pw);
+                    const uint16_t sc = small_m_slc_load16(r_pri, voff_sc, ps);
+                    pw += step_w;
+                    ps += step_sc;
+                    return Q8Raw{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, sc};
+                };
+                auto stageAndDot = [&](unsigned b, const Q8Raw& raw, bool has_nxt, Q8Raw& nxt_out) __attribute__((always_inline)) {
+                    reinterpret_cast<RawU32x4*>(my_sw)[lane] = {raw.a0, raw.a1, raw.a2, raw.a3};
+                    reinterpret_cast<RawU32x4*>(my_sw + 256u)[lane] = {raw.b0, raw.b1, raw.b2, raw.b3};
+                    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                    const RawU32x4* r4 = reinterpret_cast<const RawU32x4*>(my_sw) + (lane << 1);
+                    const RawU32x4 wl = r4[0];
+                    const RawU32x4 wh = r4[1];
+                    const float ws = rocm_native_quantised_load_single_weight_scale<NATIVE_QUANTISED_Q8_0>(raw.sc, 0);
+                    if (has_nxt)
+                        nxt_out = fetchW();
+
+                    const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+                    const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+                    uint32_t m = row_step_mask;
+                    asm volatile("" : "+s"(m));
+                    SmallMSmemI8 a0 = small_m_smem_load_a8_ptr(a_ptr);
+                    float as0 = small_m_smem_load_f32_ptr(as_ptr);
+                    {
+                        const bool adv0 = (m & 1u) != 0u;
+                        m >>= 1;
+                        a_ptr += adv0 ? K : 0u;
+                        as_ptr += adv0 ? blocks_per_row : 0u;
+                    }
+                    SmallMSmemI8 a1 = small_m_smem_load_a8_ptr(a_ptr);
+                    float as1 = small_m_smem_load_f32_ptr(as_ptr);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; r += 2)
+                    {
+                        int32_t d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, static_cast<int32_t>(wl[0]), 0);
+                        int32_t d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, static_cast<int32_t>(wh[0]), 0);
+                        int32_t d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, static_cast<int32_t>(wl[0]), 0);
+                        int32_t d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, static_cast<int32_t>(wh[0]), 0);
+                        __builtin_amdgcn_sched_barrier(0);
+                        SmallMSmemI8 na0{}, na1{};
+                        float nas0 = 0.0f, nas1 = 0.0f;
+                        if (r + 2 < ROWS_PER_TILE)
+                        {
+                            const bool adv1 = (m & 1u) != 0u;
+                            m >>= 1;
+                            a_ptr += adv1 ? K : 0u;
+                            as_ptr += adv1 ? blocks_per_row : 0u;
+                            na0 = small_m_smem_load_a8_ptr(a_ptr);
+                            nas0 = small_m_smem_load_f32_ptr(as_ptr);
+                            const bool adv2 = (m & 1u) != 0u;
+                            m >>= 1;
+                            a_ptr += adv2 ? K : 0u;
+                            as_ptr += adv2 ? blocks_per_row : 0u;
+                            na1 = small_m_smem_load_a8_ptr(a_ptr);
+                            nas1 = small_m_smem_load_f32_ptr(as_ptr);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, static_cast<int32_t>(wl[1]), d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, static_cast<int32_t>(wh[1]), d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, static_cast<int32_t>(wl[1]), d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, static_cast<int32_t>(wh[1]), d1b);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, static_cast<int32_t>(wl[2]), d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, static_cast<int32_t>(wh[2]), d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, static_cast<int32_t>(wl[2]), d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, static_cast<int32_t>(wh[2]), d1b);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, static_cast<int32_t>(wl[3]), d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, static_cast<int32_t>(wh[3]), d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, static_cast<int32_t>(wl[3]), d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, static_cast<int32_t>(wh[3]), d1b);
+                        part[r] = rocm_native_quantised_commit_single_scale_block(part[r], d0a + d0b, ws, as0);
+                        part[r + 1] = rocm_native_quantised_commit_single_scale_block(part[r + 1], d1a + d1b, ws, as1);
+                        asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]));
+                        a0 = na0; as0 = nas0; a1 = na1; as1 = nas1;
+                    }
+                };
+                Q8Raw cur = fetchW();
+                #pragma unroll 1
+                for (unsigned b = b_start; b < b_end; ++b)
+                {
+                    Q8Raw nxt{};
+                    const bool has_nxt = (b + 1u < b_end);
+                    stageAndDot(b, cur, has_nxt, nxt);
+                    cur = nxt;
+                }
+            }
+
+            // Single-pass exact ascending p = 0..kblocks-1 fold in unioned LDS (16-slot !HasWork / 15-slot HasWork).
+            __syncthreads();
+            float self_acc = 0.0f;
+            float* const fold_base = &sh.s_fold[0][0][0];
+            if (wave < kblocks)
+            {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                {
+                    if constexpr (kUse15SlotFold)
+                    {
+                        if (static_cast<unsigned>(r) == wave)
+                            self_acc = part[r];
+                        else
+                            fold_base[(r * 15 + ((wave < static_cast<unsigned>(r)) ? wave : (wave - 1u))) * 64u + lane] = part[r];
+                    }
+                    else
+                    {
+                        sh.s_fold[r][wave][lane] = part[r];
+                    }
+                }
+            }
+            __syncthreads();
+            if (wave < tile_rows_live && n_base < N)
+            {
+                float total = 0.0f;
+                if constexpr (kUse15SlotFold)
+                {
+                    const float* const fp = fold_base + wave * (15u * 64u) + lane;
+                    #pragma unroll
+                    for (unsigned pi = 0u; pi < 16u; pi += 4u)
+                    {
+                        const unsigned s0 = (pi + 0u < wave) ? (pi + 0u) : ((pi + 0u > wave) ? (pi - 1u) : 0u);
+                        const unsigned s1 = (pi + 1u < wave) ? (pi + 1u) : ((pi + 1u > wave) ? (pi + 0u) : 0u);
+                        const unsigned s2 = (pi + 2u < wave) ? (pi + 2u) : ((pi + 2u > wave) ? (pi + 1u) : 0u);
+                        const unsigned s3 = (pi + 3u < wave) ? (pi + 3u) : ((pi + 3u > wave) ? (pi + 2u) : 0u);
+                        float fv0 = fp[s0 * 64u], fv1 = fp[s1 * 64u], fv2 = fp[s2 * 64u], fv3 = fp[s3 * 64u];
+                        asm volatile("" : "+v"(fv0), "+v"(fv1), "+v"(fv2), "+v"(fv3));
+                        if (pi + 0u == wave) fv0 = self_acc;
+                        if (pi + 1u == wave) fv1 = self_acc;
+                        if (pi + 2u == wave) fv2 = self_acc;
+                        if (pi + 3u == wave) fv3 = self_acc;
+                        if (pi + 0u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv0);
+                        if (pi + 1u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv1);
+                        if (pi + 2u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv2);
+                        if (pi + 3u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv3);
+                    }
+                }
+                else
+                {
+                    #pragma unroll
+                    for (unsigned p = 0u; p < 16u; ++p)
+                    {
+                        if (p < kblocks)
+                            total = rocm_native_quantised_accumulate_rn(total, sh.s_fold[wave][p][lane]);
+                    }
+                }
+                const unsigned row = row_base + wave;
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                if constexpr (Fold)
+                    total = destination_fold.applyUpdate(total, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = total;
+            }
+            if (tile + grid_x < total_tiles64)
+                __syncthreads();
+        }
+        if constexpr (HasWork)
+            __syncthreads();
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C_fp32;
+    (void)d_scale_A_blockwise; (void)d_sum_A_blockwise;
+    (void)N_in; (void)K_in; (void)kblocks_in; (void)rows; (void)work; (void)destination_fold;
+    __builtin_trap();
+#endif
+}
+
+/**
+ * @brief Persistent CU-grid 16-wave (1 wave per K-partition) GFX906 small-M Q6_K kernel
+ *        (`M = 4..16`, `2 <= kb <= 16`, arbitrary `total_tiles64 >= 32`).
+ *
+ * Uses a CU-sized persistent tile grid (`min(total_tiles64, compute_units)` CTAs x `1024T`) with
+ * `1x` `s_qh_lut[256]` init, coalesced `cv_lo/cv_hi` `s_w` staging, 2-row interleaved `v_dot4` +
+ * post-issue SMEM prefetch (`accPairFixSM`), and single-pass 15-slot self-owned `Fold16` (`61.4 KB` +
+ * `1 KB` LUT = `62.5 KB <= 64 KB`), keeping `V <= 64, PRIV = 0` and strict `0-ULP` parity.
+ */
+template <int ROWS_PER_TILE, bool Coded, bool HasWork, bool Fold>
+__global__ __launch_bounds__(1024, 1)
+void gemv_native_quantised_small_m_q6k_64x16w_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const uint8_t* __restrict__ d_payload,
+    const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+    float* __restrict__ d_C_fp32,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    int N_in, int K_in, int kblocks_in,
+    llaminar2::DeviceRowRange rows, llaminar2::ProjectionRowWork work,
+    llaminar2::rocm::ROCmFP32DestinationFold destination_fold)
+{
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__) && defined(__clang__)
+    (void)d_sum_A_blockwise;
+    static_assert((ROWS_PER_TILE % 2) == 0 && ROWS_PER_TILE <= 16);
+    const unsigned N = static_cast<unsigned>(N_in);
+    const unsigned K = static_cast<unsigned>(K_in);
+    const unsigned kblocks = static_cast<unsigned>(kblocks_in);
+    const unsigned blocks_per_row = K >> 5;
+    const unsigned b_per = (blocks_per_row + kblocks - 1u) / kblocks;
+
+    const unsigned tid = threadIdx.x;
+    const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6)));
+    const unsigned lane = tid & 63u;
+    const unsigned total_tiles64 = (N + 63u) >> 6;
+    if (blockIdx.x >= total_tiles64)
+        return;
+
+    constexpr bool kUse15SlotFold = (ROWS_PER_TILE == 16);
+    constexpr int kFoldSlots = kUse15SlotFold ? 15 : 16;
+    union alignas(16) SharedBank
+    {
+        uint32_t s_w[16][384];                        // 24,576 B (1.5 KB/wave)
+        float s_fold[ROWS_PER_TILE][kFoldSlots][64];  // 61,440 B (M=16) / <= 32,768 B (M<=8)
+    };
+    __shared__ SharedBank sh;
+    __shared__ uint32_t s_qh_lut[256];
+    __shared__ int s_hw_first[HasWork ? 16 : 1];
+    __shared__ int s_hw_end[HasWork ? 16 : 1];
+
+    if (tid < 256u)
+        s_qh_lut[tid] = small_m_q6_expand_qh(tid);
+
+    const SmallMSlcRsrc r_pay = small_m_make_slc_rsrc(d_payload);
+    const SmallMSlcRsrc r_pri = small_m_make_slc_rsrc(d_meta.primary);
+    const auto* sec_base = static_cast<const uint16_t*>(d_meta.secondary);
+    const SmallMSlcRsrc r_sec = sec_base ? small_m_make_slc_rsrc(sec_base) : r_pri;
+    const uint32_t sb_phase = d_meta.superblock_phase;
+    const uint32_t step_w = N * 24u;
+    const uint32_t step_sc = N * 2u;
+
+    const unsigned b_start = wave * b_per;
+    const unsigned b_end = (wave < kblocks && b_start < blocks_per_row)
+        ? min(b_start + b_per, blocks_per_row) : b_start;
+
+    int hw_span_count = 0;
+    if constexpr (HasWork)
+    {
+        if (wave == 0u)
+        {
+            auto rowWork = llaminar2::projectionCursorFor<true>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+            int rf, am;
+            while (rowWork.next(rf, am))
+            {
+                if (hw_span_count >= 16)
+                    __builtin_trap();
+                if (lane == 0u)
+                {
+                    s_hw_first[hw_span_count] = rf;
+                    s_hw_end[hw_span_count] = am;
+                }
+                ++hw_span_count;
+            }
+        }
+        __shared__ int s_hw_cnt;
+        if (tid == 0u)
+            s_hw_cnt = hw_span_count;
+        __syncthreads();
+        hw_span_count = __builtin_amdgcn_readfirstlane(s_hw_cnt);
+        if (hw_span_count == 0)
+            return;
+    }
+    else
+    {
+        __syncthreads();
+    }
+
+    auto legacyWork = llaminar2::projectionCursorFor<false>(work, rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int hw_span_idx = 0;
+    int row_first, active_m_i;
+    auto nextSpan = [&]() __attribute__((always_inline)) -> bool {
+        if constexpr (HasWork)
+        {
+            if (hw_span_idx >= hw_span_count)
+                return false;
+            row_first = __builtin_amdgcn_readfirstlane(s_hw_first[hw_span_idx]);
+            active_m_i = __builtin_amdgcn_readfirstlane(s_hw_end[hw_span_idx]);
+            ++hw_span_idx;
+            return true;
+        }
+        else
+        {
+            return legacyWork.next(row_first, active_m_i);
+        }
+    };
+
+    using RawU32x4 = uint32_t __attribute__((ext_vector_type(4)));
+    using RawU32x2 = uint32_t __attribute__((ext_vector_type(2)));
+    uint32_t* const my_sw = sh.s_w[wave];
+    const unsigned grid_x = gridDim.x;
+
+    while (nextSpan())
+    {
+        const unsigned row_base = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(row_first));
+        const unsigned active_m = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(active_m_i));
+        const unsigned tile_rows_live = (row_base < active_m)
+            ? min(static_cast<unsigned>(ROWS_PER_TILE), active_m - row_base) : 0u;
+        if (tile_rows_live == 0u)
+            continue;
+        const unsigned max_live_offset = tile_rows_live - 1u;
+        const uint32_t row_step_mask = (1u << max_live_offset) - 1u;
+        const size_t base_row_blk = static_cast<size_t>(row_base) * static_cast<size_t>(blocks_per_row);
+        const int8_t* const a_tile_base = d_A_int8 + (base_row_blk << 5);
+        const float* const as_tile_base = d_scale_A_blockwise + base_row_blk;
+
+        #pragma unroll 1
+        for (unsigned tile = blockIdx.x; tile < total_tiles64; tile += grid_x)
+        {
+            const unsigned col0 = tile << 6;
+            const unsigned n_base = col0 + lane;
+            const unsigned n = (n_base < N) ? n_base : (N - 1u);
+            const bool full = (col0 + 64u <= N);
+            const uint32_t c_base = col0 * 24u;
+            const uint32_t cv_lo = full ? (c_base + (lane << 4)) : (n * 24u);
+            const uint32_t cv_hi = full ? (c_base + 1024u + (lane << 3)) : (n * 24u + 16u);
+            const uint32_t voff_sc = n * 2u;
+
+            float part[ROWS_PER_TILE];
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_TILE; ++r)
+                part[r] = 0.0f;
+
+            if (b_start < b_end)
+            {
+                uint32_t pw = b_start * step_w;
+                uint32_t ps = b_start * step_sc;
+                uint32_t sb_cached = 0xFFFFFFFFu;
+                uint16_t d_cached = 0u;
+                struct Q6Raw { uint4 w0; uint2 w1; uint16_t pri; uint16_t sec; };
+                auto fetchW = [&](unsigned b) __attribute__((always_inline)) -> Q6Raw {
+                    Q6Raw q;
+                    q.w0 = small_m_nt_load4(r_pay, cv_lo, pw);
+                    q.w1 = small_m_nt_load2(r_pay, cv_hi, pw);
+                    if constexpr (Coded)
+                    {
+                        q.sec = small_m_slc_load16(r_pri, voff_sc, ps);
+                        const uint32_t sb = static_cast<uint32_t>(
+                            __builtin_amdgcn_readfirstlane(static_cast<int>((b + sb_phase) >> 3)));
+                        if (sb != sb_cached)
+                        {
+                            sb_cached = sb;
+                            d_cached = small_m_slc_load16(r_sec, voff_sc, sb * step_sc);
+                        }
+                        q.pri = d_cached;
+                    }
+                    else
+                    {
+                        q.pri = small_m_slc_load16(r_pri, voff_sc, ps);
+                        q.sec = small_m_slc_load16(r_sec, voff_sc, ps);
+                    }
+                    pw += step_w;
+                    ps += step_sc;
+                    return q;
+                };
+                auto stageAndDot = [&](unsigned b, const Q6Raw& raw, bool has_nxt, Q6Raw& nxt_out) __attribute__((always_inline)) {
+                    uint32_t ql0, ql1, ql2, ql3, qh0, qh1;
+                    if (full)
+                    {
+                        reinterpret_cast<RawU32x4*>(my_sw)[lane] = {raw.w0.x, raw.w0.y, raw.w0.z, raw.w0.w};
+                        reinterpret_cast<RawU32x2*>(my_sw + 256u)[lane] = {raw.w1.x, raw.w1.y};
+                        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+                        const RawU32x2* rp2 = reinterpret_cast<const RawU32x2*>(my_sw) + lane * 3u;
+                        const RawU32x2 t0 = rp2[0];
+                        const RawU32x2 t1 = rp2[1];
+                        const RawU32x2 t2 = rp2[2];
+                        ql0 = t0[0]; ql1 = t0[1]; ql2 = t1[0]; ql3 = t1[1]; qh0 = t2[0]; qh1 = t2[1];
+                    }
+                    else
+                    {
+                        ql0 = raw.w0.x; ql1 = raw.w0.y; ql2 = raw.w0.z; ql3 = raw.w0.w;
+                        qh0 = raw.w1.x; qh1 = raw.w1.y;
+                    }
+                    const int32_t w0 = static_cast<int32_t>((ql0 & 0x0F0F0F0Fu) | s_qh_lut[qh0 & 0xFFu]);
+                    const int32_t w1 = static_cast<int32_t>((ql1 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 8) & 0xFFu]);
+                    const int32_t w2 = static_cast<int32_t>((ql2 & 0x0F0F0F0Fu) | s_qh_lut[(qh0 >> 16) & 0xFFu]);
+                    const int32_t w3 = static_cast<int32_t>((ql3 & 0x0F0F0F0Fu) | s_qh_lut[qh0 >> 24]);
+                    const int32_t w4 = static_cast<int32_t>(((ql0 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 & 0xFFu]);
+                    const int32_t w5 = static_cast<int32_t>(((ql1 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 8) & 0xFFu]);
+                    const int32_t w6 = static_cast<int32_t>(((ql2 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[(qh1 >> 16) & 0xFFu]);
+                    const int32_t w7 = static_cast<int32_t>(((ql3 >> 4) & 0x0F0F0F0Fu) | s_qh_lut[qh1 >> 24]);
+                    const auto ws = rocm_native_quantised_load_dual_weight_scales<NATIVE_QUANTISED_Q6_K>(raw.pri, raw.sec);
+                    if (has_nxt)
+                        nxt_out = fetchW(b + 1u);
+
+                    const int8_t* a_ptr = a_tile_base + (static_cast<size_t>(b) << 5);
+                    const float* as_ptr = as_tile_base + static_cast<size_t>(b);
+                    uint32_t m = row_step_mask;
+                    asm volatile("" : "+s"(m));
+                    SmallMSmemI8 a0 = small_m_smem_load_a8_ptr(a_ptr);
+                    float as0 = small_m_smem_load_f32_ptr(as_ptr);
+                    {
+                        const bool adv0 = (m & 1u) != 0u;
+                        m >>= 1;
+                        a_ptr += adv0 ? K : 0u;
+                        as_ptr += adv0 ? blocks_per_row : 0u;
+                    }
+                    SmallMSmemI8 a1 = small_m_smem_load_a8_ptr(a_ptr);
+                    float as1 = small_m_smem_load_f32_ptr(as_ptr);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS_PER_TILE; r += 2)
+                    {
+                        int32_t d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.x, w0, 0);
+                        int32_t d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.x, w4, 0);
+                        int32_t d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.x, w0, 0);
+                        int32_t d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.x, w4, 0);
+                        __builtin_amdgcn_sched_barrier(0);
+                        SmallMSmemI8 na0{}, na1{};
+                        float nas0 = 0.0f, nas1 = 0.0f;
+                        if (r + 2 < ROWS_PER_TILE)
+                        {
+                            const bool adv1 = (m & 1u) != 0u;
+                            m >>= 1;
+                            a_ptr += adv1 ? K : 0u;
+                            as_ptr += adv1 ? blocks_per_row : 0u;
+                            na0 = small_m_smem_load_a8_ptr(a_ptr);
+                            nas0 = small_m_smem_load_f32_ptr(as_ptr);
+                            const bool adv2 = (m & 1u) != 0u;
+                            m >>= 1;
+                            a_ptr += adv2 ? K : 0u;
+                            as_ptr += adv2 ? blocks_per_row : 0u;
+                            na1 = small_m_smem_load_a8_ptr(a_ptr);
+                            nas1 = small_m_smem_load_f32_ptr(as_ptr);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.y, w1, d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.y, w5, d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.y, w1, d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.y, w5, d1b);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.z, w2, d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.z, w6, d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.z, w2, d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.z, w6, d1b);
+                        d0a = ::llaminar2::rocm_integer_contract::signedDot4(a0.lo.w, w3, d0a);
+                        d0b = ::llaminar2::rocm_integer_contract::signedDot4(a0.hi.w, w7, d0b);
+                        d1a = ::llaminar2::rocm_integer_contract::signedDot4(a1.lo.w, w3, d1a);
+                        d1b = ::llaminar2::rocm_integer_contract::signedDot4(a1.hi.w, w7, d1b);
+                        part[r] = rocm_native_quantised_commit_dual_scale_block(part[r], d0a, d0b, ws.low, ws.high, as0);
+                        part[r + 1] = rocm_native_quantised_commit_dual_scale_block(part[r + 1], d1a, d1b, ws.low, ws.high, as1);
+                        asm volatile("" : "+v"(part[r]), "+v"(part[r + 1]));
+                        a0 = na0; as0 = nas0; a1 = na1; as1 = nas1;
+                    }
+                };
+                Q6Raw cur = fetchW(b_start);
+                #pragma unroll 1
+                for (unsigned b = b_start; b < b_end; ++b)
+                {
+                    Q6Raw nxt{};
+                    const bool has_nxt = (b + 1u < b_end);
+                    stageAndDot(b, cur, has_nxt, nxt);
+                    cur = nxt;
+                }
+            }
+
+            // Single-pass exact ascending p = 0..kblocks-1 fold in unioned LDS (15-slot for M=16, 16-slot for M<=8).
+            __syncthreads();
+            float self_acc = 0.0f;
+            float* const fold_base = &sh.s_fold[0][0][0];
+            if (wave < kblocks)
+            {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_TILE; ++r)
+                {
+                    if constexpr (kUse15SlotFold)
+                    {
+                        if (static_cast<unsigned>(r) == wave)
+                            self_acc = part[r];
+                        else
+                            fold_base[(r * 15 + ((wave < static_cast<unsigned>(r)) ? wave : (wave - 1u))) * 64u + lane] = part[r];
+                    }
+                    else
+                    {
+                        sh.s_fold[r][wave][lane] = part[r];
+                    }
+                }
+            }
+            __syncthreads();
+            if (wave < tile_rows_live && n_base < N)
+            {
+                float total = 0.0f;
+                if constexpr (kUse15SlotFold)
+                {
+                    const float* const fp = fold_base + wave * (15u * 64u) + lane;
+                    #pragma unroll
+                    for (unsigned pi = 0u; pi < 16u; pi += 4u)
+                    {
+                        const unsigned s0 = (pi + 0u < wave) ? (pi + 0u) : ((pi + 0u > wave) ? (pi - 1u) : 0u);
+                        const unsigned s1 = (pi + 1u < wave) ? (pi + 1u) : ((pi + 1u > wave) ? (pi + 0u) : 0u);
+                        const unsigned s2 = (pi + 2u < wave) ? (pi + 2u) : ((pi + 2u > wave) ? (pi + 1u) : 0u);
+                        const unsigned s3 = (pi + 3u < wave) ? (pi + 3u) : ((pi + 3u > wave) ? (pi + 2u) : 0u);
+                        float fv0 = fp[s0 * 64u], fv1 = fp[s1 * 64u], fv2 = fp[s2 * 64u], fv3 = fp[s3 * 64u];
+                        asm volatile("" : "+v"(fv0), "+v"(fv1), "+v"(fv2), "+v"(fv3));
+                        if (pi + 0u == wave) fv0 = self_acc;
+                        if (pi + 1u == wave) fv1 = self_acc;
+                        if (pi + 2u == wave) fv2 = self_acc;
+                        if (pi + 3u == wave) fv3 = self_acc;
+                        if (pi + 0u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv0);
+                        if (pi + 1u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv1);
+                        if (pi + 2u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv2);
+                        if (pi + 3u < kblocks) total = rocm_native_quantised_accumulate_rn(total, fv3);
+                    }
+                }
+                else
+                {
+                    #pragma unroll
+                    for (unsigned p = 0u; p < 16u; ++p)
+                    {
+                        if (p < kblocks)
+                            total = rocm_native_quantised_accumulate_rn(total, sh.s_fold[wave][p][lane]);
+                    }
+                }
+                const unsigned row = row_base + wave;
+                const size_t out_idx = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(n_base);
+                if constexpr (Fold)
+                    total = destination_fold.applyUpdate(total, d_C_fp32, out_idx, static_cast<int>(n_base));
+                d_C_fp32[out_idx] = total;
+            }
+            if (tile + grid_x < total_tiles64)
+                __syncthreads();
+        }
+        if constexpr (HasWork)
+            __syncthreads();
+    }
+#else
+    (void)d_A_int8; (void)d_payload; (void)d_meta; (void)d_C_fp32;
+    (void)d_scale_A_blockwise; (void)d_sum_A_blockwise;
+    (void)N_in; (void)K_in; (void)kblocks_in; (void)rows; (void)work; (void)destination_fold;
+    __builtin_trap();
+#endif
+}
+
+template <int TILE_N, int ROWS_PER_TILE, NativeQuantisedFormat FMT, bool HasWork>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_batched_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMBatchedArgs args,
+    int K,
+    int kblocks)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(args.work, args.rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const int proj = native_quantised_batched_projection_for_tile(args, blockIdx.x);
+    const auto projection = native_quantised_resolve_small_m_projection<TILE_N, 1, NativeQuantisedVerifierPublication::DirectOutput>(
+        args, proj, args.rows.physicalRows());
+    while (rowWork.next(row_first, active_m))
+    {
+        gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, FMT, true, false>(
+            d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection,
+            static_cast<unsigned>(K), static_cast<unsigned>(kblocks),
+            static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), {});
+    }
+}
+
+template <int TILE_N, int ROWS_PER_TILE, bool HasWork>
+__global__ __launch_bounds__(TILE_N) void gemv_native_quantised_small_m_batched_mixed_fused_kb_kernel_t(
+    const int8_t* __restrict__ d_A_int8,
+    const float* __restrict__ d_scale_A_blockwise,
+    const int32_t* __restrict__ d_sum_A_blockwise,
+    NativeQuantisedSmallMBatchedArgs args,
+    int K,
+    int kblocks)
+{
+    auto rowWork = llaminar2::projectionCursorFor<HasWork>(args.work, args.rows, int(blockIdx.z), int(gridDim.z), ROWS_PER_TILE);
+    int row_first, active_m;
+    const int proj = native_quantised_batched_projection_for_tile(args, blockIdx.x);
+    const auto projection = native_quantised_resolve_small_m_projection<TILE_N, 1, NativeQuantisedVerifierPublication::DirectOutput>(
+        args, proj, args.rows.physicalRows());
+    const auto codebook = static_cast<NativeQuantisedFormat>(
+        __builtin_amdgcn_readfirstlane(static_cast<int>(args.codebook[proj])));
+    while (rowWork.next(row_first, active_m))
+    {
+        switch (codebook)
+        {
+#define LLAMINAR_FUSED_KB_MIXED_CASE(ID) \
+        case ID: \
+            gemv_native_quantised_small_m_fused_kb_body<TILE_N, ROWS_PER_TILE, ID, true, false>( \
+                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, projection, \
+                static_cast<unsigned>(K), static_cast<unsigned>(kblocks), \
+                static_cast<unsigned>(active_m), static_cast<unsigned>(row_first), {}); \
+            break
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q4_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ4_NL);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ4_XS_SOURCE);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_MXFP4);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q4_1);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q5_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q5_1);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q6_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q3_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q2_K);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ3_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ3_XXS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_XS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ2_XXS);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ1_S);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_IQ1_M);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q8_0);
+        LLAMINAR_FUSED_KB_MIXED_CASE(NATIVE_QUANTISED_Q2_0);
+#undef LLAMINAR_FUSED_KB_MIXED_CASE
+        default:
+            break;
+        }
+    }
+}
+
 // ============================================================================
 // C API: Launch wrappers
 // ============================================================================
@@ -1002,6 +2814,222 @@ bool rocmLaunch_native_quantised_small_m_fp32(
         false,
         1,
         static_cast<int>(arithmetic_policy_codebook_id));
+
+    /*
+     * Fold all serial-M1 K partitions in-kernel in a single zero-partial launch
+     * both when M exceeds the fixed small-M partial-scratch capacity AND when
+     * grid_n >= 180 already saturates all 60 CUs (e.g. LMHead grid_n=970 with
+     * kb==1, PLE_key grid_n=200), using up to 8-row weight reuse across M=2..16!
+     */
+    if ((M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity ||
+         (grid_n >= 160 && (kb > 1 || (M <= 16 && (FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_Q6_K)))) ||
+         (grid_n >= 32 && kb >= 2 && kb <= 16 && M >= 4 && M <= 16 &&
+          (FMT == NATIVE_QUANTISED_Q8_0 || FMT == NATIVE_QUANTISED_Q6_K))) &&
+        !wmma && !publication && !hc_down_long_k)
+    {
+        const auto &hardware = llaminar2::rocmHardwareMetadata().at(device_id);
+        const bool is_gfx906 =
+            (hardware.isa_target == "gfx906" || hardware.isa_target.starts_with("gfx906:")) &&
+            hardware.native_wave_width == 64;
+        const auto launch_fused = [&]<int FusedRows>() {
+            const auto row_work = llaminar2::projectionWorkForLaunch(M, row_range);
+            if constexpr (FMT == NATIVE_QUANTISED_Q8_0)
+            {
+                const uint64_t total_pay_bytes =
+                    static_cast<uint64_t>(blocks_per_row) * static_cast<uint64_t>(N) * 32ull;
+                if (is_gfx906 && M <= 16 && total_pay_bytes < 0x7F000000ull && N >= 128 &&
+                    ((reinterpret_cast<std::uintptr_t>(d_A_int8) & 3u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(d_payload) & 3u) == 0u) &&
+                    hardware.compute_units > 0)
+                {
+                    const int total_tiles64 = (N + 63) / 64;
+                    const auto launch_q8_64x1 = [&]<int Q8Rows>() {
+                        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                            rows, Q8Rows, total_tiles64, target_total_waves);
+                        const bool use_16w_kb =
+                            ((total_tiles64 <= 256 || Q8Rows > 8) &&
+                             kb >= 2 && kb <= 16 && blocks_per_row >= kb && Q8Rows >= 4);
+                        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                            if (use_16w_kb)
+                            {
+                                const int persistent_grid_x = min(total_tiles64, hardware.compute_units);
+                                const auto submit16w = [&]<bool Fold>() {
+                                    hipLaunchKernelGGL(
+                                        HIP_KERNEL_NAME(gemv_native_quantised_small_m_q8_64x16w_kb_kernel_t<
+                                            Q8Rows, HasWork, Fold>),
+                                        dim3(persistent_grid_x, 1, fused_row_groups),
+                                        dim3(1024, 1, 1), 0,
+                                        static_cast<hipStream_t>(stream),
+                                        d_A_int8, d_payload, d_meta, d_C_fp32,
+                                        d_scale_A_blockwise, d_sum_A_blockwise,
+                                        N, K, kb, rows, row_work, destination_fold);
+                                };
+                                if (destination_fold.isIdentity())
+                                    submit16w.template operator()<false>();
+                                else
+                                    submit16w.template operator()<true>();
+                                return;
+                            }
+                            const auto submit = [&]<bool SingleKB, bool Fold>() {
+                                hipLaunchKernelGGL(
+                                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_q8_64x1_fused_kb_kernel_t<
+                                        Q8Rows, SingleKB, HasWork, Fold>),
+                                    dim3(total_tiles64, 1, fused_row_groups),
+                                    dim3(64, 1, 1), 0,
+                                    static_cast<hipStream_t>(stream),
+                                    d_A_int8, d_payload, d_meta, d_C_fp32,
+                                    d_scale_A_blockwise, d_sum_A_blockwise,
+                                    N, K, kb, rows, row_work, destination_fold);
+                            };
+                            const auto dispatch_fold = [&]<bool SingleKB>() {
+                                if (destination_fold.isIdentity())
+                                    submit.template operator()<SingleKB, false>();
+                                else
+                                    submit.template operator()<SingleKB, true>();
+                            };
+                            if (kb == 1)
+                                dispatch_fold.template operator()<true>();
+                            else
+                                dispatch_fold.template operator()<false>();
+                        });
+                    };
+                    if constexpr (FusedRows == NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE)
+                    {
+                        // Single-pass 16-row weight reuse eliminates the second full HBM sweep for M=9..16!
+                        if (M > NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE)
+                            launch_q8_64x1.template operator()<16>();
+                        else
+                            launch_q8_64x1.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
+                    }
+                    else
+                    {
+                        launch_q8_64x1.template operator()<FusedRows>();
+                    }
+                    return;
+                }
+            }
+            if constexpr (FMT == NATIVE_QUANTISED_Q6_K)
+            {
+                const uint64_t total_pay_bytes =
+                    static_cast<uint64_t>(blocks_per_row) * static_cast<uint64_t>(N) * 24ull;
+                if (is_gfx906 && M <= 16 && total_pay_bytes < 0x7F000000ull && N >= 128 &&
+                    ((reinterpret_cast<std::uintptr_t>(d_A_int8) & 3u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(d_payload) & 3u) == 0u) &&
+                    d_meta.primary && d_meta.secondary && hardware.compute_units > 0)
+                {
+                    const int total_tiles64 = (N + 63) / 64;
+                    const auto launch_q6k_64x1 = [&]<int Q6Rows>() {
+                        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                            rows, Q6Rows, total_tiles64, target_total_waves);
+                        const bool use_16w_kb =
+                            ((total_tiles64 <= 256 || Q6Rows > 8) &&
+                             kb >= 2 && kb <= 16 && blocks_per_row >= kb && Q6Rows >= 4);
+                        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                            if (use_16w_kb)
+                            {
+                                const int persistent_grid_x = min(total_tiles64, hardware.compute_units);
+                                const auto submit16w = [&]<bool Coded, bool Fold>() {
+                                    hipLaunchKernelGGL(
+                                        HIP_KERNEL_NAME(gemv_native_quantised_small_m_q6k_64x16w_kb_kernel_t<
+                                            Q6Rows, Coded, HasWork, Fold>),
+                                        dim3(persistent_grid_x, 1, fused_row_groups),
+                                        dim3(1024, 1, 1), 0,
+                                        static_cast<hipStream_t>(stream),
+                                        d_A_int8, d_payload, d_meta, d_C_fp32,
+                                        d_scale_A_blockwise, d_sum_A_blockwise,
+                                        N, K, kb, rows, row_work, destination_fold);
+                                };
+                                const auto dispatch16w = [&]<bool Coded>() {
+                                    if (destination_fold.isIdentity())
+                                        submit16w.template operator()<Coded, false>();
+                                    else
+                                        submit16w.template operator()<Coded, true>();
+                                };
+                                if (d_meta.coded())
+                                    dispatch16w.template operator()<true>();
+                                else
+                                    dispatch16w.template operator()<false>();
+                                return;
+                            }
+                            const auto submit = [&]<bool Coded, bool SingleKB, bool Fold>() {
+                                hipLaunchKernelGGL(
+                                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_q6k_64x1_fused_kb_kernel_t<
+                                        Q6Rows, Coded, SingleKB, HasWork, Fold>),
+                                    dim3(total_tiles64, 1, fused_row_groups),
+                                    dim3(64, 1, 1), 0,
+                                    static_cast<hipStream_t>(stream),
+                                    d_A_int8, d_payload, d_meta, d_C_fp32,
+                                    d_scale_A_blockwise, d_sum_A_blockwise,
+                                    N, K, kb, rows, row_work, destination_fold);
+                            };
+                            const auto dispatch_fold = [&]<bool Coded, bool SingleKB>() {
+                                if (destination_fold.isIdentity())
+                                    submit.template operator()<Coded, SingleKB, false>();
+                                else
+                                    submit.template operator()<Coded, SingleKB, true>();
+                            };
+                            const auto dispatch_kb = [&]<bool Coded>() {
+                                if (kb == 1)
+                                    dispatch_fold.template operator()<Coded, true>();
+                                else
+                                    dispatch_fold.template operator()<Coded, false>();
+                            };
+                            if (d_meta.coded())
+                                dispatch_kb.template operator()<true>();
+                            else
+                                dispatch_kb.template operator()<false>();
+                        });
+                    };
+                    if constexpr (FusedRows == NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE)
+                    {
+                        // Single-pass 16-row weight reuse eliminates the second full HBM sweep for M=9..16!
+                        if (M > NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE)
+                            launch_q6k_64x1.template operator()<16>();
+                        else
+                            launch_q6k_64x1.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
+                    }
+                    else
+                    {
+                        launch_q6k_64x1.template operator()<FusedRows>();
+                    }
+                    return;
+                }
+            }
+            const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                rows, FusedRows, grid_n, target_total_waves);
+            llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                const auto submit = [&]<bool Fold>() {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(gemv_native_quantised_small_m_fused_kb_kernel_t<
+                            TN, FusedRows, FMT, HasWork, Fold>),
+                        dim3(grid_n, 1, fused_row_groups), dim3(THREADS, 1, 1), 0,
+                        static_cast<hipStream_t>(stream),
+                        d_A_int8, d_payload, d_meta, d_C_fp32,
+                        d_scale_A_blockwise, d_sum_A_blockwise,
+                        N, K, kb, rows, row_work, destination_fold);
+                };
+                if (destination_fold.isIdentity())
+                    submit.template operator()<false>();
+                else
+                    submit.template operator()<true>();
+            });
+        };
+        if (M <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE>();
+        else if (M <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE>();
+        else
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_fp32] fused-KB launch failed: %s (M=%d N=%d K=%d kb=%d codebook=%u)\n",
+                    hipGetErrorString(err), M, N, K, kb, static_cast<unsigned>(FMT));
+            return false;
+        }
+        return true;
+    }
 
     /*
      * Partials are a reusable fixed-row tile, not a semantic M limit. Wider
@@ -1325,6 +3353,38 @@ bool rocmLaunch_native_quantised_small_m_batched_fp32(
         target_waves_per_cu,
         true,
         num_projections);
+
+    if ((M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity || (kb > 1 && args.total_grid_n >= 180)) && !wmma)
+    {
+        const auto launch_fused = [&]<int FusedRows>() {
+            const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+                args.rows, FusedRows, args.total_grid_n, target_total_waves);
+            llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+                hipLaunchKernelGGL(
+                    HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_fused_kb_kernel_t<
+                        TN, FusedRows, FMT, HasWork>),
+                    dim3(args.total_grid_n, 1, fused_row_groups),
+                    dim3(THREADS, 1, 1), 0,
+                    static_cast<hipStream_t>(stream),
+                    d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
+            });
+        };
+        if (M <= NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_SHORT_ROWS_PER_TILE>();
+        else if (M <= NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE)
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE>();
+        else
+            launch_fused.template operator()<NATIVE_QUANTISED_VERIFIER_OCT_ROWS_PER_TILE>();
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_batched_fp32] fused-KB launch failed: %s (M=%d K=%d kb=%d projections=%d codebook=%u)\n",
+                    hipGetErrorString(err), M, K, kb, num_projections, static_cast<unsigned>(FMT));
+            return false;
+        }
+        return true;
+    }
 
     const int workspace_tile_rows = min(
         M,
@@ -1689,6 +3749,31 @@ bool rocmLaunch_native_quantised_small_m_batched_mixed_fp32(
         target_waves_per_cu,
         true,
         num_projections);
+
+    if (M > llaminar2::kDefaultNativeQuantisedVerifierRowCapacity && !wmma)
+    {
+        constexpr int FUSED_ROWS = NATIVE_QUANTISED_VERIFIER_WIDE_ROWS_PER_TILE;
+        const int fused_row_groups = llaminar2::deviceRowWorkerGroups(
+            args.rows, FUSED_ROWS, args.total_grid_n, target_total_waves);
+        llaminar2::dispatchProjectionWorkMode(M, [&]<bool HasWork>() {
+            hipLaunchKernelGGL(
+                HIP_KERNEL_NAME(gemv_native_quantised_small_m_batched_mixed_fused_kb_kernel_t<
+                    TN, FUSED_ROWS, HasWork>),
+                dim3(args.total_grid_n, 1, fused_row_groups),
+                dim3(THREADS, 1, 1), 0,
+                static_cast<hipStream_t>(stream),
+                d_A_int8, d_scale_A_blockwise, d_sum_A_blockwise, args, K, kb);
+        });
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr,
+                    "[rocmGemv_native_quantised_small_m_batched_mixed_fp32] fused-KB launch failed: %s (M=%d K=%d kb=%d projections=%d)\n",
+                    hipGetErrorString(err), M, K, kb, num_projections);
+            return false;
+        }
+        return true;
+    }
 
     const int workspace_tile_rows = min(
         M,

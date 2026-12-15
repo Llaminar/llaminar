@@ -1360,6 +1360,7 @@ namespace llaminar2::test
             MoEOverlayEconomyCertificationState::AwaitingServiceEvidence);
         const auto natural_traffic_readiness =
             certification.measurementReadiness();
+        EXPECT_FALSE(certification.hasPreparedTargetService());
         EXPECT_TRUE(natural_traffic_readiness.ready());
         EXPECT_FALSE(natural_traffic_readiness.inference_requested);
         EXPECT_FALSE(authority->hasEconomyCertification());
@@ -1387,6 +1388,7 @@ namespace llaminar2::test
             certification.state(),
             MoEOverlayEconomyCertificationState::
                 RebasingRoutingEvidence);
+        EXPECT_TRUE(certification.measurementReadiness().ready());
         EXPECT_FALSE(authority->hasEconomyCertification());
 
         certification.poll();
@@ -1433,6 +1435,187 @@ namespace llaminar2::test
          PreparedEvidenceCertifiesWithoutRoutingOrChangingDeviceCounters)
     {
         verifyCertification(ServiceEvidenceOrigin::PreparedKernels);
+    }
+
+    /** @test Startup prepared-target certification keeps readiness strictly monotonic (no Ready->Calibrating retraction). */
+    TEST(MoEOverlayEconomyCertificationController,
+         PreparedTargetServiceReadinessRemainsMonotonicUntilComplete)
+    {
+        const auto initial = snapshot();
+        DecodeExpertHistogramConfig histogram_config;
+        histogram_config.num_layers = 1;
+        histogram_config.num_experts = 2;
+        histogram_config.top_k = 1;
+        histogram_config.window_size = 1;
+        histogram_config.token_boundary_layer_idx = 0;
+        histogram_config.sockets = {DeviceId::cuda(0), DeviceId::cpu()};
+        histogram_config.ownership = initial->layered_ownership;
+        auto histogram = std::make_shared<DecodeExpertHistogram>(
+            std::move(histogram_config));
+        auto authority = std::make_shared<MoEOverlayResidencyAuthority>(
+            MoEOverlayResidencyAuthority::Config{
+                .initial_plan = *initial->placement_plan,
+                .model_metadata = {
+                    .num_layers = 1,
+                    .num_experts = 2,
+                    .d_model = 64,
+                    .routed_intermediate_size = 96,
+                    .routed_quant_type = "Q4_0",
+                },
+                .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                .histogram = histogram.get(),
+                .perf_device = "prepared-target-readiness-test",
+            });
+        const std::vector<MoEOverlayLayerWeightManifest> manifest{
+            layerManifest(0, 96, native_quantised_formats::Q4_0),
+        };
+        auto catalog = std::make_shared<
+            MoEOverlayEconomyCalibrationLayerCatalog>(manifest);
+        const auto topology =
+            ExpertHistogramProductionTopology::forRetainedExecution(
+                /*retained_layer_count=*/1,
+                /*main_inference_layer_count=*/1,
+                ExpertHistogramServingRegime::PositiveDepthMTP);
+        const auto prepared_plan = MoEOverlayPreparedTargetServicePlan::checked(
+            authority->snapshot(), catalog, topology);
+        std::vector<MoEOverlayPreparedTargetServiceTotals> prepared_rows;
+        for (const auto &entry : prepared_plan->entries())
+        {
+            MoEOverlayPreparedTargetServiceTotals row{.coordinate = entry.coordinate};
+            const std::uint64_t unit_ns = entry.tier == 0 ? 10u : 100u;
+            for (std::size_t phase = 0u;
+                 phase < kExpertHistogramProductionSourceCount;
+                 ++phase)
+            {
+                if (!topology.requiresServiceEvidence(
+                        entry.coordinate.layer, phase))
+                {
+                    continue;
+                }
+                row.total_nanoseconds[phase] =
+                    unit_ns * entry.sample_rows[phase] *
+                    entry.measured_invocations;
+                row.activation_count[phase] =
+                    entry.sample_rows[phase] * entry.measured_invocations;
+                row.sample_count[phase] = entry.measured_invocations;
+                row.expert_ids[phase] =
+                    prepared_plan->sampleExpert(entry, phase);
+            }
+            prepared_rows.push_back(row);
+        }
+
+        auto planner = std::make_shared<MoEOverlayEconomyCalibrationPlanner>(
+            MoEOverlayEconomyCalibrationPlanner::Config{
+                .live_snapshot = authority->snapshot(),
+                .complete_expert_bytes_per_layer =
+                    catalog->completeExpertBytesPerLayer(),
+                .calibration_layers = catalog->representativeLayers(),
+            });
+        auto ledger = std::make_shared<MoEOverlayMigrationMeasurementLedger>(
+            MoEOverlayMigrationMeasurementLedger::Config{
+                .required_coordinates = planner->requiredCoordinates(),
+                .warmup_samples_per_coordinate = 0,
+                .measured_samples_per_coordinate = 3,
+                .required_sources = {false, true, true},
+                .measurement_identity = catalog->identity(),
+            });
+        auto journal = std::make_shared<
+            MoEOverlayMigrationMeasurementJournal>(
+            MoEOverlayMigrationMeasurementJournal::Config{
+                .maximum_migrations_per_wave = 2,
+            });
+        ProfileWaveFactory factory;
+        auto transport = std::make_shared<MoEOverlayTierMigrationTransport>(
+            MoEOverlayTierMigrationTransport::Config{
+                .factory = &factory,
+                .projections_per_expert = 3,
+                .measurement_sink = journal,
+                .measurement_scope =
+                    MoEOverlayMigrationMeasurementScope::EconomyCalibrationOnly,
+                .require_complete_local_measurements = true,
+                .perf_device = "prepared-target-readiness-test",
+            });
+        auto profile = std::make_shared<
+            MoEOverlayEconomyCalibrationController>(
+            MoEOverlayEconomyCalibrationController::Config{
+                .planner = planner,
+                .ledger = ledger,
+                .journal = journal,
+                .transport = transport,
+                .perf_device = "prepared-target-readiness-test",
+            });
+        auto registry = std::make_shared<
+            MoEOverlayParticipantResidencyRegistry>(
+            MoEOverlayParticipantResidencyRegistry::Config{
+                .owner_map = authority->snapshot()->owner_map,
+                .local_participant_ids = {0, 1},
+                .num_layers = 1,
+                .num_experts = 2,
+                .initial_epoch = authority->snapshot()->epoch,
+                .collect_economy_service_measurements = true,
+            });
+
+        MoEOverlayEconomyCertificationController certification(
+            MoEOverlayEconomyCertificationController::Config{
+                .calibration = profile,
+                .registry = registry,
+                .layer_catalog = catalog,
+                .authority = authority,
+                .target = MoEOverlayEconomyCertificationTarget::
+                    DetachedDeviceAuthority,
+                .model_metadata = {
+                    .num_layers = 1,
+                    .num_experts = 2,
+                    .d_model = 64,
+                    .routed_intermediate_size = 96,
+                    .routed_quant_type = "Q4_0",
+                },
+                .economy_policy = {
+                    .historical_window_weight = 0,
+                    .current_window_weight = 1,
+                    .payoff_horizon_tokens = 8,
+                    .minimum_residency_generations = 0,
+                },
+                .production_topology = topology,
+                .prepared_target_service_plan = prepared_plan,
+                .prepared_target_service_measurements = std::move(prepared_rows),
+                .prepared_service_world_rank = 0,
+                .perf_device = "prepared-target-readiness-test",
+            });
+
+        EXPECT_TRUE(certification.hasPreparedTargetService());
+        EXPECT_FALSE(certification.measurementReadiness().ready());
+
+        for (int iteration = 0;
+             iteration < 1'000 &&
+             certification.state() ==
+                 MoEOverlayEconomyCertificationState::CalibratingMovement;
+             ++iteration)
+        {
+            certification.poll();
+        }
+        ASSERT_TRUE(certification.healthy()) << certification.failureMessage();
+        ASSERT_EQ(
+            certification.state(),
+            MoEOverlayEconomyCertificationState::AwaitingServiceEvidence);
+        // Prepared-target service completes autonomously without live traffic,
+        // so readiness MUST remain Calibrating (never Ready->Calibrating).
+        const auto awaiting_readiness = certification.measurementReadiness();
+        EXPECT_FALSE(awaiting_readiness.ready());
+        EXPECT_EQ(
+            awaiting_readiness.state,
+            InferenceMeasurementReadinessState::Calibrating);
+        EXPECT_GT(awaiting_readiness.required_work_units, 0u);
+
+        certification.poll();
+        ASSERT_TRUE(certification.healthy()) << certification.failureMessage();
+        ASSERT_EQ(
+            certification.state(),
+            MoEOverlayEconomyCertificationState::Complete);
+        EXPECT_TRUE(certification.measurementReadiness().ready());
+        const auto detached = certification.detachedProfiles();
+        ASSERT_TRUE(detached.has_value());
+        EXPECT_TRUE(detached->valid());
     }
     /** @brief Equivalence classes and expanded evidence retain owned global IDs. */
     TEST(MoEOverlayEconomyCalibrationLayerCatalog, PipelineStageGroupsAndMigrationRowsStayCompact)

@@ -8,6 +8,7 @@
  * this declaration distinct from the final executed representation.
  */
 #pragma once
+#include "loaders/gpu_pipeline/NativeQuantisedRepackColumns.h"
 #include "tensors/TensorType.h"
 #include "tensors/NativeWeightSourceWindow.h"
 #include <cstddef>
@@ -47,13 +48,16 @@ struct NativeWeightSourceAssembly final {
  */
 struct NativeWeightSourceProjection final {
     NativeWeightSourceGeometry original; ///< Complete original tensor extent and native format.
-    NativeWeightSourceWindow range; ///< Actual original matrix selection, independent of input window sizes.
+    NativeWeightSourceWindow range; ///< Actual original encoded-group source cover, independent of input window sizes.
     std::size_t matrix_count = 1; ///< One prepared matrix or complete original outer population for a resident tensor.
     std::optional<NativeWeightSourceAssembly> assembly; ///< Explicit ordered stripes; absence is the single original rectangle.
+    std::optional<NativeQuantisedRepackColumns> columns; ///< Optional logical K32 cut inside `range` when source groups exceed the cut quantum (e.g. Q2_0 64->32).
     /** @return Actual final matrix rows without relabeling source coordinates. */
     std::size_t finalRows() const noexcept { return assembly ? assembly->final_rows : range.rows; }
     /** @return Actual final matrix columns without relabeling source coordinates. */
-    std::size_t finalColumns() const noexcept { return assembly ? assembly->final_columns : range.columns; }
+    std::size_t finalColumns() const noexcept { return assembly ? assembly->final_columns : (columns ? static_cast<std::size_t>(columns->columns()) : range.columns); }
+    /** @return Original logical first column selected inside the source tensor. */
+    std::size_t logicalFirstColumn() const noexcept { return range.first_column + (columns ? static_cast<std::size_t>(columns->firstColumn()) : 0u); }
     bool operator==(const NativeWeightSourceProjection &) const = default;
 };
 }

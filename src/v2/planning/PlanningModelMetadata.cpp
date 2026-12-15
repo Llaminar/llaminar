@@ -287,18 +287,20 @@ namespace llaminar2
 
         /** @brief Bind process-local metadata infrastructure before reading once. */
         Storage(const std::string &model_path, const std::optional<SharedPredictorGGUFSource> &predictor_source,
-            PlanningPairPublication publication)
+            bool predictor_repack_q4_0, PlanningPairPublication publication)
             : path(model_path), predictor(predictor_source), local_context(MPIContextFactory::self()), factory(*local_context),
-              loader(&factory), metadata(read(loader, model_path, predictor, publication)) {}
+              loader(&factory), metadata(read(loader, model_path, predictor, predictor_repack_q4_0, publication)) {}
 
         /** @return Metadata from this exact loader, without touching weight payloads. */
         static PlanningModelMetadata read(ModelLoader &loader, const std::string &path,
-            const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
+            const std::optional<SharedPredictorGGUFSource> &predictor, bool predictor_repack_q4_0,
+            PlanningPairPublication publication)
         {
             loader.setUseMmap(false);
             if (!loader.loadModel(path))
                 throw std::runtime_error("Cannot read planning metadata from " + path);
-            if (predictor) loader.bindSharedPredictor(*predictor, SharedPredictorMaterialization::Active);
+            if (predictor)
+                loader.bindSharedPredictor(*predictor, SharedPredictorMaterialization::Active, predictor_repack_q4_0);
             loader.sealTensorSources();
             if (publication == PlanningPairPublication::IncludeDSparkCapability && loader.dsparkManifest())
                 return PlanningModelMetadata::fromDSparkTarget(loader);
@@ -307,10 +309,11 @@ namespace llaminar2
     };
 
     PlanningModelSource::PlanningModelSource(const std::string &model_path,
-        const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
+        const std::optional<SharedPredictorGGUFSource> &predictor, bool predictor_repack_q4_0,
+        PlanningPairPublication publication)
     {
         if (model_path.empty()) throw std::invalid_argument("Planning requires a GGUF model path");
-        storage_ = std::make_unique<Storage>(model_path, predictor, publication);
+        storage_ = std::make_unique<Storage>(model_path, predictor, predictor_repack_q4_0, publication);
     }
     PlanningModelSource::~PlanningModelSource() = default;
     PlanningModelSource::PlanningModelSource(PlanningModelSource &&) noexcept = default;
@@ -502,7 +505,7 @@ namespace llaminar2
     PlanningModelMetadata readPlanningModelMetadata(const std::string &model_path,
         const std::optional<SharedPredictorGGUFSource> &predictor, PlanningPairPublication publication)
     {
-        return PlanningModelSource(model_path, predictor, publication).metadata();
+        return PlanningModelSource(model_path, predictor, false, publication).metadata();
     }
 
     PlanningModelMetadata exchangePlanningModelMetadata(

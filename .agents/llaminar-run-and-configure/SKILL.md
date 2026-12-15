@@ -133,6 +133,7 @@ Dynamic residency maintenance & LLEP:
   - MTP verification defaults to `speculative-sampling` (which specializes greedy requests without changing depth economics); explicit `--mtp-verify-mode greedy` restricts to greedy requests only.
   - Hardware MTP profiles resolve once in `ExecutionPlanBuilder` from `execution/config/MTPDepthDefaults.h` using the continuation domain.
   - `--mtp-terminal-head-policy auto` selects `vocabulary-sharded` on CPU continuation domains and `mirrored-full-vocabulary` on CUDA/ROCm (sealed before memory admission).
+  - `--mtp-sidecar-dense-policy auto` selects `tensor-parallel` on homogeneous multi-GPU `qwen4exp` (QFN) domains and `replicated-per-participant` elsewhere (sealed before memory admission; override with `tensor-parallel` or `replicated-per-participant`).
 - **HTTP Serving & `/stats`**: One stable inference worker with bounded generation admission plus independent HTTP capacity for discovery and passive `GET /stats` (never probes or syncs devices). `PUT /stats` resets a typed epoch without canceling inference or clearing caches (`V2_Integration_HTTPRuntimeStats*` in preflight).
 
 ## Benchmarking

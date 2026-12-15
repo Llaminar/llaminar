@@ -307,9 +307,70 @@ namespace llaminar2
                     selected_local_capacity;
                 std::optional<MoEOverlayCapacityDraft> selected_capacity_draft;
                 std::optional<MoEOverlayResolvedCapacityPlan> selected_capacity;
+                std::optional<LMHeadShadowAdmissionRequest> selected_shadow_req;
                 std::size_t selected_model_graph_identity_count = 0u;
                 int selected_prefill_segment_rows = 0;
                 std::string last_capacity_error;
+                const auto fallback_allocators = [&]() {
+                    std::vector<PhysicalMemoryAllocatorIdentity> allocs;
+                    for (const auto &tier : config_.moe_routed_expert_plan->routed_tiers)
+                    {
+                        if (!tier.fallback)
+                            continue;
+                        for (const auto &domain : config_.moe_routed_expert_plan->domains)
+                        {
+                            if (domain.name != tier.domain)
+                                continue;
+                            for (std::size_t idx = 0; idx < domain.participants.size(); ++idx)
+                            {
+                                const int world_rank =
+                                    (idx < domain.world_ranks.size() && domain.world_ranks[idx] >= 0)
+                                        ? domain.world_ranks[idx]
+                                        : (domain.owner_rank >= 0 ? domain.owner_rank : 0);
+                                allocs.push_back({
+                                    .world_rank = world_rank,
+                                    .device = domain.participants[idx].toLocalDeviceId(),
+                                });
+                            }
+                        }
+                    }
+                    return allocs;
+                }();
+                const auto try_apply_shadow_pre_reserve =
+                    [&](const LMHeadShadowAdmissionRequest &req,
+                        const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &budgets)
+                        -> std::optional<std::vector<MoEOverlayBoundPhysicalMemoryBudget>> {
+                    const bool wide_cuda_mtp_shadow =
+                        retainsMTPGraphCapacity(config_.mtp) &&
+                        !req.participants.empty() &&
+                        std::all_of(req.participants.begin(), req.participants.end(),
+                                    [](const LMHeadShadowParticipantCharge &p) {
+                                        return p.resource.device.is_cuda() && p.vocab_local >= 96000;
+                                    });
+                    const bool allow_q6k_for_mtp =
+                        retainsMTPGraphCapacity(config_.mtp) &&
+                        (resolveEffectiveMTPDraftDiet(config_.mtp_draft_diet).usesQ4ShadowDraftHead() ||
+                         wide_cuda_mtp_shadow);
+                    if (!lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
+                            req, fallback_allocators, allow_q6k_for_mtp))
+                        return std::nullopt;
+                    PhysicalMemoryPlanBuilder base_builder;
+                    for (const auto &b : budgets)
+                        base_builder.add(b.bom());
+                    const auto sel = selectLMHeadShadowAdmission(req, base_builder.build());
+                    if (sel.policy != LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+                        return std::nullopt;
+                    auto cert = std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(sel.physical_plan);
+                    std::vector<MoEOverlayBoundPhysicalMemoryBudget> reserved;
+                    reserved.reserve(budgets.size());
+                    for (const auto &b : budgets)
+                    {
+                        reserved.emplace_back(
+                            b.resourceId(), cert,
+                            PhysicalMemoryAllocatorIdentity{b.worldRank(), b.device()});
+                    }
+                    return reserved;
+                };
                 const auto host_service_projection=RetainedHostServiceBudgetProjection::original();
                 for (const int candidate_rows : graph_row_candidates)
                 {
@@ -346,13 +407,104 @@ namespace llaminar2
                     }
 
                     std::optional<MoEOverlayCapacityDraft> candidate_capacity;
+                    auto candidate_shadow_req = buildLMHeadShadowAdmissionRequest(
+                        profile, local_candidate->capacity.device_inputs);
                     const auto complete_result = capacity_phase(
                         {static_cast<std::uint32_t>(candidate_rows), "overlay-candidate.complete-bom"}, [&]
                     {
+                        const bool multi_rank = overlay_world && overlay_world->world_size() > 1;
+                        if (multi_rank)
+                        {
+                            // For rank-local terminal shards (single-GPU or rank-local TP on a
+                            // non-fallback tier), gather both unreserved and shadow-pre-reserved
+                            // budgets so every MPI rank attempts Track 70 reservation in lockstep
+                            // and cleanly retries unreserved if a tight fallback tier exhausts.
+                            const auto unreserved_budgets = gatherOverlayCapacityBudgets(
+                                local_candidate->capacity.physical_budgets, overlay_world);
+                            std::vector<MoEOverlayBoundPhysicalMemoryBudget> local_reserved_budgets =
+                                local_candidate->capacity.physical_budgets;
+                            bool local_pre_reserved = false;
+                            bool all_terminal_shards_local = candidate_shadow_req.eligible();
+                            if (all_terminal_shards_local)
+                            {
+                                int expected_shards = 0;
+                                for (const auto &cfg : local_candidate->capacity.device_inputs)
+                                {
+                                    if (!cfg.device.is_gpu() ||
+                                        cfg.execution_role != DeviceExecutionMemoryRole::ContinuationGraph ||
+                                        !cfg.weight_residency.includesNonRoutedWeights())
+                                        continue;
+                                    const int main_layers = profile.mainLayerCount();
+                                    const int last = (cfg.last_layer < 0) ? (main_layers - 1) : cfg.last_layer;
+                                    if (last >= main_layers - 1)
+                                        expected_shards = std::max(expected_shards, std::max(1, cfg.total_shards));
+                                }
+                                all_terminal_shards_local =
+                                    expected_shards > 0 &&
+                                    candidate_shadow_req.participants.size() == static_cast<std::size_t>(expected_shards);
+                            }
+                            if (all_terminal_shards_local)
+                            {
+                                if (auto reserved = try_apply_shadow_pre_reserve(candidate_shadow_req, local_reserved_budgets))
+                                {
+                                    local_reserved_budgets = std::move(*reserved);
+                                    local_pre_reserved = true;
+                                }
+                            }
+                            const auto reserved_budgets = gatherOverlayCapacityBudgets(
+                                local_reserved_budgets, overlay_world);
+                            try
+                            {
+                                candidate_capacity =
+                                    MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                        *config_.moe_routed_expert_plan,
+                                        metadata.num_experts,
+                                        layer_weight_manifest,
+                                        reserved_budgets,
+                                        policy);
+                                if (local_pre_reserved)
+                                    candidate_shadow_req.pre_reserved_in_base_plan = true;
+                                return true;
+                            }
+                            catch (const MoEOverlayCapacityExhausted &)
+                            {
+                                candidate_shadow_req.pre_reserved_in_base_plan = false;
+                            }
+                            candidate_capacity =
+                                MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                    *config_.moe_routed_expert_plan,
+                                    metadata.num_experts,
+                                    layer_weight_manifest,
+                                    unreserved_budgets,
+                                    policy);
+                            return true;
+                        }
+
                         const auto physical_budgets =
                             gatherOverlayCapacityBudgets(
                                 local_candidate->capacity.physical_budgets,
                                 overlay_world);
+                        if (auto reserved = try_apply_shadow_pre_reserve(candidate_shadow_req, physical_budgets))
+                        {
+                            try
+                            {
+                                candidate_capacity =
+                                    MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                        *config_.moe_routed_expert_plan,
+                                        metadata.num_experts,
+                                        layer_weight_manifest,
+                                        *reserved,
+                                        policy);
+                                candidate_shadow_req.pre_reserved_in_base_plan = true;
+                                return true;
+                            }
+                            catch (const MoEOverlayCapacityExhausted &)
+                            {
+                                // Explicit fixed quotas or tight non-fallback tier required the shadow bytes;
+                                // fall through cleanly to unreserved resolution.
+                                candidate_shadow_req.pre_reserved_in_base_plan = false;
+                            }
+                        }
                         candidate_capacity =
                             MoEOverlayCapacityAdmission::resolveCapacityDraft(
                                 *config_.moe_routed_expert_plan,
@@ -405,7 +557,11 @@ namespace llaminar2
                             auto finalized = finalizeMoEOverlayRowCandidate(
                                 plan_.runtime.ngram_table_policy, [&]
                             {
-                                auto admitted = candidate_capacity->admit(requests);
+                                auto admitted = candidate_capacity->admit(
+                                    requests,
+                                    candidate_shadow_req.eligible()
+                                        ? std::optional<LMHeadShadowAdmissionRequest>(candidate_shadow_req)
+                                        : std::nullopt);
                                 if (admitted.size() != 1u)
                                     throw std::logic_error("Fixed-head row candidate lost its exact stage");
                                 return std::move(admitted.front());
@@ -446,6 +602,7 @@ namespace llaminar2
 
                     selected_local_capacity = std::move(local_candidate->capacity);
                     selected_capacity_draft = std::move(candidate_capacity);
+                    selected_shadow_req = std::move(candidate_shadow_req);
                     selected_model_graph_identity_count =
                         local_candidate->inputs.model_graph_identity_count;
                     selected_prefill_segment_rows =
@@ -486,7 +643,11 @@ namespace llaminar2
                         throw std::runtime_error(table_inputs.diagnostic("Final ngram local metadata admission"));
                     const auto table_result=capacity_phase({0,"overlay.final-ngram-admission"},[&] {
                         const auto complete_requests=gatherOverlayImmutableTableRequests(*local_table_frame,overlay_world,profile);
-                        auto admitted=selected_capacity_draft->admit(complete_requests);
+                        const auto shadow_req = selected_shadow_req.has_value()
+                            ? *selected_shadow_req
+                            : buildLMHeadShadowAdmissionRequest(profile,selected_local_capacity->device_inputs);
+                        auto admitted=selected_capacity_draft->admit(complete_requests,
+                            shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
                         if(admitted.size()!=1u)throw std::logic_error("Standalone overlay finalization lost its exact stage");
                         selected_capacity=std::move(admitted.front());
                         return true;
@@ -496,6 +657,7 @@ namespace llaminar2
                 }
                 plan_.runtime.attention_participants = projectAdmittedQwenSparseAttentionPrograms(
                     profile, selected_local_capacity->device_inputs, plan_.rank);
+                plan_.runtime.lm_head_shadow_screen_policy = selected_capacity->lm_head_shadow_screen_policy;
                 for (const auto &placement : selected_capacity->ngram_table_placements)
                     if (placement->worldRank() == plan_.rank)
                         plan_.runtime.ngram_table_placement = placement;
@@ -672,7 +834,8 @@ namespace llaminar2
             auto frozen_plan = freezeMoEExpertOverlayPlanForModel(
                 *model_ctx_,
                 config_.moe_routed_expert_plan,
-                mtp);
+                mtp,
+                config_.moe_startup_seeding);
             if (!frozen_plan)
                 return true;
 
@@ -741,6 +904,7 @@ namespace llaminar2
                      .model_graph_topology_variant_count = snapshot_capture_setup_.retainedModelGraphTopologyVariantCount(),
                      .retained_host_services = RetainedHostServiceBudgetProjection::original(),
                      .native_context_preparation = plan_.runtime.native_context_preparation,
+                     .rank_ordered_resources = plan_.runtime.rank_ordered_resources,
                      .original_parent = mpi_ctx_}));
                 moe_pipeline_prepared_plan_ = MoEPipelinePreparedPlan::create(std::move(admission), model_ctx_);
             }
@@ -756,6 +920,326 @@ namespace llaminar2
         catch (const std::exception &error)
         {
             return setError(std::string("Failed to admit model-owned MoE pipeline stages: ") + error.what());
+        }
+    }
+
+    MoEOptimizationMovementTopology
+    OrchestrationRunner::gatherGlobalMoEPipelineMovementTopology(
+        const GlobalPPTopology &global_topology,
+        const std::vector<GlobalPipelineStageMovementEntry> &local_stages,
+        const IMPIContext &mpi_ctx)
+    {
+        constexpr int32_t kHeaderWords = 7;
+        constexpr int32_t kMaxWireWords = 65536;
+        constexpr int32_t kMaxHostnameBytes = 4096;
+
+        const int world_size = mpi_ctx.world_size();
+        const int my_rank = mpi_ctx.rank();
+        if (global_topology.stages.empty() || world_size <= 0 ||
+            my_rank < 0 || my_rank >= world_size ||
+            global_topology.world_size != world_size)
+        {
+            throw std::invalid_argument(
+                "Global MoE pipeline movement topology requires a valid all-rank topology and MPI context");
+        }
+
+        const auto decode_authority = [](int32_t raw) -> MoEOptimizationAuthority {
+            switch (raw)
+            {
+            case static_cast<int32_t>(MoEOptimizationAuthority::None):
+                return MoEOptimizationAuthority::None;
+            case static_cast<int32_t>(MoEOptimizationAuthority::Host):
+                return MoEOptimizationAuthority::Host;
+            case static_cast<int32_t>(MoEOptimizationAuthority::Device):
+                return MoEOptimizationAuthority::Device;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received an invalid stage authority");
+            }
+        };
+        const auto decode_axes = [](int32_t raw) -> MoEOptimizationMovementAxes {
+            switch (raw)
+            {
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::None):
+                return MoEOptimizationMovementAxes::None;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::TierResidency):
+                return MoEOptimizationMovementAxes::TierResidency;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::ParticipantPlacement):
+                return MoEOptimizationMovementAxes::ParticipantPlacement;
+            case static_cast<int32_t>(MoEOptimizationMovementAxes::Both):
+                return MoEOptimizationMovementAxes::Both;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received invalid movement axes");
+            }
+        };
+        const auto decode_device_type = [](int32_t raw) -> DeviceType {
+            switch (raw)
+            {
+            case static_cast<int32_t>(DeviceType::CPU):
+                return DeviceType::CPU;
+            case static_cast<int32_t>(DeviceType::CUDA):
+                return DeviceType::CUDA;
+            case static_cast<int32_t>(DeviceType::ROCm):
+                return DeviceType::ROCm;
+            case static_cast<int32_t>(DeviceType::Vulkan):
+                return DeviceType::Vulkan;
+            case static_cast<int32_t>(DeviceType::Metal):
+                return DeviceType::Metal;
+            default:
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology received an invalid participant device type");
+            }
+        };
+
+        std::vector<MoEOptimizationStages<MoEOptimizationMovementTopology>::Entry> sealed_entries;
+        sealed_entries.reserve(global_topology.stages.size());
+
+        for (std::size_t stage_index = 0; stage_index < global_topology.stages.size(); ++stage_index)
+        {
+            const auto &spec = global_topology.stages[stage_index];
+            if (spec.stage_id != static_cast<int>(stage_index))
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline movement topology stages must be densely ordered from 0");
+            }
+            const int source_rank = spec.is_global_tp
+                ? (spec.participating_ranks.empty() ? -1 : spec.participating_ranks.front())
+                : spec.owning_rank;
+            if (source_rank < 0 || source_rank >= world_size)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage has no valid owning rank");
+            }
+
+            std::vector<int32_t> wire;
+            if (my_rank == source_rank)
+            {
+                const GlobalPipelineStageMovementEntry *matched = nullptr;
+                for (const auto &entry : local_stages)
+                {
+                    if (entry.stage_id != spec.stage_id)
+                        continue;
+                    if (matched != nullptr)
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline movement topology found duplicate local stage ownership");
+                    }
+                    matched = &entry;
+                }
+                if (matched == nullptr)
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline owning rank is missing its frozen stage movement metadata");
+                }
+                if (!matched->topology.stages.empty() || !matched->topology.valid() ||
+                    matched->first_layer != spec.first_layer ||
+                    matched->main_last_layer != spec.last_layer + 1 ||
+                    matched->terminal != spec.has_lm_head ||
+                    matched->participants.empty())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline local stage metadata disagrees with global stage topology");
+                }
+
+                wire.reserve(static_cast<std::size_t>(kHeaderWords) + matched->participants.size() * 20u);
+                wire.push_back(matched->first_layer);
+                wire.push_back(matched->main_last_layer);
+                wire.push_back(matched->routed_last_layer);
+                wire.push_back(matched->terminal ? 1 : 0);
+                wire.push_back(static_cast<int32_t>(matched->topology.authority));
+                wire.push_back(static_cast<int32_t>(matched->topology.axes));
+                wire.push_back(static_cast<int32_t>(matched->participants.size()));
+                for (const auto &participant : matched->participants)
+                {
+                    if (participant.hostname.size() > static_cast<std::size_t>(kMaxHostnameBytes))
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline participant hostname exceeds wire limit");
+                    }
+                    wire.push_back(participant.numa_node);
+                    wire.push_back(static_cast<int32_t>(participant.device_type));
+                    wire.push_back(participant.device_ordinal);
+                    wire.push_back(static_cast<int32_t>(participant.hostname.size()));
+                    for (unsigned char ch : participant.hostname)
+                    {
+                        wire.push_back(static_cast<int32_t>(ch));
+                    }
+                }
+                if (wire.size() > static_cast<std::size_t>(kMaxWireWords))
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline stage movement payload exceeds wire limit");
+                }
+            }
+
+            if (world_size > 1)
+            {
+                int32_t wire_words = (my_rank == source_rank)
+                    ? static_cast<int32_t>(wire.size())
+                    : 0;
+                mpi_ctx.broadcast_int32(&wire_words, 1, source_rank);
+                if (wire_words < kHeaderWords || wire_words > kMaxWireWords)
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline stage movement payload length is invalid");
+                }
+                if (my_rank != source_rank)
+                {
+                    wire.resize(static_cast<std::size_t>(wire_words));
+                }
+                mpi_ctx.broadcast_int32(wire.data(), wire.size(), source_rank);
+            }
+
+            if (wire.size() < static_cast<std::size_t>(kHeaderWords))
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement payload is truncated");
+            }
+            const int first_layer = wire[0];
+            const int main_last_layer = wire[1];
+            const int routed_last_layer = wire[2];
+            const bool terminal = (wire[3] != 0);
+            const auto authority = decode_authority(wire[4]);
+            const auto axes = decode_axes(wire[5]);
+            const int32_t participant_count = wire[6];
+            if (wire[3] != 0 && wire[3] != 1)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement terminal flag is malformed");
+            }
+            if (participant_count <= 0 ||
+                first_layer != spec.first_layer ||
+                main_last_layer != spec.last_layer + 1 ||
+                terminal != spec.has_lm_head)
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement header disagrees with global topology");
+            }
+
+            std::size_t cursor = static_cast<std::size_t>(kHeaderWords);
+            std::vector<GlobalDeviceAddress> participants;
+            participants.reserve(static_cast<std::size_t>(participant_count));
+            for (int32_t p = 0; p < participant_count; ++p)
+            {
+                if (cursor + 4u > wire.size())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline participant metadata is truncated");
+                }
+                GlobalDeviceAddress addr;
+                addr.numa_node = wire[cursor++];
+                addr.device_type = decode_device_type(wire[cursor++]);
+                addr.device_ordinal = wire[cursor++];
+                const int32_t host_len = wire[cursor++];
+                if (host_len < 0 || host_len > kMaxHostnameBytes ||
+                    cursor + static_cast<std::size_t>(host_len) > wire.size())
+                {
+                    throw std::invalid_argument(
+                        "Global MoE pipeline participant hostname payload is malformed");
+                }
+                addr.hostname.resize(static_cast<std::size_t>(host_len));
+                for (int32_t c = 0; c < host_len; ++c)
+                {
+                    const int32_t byte_val = wire[cursor++];
+                    if (byte_val < 0 || byte_val > 255)
+                    {
+                        throw std::invalid_argument(
+                            "Global MoE pipeline participant hostname contains non-byte value");
+                    }
+                    addr.hostname[static_cast<std::size_t>(c)] = static_cast<char>(byte_val);
+                }
+                participants.push_back(std::move(addr));
+            }
+            if (cursor != wire.size())
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement payload has trailing bytes");
+            }
+
+            MoEOptimizationMovementTopology stage_topology{
+                .authority = authority,
+                .axes = axes,
+            };
+            if (!stage_topology.valid())
+            {
+                throw std::invalid_argument(
+                    "Global MoE pipeline stage movement topology is invalid");
+            }
+            sealed_entries.push_back({
+                MoEOptimizationStageIdentity{
+                    stage_index,
+                    first_layer,
+                    main_last_layer,
+                    routed_last_layer,
+                    std::move(participants),
+                    terminal},
+                std::move(stage_topology)});
+        }
+
+        return composeMoEOptimizationMovementTopology(
+            MoEOptimizationStages<MoEOptimizationMovementTopology>::seal(
+                std::move(sealed_entries)));
+    }
+
+    bool OrchestrationRunner::publishGlobalMoEPipelineMovementTopology()
+    {
+        global_pipeline_movement_topology_.reset();
+        if (!moe_pipeline_prepared_plan_)
+            return true;
+
+        const auto &admission = *moe_pipeline_prepared_plan_->admission();
+        if (!admission.globalPipeline())
+            return true;
+
+        if (!mpi_ctx_)
+        {
+            return setError(
+                "Global MoE pipeline movement topology requires the original MPI context");
+        }
+
+        try
+        {
+            const auto &prepared = moe_pipeline_prepared_plan_->stages();
+            const auto &admitted = admission.stages();
+            std::vector<GlobalPipelineStageMovementEntry> local_stages;
+            local_stages.reserve(prepared.size());
+            for (std::size_t i = 0; i < prepared.size(); ++i)
+            {
+                const auto &topology = admitted.at(i).topology();
+                const auto &scope = topology.scope();
+                const auto &metadata = prepared[i].metadata;
+                const auto &placement = *prepared[i].placement;
+                const auto continuation = std::find_if(
+                    placement.domains.begin(), placement.domains.end(),
+                    [&](const auto &domain) {
+                        return domain.name == placement.effectiveBaseModelDomain();
+                    });
+                if (continuation == placement.domains.end())
+                {
+                    throw std::logic_error(
+                        "Pipeline movement topology lost its admitted continuation domain");
+                }
+                local_stages.push_back(GlobalPipelineStageMovementEntry{
+                    .stage_id = topology.stageId(),
+                    .first_layer = scope.first_layer,
+                    .main_last_layer = scope.last_layer,
+                    .routed_last_layer = metadata.first_model_layer + metadata.num_layers,
+                    .terminal = scope.has_lm_head,
+                    .participants = continuation->participants,
+                    .topology = describeMoEOptimizationMovementTopology(prepared[i].placement.get()),
+                });
+            }
+            global_pipeline_movement_topology_ = gatherGlobalMoEPipelineMovementTopology(
+                *admission.globalPipeline(), local_stages, *mpi_ctx_);
+            return true;
+        }
+        catch (const std::exception &error)
+        {
+            global_pipeline_movement_topology_.reset();
+            return setError(
+                std::string("Failed to seal global MoE pipeline movement topology: ") +
+                error.what());
         }
     }
 

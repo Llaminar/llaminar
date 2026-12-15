@@ -184,3 +184,12 @@ TEST(Test__GlobalAllreducePrecision, DiagnosticThresholdRetainsSerialRowArithmet
             debugEnv().allreduce_fp16_min_elements));
     }
 }
+
+TEST(Test__GlobalAllreducePrecision, ExplicitBF16RequestOnFP32ResolvesToSubmittedFP32)
+{
+    EXPECT_EQ(resolvedFP32SumTransportPrecision(true, "bf16", 2560u, 2560u, 0u), "fp32");
+    EXPECT_EQ(resolvedFP32SumTransportPrecision(false, "bf16", 2560u, 2560u, 0u), "fp32");
+    EXPECT_EQ(resolvedFP32SumTransportPrecision(true, "fp16", 2560u, 2560u, 0u), "fp16");
+    EXPECT_EQ(resolvedFP32SumTransportPrecision(true, "fp16", 2560u, 2560u, 4096u), "fp32");
+    EXPECT_EQ(resolvedFP32SumTransportPrecision(false, "fp16", 2560u, 2560u, 0u), "fp32");
+}

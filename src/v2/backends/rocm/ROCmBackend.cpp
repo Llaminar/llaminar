@@ -801,6 +801,14 @@ namespace llaminar2
         float *out_values, int *out_indices,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        const float *data, int rows, int cols, int row_stride,
+        float *out_values, int *out_indices,
+        int *chain_condition_tokens, int *chain_position_ids,
+        int chain_position_increment,
+        float *partial_vals, int *partial_idxs, int partial_capacity,
+        int device_idx, void *stream, int output_stride,
+        int *generation_control, int draft_slot);
     extern "C" bool rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
         const float *data, int rows, int cols, int row_stride,
         float *out_values, int *out_indices,
@@ -827,6 +835,32 @@ namespace llaminar2
         bool first_token_already_in_history,
         int device_idx,
         void *stream, float repetition_penalty);
+    extern "C" bool rocmOps_argmax_f32_rows_shard_local_to_pairs(
+        const float *data, int rows, int local_cols, int row_stride, int vocab_offset,
+        const int *verifier_input_tokens, const int *generated_token_counts,
+        const MTPGreedyPenaltyPolicy *policy, const int *active_rows,
+        float *out_pairs, float *partial_vals, int *partial_idxs,
+        int partial_capacity, int device_idx, void *stream);
+    extern "C" bool rocmOps_pack_shard_top2_confidence_from_partials(
+        float *pairs_output, const float *partial_vals, const int *partial_idxs,
+        int scan_count, int vocab_offset, int indices_are_local,
+        int device_idx, void *stream);
+    extern "C" bool rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        const float *gathered_pairs, int participants,
+        float *out_value, int *out_index,
+        int *chain_condition_token, int *chain_position_id,
+        int chain_position_increment,
+        int *generation_control, int draft_slot, int pair_stride,
+        int device_idx, void *stream);
+    extern "C" bool rocmOps_finalize_shard_argmax_publish_mtp_chain(
+        const float *gathered_pairs, int participants,
+        float *out_value, int *out_index,
+        int *chain_condition_token, int *chain_position_id,
+        int chain_position_increment, int device_idx, void *stream);
+    extern "C" bool rocmOps_finalize_shard_argmax_rows(
+        const float *gathered_pairs, int rows, int participants,
+        const int *active_rows, float *out_values, int *out_indices,
+        int output_stride, int device_idx, void *stream);
     extern "C" bool rocmOps_argmax_f32_batched_rows_mtp_penalties(
         const float *data, int rows, int cols, int row_stride,
         const int *verifier_input_tokens,
@@ -1059,6 +1093,132 @@ namespace llaminar2
             output_stride);
     }
 
+    bool ROCmBackend::enqueueArgmaxF32RowsShardLocalToPairsDevice(
+        const void *local_logits_device,
+        int rows,
+        int local_cols,
+        int vocab_offset,
+        const void *verifier_input_tokens_device,
+        const void *generated_token_counts_device,
+        const void *penalty_policy_device,
+        const void *active_rows_device,
+        void *out_pairs_device,
+        void *partial_vals,
+        void *partial_idxs,
+        int partial_capacity,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !local_logits_device ||
+            rows <= 0 || local_cols <= 0 || vocab_offset < 0 || !out_pairs_device ||
+            !partial_vals || !partial_idxs || partial_capacity < rows || !stream)
+        {
+            return false;
+        }
+        HIP_CHECK_OR_THROW(hipSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "rocm_argmax_f32_shard_local_to_pairs_launch", "decode");
+        return rocmOps_argmax_f32_rows_shard_local_to_pairs(
+            static_cast<const float *>(local_logits_device),
+            rows, local_cols, local_cols, vocab_offset,
+            static_cast<const int *>(verifier_input_tokens_device),
+            static_cast<const int *>(generated_token_counts_device),
+            static_cast<const MTPGreedyPenaltyPolicy *>(penalty_policy_device),
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_pairs_device),
+            static_cast<float *>(partial_vals),
+            static_cast<int *>(partial_idxs),
+            partial_capacity, device_id, stream);
+    }
+
+    bool ROCmBackend::enqueuePackShardTop2ConfidenceFromPartialsDevice(
+        void *pairs_output_device,
+        const void *partial_vals_device,
+        const void *partial_idxs_device,
+        int scan_count,
+        int vocab_offset,
+        bool indices_are_local,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !pairs_output_device || !stream)
+            return false;
+        HIP_CHECK_OR_THROW(hipSetDevice(device_id));
+        return rocmOps_pack_shard_top2_confidence_from_partials(
+            static_cast<float *>(pairs_output_device),
+            static_cast<const float *>(partial_vals_device),
+            static_cast<const int *>(partial_idxs_device),
+            scan_count, vocab_offset, indices_are_local ? 1 : 0,
+            device_id, stream);
+    }
+
+    bool ROCmBackend::enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+        const void *gathered_pairs_device,
+        int participants,
+        void *out_value_device,
+        void *out_index_device,
+        void *chain_condition_token_device,
+        void *chain_position_id_device,
+        int chain_position_increment,
+        int device_id,
+        void *stream,
+        void *generation_control_device,
+        int draft_slot,
+        int pair_stride)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            participants < 2 || !out_value_device || !out_index_device ||
+            !chain_condition_token_device || !chain_position_id_device ||
+            chain_position_increment <= 0 || pair_stride < 2 || !stream)
+        {
+            return false;
+        }
+        HIP_CHECK_OR_THROW(hipSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "rocm_finalize_shard_argmax_mtp_chain_launch", "decode");
+        return rocmOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+            static_cast<const float *>(gathered_pairs_device),
+            participants,
+            static_cast<float *>(out_value_device),
+            static_cast<int *>(out_index_device),
+            static_cast<int *>(chain_condition_token_device),
+            static_cast<int *>(chain_position_id_device),
+            chain_position_increment,
+            static_cast<int *>(generation_control_device),
+            draft_slot,
+            pair_stride,
+            device_id, stream);
+    }
+
+    bool ROCmBackend::enqueueFinalizeShardArgmaxRowsDevice(
+        const void *gathered_pairs_device,
+        int rows,
+        int participants,
+        const void *active_rows_device,
+        void *out_values_device,
+        void *out_indices_device,
+        int device_id,
+        void *stream,
+        int output_stride)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            rows <= 0 || participants < 2 || !out_values_device || !out_indices_device ||
+            output_stride <= 0 || !stream)
+        {
+            return false;
+        }
+        HIP_CHECK_OR_THROW(hipSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "rocm_finalize_shard_argmax_rows_launch", "decode");
+        return rocmOps_finalize_shard_argmax_rows(
+            static_cast<const float *>(gathered_pairs_device),
+            rows, participants,
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_values_device),
+            static_cast<int *>(out_indices_device),
+            output_stride, device_id, stream);
+    }
+
     bool ROCmBackend::enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
         const void *data_device,
         int rows,
@@ -1073,7 +1233,9 @@ namespace llaminar2
         void *partial_vals,
         void *partial_idxs,
         int partial_capacity,
-        int output_stride)
+        int output_stride,
+        void *generation_control_device,
+        int draft_slot)
     {
         if (device_id >= device_count_ || device_id < 0 || !data_device ||
             rows <= 0 || cols <= 0 || !stream || !out_values_device ||
@@ -1090,7 +1252,7 @@ namespace llaminar2
             "backend",
             "rocm_argmax_f32_mtp_chain_publication_launch",
             "decode");
-        return rocmOps_argmax_f32_batched_rows_publish_mtp_chain(
+        return rocmOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
             static_cast<const float *>(data_device),
             rows,
             cols,
@@ -1105,7 +1267,9 @@ namespace llaminar2
             partial_capacity,
             device_id,
             stream,
-            output_stride);
+            output_stride,
+            static_cast<int *>(generation_control_device),
+            draft_slot);
     }
 
     bool ROCmBackend::enqueueRetainMTPFirstTransactionDraftBoundaryDevice(
@@ -1957,12 +2121,13 @@ namespace llaminar2
     bool ROCmBackend::topKF32(const void *data_device, int n, int k, int device_id,
                               float *out_values, int *out_indices, void *stream)
     {
-        if (device_id >= device_count_ || device_id < 0 || !data_device || n <= 0 || k <= 0)
+        if (device_id >= device_count_ || device_id < 0 || !data_device ||
+            n <= 0 || k <= 0 || k > sampling_math::kMaxTopK ||
+            !out_values || !out_indices)
             return false;
 
-        // Clamp k to n
-        if (k > n)
-            k = n;
+        const int requested_k = k;
+        const int clamped_k = std::min(k, n);
 
         // Lazily allocate per-device result buffers
         if (topk_buffers_.empty())
@@ -1970,8 +2135,8 @@ namespace llaminar2
 
         auto &bufs = topk_buffers_[device_id];
 
-        // Reallocate if k grew beyond previous allocation
-        if (bufs.allocated_k < k)
+        // Reallocate if clamped_k grew beyond previous allocation
+        if (bufs.allocated_k < clamped_k)
         {
             HIP_CHECK_OR_THROW(hipSetDevice(device_id));
             if (bufs.values_ptr)
@@ -1979,14 +2144,14 @@ namespace llaminar2
             if (bufs.indices_ptr)
                 HIP_WARN_IF_FAIL(hipFree(bufs.indices_ptr));  // clearing old buffer before realloc
 
-            hipError_t err = hipMalloc(&bufs.values_ptr, k * sizeof(float));
+            hipError_t err = hipMalloc(&bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float));
             if (err != hipSuccess)
             {
                 bufs.values_ptr = nullptr;
                 bufs.allocated_k = 0;
                 return false;
             }
-            err = hipMalloc(&bufs.indices_ptr, k * sizeof(int));
+            err = hipMalloc(&bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int));
             if (err != hipSuccess)
             {
                 HIP_WARN_IF_FAIL(hipFree(bufs.values_ptr));   // rollback after malloc fail
@@ -1994,14 +2159,14 @@ namespace llaminar2
                 bufs.allocated_k = 0;
                 return false;
             }
-            bufs.allocated_k = k;
+            bufs.allocated_k = clamped_k;
         }
 
         // Launch kernel
         HIP_CHECK_OR_THROW(hipSetDevice(device_id));
         hipStream_t s = requireExplicitStream(stream, "ROCmBackend::topKF32");
         if (!rocmOps_topk_f32(
-                static_cast<const float *>(data_device), n, k,
+                static_cast<const float *>(data_device), n, clamped_k,
                 static_cast<float *>(bufs.values_ptr),
                 static_cast<int *>(bufs.indices_ptr),
                 device_id, s))
@@ -2010,9 +2175,17 @@ namespace llaminar2
         }
 
         HIP_CHECK_OR_THROW(hipStreamSynchronize(s));
-        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_values, bufs.values_ptr, k * sizeof(float), hipMemcpyDeviceToHost, s));
-        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_indices, bufs.indices_ptr, k * sizeof(int), hipMemcpyDeviceToHost, s));
+        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_values, bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float), hipMemcpyDeviceToHost, s));
+        HIP_CHECK_OR_THROW(hipMemcpyAsync(out_indices, bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int), hipMemcpyDeviceToHost, s));
         HIP_CHECK_OR_THROW(hipStreamSynchronize(s));
+
+        // Clear any tail slots [clamped_k, requested_k) so reused host buffers
+        // cannot leak stale values/indices from a wider shard.
+        for (int i = clamped_k; i < requested_k; ++i)
+        {
+            out_values[i] = -std::numeric_limits<float>::infinity();
+            out_indices[i] = -1;
+        }
 
         return true;
     }
@@ -4054,6 +4227,21 @@ namespace llaminar2
             if (hipGetLastError() != hipSuccess) return false;
             hipLaunchKernelGGL(capturedTransferBatchCopyPublishKernel, dim3(maximum_blocks, batch.count), dim3(kMappedHostCopyThreads), 0, native, batch);
         }
+        return hipGetLastError() == hipSuccess;
+    }
+
+    bool ROCmBackend::enqueueCapturedTransferChannelPacked(
+        const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "ROCmBackend::enqueueCapturedTransferChannelPacked");
+        if (!packet.valid() || device_id < 0 || device_id >= device_count_ || !setDevice(device_id))
+            return false;
+        if ((reinterpret_cast<std::uintptr_t>(packet.mapped_payload) % alignof(std::uint32_t)) != 0u)
+            return false;
+        for (unsigned i = 0; i < packet.field_count; ++i)
+            if ((reinterpret_cast<std::uintptr_t>(packet.fields[i].device_bytes) % alignof(std::uint32_t)) != 0u)
+                return false;
+        hipLaunchKernelGGL(capturedTransferPackedFusedKernel, dim3(1), dim3(kMappedHostCopyThreads), 0, native, packet);
         return hipGetLastError() == hipSuccess;
     }
 

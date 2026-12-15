@@ -1523,19 +1523,21 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.mtp_enabled ? std::max(1, cfg.mtp_target_query_rows) : 1);
             for (size_t index = 0; index < cfg.captured_pipeline_boundaries.size(); ++index)
             {
-                const auto side = cfg.captured_pipeline_boundaries[index];
+                const auto &boundary = cfg.captured_pipeline_boundaries[index];
+                const auto side = boundary.side;
+                const bool peer_gpu = boundary.peer_type == DeviceType::CUDA || boundary.peer_type == DeviceType::ROCm;
                 if ((side != PipelineBoundarySide::EarlierDomain && side != PipelineBoundarySide::LaterDomain) ||
-                    std::find(cfg.captured_pipeline_boundaries.begin(),
-                        cfg.captured_pipeline_boundaries.begin() + index, side) !=
-                        cfg.captured_pipeline_boundaries.begin() + index)
+                    !peer_gpu ||
+                    std::any_of(cfg.captured_pipeline_boundaries.begin(),
+                        cfg.captured_pipeline_boundaries.begin() + index,
+                        [side](const CapturedPipelineBoundary &prior) { return prior.side == side; }))
                     throw std::invalid_argument("Captured pipeline BOM repeats or invents an adjacent boundary");
                 pipeline_device_bytes = checkedAdd(pipeline_device_bytes,
                     geometry.device_bytes_per_boundary, "pipeline channel device cursors");
-                // Both directional slots are charged once by the earlier
-                // layer domain. The later endpoint owns only its GPU cursors.
-                if (side == PipelineBoundarySide::EarlierDomain)
+                const std::size_t boundary_host = geometry.hostBytesForBoundary(boundary, cfg.device.type);
+                if (boundary_host > 0u)
                     pipeline_host_bytes = checkedAdd(pipeline_host_bytes,
-                        geometry.host_bytes_per_boundary, "pipeline channel host mappings");
+                        boundary_host, "pipeline channel host mapping");
             }
         }
         if (cfg.pipeline_native_activation_fanout)
@@ -2044,7 +2046,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     cfg.first_layer,
                     last_layer,
                     cfg.kv_precision,
-                    mtp_state_role);
+                    mtp_state_role,
+                    replicated_dense_decode);
             kv_cache_bytes =
                 persistent_state.kv_cache_bytes;
             live_recurrent_state_bytes =
@@ -2097,7 +2100,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     "prefix logical K/V layer");
                 const auto shifted_logical_block =
                     KVCacheMemoryEstimator::estimateGPULogicalBlock(
-                        KVCacheFamily::AttentionOnly,
+                        persistent_state.main_kv_family,
                         prefix_block_tokens,
                         mtp_local_kv_heads,
                         profile.head_dim,
@@ -2487,6 +2490,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .gdn_live_state_handoff = gdn_handoff,
                     .apportioned_routed_experts =
                         cfg.weight_residency.selectsRoutedExperts(),
+                    .cuda_qfn_persistent_megakernels =
+                        cfg.cuda_qfn_persistent_megakernels,
                     .runtime_device_policy_available =
                         cfg.runtime_device_policy_available,
                     .mtp_target_query_rows =

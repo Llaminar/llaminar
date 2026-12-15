@@ -203,6 +203,9 @@ namespace llaminar2
             if (role == WeightRole::MoERouter && router_arithmetic == MoERouterArithmetic::FP16)
                 return source_type == TensorType::FP16 ? ModelPreparedWeightRepresentation::SourceNative :
                     ModelPreparedWeightRepresentation::FP16;
+            if (isHyperConnectionInjectionProjection(role, name))
+                return source_type == TensorType::FP32 ? ModelPreparedWeightRepresentation::SourceNative :
+                    ModelPreparedWeightRepresentation::FP32;
             const auto effective = effectiveGDNArithmetic(role, source_type, name, architecture, arithmetic);
             if (arithmetic == GDNProjectionArithmetic::FP16AlphaBeta &&
                 effective == GDNProjectionArithmetic::FP16 &&
@@ -214,6 +217,31 @@ namespace llaminar2
             if (effective == GDNProjectionArithmetic::FP32 && source_type != TensorType::FP32)
                 return ModelPreparedWeightRepresentation::FP32;
             return resolve(role, source_type);
+        }
+
+        /**
+         * @brief Canonical Track 77 Lever C eligibility predicate for external predictor `Q8_0 -> Q4_0` repacking.
+         *
+         * Main target trunk layers, embeddings, and `output.weight` are never passed to this gate.
+         * Repacks strictly the predictor's 512-expert routed MoE banks (`blk.<L>.ffn_{gate,up,down}_exps.weight`
+         * = `2,673.87 MB` = `96.33%` of `blk.48` -> `1,415.58 MB`, saving `1.172 GiB/GPU` VRAM and halving routed
+         * HBM traffic), while preserving exact native `Q8_0` on the `3.67%` dense per-token weights (`attn_{q,k,v,output}`,
+         * `ffn_{gate,up,down}_shexp`, `.hc_*`, `.nextn.eh_proj.`) so:
+         *   1. `QSAPre`, `QSAPost`, and `HCFFNM1` (`ShardHomA1`: `hc=Q8_0, sh=Q8_0, routed=Q4_0/Q4_0`) all dispatch
+         *      their specialized fast megakernels on both CUDA and ROCm with zero `GeneralCompat` warnings;
+         *   2. Shifted-prefill `.nextn.eh_proj.` (`M=2048`) incurs zero extra `Q4_0` k-partition workspace;
+         *   3. Every always-active dense predictor weight retains full `Q8_0` precision for maximum `E'/E`.
+         */
+        [[nodiscard]] static constexpr bool isPredictorQ4_0RepackCandidate(
+            std::string_view tensor_name,
+            TensorType source_type,
+            bool consumed,
+            bool repack_predictor_q4_0) noexcept
+        {
+            if (!repack_predictor_q4_0 || !consumed || source_type != TensorType::Q8_0)
+                return false;
+            return tensor_name.find(".ffn_") != std::string_view::npos &&
+                   tensor_name.find("_exps.weight") != std::string_view::npos;
         }
 
         /**
@@ -244,6 +272,9 @@ namespace llaminar2
             if (role == WeightRole::MoERouter && router_arithmetic == MoERouterArithmetic::FP16)
                 return source_format == "F16" || source_format == "FP16" ?
                     ModelPreparedWeightRepresentation::SourceNative : ModelPreparedWeightRepresentation::FP16;
+            if (isHyperConnectionInjectionProjection(role, name))
+                return (source_format == "F32" || source_format == "FP32") ?
+                    ModelPreparedWeightRepresentation::SourceNative : ModelPreparedWeightRepresentation::FP32;
             const auto effective = effectiveGDNArithmetic(role, source_format, name, architecture, arithmetic);
             if (arithmetic == GDNProjectionArithmetic::FP16AlphaBeta &&
                 effective == GDNProjectionArithmetic::FP16 &&

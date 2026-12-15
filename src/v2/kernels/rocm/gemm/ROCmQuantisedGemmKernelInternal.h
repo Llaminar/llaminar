@@ -40,6 +40,7 @@
  * or the enclosing whole HIP capture; no global ordinal resource pool survives.
  */
 
+#include "collective/PeerPushReduction.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedEncoding.h"
 #include "kernels/common/HCDownOutputPublication.h"
 #include "kernels/common/ProjectionWorkLaunch.h"
@@ -456,6 +457,127 @@ namespace llaminar2
                 uint8_t arithmetic_policy_codebook_id,
                 int device_id, void *stream,
                 const float *d_scale_A_blockwise = nullptr);
+
+            /**
+             * @brief Single-launch bit-exact fused wide-N Q8_0/Q6_K M=1 GEMV + shard-local argmax.
+             * @return 1 when fused kernel launched, 0 when shape/policy requires general two-stage route, -1 on launch error.
+             */
+            int rocmGemv_native_quantised_q8_wide_slab_argmax_fp32(
+                const int8_t *d_A_int8,
+                const uint8_t *d_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+                const float *d_scale_A,
+                const float *d_scale_A_blockwise,
+                int N, int K,
+                int vocab_offset,
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                float *d_partial_vals,
+                int32_t *d_partial_idxs,
+                int partial_capacity,
+                uint32_t *d_completion_counter,
+                float *d_out_pairs,
+                int device_id, void *stream);
+
+            /**
+             * @brief True single-launch wide-N Q6_K M=1 FP32->Q8_0 quantize + GEMV + shard-local argmax.
+             *
+             * Uses deadlock-free single-CTA `float4` leader quantization packed into bits 30..31 of
+             * `d_completion_counter` (0 extra workspace bytes) to eliminate the separate activation
+             * quantization kernel launch while publishing bit-identical `d_A_int8` and
+             * `d_scale_A_blockwise` planes for Scalar K-Cache consumption.
+             *
+             * @return 1 when fused kernel launched, 0 when shape/alignment requires separate quant or general route, -1 on launch error.
+             */
+            int rocmGemv_native_quantised_q6k_wide_slab_argmax_from_fp32(
+                const float *d_input_fp32,
+                int8_t *d_A_int8,
+                float *d_scale_A_blockwise,
+                const uint8_t *d_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_meta,
+                int N, int K,
+                int vocab_offset,
+                uint8_t arithmetic_policy_codebook_id,
+                float *d_partial_vals,
+                int32_t *d_partial_idxs,
+                int partial_capacity,
+                uint32_t *d_completion_counter,
+                float *d_out_pairs,
+                int device_id, void *stream);
+
+            /**
+             * @brief Query the exact canonical serial-M1 K-partition count (`kb` in 1..16) for ROCm wide-N Q8_0/Q6_K.
+             *
+             * Shared by `launchWideSlabArgmaxImpl` and Track 70 `ROCmLMHeadShadowScreen` so Pass 2 exact
+             * refinement matches the 1-pass production accumulation tree to 0-ULP across every (N, K).
+             */
+            int rocmGemv_queryCanonicalWideSlabKB(
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                int N,
+                int K);
+
+            /** @brief Track 70 cold shadow builder (Q4_0_L2opt + outward FP16 radii + row-major native copy). */
+            bool rocmLMHeadShadow_buildWeights(
+                const std::uint8_t *d_bm_payload,
+                const ::llaminar2::rocm_native_metadata::MetadataPlanes d_bm_meta,
+                const ::llaminar2::LMHeadShadowMutableDeviceView *dst_view,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase A: blk32-Q8 activation + Q4_0_L2opt Pass 1 ub + Seed1 exact pair. */
+            int rocmLMHeadShadow_screenAndSeed(
+                const float *d_input_fp32,
+                bool fused_leader_quant,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_seed_pair_out,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase A + inline P==4 Wave1 PeerPush seed pair AllGather. */
+            int rocmLMHeadShadow_screenAndSeedFusedAllGather(
+                const float *d_input_fp32,
+                bool fused_leader_quant,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_seed_pair_out,
+                const ::llaminar2::PeerPushBinding *pp_binding,
+                int fused_ag_offset_floats,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP). */
+            int rocmLMHeadShadow_compactAndRefine(
+                const float *d_gathered_seed_pairs,
+                int gather_offset_floats,
+                int seed_participants,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_final_pair_out,
+                int device_id,
+                void *stream);
+
+            /** @brief Track 70 Phase B (1-launch CoopCompact+Pass2) + inline P==4 Wave1 PeerPush AllGather. */
+            int rocmLMHeadShadow_compactAndRefineFusedAllGather(
+                const float *d_gathered_seed_pairs,
+                int gather_offset_floats,
+                int seed_participants,
+                const ::llaminar2::LMHeadShadowDeviceView *shadow,
+                const ::llaminar2::LMHeadShadowLaunchWorkspace *ws,
+                int partitions,
+                int vocab_offset,
+                float *d_final_pair_out,
+                const ::llaminar2::PeerPushBinding *pp_binding,
+                int fused_ag_offset_floats,
+                int device_id,
+                void *stream);
 
             bool rocmGemv_native_quantised_small_m_fp32(
                 const int8_t *d_A_int8,

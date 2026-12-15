@@ -16,12 +16,16 @@ namespace llaminar2::rocm {
 void validatePersistentHCRead(const PersistentHCReadArgs& a,bool ctaOwned,
  FullNativeHCFFNOutputDemand output_demand) {
  const int H=a.norm.hidden,R=a.down_weights.n;
+ const auto hcCodebookSupported=[&](std::uint8_t cb) {
+  return cb==19u||(!ctaOwned&&cb==4u);
+ };
  if(a.norm.extent.rows!=1||H<=0||(ctaOwned?H%8:H%32)||static_cast<std::int64_t>(H)*4!=a.down_weights.k||
     R<64||R>512||R%32||!std::isfinite(a.norm.epsilon)||a.norm.epsilon<=0.0f||
     !a.norm.input||!a.norm.gain||!a.norm.output||!a.input_codes||!a.input_scales||
     !a.down_partials||!a.raw_down||!a.mixed||
     (output_demand.contains(FullNativeHCFFNOutputRole::HCActivated)&&!a.publication.activated)||
-    a.down_weights.codebook_id!=19||a.up.weights.codebook_id!=19||
+    !hcCodebookSupported(a.down_weights.codebook_id)||!hcCodebookSupported(a.up.weights.codebook_id)||
+    a.down_weights.mins||a.down_weights.emins||a.up.weights.mins||a.up.weights.emins||
     !a.down_weights.source_identity_present||!a.up.weights.source_identity_present||
     a.publication.columns!=R||a.up.weights.k!=R||a.up.weights.n!=4*H||
     a.up.rows.physicalRows()!=1||a.publication.rows.physicalRows()!=1||
@@ -34,10 +38,12 @@ void validatePersistentHCRead(const PersistentHCReadArgs& a,bool ctaOwned,
     (a.injection.weights==nullptr)!=(a.injection.output==nullptr)||
     (a.injection.weights&&(a.injection.rows.physicalRows()!=1||
       (a.injection.load_pairs!=1&&a.injection.load_pairs!=4&&a.injection.load_pairs!=8))))
-  throw std::invalid_argument("Persistent HC requires exact original M1 branch/native19/publication bindings");
+  throw std::invalid_argument("Persistent HC requires exact original M1 branch/native(Q8_0|IQ4_NL)/publication bindings");
  (void)requireQ8ResidualNativeMatrix(a.down_weights,1,R,4*H);
  (void)requireQ8ResidualNativeMatrix(a.up.weights,1,4*H,R);
  const std::size_t K=static_cast<std::size_t>(4)*H;
+ const std::size_t down_bpb=(a.down_weights.codebook_id==4u)?16u:32u;
+ const std::size_t up_bpb=(a.up.weights.codebook_id==4u)?16u:32u;
  // Each phase is checked separately: the original full input code/scale bank
  // deliberately becomes the shorter two-term primary prefix after down retires.
  const std::array normWrites{Q8ResidualStorageSpan{a.norm.output,K*sizeof(float),alignof(float)}};
@@ -51,7 +57,7 @@ void validatePersistentHCRead(const PersistentHCReadArgs& a,bool ctaOwned,
  const std::array downReads{Q8ResidualStorageSpan{a.norm.output,K*sizeof(float),alignof(float)},
   Q8ResidualStorageSpan{a.norm.input,a.norm.input==a.norm.output?0:K*sizeof(float),alignof(float)},
   Q8ResidualStorageSpan{a.norm.gain,K*sizeof(float),alignof(float)},
-  Q8ResidualStorageSpan{a.down_weights.payload,K/32*R*32,16},
+  Q8ResidualStorageSpan{a.down_weights.payload,K/32*R*down_bpb,16},
   Q8ResidualStorageSpan{a.down_weights.scales,K/32*R*sizeof(std::uint16_t),alignof(std::uint16_t)},
   Q8ResidualStorageSpan{a.injection.weights,a.injection.weights?4*K*sizeof(float):0,alignof(float)}};
  validateQ8ResidualStorage(downWrites,downReads);
@@ -69,9 +75,9 @@ void validatePersistentHCRead(const PersistentHCReadArgs& a,bool ctaOwned,
   Q8ResidualStorageSpan{a.norm.input,a.norm.input==a.norm.output?0:K*sizeof(float),alignof(float)},
   Q8ResidualStorageSpan{a.norm.gain,K*sizeof(float),alignof(float)},
   Q8ResidualStorageSpan{a.down_partials,static_cast<std::size_t>(a.partitions)*R*sizeof(float),alignof(float)},
-  Q8ResidualStorageSpan{a.down_weights.payload,K/32*R*32,16},
+  Q8ResidualStorageSpan{a.down_weights.payload,K/32*R*down_bpb,16},
   Q8ResidualStorageSpan{a.down_weights.scales,K/32*R*sizeof(std::uint16_t),alignof(std::uint16_t)},
-  Q8ResidualStorageSpan{a.up.weights.payload,K/32*R*32,16},
+  Q8ResidualStorageSpan{a.up.weights.payload,K/32*R*up_bpb,16},
   Q8ResidualStorageSpan{a.up.weights.scales,K/32*R*sizeof(std::uint16_t),alignof(std::uint16_t)},
   Q8ResidualStorageSpan{a.injection.output,a.injection.output?4*sizeof(float):0,alignof(float)}};
  validateQ8ResidualStorage(endWrites,endReads);
@@ -85,8 +91,8 @@ void resolvePersistentHCReadPolicy(PersistentHCReadArgs& args,FullNativeHCFFNOut
     llaminar2::rocm::native_quantised_internal::targetWavesOverride()>0||
     env.native_quantised_gemv_kb>0||env.native_quantised_gemv_target_waves>0)
   throw std::invalid_argument("Persistent HC cannot replace an explicitly overridden original arithmetic policy");
- if(args.down_weights.codebook_id!=19||!args.down_weights.source_identity_present)
-  throw std::invalid_argument("Persistent HC lost original signed-Q8 source policy");
+ if((args.down_weights.codebook_id!=19u&&args.down_weights.codebook_id!=4u)||!args.down_weights.source_identity_present)
+  throw std::invalid_argument("Persistent HC lost original Q8_0/IQ4_NL source policy");
  args.partitions=llaminar2::rocm::native_quantised_internal::resolveSerialM1KPartitionsForPolicy(
   canonicalDeviceVnniCodebookId(args.down_weights.source_codebook_id),args.down_weights.n,args.down_weights.k);
  if(args.partitions<=0)throw std::invalid_argument("Persistent HC original split-K source policy is absent");

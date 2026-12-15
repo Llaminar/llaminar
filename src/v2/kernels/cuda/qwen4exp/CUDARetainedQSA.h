@@ -26,6 +26,7 @@
 #pragma once
 
 #include "kernels/attention/AttentionDeviceParams.h"
+#include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.h"
 #include "kernels/qwen4exp/QwenSparseAttention.h"
@@ -100,10 +101,13 @@ namespace llaminar2::cuda::qwen4exp
         int *d_cached_tokens = nullptr;                    ///< Canonical mutable KV cached count.
         int kv_token_capacity = 0;                         ///< Admitted ring max_seq_len.
 
-        void *kv_keys_data = nullptr;                      ///< Native FP16 ring key bank.
-        void *kv_values_data = nullptr;                    ///< Native FP16 ring value bank.
+        void *kv_keys_data = nullptr;                      ///< Native FP16 or Q8_1 ring key bank.
+        void *kv_values_data = nullptr;                    ///< Native FP16 or Q8_1 ring value bank.
         std::size_t kv_token_stride_bytes = 0;             ///< Native byte stride between token rows.
         std::size_t kv_head_stride_bytes = 0;              ///< Native byte stride between KV heads.
+        bool kv_is_q8_1 = false;                           ///< True when writing canonical Hadamard Q8_1Block rows.
+        llaminar2::kv_hadamard::KVHadamardBasis kv_k_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
+        llaminar2::kv_hadamard::KVHadamardBasis kv_v_hadamard_basis = llaminar2::kv_hadamard::KVHadamardBasis::None;
 
         llaminar2::qwen4exp::QwenSparseReplay *replay_out = nullptr; ///< Pre-append replay snapshot.
         llaminar2::attention::AttentionDeviceParams *row_params_out = nullptr; ///< Canonical row[0] params.

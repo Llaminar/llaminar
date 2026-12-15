@@ -1100,6 +1100,11 @@ namespace llaminar2
     {
         if (pipeline_forward_edges_ && pipeline_forward_edges_->hasHeterogeneousBoundary())
             return true;
+        return hasStageLocalHeterogeneousCollectiveDomain();
+    }
+
+    bool DeviceGraphOrchestrator::hasStageLocalHeterogeneousCollectiveDomain() const
+    {
         const auto &graph_cfg = graph_builder_->config();
         std::optional<DeviceType> first_type;
         bool mixed_device_types = false;
@@ -1163,7 +1168,15 @@ namespace llaminar2
             }
         }
 
-        if (domain_config_)
+        // For a pipeline stage, this stage's LocalTP context and stage-scoped
+        // ExpertOverlay plan above already observe every participant in the
+        // stage's collective execution domain.  The enclosing cluster
+        // domain_config_ also lists other pipeline stages (e.g. a downstream
+        // ROCm stage when this stage is homogeneous CUDA), whose cross-stage
+        // boundary is declared via pipeline_forward_edges_ /
+        // pp_stage_config_->generation_domain rather than intra-stage segmented
+        // graph replay.
+        if (domain_config_ && !pp_stage_config_)
         {
             for (const auto &domain : domain_config_->domains())
             {
@@ -2733,6 +2746,7 @@ namespace llaminar2
                  * directly for both regimes.
                  */
                 hybrid_config_storage->local_head_start = config.head_start;
+                hybrid_config_storage->retain_distinct_full_bank = use_replicated_attention_state_cache;
                 kv_config.hybrid_config = hybrid_config_storage.get();
 
                 LOG_DEBUG("[DeviceGraphOrchestrator] Hybrid KV cache config: "
@@ -2908,6 +2922,11 @@ namespace llaminar2
 
     bool DeviceGraphOrchestrator::forwardPrefill(const int *tokens, int seq_len)
     {
+        if (tokens && seq_len > 0)
+        {
+            const bool fresh_request = state_.positions.empty() || state_.positions.front() == 0;
+            recordMTPDraftShortlistPromptTokens(tokens, seq_len, fresh_request);
+        }
         return forwardImpl(
                    tokens,
                    /*token_ids_device=*/nullptr,
@@ -3089,6 +3108,18 @@ namespace llaminar2
             }
         }
 
+        const bool mtp_draft_remote = mtpDraftRequiresRemoteMoEOverlay();
+        std::string draft_bind_error;
+        if (!coordinator->bindMTPDraftRemoteParticipation(
+                mtp_draft_remote, &draft_bind_error))
+        {
+            LOG_ERROR(
+                "[DeviceGraphOrchestrator] ExpertOverlay transaction authority "
+                "rejected MTP draft remote participation binding: "
+                << draft_bind_error);
+            return false;
+        }
+
         moe_overlay_inference_transaction_coordinator_ =
             std::move(coordinator);
         moe_overlay_inference_transaction_participant_index_ =
@@ -3104,9 +3135,40 @@ namespace llaminar2
               moe && moe->device_controller_fabric ? "mapped_device" :
                                                       "host"},
              {"host_policy_mirror", "false"},
+             {"mtp_draft_remote", mtp_draft_remote ? "true" : "false"},
              {"participant_index",
               std::to_string(continuation_participant_index)}});
         return true;
+    }
+
+    bool DeviceGraphOrchestrator::mtpDraftRequiresRemoteMoEOverlay() const noexcept
+    {
+        if (!graph_builder_)
+            return true;
+        const auto &cfg = graph_builder_->config();
+        const auto plan = cfg.moe.routed_expert_plan;
+        if (!plan || !plan->usesExpertOverlayAuthority() || cfg.n_layers <= 0)
+            return true;
+        std::size_t resolved_layers = 0u;
+        for (const auto &tier : plan->routed_tiers)
+        {
+            if (tier.resolved_live_experts_per_layer.empty())
+                return true;
+            resolved_layers = std::max(
+                resolved_layers,
+                tier.resolved_live_experts_per_layer.size());
+        }
+        const std::size_t main_layers = static_cast<std::size_t>(cfg.n_layers);
+        if (resolved_layers <= main_layers)
+            return true;
+        for (std::size_t offset = main_layers; offset < resolved_layers; ++offset)
+        {
+            const int layer_idx =
+                plan->first_model_layer + static_cast<int>(offset);
+            if (plan->layerHasExternalTierResidency(layer_idx))
+                return true;
+        }
+        return false;
     }
 
     bool DeviceGraphOrchestrator::forwardGroupedMTPVerifierWithHostTokenIds(

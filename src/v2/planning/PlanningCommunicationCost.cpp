@@ -468,6 +468,79 @@ namespace llaminar2
                 physicalPeerTransfer(discovery_rank, devices[critical_source], devices[critical_destination], payload).evidence};
     }
 
+    PlanningCommunicationPrediction PlanningCommunicationCost::physicalPhaseFloor(
+        int discovery_rank,
+        std::span<const PlanningPCIeDirectedTransfer> edges,
+        std::span<const PlanningPCIeLinkSegment> segments,
+        std::optional<double> host_ddr_bytes_per_second) const
+    {
+        (void)rank(discovery_rank);
+        if (edges.empty())
+            return {0.0, PlanningCommunicationBasis::NoCommunication, "empty concurrent transfer phase"};
+
+        double critical_edge_seconds = 0.0;
+        std::vector<PlanningPCIeRoutedTransfer> routed;
+        routed.reserve(edges.size());
+        size_t direct_count = 0, staged_count = 0;
+
+        for (const auto &edge : edges)
+        {
+            require(edge.live_bytes > 0 && edge.source != edge.destination,
+                "physical phase floor requires distinct endpoints and positive live bytes");
+            PlanningPCIeRouteMode mode = PlanningPCIeRouteMode::HostStaged;
+            double edge_seconds = 0.0;
+            if (edge.source.is_gpu() && edge.destination.is_gpu() && edge.source.type == edge.destination.type)
+            {
+                const auto &sender = gpu(discovery_rank, edge.source);
+                const auto &receiver = gpu(discovery_rank, edge.destination);
+                const auto found = physical_peers_.find({discovery_rank, edge.source.type});
+                if (found != physical_peers_.end())
+                {
+                    const auto &basis = found->second;
+                    const bool direct = basis.matrix.hasDirectPeer(sender.uuid, receiver.uuid);
+                    mode = direct ? PlanningPCIeRouteMode::DirectPeer : PlanningPCIeRouteMode::HostStaged;
+                    edge_seconds = physicalEdgeSeconds(basis, edge.source, edge.destination,
+                        sender.uuid, receiver.uuid, edge.live_bytes);
+                }
+            }
+            else if (edge.source.is_gpu() && edge.destination.is_gpu())
+            {
+                // Mixed-vendor GPU transfers must stage through host RAM (D2H + H2D).
+                mode = PlanningPCIeRouteMode::HostStaged;
+                const auto &s_gpu = gpu(discovery_rank, edge.source);
+                const auto &d_gpu = gpu(discovery_rank, edge.destination);
+                (void)s_gpu; (void)d_gpu;
+            }
+            else
+            {
+                // Direct GPU <-> CPU/host transfer.
+                mode = PlanningPCIeRouteMode::DirectPeer;
+            }
+            if (mode == PlanningPCIeRouteMode::DirectPeer) ++direct_count;
+            else ++staged_count;
+            critical_edge_seconds = std::max(critical_edge_seconds, edge_seconds);
+            routed.push_back({edge.source, edge.destination, edge.live_bytes, mode});
+        }
+
+        const PlanningPCIeCutBound cut = segments.empty()
+            ? pcie_.at(discovery_rank).fabricTransfers(routed, host_ddr_bytes_per_second)
+            : PlanningPCIeCommunicationCost(rank(discovery_rank), segments)
+                  .fabricTransfers(routed, host_ddr_bytes_per_second);
+        const double seconds = std::max(critical_edge_seconds, cut.seconds);
+        require(std::isfinite(seconds) && seconds >= 0.0, "physical phase floor produced invalid duration");
+        return {seconds,
+            staged_count > 0 ? PlanningCommunicationBasis::PhysicalHostStagedPlacementProxy
+                             : PlanningCommunicationBasis::PhysicalDirectedPeerPlacementProxy,
+            "concurrent routed phase floor; edges=" + std::to_string(edges.size()) +
+            "; direct=" + std::to_string(direct_count) + "; staged=" + std::to_string(staged_count) +
+            "; critical_edge_s=" + std::to_string(critical_edge_seconds) +
+            "; fabric_cut_s=" + std::to_string(cut.seconds) +
+            "; host_ddr_bytes=" + std::to_string(cut.host_ddr_bytes) +
+            "; host_ddr_s=" + std::to_string(cut.host_ddr_seconds) +
+            "; known_cuts=" + std::to_string(cut.known_cuts) +
+            "; unknown_cuts=" + std::to_string(cut.unknown_cuts)};
+    }
+
     PlanningCommunicationPrediction PlanningCommunicationCost::mpiExchange(const PlanningMPITransferRequest &request) const
     {
         require(request.request_bytes > 0 && request.reply_bytes > 0 && request.request_bytes <= INT_MAX &&

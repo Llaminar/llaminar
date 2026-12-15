@@ -29,6 +29,7 @@
 
 #include "../kvcache/KVCacheLogicalBlockCodec.h"
 #include "../kvcache/KVRingAppendPlan.h"
+#include "../common/KVHadamardQ81Contract.h"
 #include "attention/CPUAttentionKeyQ8.h"
 #include "turboquant/TurboQuantQuantizeTQ4.h"
 #include "turboquant/TurboQuantQuantizeTQ8.h"
@@ -276,7 +277,7 @@ namespace llaminar2
             head_dim_ != 256 || local_n_kv_heads_ < 1 || local_n_kv_heads_ > 2 || rows || stream || policy.transformsOnRead())
             throw std::invalid_argument("CPU selected KV view requires post-RoPE native D256 storage and host ring authority");
         const auto &entry = entries_[layer][sequence];
-        const auto bank = [&]<ActivationPrecision Precision>(const auto &tensor) {
+        const auto bank = [&]<ActivationPrecision Precision>(const auto &tensor, bool is_key) {
             qwen4exp::QwenSparseNativeBank result;
             result.data = tensor->raw_data();
             result.codec = tensor->native_type();
@@ -292,6 +293,12 @@ namespace llaminar2
             }
             if constexpr (Precision == ActivationPrecision::Q16_1)
                 result.q16_block_size = static_cast<int>(q16_block_size_elements(tensor->q16_block_size()));
+            if constexpr (Precision == ActivationPrecision::Q8_1)
+            {
+                const auto hpol = this->q81HadamardPolicy();
+                result.q81_hadamard_basis = is_key ? hpol.k_basis : hpol.v_basis;
+                result.q81_hadamard_rotary_dim = is_key ? hpol.rotary_dim : 0;
+            }
             if constexpr (Precision == ActivationPrecision::TQ4 || Precision == ActivationPrecision::TQ8)
             {
                 if (entry.value_head_contexts.size() != static_cast<std::size_t>(local_n_kv_heads_) ||
@@ -303,8 +310,8 @@ namespace llaminar2
             }
             return result;
         };
-        return {.keys=bank.template operator()<KPrecision>(entry.K),
-                .values=bank.template operator()<VPrecision>(entry.V),
+        return {.keys=bank.template operator()<KPrecision>(entry.K, true),
+                .values=bank.template operator()<VPrecision>(entry.V, false),
                 .addressing=qwen4exp::QwenSparseKVAddressing::FixedLogicalView,
                 .logical_view={entry.head,max_seq_len_}, .key_policy=policy};
     }
@@ -457,6 +464,7 @@ namespace llaminar2
             }
         }
         wrap_warned_ = false;
+        clearQ81DataWritten();
         if(auto *aux=auxiliaryState())aux->reset({0,2147483647,0,batch_size_},context.execution_stream);
         return true;
     }

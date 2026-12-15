@@ -387,7 +387,8 @@ namespace llaminar2
         GraphCaptureDependencyLedger *dependency_ledger,
         std::unique_ptr<StageTimeline> captured_stage_timeline,
         std::size_t expected_cuda_arrival_sites,
-        std::size_t model_layer_count)
+        std::size_t model_layer_count,
+        bool enforce_per_layer_compute_node_budget)
     {
         auto it = entries_.find(key);
         if (it == entries_.end() ||
@@ -451,26 +452,7 @@ namespace llaminar2
         if (config_.trace)
             LOG_INFO("[PrefillGraphCache] Capture started for seq_len=" << key.seq_len);
 
-        bool body_succeeded = false;
-        try
-        {
-            body_succeeded = record_graph_body();
-        }
-        catch (...)
-        {
-            entry.phase = PrefillGraphPhase::Cold;
-            throw;
-        }
-
-        /*
-         * `finish()` is unconditional. Even a graph-body failure must leave
-         * native stream capture before ordinary C++ control flow can inspect
-         * the result. A failed backend endCapture is fatal inside the owner.
-         * Budget and incomplete-dependency errors can throw after native
-         * closure. Retire the unpublished cache state before propagating
-         * either original error; request/reset paths cannot reuse the record.
-         */
-        const auto retire_unpublished_entry = [&]() {
+        const auto reset_entry_on_capture_failure = [&]() noexcept {
             entry.phase = PrefillGraphPhase::Cold;
             entry.capture.reset();
             entry.captured_stage_timeline.reset();
@@ -479,15 +461,34 @@ namespace llaminar2
             entry.node_count = 0;
             entry.replay_count = 0;
         };
+
+        bool body_succeeded = false;
+        try
+        {
+            body_succeeded = record_graph_body();
+        }
+        catch (...)
+        {
+            reset_entry_on_capture_failure();
+            throw;
+        }
+
+        /*
+         * `finish()` is unconditional. Even a graph-body failure must leave
+         * native stream capture before ordinary C++ control flow can inspect
+         * the result. A failed backend endCapture is fatal inside the owner.
+         * Any exception thrown by `finish()` (compute-node budget violation or
+         * incomplete dependency ledger after a sibling abort) occurs strictly
+         * after native stream capture has closed; reset the entry cleanly out
+         * of Capturing so teardown invalidation does not abort, then rethrow.
+         */
         try
         {
             capture_transaction.finish();
         }
         catch (...)
         {
-            // finish() owns native closure (and terminates if it cannot close).
-            // Keep the original error fatal without exposing an orphaned entry.
-            retire_unpublished_entry();
+            reset_entry_on_capture_failure();
             throw;
         }
         if (entry.phase != PrefillGraphPhase::Capturing)
@@ -498,40 +499,48 @@ namespace llaminar2
             LOG_ERROR(
                 "[PrefillGraphCache] Graph body failed during mandatory prefill capture"
                 << " seq_len=" << key.seq_len);
-            retire_unpublished_entry();
+            reset_entry_on_capture_failure();
             return false;
         }
 
-        const std::size_t effective_layer_count =
-            model_layer_count > 0u
-                ? model_layer_count
-                : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
-        try
+        if (enforce_per_layer_compute_node_budget)
         {
-            enforceRecordedModelGraphComputeNodeBudget(
-                pending_capture->computeNodeCount(),
-                effective_layer_count,
-                pending_capture->backendName(),
-                "PrefillGraphCache::captureAndInstantiate");
-        }
-        catch (const GPUGraphComputeNodeBudgetExceededError &)
-        {
-            retire_unpublished_entry();
-            if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+            const std::size_t effective_layer_count =
+                model_layer_count > 0u
+                    ? model_layer_count
+                    : (key.layer_count > 0 ? static_cast<std::size_t>(key.layer_count) : 0u);
+            try
             {
-                // The native graph is closed but never instantiated or launched.
-                std::vector<GPUGraphKernelNodeInfo> nodes;
-                std::string error;
-                if (pending_capture->inspectKernelNodes(nodes, &error))
-                {
-                    std::map<std::string, std::size_t> census;
-                    for (const auto &node : nodes) ++census[node.name];
-                    for (const auto &[name, count] : census)
-                        LOG_DEBUG("[RejectedPrefillKernel] device=" << key.device_id.toString() << " count=" << count << " " << name);
-                }
-                else LOG_DEBUG("[RejectedPrefillKernel] " << error);
+                enforceRecordedModelGraphComputeNodeBudget(
+                    pending_capture->computeNodeCount(),
+                    effective_layer_count,
+                    pending_capture->backendName(),
+                    "PrefillGraphCache::captureAndInstantiate");
             }
-            throw;
+            catch (const GPUGraphComputeNodeBudgetExceededError &)
+            {
+                reset_entry_on_capture_failure();
+                if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+                {
+                    // The native graph is closed but never instantiated or launched.
+                    std::vector<GPUGraphKernelNodeInfo> nodes;
+                    std::string error;
+                    if (pending_capture->inspectKernelNodes(nodes, &error))
+                    {
+                        std::map<std::string, std::size_t> census;
+                        for (const auto &node : nodes) ++census[node.name];
+                        for (const auto &[name, count] : census)
+                            LOG_DEBUG("[RejectedPrefillKernel] device=" << key.device_id.toString() << " count=" << count << " " << name);
+                    }
+                    else LOG_DEBUG("[RejectedPrefillKernel] " << error);
+                }
+                throw;
+            }
+            catch (...)
+            {
+                reset_entry_on_capture_failure();
+                throw;
+            }
         }
 
         if (!pending_capture->instantiate())

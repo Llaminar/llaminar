@@ -35,6 +35,7 @@ namespace llaminar2
         ComputeGraph &graph = ctx.graph;
         const bool mtp_sidecar_context = ctx.mtp_sidecar_context;
         const int mtp_depth_idx = ctx.mtp_depth_idx;
+        const int effective_top_k = ctx.effective_top_k;
         const std::string &prefix = ctx.prefix;
         std::string &ffn_terminal = ctx.ffn_terminal;
         const int total_tokens = ctx.total_tokens;
@@ -319,7 +320,7 @@ namespace llaminar2
                         local.family = declaration->family();
                         local.runtime = runtime;
                         local.kernel_owner = routed_pipeline_kernel_owner;
-                        local.rows = total_tokens; local.top_k = config_.moe.top_k;
+                        local.rows = total_tokens; local.top_k = effective_top_k;
                         local.phase = mapped_shard_phase;
                         local.row_mode = mapped_shard_grouped
                             ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
@@ -414,7 +415,7 @@ namespace llaminar2
                                     moe_runtime_table,
                                     layer_idx,
                                     config_.moe.num_experts,
-                                    config_.moe.top_k,
+                                    effective_top_k,
                                     config_.d_model,
                                     expert_intermediate,
                                     local_params.expert_mask,
@@ -567,7 +568,7 @@ namespace llaminar2
                                 : nullptr;
                         ticket_params.layer_idx = layer_idx;
                         ticket_params.bucket_rows = total_tokens;
-                        ticket_params.top_k = config_.moe.top_k;
+                        ticket_params.top_k = effective_top_k;
                         ticket_params.d_model = config_.d_model;
                         ticket_params.ticket_storage = dispatch_ticket_storage;
 
@@ -633,7 +634,7 @@ namespace llaminar2
                             buffers.idFor(BufferId::NORMALIZED);
                     }
                     dispatch_params.seq_len = total_tokens;
-                    dispatch_params.top_k = config_.moe.top_k;
+                    dispatch_params.top_k = effective_top_k;
                     dispatch_params.d_model = config_.d_model;
                     dispatch_params.continuation_domain = overlay_runtime_plan
                                                               ? overlay_runtime_plan->continuationDomain().name
@@ -892,12 +893,24 @@ namespace llaminar2
                         throw std::logic_error("Routed host service changed original continuation tier");
                     mapped_activation_local_participants.assign(hostService.localParticipants().begin(),hostService.localParticipants().end());
                     mapped_activation_remote_participants.assign(hostService.externalParticipants().begin(),hostService.externalParticipants().end());
-                    const bool mapped_activation_topology=hostService.mappedActivationTopology();
+                    const bool layer_has_external_residency =
+                        overlay_plan->layerHasExternalTierResidency(layer_idx);
+                    const bool mapped_activation_topology =
+                        layer_has_external_residency &&
+                        hostService.mappedActivationTopology();
                     // The original admitted endpoint contract owns this decision.
                     // No host boundary means one native parent; otherwise only
-                    // the declared logical root owns the ticket service.
-                    graph.setNativeCaptureEnvelope(hostService.captureEnvelope(
-                        sparse_graph_contract.ownsDispatchAuthority()));
+                    // the declared logical root owns the ticket service. When a
+                    // standalone MTP sidecar layer is 100% resident on the
+                    // continuation tier (frozen quota zero on every external
+                    // tier), its graph executes purely on device without
+                    // heterogeneous remote dispatch/return lanes.
+                    graph.setNativeCaptureEnvelope(
+                        (layer_has_external_residency || !mtp_sidecar_context)
+                            ? hostService.captureEnvelope(
+                                  sparse_graph_contract.ownsDispatchAuthority())
+                            : GraphNativeCaptureEnvelope::
+                                  DeviceOwnedTimelineTransaction);
                     if (mapped_activation_topology)
                     {
                         mapped_activation_dispatch_wave_identities.reserve(
@@ -946,7 +959,7 @@ namespace llaminar2
                             moe_runtime_table->hostLayerState(layer_idx);
                         const std::uint64_t required_route_slots =
                             static_cast<std::uint64_t>(total_tokens) *
-                            static_cast<std::uint64_t>(config_.moe.top_k);
+                            static_cast<std::uint64_t>(effective_top_k);
                         if (!runtime_layer.route_participant_ids ||
                             required_route_slots == 0u ||
                             required_route_slots >
@@ -971,7 +984,7 @@ namespace llaminar2
                         if (!pinned_runtime_route_weights.validFor(
                                 static_cast<std::uint32_t>(total_tokens),
                                 static_cast<std::uint32_t>(
-                                    config_.moe.top_k)))
+                                    effective_top_k)))
                         {
                             throw std::runtime_error(
                                 "Qwen35 MoE captured overlay continuation has no workload-correct final device route-weight publication");
@@ -1269,7 +1282,7 @@ namespace llaminar2
                     local_params.up_exps = layer.moe_up_exps;
                     local_params.down_exps = layer.moe_down_exps;
                     local_params.num_experts = config_.moe.num_experts;
-                    local_params.top_k = config_.moe.top_k;
+                    local_params.top_k = effective_top_k;
                     local_params.d_model = config_.d_model;
                     local_params.expert_intermediate = expert_intermediate;
                     local_params.layer_idx = layer_idx;
@@ -1411,9 +1424,24 @@ namespace llaminar2
                     std::vector<MoEOverlayRankBatchGraphLane> rank_batch_lanes;
                     std::vector<MoEOverlayLocalExpertGraphLane> rank_local_lanes;
                     const auto &tier = overlay_plan->routed_tiers[tier_index];
+                    const bool tier_has_frozen_residency =
+                        overlay_plan->tierHasFrozenResidencyForLayer(
+                            tier_index, layer_idx);
                     auto tier_mask = expertMaskForTier(*overlay_placement,
                                                        config_.moe.num_experts,
                                                        static_cast<int>(tier_index));
+                    if (!tier_has_frozen_residency)
+                    {
+                        if (hasActiveExpertMask(tier_mask))
+                        {
+                            throw std::logic_error(
+                                "Qwen35 MoE frozen-zero tier still owns an active expert on layer " +
+                                std::to_string(layer_idx));
+                        }
+                        LOG_DEBUG("[Qwen35MoEGraph] Skipping frozen-zero MoE expert overlay tier "
+                                  << tier.name << " for layer " << layer_idx);
+                        continue;
+                    }
                     if (!hasActiveExpertMask(tier_mask) &&
                         !use_mapped_activation_parent)
                     {
@@ -1575,7 +1603,7 @@ namespace llaminar2
                             follower_dispatch.inbound_rows =
                                 dispatch_inbound;
                             follower_dispatch.seq_len = total_tokens;
-                            follower_dispatch.top_k = config_.moe.top_k;
+                            follower_dispatch.top_k = effective_top_k;
                             follower_dispatch.d_model = config_.d_model;
                             follower_dispatch.tier_index =
                                 static_cast<int>(tier_index);
@@ -1918,7 +1946,7 @@ namespace llaminar2
                                         BufferId::MOE_EXPERT_WEIGHTS);
                             }
                             batch_dispatch.seq_len = total_tokens;
-                            batch_dispatch.top_k = config_.moe.top_k;
+                            batch_dispatch.top_k = effective_top_k;
                             batch_dispatch.d_model = config_.d_model;
                             batch_dispatch.tier_index =
                                 static_cast<int>(tier_index);
@@ -2203,7 +2231,7 @@ namespace llaminar2
                             sparse_dispatch_params.source_participant = source_participant;
                             sparse_dispatch_params.target_participant = target_participant;
                             sparse_dispatch_params.seq_len = total_tokens;
-                            sparse_dispatch_params.top_k = config_.moe.top_k;
+                            sparse_dispatch_params.top_k = effective_top_k;
                             sparse_dispatch_params.d_model = config_.d_model;
                             sparse_dispatch_params.tier_index = static_cast<int>(tier_index);
                             const bool publishes_dispatch_payload =
@@ -2335,7 +2363,7 @@ namespace llaminar2
                             local_params.up_exps = layer.moe_up_exps;
                             local_params.down_exps = layer.moe_down_exps;
                             local_params.num_experts = config_.moe.num_experts;
-                            local_params.top_k = config_.moe.top_k;
+                            local_params.top_k = effective_top_k;
                             local_params.d_model = config_.d_model;
                             local_params.expert_intermediate = expert_intermediate;
                             local_params.layer_idx = layer_idx;
@@ -2739,7 +2767,7 @@ namespace llaminar2
                                     .source_ranges = arena->cpuJointSourceRanges(),
                                     .participant_route_maps = arena->cpuJointRouteMaps(),
                                     .required_route_weights = arena->cpuJointRequiredRoutes(),
-                                    .rows = total_tokens, .top_k = config_.moe.top_k, .columns = config_.d_model,
+                                    .rows = total_tokens, .top_k = effective_top_k, .columns = config_.d_model,
                                     .root_participant = static_cast<int>(geometry.rootMember()),
                                     .stage_name = local_collective_name,
                                     .original_return_rows = local_output_lifetime.get(),
@@ -3049,13 +3077,21 @@ namespace llaminar2
                     }
                     return true;
                 }();
+                const bool all_participants_are_gpu =
+                    owner_map_lifetime && !owner_map_lifetime->participants().empty() &&
+                    std::all_of(
+                        owner_map_lifetime->participants().begin(),
+                        owner_map_lifetime->participants().end(),
+                        [](const auto &p) { return p.device.is_gpu(); });
                 const bool fold_uses_fixed_point_canonical_routes =
                     permits_prefill_fixed_point && captured_local_tp_continuation &&
                     node_local_route_transport ==
                         MoEOverlayNodeLocalRouteTransport::MappedSparse &&
-                    ordinary_prefill_graph && !mtp_sidecar_context &&
+                    !mtp_sidecar_context &&
                     !mapped_intermediate_shards &&
-                    all_external_participants_fixed_point_ready;
+                    (ordinary_prefill_graph
+                         ? all_external_participants_fixed_point_ready
+                         : all_participants_are_gpu);
 
                 if (!pending_canonical_ticket_consumes.empty())
                 {
@@ -3080,7 +3116,7 @@ namespace llaminar2
                         }
                         consume_params.layer_idx = layer_idx;
                         consume_params.bucket_rows = total_tokens;
-                        consume_params.top_k = config_.moe.top_k;
+                        consume_params.top_k = effective_top_k;
                         consume_params.d_model = config_.d_model;
                         consume_params.canonical_route_ticket_storage = pending.storage;
                         // A bounded CTA or contributor-completion ticket has no
@@ -3510,7 +3546,7 @@ namespace llaminar2
                         buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
                     begin_params.layer_idx = layer_idx;
                     begin_params.seq_len = total_tokens;
-                    begin_params.top_k = config_.moe.top_k;
+                    begin_params.top_k = effective_top_k;
                     begin_params.num_experts = config_.moe.num_experts;
                     begin_params.participant_count = participant_count;
                     begin_params.participant_id =
@@ -3574,7 +3610,7 @@ namespace llaminar2
                     restore_params.state = cpu_llep_state;
                     restore_params.layer_idx = layer_idx;
                     restore_params.seq_len = total_tokens;
-                    restore_params.top_k = config_.moe.top_k;
+                    restore_params.top_k = effective_top_k;
                     restore_params.num_experts = config_.moe.num_experts;
                     restore_params.participant_count = participant_count;
                     restore_params.participant_id =
@@ -3673,7 +3709,7 @@ namespace llaminar2
                     reduce.routing_weights = routing_weights;
                     reduce.output = moe_output;
                     reduce.seq_len = total_tokens;
-                    reduce.top_k = config_.moe.top_k;
+                    reduce.top_k = effective_top_k;
                     reduce.d_model = config_.d_model;
                     reduce.canonical_route_arithmetic = MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA;
                     reduce.canonical_route_layout = MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows;
@@ -3760,7 +3796,7 @@ namespace llaminar2
                             moe_runtime_table->hostLayerState(layer_idx);
                         const std::uint64_t required_route_slots =
                             static_cast<std::uint64_t>(total_tokens) *
-                            static_cast<std::uint64_t>(config_.moe.top_k);
+                            static_cast<std::uint64_t>(effective_top_k);
                         if (!runtime_layer.route_participant_ids ||
                             required_route_slots == 0u ||
                             required_route_slots >
@@ -3783,7 +3819,7 @@ namespace llaminar2
                         if (!runtime_route_weights.validFor(
                                 static_cast<std::uint32_t>(total_tokens),
                                 static_cast<std::uint32_t>(
-                                    config_.moe.top_k)))
+                                    effective_top_k)))
                         {
                             throw std::runtime_error(
                                 "Qwen35 MoE captured LocalTP continuation has no workload-correct final device route-weight publication");
@@ -3860,7 +3896,7 @@ namespace llaminar2
                         rooted_params.tensor = canonical_route_contributions;
                         rooted_params.count =
                             static_cast<std::size_t>(total_tokens) *
-                            static_cast<std::size_t>(config_.moe.top_k) *
+                            static_cast<std::size_t>(effective_top_k) *
                             static_cast<std::size_t>(config_.d_model);
                         rooted_params.dtype = CollectiveDataType::FLOAT32;
                         rooted_params.operation =
@@ -3961,7 +3997,7 @@ namespace llaminar2
                         canonical_route_contributions;
                     reduce_params.output = moe_output;
                     reduce_params.seq_len = total_tokens;
-                    reduce_params.top_k = config_.moe.top_k;
+                    reduce_params.top_k = effective_top_k;
                     reduce_params.d_model = config_.d_model;
                     reduce_params.canonical_route_arithmetic =
                         MoECanonicalRouteArithmeticPolicy::
@@ -4082,15 +4118,28 @@ namespace llaminar2
                     captured_overlay_routed_unit_terminal =
                         ordered_reduce_name;
                     if (!has_cpu_ticket_boundary &&
-                        route_transport == MoEOverlayNodeLocalRouteTransport::NativeCollective &&
-                        !captured_continuation_terminal.empty())
+                        !captured_continuation_terminal.empty() &&
+                        (route_transport == MoEOverlayNodeLocalRouteTransport::NativeCollective ||
+                         route_transport == MoEOverlayNodeLocalRouteTransport::MappedSparse))
                     {
-                        captured_overlay_pre_return_terminal =
-                            captured_continuation_terminal;
-                        captured_overlay_first_return_node =
-                            !mapped_activation_return_nodes.empty()
-                                ? mapped_activation_return_nodes.front()
-                                : ordered_reduce_name;
+                        if (route_transport == MoEOverlayNodeLocalRouteTransport::MappedSparse &&
+                            reduce_params.reduction_role !=
+                                MoECanonicalRouteReductionRole::RootOwner)
+                        {
+                            captured_overlay_pre_return_terminal = ordered_reduce_name;
+                            captured_overlay_first_return_node.clear();
+                        }
+                        else
+                        {
+                            captured_overlay_pre_return_terminal =
+                                captured_continuation_terminal;
+                            captured_overlay_first_return_node =
+                                !early_stage_sparse_name.empty()
+                                    ? early_stage_sparse_name
+                                    : (!mapped_activation_return_nodes.empty()
+                                           ? mapped_activation_return_nodes.front()
+                                           : ordered_reduce_name);
+                        }
                     }
                     GraphCaptureWaveContract ordered_reduce_capture_wave{
                         .identity =
@@ -4286,6 +4335,8 @@ namespace llaminar2
                         broadcast_params.stage_name =
                             prefix +
                             "moe_overlay_continuation_broadcast";
+                        broadcast_params.precision =
+                            config_.getAllreducePrecision();
                         broadcast_params.tensor_buffer_id =
                             buffers.idFor(BufferId::MOE_COMBINED_OUTPUT);
                         if (shouldUseMoEOverlayMappedDensePublication(
@@ -4362,7 +4413,7 @@ namespace llaminar2
                         canonical_route_contributions;
                     reduce_params.output = moe_output;
                     reduce_params.seq_len = total_tokens;
-                    reduce_params.top_k = config_.moe.top_k;
+                    reduce_params.top_k = effective_top_k;
                     reduce_params.d_model = config_.d_model;
                     reduce_params.canonical_route_arithmetic =
                         MoECanonicalRouteArithmeticPolicy::
@@ -4601,6 +4652,7 @@ namespace llaminar2
         const int layer_idx = ctx.layer_idx;
         ComputeGraph &graph = ctx.graph;
         const bool mtp_sidecar_context = ctx.mtp_sidecar_context;
+        const int effective_top_k = ctx.effective_top_k;
         const std::string &prefix = ctx.prefix;
         std::string &ffn_terminal = ctx.ffn_terminal;
         const int total_tokens = ctx.total_tokens;
@@ -4926,7 +4978,7 @@ namespace llaminar2
                 publish_params.canonical_publication =
                     canonical_route_contributions;
                 publish_params.seq_len = total_tokens;
-                publish_params.top_k = config_.moe.top_k;
+                publish_params.top_k = effective_top_k;
                 publish_params.d_model = config_.d_model;
                 publish_params.participant_device_index =
                     config_.tp_device_idx;
@@ -4970,7 +5022,7 @@ namespace llaminar2
                 finalize_params.shared_output = shared_output;
                 finalize_params.combined_output = buffers.attn_proj;
                 finalize_params.seq_len = total_tokens;
-                finalize_params.top_k = config_.moe.top_k;
+                finalize_params.top_k = effective_top_k;
                 finalize_params.d_model = config_.d_model;
                 finalize_params.participant_device_index =
                     config_.tp_device_idx;
@@ -5022,6 +5074,7 @@ namespace llaminar2
                     config_.tp_device_idx;
                 broadcast_params.stage_name =
                     prefix + "moe_canonical_publication_broadcast";
+                broadcast_params.precision = config_.getAllreducePrecision();
                 broadcast_params.tensor_buffer_id =
                     buffers.idFor(BufferId::ATTN_PROJ);
 
@@ -5056,6 +5109,7 @@ namespace llaminar2
              * arithmetic independently of routed-expert placement. Replicated
              * decode rows are already complete and must never be summed again.
              */
+            bool fused_shared_into_node_local_route_exchange = false;
             if (shared_expert_requires_tp_allreduce &&
                 !canonical_publication_lowering.usesRankBanks())
             {
@@ -5099,6 +5153,79 @@ namespace llaminar2
                         throw std::logic_error(
                             "Qwen35 MoE rooted overlay shared reduction has an incomplete participant contract");
                     }
+                    bool can_fuse_cuda_mapped_shared = false;
+                    if (config_.flash_next)
+                    {
+                        const auto fwd_in = modelForwardInput();
+                        const bool cuda_mapped_shared_phase_ok =
+                            (!forwardPhaseAllowsDecodeTopology() &&
+                             fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                             fwd_in.seq_len > 1) ||
+                            (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                              fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                             fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
+                             !ctx.mapped_intermediate_shards);
+                        const bool rocm_mapped_shared_phase_ok =
+                            ((fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                              fwd_in.seq_len > 1) ||
+                             (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                               fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                              fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16)) &&
+                            !ctx.mapped_intermediate_shards;
+                        can_fuse_cuda_mapped_shared =
+                            ((device.is_cuda() && cuda_mapped_shared_phase_ok) ||
+                             (device.is_rocm() && rocm_mapped_shared_phase_ok)) &&
+                            fwd_in.batch_size == 1 &&
+                            node_local_route_transport ==
+                                MoEOverlayNodeLocalRouteTransport::MappedSparse &&
+                            config_.moe.node_local_route_exchange != nullptr &&
+                            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                            rebalance_sidebands.empty() &&
+                            !current_batch_llep_plan_params.has_value() &&
+                            shared_device == device &&
+                            !shared_ffn_serialized_after_ffn_terminal &&
+                            !captured_overlay_routed_unit_terminal.empty() &&
+                            batch_size == 1 &&
+                            total_tokens >= 1;
+                    }
+                    if (can_fuse_cuda_mapped_shared)
+                    {
+                        if (auto *ordered_node = graph.getNode(captured_overlay_routed_unit_terminal))
+                        {
+                            if (const auto *ordered_stage =
+                                    dynamic_cast<const MoECanonicalRouteReduceStage *>(ordered_node->stage.get());
+                                ordered_stage &&
+                                ordered_stage->params().node_local_route_exchange != nullptr)
+                            {
+                                auto updated_params = ordered_stage->params();
+                                updated_params.node_local_shared_expert_output = shared_output;
+                                updated_params.node_local_shared_expert_output_buffer_id =
+                                    buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT);
+                                const bool is_root_role =
+                                    updated_params.reduction_role ==
+                                    MoECanonicalRouteReductionRole::RootOwner;
+                                ordered_node->stage =
+                                    ComputeStageFactory::createMoECanonicalRouteReduce(
+                                        std::move(updated_params));
+                                graph.addDependency(
+                                    captured_overlay_routed_unit_terminal,
+                                    prefix + "shared_expert_ffn");
+                                if (!is_root_role)
+                                    shared_ffn_last = captured_overlay_routed_unit_terminal;
+                                fused_shared_into_node_local_route_exchange = true;
+                            }
+                        }
+                    }
+                    if (!fused_shared_into_node_local_route_exchange)
+                    {
                     TPLocalRootedCollectiveStage::Params reduce_params;
                     reduce_params.device_id = shared_device;
                     reduce_params.tp_ctx = local_tp_ctx;
@@ -5117,6 +5244,7 @@ namespace llaminar2
                     reduce_params.sideband_workspace_bindings =
                         std::move(rebalance_sidebands);
                     if (canonical_publication_lowering.usesMappedSparseRoutes() &&
+                        captured_overlay_pre_return_terminal.empty() &&
                         publication.capture_rendezvous ==
                             DeferredOverlayCombinedPublication::CaptureRendezvous::NativeFullGraph &&
                         reduce_params.sideband_workspace_bindings.empty())
@@ -5136,6 +5264,7 @@ namespace llaminar2
                         allreduce_stage =
                             ComputeStageFactory::createTPLocalRootedCollective(
                                 reduce_params);
+                    }
                     }
                 }
                 else
@@ -5377,18 +5506,43 @@ namespace llaminar2
                         config_.tp_device_idx;
                     broadcast_params.stage_name =
                         prefix + "moe_overlay_combined_broadcast";
+                    broadcast_params.precision =
+                        config_.getAllreducePrecision();
                     broadcast_params.tensor_buffer_id =
                         buffers.idFor(BufferId::ATTN_PROJ);
                     if (shouldUseMoEOverlayMappedDensePublication(
                             node_local_route_transport,
-                            broadcast_params.count * sizeof(float)))
+                            broadcast_params.count * sizeof(float)) ||
+                        (fused_shared_into_node_local_route_exchange &&
+                         device.is_rocm() &&
+                         !requiresHeterogeneousTicketSegmentation(
+                             graph.nativeCaptureEnvelope()) &&
+                         config_.moe.node_local_route_exchange != nullptr))
                     {
                         broadcast_params
                             .mapped_dense_publication_exchange =
                             config_.moe.node_local_route_exchange;
                     }
+                    else if (fused_shared_into_node_local_route_exchange &&
+                             device.is_cuda() &&
+                             !requiresHeterogeneousTicketSegmentation(
+                                 graph.nativeCaptureEnvelope()) &&
+                             config_.moe.node_local_route_exchange != nullptr &&
+                             config_.moe.node_local_route_exchange
+                                 ->allPeersDirectP2PFromRoot() &&
+                             config_.moe.routed_expert_plan &&
+                             hasCUDAMappedRetainedM1OverlayTopology(
+                                 *config_.moe.routed_expert_plan) &&
+                             !hasMappedGPUCPUIntermediateShardTopology(
+                                 *config_.moe.routed_expert_plan))
+                    {
+                        broadcast_params.direct_p2p_overlapped_exchange =
+                            config_.moe.node_local_route_exchange;
+                    }
                     const std::string broadcast_name =
                         broadcast_params.stage_name;
+                    const bool uses_direct_p2p_overlapped_broadcast =
+                        broadcast_params.direct_p2p_overlapped_exchange != nullptr;
                     graph.addNode(
                         broadcast_name,
                         ComputeStageFactory::createTPLocalRootedCollective(
@@ -5396,9 +5550,10 @@ namespace llaminar2
                         device);
                     graph.addDependency(
                         broadcast_name, prefix + "shared_expert_gate");
-                    if (publication.capture_rendezvous ==
-                        DeferredOverlayCombinedPublication::
-                            CaptureRendezvous::ExplicitWave)
+                    if (!uses_direct_p2p_overlapped_broadcast &&
+                        publication.capture_rendezvous ==
+                            DeferredOverlayCombinedPublication::
+                                CaptureRendezvous::ExplicitWave)
                     {
                         graph.setGraphCaptureWaveContract(
                             broadcast_name,

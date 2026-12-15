@@ -85,16 +85,15 @@ Choose the image that matches your **CPU**, even if you will run inference on a
 GPU. Both images support CPU, NVIDIA, and AMD execution. If your CPU does not
 support AVX512-VNNI, use the AVX2 image.
 
-| Host CPU | Certified release (default) | Nightly development |
+| Host CPU | Latest `master` (default) | Pinned release tag |
 |---|---|---|
-| AVX512-VNNI | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:develop` |
-| AVX2 | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:develop-avx2` |
+| AVX512-VNNI | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:<tag>` |
+| AVX2 | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:<tag>-avx2` |
 
-Use `master` for the latest tested release. The optional `develop` tags provide
-nightly builds with newer changes; they pass unit and integration preflight
-tests but have not completed release certification. These tags move as new
-images are published. To keep a deployment on one version, use a dated release
-tag or image digest from the [release notes](https://github.com/Llaminar/llaminar/releases/latest).
+Use `master` (or `master-avx2`) for the latest build from `master`. Every push
+to `master` builds and publishes updated `master` and source-SHA runtime images.
+To pin a deployment to a vetted, certified release, use a release tag (`v*` or
+`YYYY-MM-DD.N`) or image digest from the [release notes](https://github.com/Llaminar/llaminar/releases/latest).
 
 Set `MODEL_DIR` to the folder where you downloaded your model. Docker makes
 that folder available as `/models` inside the container, so `LLAMINAR_MODEL`
@@ -106,7 +105,7 @@ export MODEL_DIR=/opt/llaminar-models
 export LLAMINAR_MODEL=/models/Qwen3.8-27B-IQ4_XS.gguf
 export LLAMINAR_IMAGE=ghcr.io/llaminar/llaminar:master
 # For an AVX2 host, use ghcr.io/llaminar/llaminar:master-avx2 instead.
-# For a nightly build, use the corresponding develop tag in the table above.
+# For a pinned certified release, use a release tag from the table above.
 
 docker pull "$LLAMINAR_IMAGE"
 
@@ -395,6 +394,11 @@ batch size one, and MTP disabled with no reserved draft capacity. Other CUDA
 and ROCm configurations keep a mirrored head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
+Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
+homogeneous multi-GPU Qwen Flash Next domains (reusing the TP-sharded predictor
+weights and shifted KV cache) and `replicated-per-participant` elsewhere, and
+can be overridden with `--mtp-sidecar-dense-policy tensor-parallel` or
+`--mtp-sidecar-dense-policy replicated-per-participant`.
 
 Wait for the server to become ready, then use another terminal:
 
@@ -1432,20 +1436,21 @@ without driving maintenance.
 
 ### CI and branch approvals
 
-PRs into `develop` build AVX512 and AVX2 test images in parallel on separate
-self-hosted runners. Each runs the complete device-free Unit suite
-and the host lane of production preflight; both checks and owner approval
-are required. AVX2 also runs every hardware-supported production preflight test in
-a separate GPU container, including CUDA, ROCm, mixed-backend and exclusive
-lanes. Explicit hardware requirements record unavailable topologies as
-unqualified; missing GPUs, selected-test failures and skips block the gate.
-After merge, standard GitHub-hosted Ubuntu runners build the AVX512 and AVX2
-Release development images in parallel and publish the verified pair. Each ISA
-prepares its toolchain cache in a separate job before building the runtime.
+PRs into `master` build AVX512 and AVX2 test images in parallel on separate
+self-hosted runners (alongside the native ARM64 check). Each runs the complete
+device-free Unit suite and the host lane of production preflight; all three
+checks and owner approval are required. AVX2 also runs every hardware-supported
+production preflight test in a separate GPU container, including CUDA, ROCm,
+mixed-backend and exclusive lanes. Explicit hardware requirements record
+unavailable topologies as unqualified; missing GPUs, selected-test failures and
+skips block the gate. After merge to `master`, standard GitHub-hosted Ubuntu
+runners build the AVX512, AVX2, and ARM64 Release runtime images in parallel and
+publish `master`, `master-avx2`, `master-arm64`, and source-SHA tags. Each x86
+ISA prepares its toolchain cache in a separate job before building the runtime.
 Both workflows cache complete toolchain images keyed by dependency inputs and
-ISA. Production validation and
-release certification remain separate. Different PRs can run concurrently; a
-new develop merge cancels any older image build. See [the CI workflow](docs/production-ci.md).
+ISA. Full release certification and tagged GitHub releases run separately on
+vetted `master` commits. Different PRs can run concurrently; a new `master` push
+cancels any older image build. See [the CI workflow](docs/production-ci.md).
 
 ### Build from source
 
@@ -1486,8 +1491,8 @@ On DGX Spark, use the native ARM64 CPU and CUDA image. The runtime includes
 CUDA code for GB10 (`sm_121`) and baseline NEON CPU kernels.
 
 ```bash
-docker pull ghcr.io/llaminar/llaminar:develop-arm64
-docker run --rm --gpus all ghcr.io/llaminar/llaminar:develop-arm64 --help
+docker pull ghcr.io/llaminar/llaminar:master-arm64
+docker run --rm --gpus all ghcr.io/llaminar/llaminar:master-arm64 --help
 ```
 
 To build the same runtime locally on an ARM64 host:

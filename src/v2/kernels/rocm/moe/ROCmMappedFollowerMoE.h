@@ -10,16 +10,21 @@
  * per layer across arbitrary ROCm topologies and all 18 NativeQuantised codebooks.
  *
  * Key architectural properties:
- *   - Empty-layer fast path: when `live_entries == 0` (>50% of layers per follower),
- *     Block 0 immediately publishes the return descriptor + system-release timeline
- *     before Barrier 0; all CTAs exit in <2 us with zero PCIe activation reads/writes.
- *   - Zero PCIe read amplification: Block 0 reads `hidden_rows_fp32` ONCE via
- *     128-bit non-temporal loads (`loadPeerPublishedFloat4`), quantizes into
- *     bank-conflict-free `FastQ8Block48` in L2, and all resident CTAs load from L2.
- *   - Direct-to-mapped coalesced Down: all resident CTAs write pre-weighted canonical
- *     route contributions directly to `returned.canonical_route_contributions_fp32`
- *     with `__threadfence_system()` before Barrier 2, eliminating the intermediate
- *     local canonical buffer and trailing return-copy kernel.
+ *   - Wave-overlapped Phase 0 & empty-layer fast path: Wave 0 polls the mapped
+ *     dispatch signal in parallel with Wave 3 preloading the 128B HBM2 grant and
+ *     runtime bank view, followed by a 3-wave coalesced PCIe metadata burst.
+ *     When `live_entries == 0`, Block 0 skips Phase 0b hidden PCIe reads, immediately
+ *     publishes the return descriptor + system-release timeline before Barrier 0,
+ *     and exits in <2 us with zero PCIe activation traffic.
+ *   - Early-woken parallel Phase 0b & GFX9 DPP quantization: as soon as `live_rows > 0`
+ *     arrives on Block 0, CTAs 1..p0b_ctas stream `hidden_rows_fp32` ONCE via coalesced
+ *     128-bit non-temporal loads and quantize into L2-resident SoA Q8 via GFX9 DPP
+ *     reductions (`0-ULP` bit-exact) while Block 0 validates metadata and masks routes.
+ *   - Runtime-adaptive single-round P1/P2 & hoisted return descriptor: adapts tile
+ *     width across `le` (16c×16q FP32 -> 32c×16q vs 32c×8q SoA Q8 -> 128c×4q on 512t)
+ *     to keep both Gate/Up and Down inside 1 resident wave round, overlaps the 80B PCIe
+ *     `return_descriptor` store with P2 weight streaming, and uses producer-only weighted
+ *     grid barriers (`words[6,7,8,9]` disjoint from `Grouped` `words[0,2,4,10,12]`).
  *   - Dynamic expert movement (RCU bank flips) and service telemetry remain 100%
  *     device-resident with declarative 6-CU co-residency reservation and 0 spills.
  */
@@ -83,11 +88,17 @@ namespace llaminar2::rocm
             return kHiddenQ8Offset + hiddenQ8Bytes(d_model);
         }
 
-        static constexpr std::size_t totalBytes(int d_model, int top_k, int intermediate) noexcept
+        static constexpr std::size_t rowFixed32Offset(int d_model, int top_k, int intermediate) noexcept
         {
             const std::size_t gate_bytes =
                 static_cast<std::size_t>(top_k) * static_cast<std::size_t>(intermediate) * sizeof(float);
             return ((gatePartialsOffset(d_model) + gate_bytes) + 63u) & ~std::size_t(63u);
+        }
+
+        static constexpr std::size_t totalBytes(int d_model, int top_k, int intermediate) noexcept
+        {
+            const std::size_t fixed_bytes = static_cast<std::size_t>(d_model) * sizeof(std::int32_t);
+            return ((rowFixed32Offset(d_model, top_k, intermediate) + fixed_bytes) + 63u) & ~std::size_t(63u);
         }
     };
 
@@ -98,6 +109,7 @@ namespace llaminar2::rocm
         MappedFollowerScratchHeader *scratch_header = nullptr;
         void *scratch_hidden_q8 = nullptr;                 ///< `(H / 32) * 48` B L2 Q8 hidden scratch.
         float *scratch_gate_partials = nullptr;            ///< `top_k * F` FP32 SwiGLU scratch.
+        std::int32_t *scratch_row_fixed32 = nullptr;       ///< `H` int32 L2 accumulator for FixedPoint32Adaptive16 single-row return.
         MoEOverlayActivationSingleRowDispatchConsumeLaunch dispatch_launch{};
         MoEOverlayActivationSingleRowReturnPackLaunch return_launch{};
         MoEOverlayActivationTimelineWaitDeviceBinding admission_acquire{};
@@ -116,7 +128,6 @@ namespace llaminar2::rocm
         std::uint32_t down_execution_mask = 0u;
         std::uint8_t has_admission_acquire = 0u;
         std::uint8_t observe_histogram = 1u;
-        float routed_swiglu_limit = 0.0f;                  ///< Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
     };
 
     /** @brief Cold-admitted resident launch state for one ROCm mapped follower layer. */
@@ -126,26 +137,51 @@ namespace llaminar2::rocm
         std::uint64_t generation = 0u;
         const void *fn = nullptr;
         unsigned grid = 0u;
+        unsigned block_dim = 128u;
         unsigned dynamic_bytes = 0u;
         NativeCooperativeKernelResources resources{};
         NativeEmbeddingIQTables iq_tables{};
     };
 
+    /** @brief Return the compile-time block thread count (`512` or `256`) for the single-row follower kernel. */
+    unsigned fastMappedFollowerMoEKernelBlockDim(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
+
     /** @brief Lookup Shard 0 mapped follower specializations (standard K-quants & legacy). */
     const void *fastMappedFollowerMoEShard0Function(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
 
-    /** @brief Lookup Shard 1 mapped follower specializations (IQ1/IQ2/IQ3/IQ4 & mixed pairs). */
+    /** @brief Lookup Shard 1 mapped follower specializations (IQ1/IQ2/IQ3/IQ4 & Unsloth mixed pairs). */
     const void *fastMappedFollowerMoEShard1Function(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept;
 
-    /** @brief Resolve the compiled specialized resident follower kernel for physical masks. */
-    inline const void *fastMappedFollowerMoEKernelFunction(
+    /** @brief Return the explicit slow dynamic compatibility-layer follower kernel. */
+    const void *fastMappedFollowerMoECompatFunction() noexcept;
+
+    /** @brief Lookup only compile-time specialized non-compat mapped follower kernels. */
+    inline const void *fastMappedFollowerMoESpecializedFunction(
         std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
     {
         if (const void *fn = fastMappedFollowerMoEShard0Function(gate_mask, down_mask))
             return fn;
         return fastMappedFollowerMoEShard1Function(gate_mask, down_mask);
+    }
+
+    /** @brief Return whether @p fn is the slow dynamic compatibility-layer follower kernel. */
+    inline bool isFastMappedFollowerMoECompatFunction(const void *fn) noexcept
+    {
+        return fn != nullptr && fn == fastMappedFollowerMoECompatFunction();
+    }
+
+    /** @brief Resolve the compiled resident follower kernel (specialized first, then slow compat layer). */
+    inline const void *fastMappedFollowerMoEKernelFunction(
+        std::uint32_t gate_mask, std::uint32_t down_mask) noexcept
+    {
+        if (const void *fn = fastMappedFollowerMoESpecializedFunction(gate_mask, down_mask))
+            return fn;
+        if (gate_mask != 0u && down_mask != 0u)
+            return fastMappedFollowerMoECompatFunction();
+        return nullptr;
     }
 
     /**

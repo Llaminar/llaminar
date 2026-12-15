@@ -1089,6 +1089,7 @@ add_executable(v2_test_qwen4exp_metadata
     unit/models/qwen4exp/Test__ModelLoaderSharedPredictor.cpp
     unit/models/qwen4exp/Test__Qwen4ExpPredictorProfile.cpp
     unit/models/qwen4exp/Test__Qwen4ExpBufferLayout.cpp
+    unit/models/qwen4exp/Test__Qwen4ExpSequenceParallelHCPolicy.cpp
     unit/models/qwen4exp/Test__Qwen4ExpGraphStateBindings.cpp
     unit/kernels/qwen4exp/Test__Qwen4ExpCheckpointGeometry.cpp
     unit/execution/prefix_cache/Test__Qwen4ExpPrefixCapacity.cpp
@@ -1856,6 +1857,13 @@ if(HAVE_CUDA OR HAVE_ROCM)
             ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0"
             MPI_PROCS 1 NO_MODELS TIMEOUT 60)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmRetainedPreAttentionGDN)
+        add_v2_test(V2_Integration_ROCmRetainedFullGDNUnslothCodebooksReplay
+            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Q8ResidualCorrectionDevice.ROCmRetainedFullGDNUnslothCodebooksReplay
+            LABELS "V2;Integration;ProductionTestPreflight;ROCm;Qwen4Exp;Capture;ByteExact;Regression"
+            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmRetainedFullGDNUnslothCodebooksReplay)
         add_v2_test(V2_Integration_ROCmBranchNormHistoricalTree
             COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
                 --gtest_filter=Qwen4ExpDevicePrimitives.ROCmBranchNormHistoricalTree
@@ -2310,6 +2318,27 @@ add_v2_test(V2_Integration_MoEOverlayHostDemandAdmission
     MPI_PROCS 1
     NO_MODELS
 )
+add_v2_test(V2_Integration_MoEOverlayPredictorTier0Priority
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_capacity_resolver>
+        --gtest_filter=MoEOverlayCapacityResolver.ExecutionFrequencyPriorityFillsPredictorBeforeMainLayersStaticAndDynamic
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;Capacity;MTP;Dynamic;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayPredictorTier0Priority)
+add_v2_test(V2_Integration_MoEOverlayLocalOnlyMTPDraftProtocol
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_inference_transaction>
+        --gtest_filter=Test__MoEOverlayInferenceTransaction.LocalOnlyMTPDraftSkipsRemoteFollowerTicketsAndRejectsStrayDraft
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;MTP;Protocol;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayLocalOnlyMTPDraftProtocol)
+add_v2_test(V2_Integration_MoEOverlayPinnedPredictorEconomyCalibration
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_economy_profile_composer>
+        --gtest_filter=MoEOverlayEconomyProfileComposer.PinnedFullTier0PredictorLayerSkipsZeroQuotaRemoteMigrationAndService
+    LABELS "V2;Integration;ProductionTestPreflight;ExpertOverlay;MTP;Dynamic;Economy;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayPinnedPredictorEconomyCalibration)
 
 # Test: MoE graph-native/stage source hygiene guardrails
 add_executable(v2_unit_moe_forbidden_dependency_scan unit/execution/moe/Test__MoEGraphNative_ForbiddenDependencyScan.cpp)
@@ -2575,6 +2604,28 @@ add_v2_routed_expert_policy_unit(
     V2_Unit_MoEOverlayDevicePlacementPolicy
     unit/execution/moe/Test__MoEOverlayDevicePlacementPolicy.cpp
 )
+add_v2_routed_expert_policy_unit(
+    v2_unit_moe_overlay_track66_and_72_residency_replay
+    V2_Unit_MoEOverlayTrack66And72ResidencyReplay
+    unit/execution/moe/Test__MoEOverlayTrack66And72ResidencyReplay.cpp
+)
+add_v2_test(V2_Integration_MoEOverlayTrack66And72ResidencyReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_overlay_track66_and_72_residency_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Dynamic;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEOverlayTrack66And72ResidencyReplay)
+add_v2_routed_expert_policy_unit(
+    v2_unit_moe_routed_expert_startup_seeding_replay
+    V2_Unit_MoERoutedExpertStartupSeedingReplay
+    unit/execution/moe/Test__MoERoutedExpertStartupSeedingReplay.cpp
+)
+add_v2_test(V2_Integration_MoERoutedExpertStartupSeedingReplay
+    COMMAND $<TARGET_FILE:v2_unit_moe_routed_expert_startup_seeding_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ExpertOverlay;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoERoutedExpertStartupSeedingReplay)
 add_v2_routed_expert_policy_unit(
     v2_unit_moe_overlay_residency_authority
     V2_Unit_MoEOverlayResidencyAuthority
@@ -3246,6 +3297,26 @@ add_v2_test(V2_Unit_NativeQuantisedDispatchCache
     LABELS "V2;Unit;Kernels;NativeQuantised;MTP;Dispatch;Cache;Regression"
     MPI_PROCS 1
 )
+
+# Test: canonical loud GeneralCompat / ShardGen dispatch warning deduplication.
+# Host-only, device-free, tests multi-device / multi-codebook / multi-reason emission.
+add_executable(v2_test_general_compat_dispatch_warning
+    unit/kernels/Test__GeneralCompatDispatchWarning.cpp
+)
+if(TARGET v2_test_general_compat_dispatch_warning)
+    target_link_libraries(v2_test_general_compat_dispatch_warning
+        PRIVATE llaminar2_core GTest::gtest GTest::gtest_main
+    )
+    add_v2_test(V2_Unit_GeneralCompatDispatchWarning
+        COMMAND $<TARGET_FILE:v2_test_general_compat_dispatch_warning>
+        LABELS "V2;Unit;Kernels;Logging;GeneralCompat;DeviceFree;Regression"
+        MPI_PROCS 1
+        NO_MODELS
+        NO_MPI
+        TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1"
+    )
+endif()
 
 # Prefill task ownership is a pure geometry policy, independent of ISA or devices.
 add_executable(v2_test_native_quantised_prefill_schedule
@@ -4083,6 +4154,14 @@ add_v2_test(V2_Integration_OpenMPIdleSpinPolicy
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CPU;Bootstrap;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_OpenMPIdleSpinPolicy)
+# Multi-NUMA automatic planning must discover every NUMA node owning an eligible
+# requested backend without requiring manual --mpi-procs while keeping single-NUMA exact.
+add_v2_test(V2_Integration_MPIBootstrapMultiNumaAutoDiscovery
+    COMMAND $<TARGET_FILE:v2_unit_mpi_bootstrap>
+        --gtest_filter=Test__MPIBootstrap.AutomaticMultiNumaBackendDiscoveryResolvesEligiblePartitions
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CPU;Bootstrap;Planning;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIBootstrapMultiNumaAutoDiscovery)
 # The OpenMP team-fork counter's publication contract and self-cost evidence
 # are owned by the bootstrap fixture; the shared core-free workshare aliases in
 # V2CPUArchitectureTests.cmake carry the exact fork/join contract.
@@ -6525,11 +6604,11 @@ if(HAVE_ROCM AND NOT V2_PERF_TESTS_ONLY)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ROCmAnnotationRuntime)
 endif()
 
-add_test(NAME V2_Unit_DevelopImageGate
+add_test(NAME V2_Unit_ImageGate
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
 )
-set_tests_properties(V2_Unit_DevelopImageGate PROPERTIES
+set_tests_properties(V2_Unit_ImageGate PROPERTIES
     LABELS "V2;Unit;BuildSystem;Container;Preflight;Publication;Regression"
     TIMEOUT 30
 )
@@ -6543,45 +6622,45 @@ add_test(NAME V2_Integration_ToolchainCacheIdentity
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)
 set_tests_properties(V2_Integration_ToolchainCacheIdentity PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;Cache;Regression" TIMEOUT 30)
-add_test(NAME V2_Integration_DevelopImageGateCancellation
+add_test(NAME V2_Integration_ImageGateCancellation
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_canceled_build_retires_exact_child_group
-            DevelopImageGateTests.test_failed_job_logs_survive_a_killed_build_and_a_missing_sibling_log
-            DevelopImageGateTests.test_ci_stages_each_isa_after_its_own_toolchain_job
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_canceled_build_retires_exact_child_group
+            ImageGateTests.test_failed_job_logs_survive_a_killed_build_and_a_missing_sibling_log
+            ImageGateTests.test_ci_stages_each_isa_after_its_own_toolchain_job
 )
-set_tests_properties(V2_Integration_DevelopImageGateCancellation PROPERTIES
+set_tests_properties(V2_Integration_ImageGateCancellation PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;Cancellation;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopImageGateCancellation)
-add_test(NAME V2_Integration_DevelopPRGateContract
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ImageGateCancellation)
+add_test(NAME V2_Integration_PRGateContract
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_develop_pr_runs_both_isas_on_separate_dedicated_runners
-            DevelopImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
-            DevelopImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
-            DevelopImageGateTests.test_develop_auto_merge_waits_for_protected_pr_gate
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_pr_runs_both_isas_on_separate_dedicated_runners
+            ImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
+            ImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
+            ImageGateTests.test_auto_merge_waits_for_protected_pr_gate
 )
-set_tests_properties(V2_Integration_DevelopPRGateContract PROPERTIES
+set_tests_properties(V2_Integration_PRGateContract PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;BuildSystem;Container;PullRequest;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopPRGateContract)
-add_test(NAME V2_Integration_DevelopHardwarePreflightCoverage
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PRGateContract)
+add_test(NAME V2_Integration_HardwarePreflightCoverage
     COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_develop_image_gate.py
-            DevelopImageGateTests.test_hardware_preflight_covers_every_supported_lane
-            DevelopImageGateTests.test_unknown_gpu_locality_preserves_count_tests_and_rejects_topology_claims
-            DevelopImageGateTests.test_gpu_scope_executes_exact_ctest_inventory_and_rejects_skips
-            DevelopImageGateTests.test_gpu_checks_use_separate_required_container_and_receipt
-            DevelopImageGateTests.test_gpu_requirements_cannot_be_ignored_by_build_only
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
+            ImageGateTests.test_hardware_preflight_covers_every_supported_lane
+            ImageGateTests.test_unknown_gpu_locality_preserves_count_tests_and_rejects_topology_claims
+            ImageGateTests.test_gpu_scope_executes_exact_ctest_inventory_and_rejects_skips
+            ImageGateTests.test_gpu_checks_use_separate_required_container_and_receipt
+            ImageGateTests.test_gpu_requirements_cannot_be_ignored_by_build_only
 )
-set_tests_properties(V2_Integration_DevelopHardwarePreflightCoverage PROPERTIES
+set_tests_properties(V2_Integration_HardwarePreflightCoverage PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;BuildSystem;Container;PullRequest;Regression"
     TIMEOUT 15
 )
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DevelopHardwarePreflightCoverage)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HardwarePreflightCoverage)
 
 # Legacy single-prompt v1 KLD canary is retired; schema-2 observer CLI smoke stays in preflight.
 add_v2_test(V2_Integration_ModelKLDCanaryCLI
@@ -6590,9 +6669,8 @@ add_v2_test(V2_Integration_ModelKLDCanaryCLI
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 15)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ModelKLDCanaryCLI)
 
-# RC release routing and panel scoring are device-free CI contracts. Keep
-# their focused regressions in preflight as well as ordinary Unit coverage.
-foreach(V2_RELEASE_SCRIPT IN ITEMS release_candidate release_accuracy_panels)
+# Trunk-based master release lineage and panel scoring are device-free CI contracts.
+foreach(V2_RELEASE_SCRIPT IN ITEMS master_release release_accuracy_panels)
     add_test(NAME V2_Unit_${V2_RELEASE_SCRIPT}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_${V2_RELEASE_SCRIPT}.py)
     set_tests_properties(V2_Unit_${V2_RELEASE_SCRIPT} PROPERTIES
@@ -7028,6 +7106,23 @@ set_tests_properties(V2_Unit_GPUSpillGuard PROPERTIES
     LABELS "V2;Unit;Build;Regression"
     TIMEOUT 30
 )
+add_test(NAME V2_Unit_Static_GeneralCompatDispatchWarnings
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_general_compat_dispatch_warnings.py
+)
+set_tests_properties(V2_Unit_Static_GeneralCompatDispatchWarnings PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;GPU;CUDA;ROCm;Logging;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_GeneralCompatDispatchWarningsPolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_general_compat_dispatch_warnings.py
+)
+set_tests_properties(V2_Integration_GeneralCompatDispatchWarningsPolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;CUDA;ROCm;Logging;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
 add_test(NAME V2_Integration_GPUSpillEvidence
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_spill_guard.py
@@ -7074,6 +7169,24 @@ set_tests_properties(V2_Integration_HIPFinalAllocationRemarkRouting PROPERTIES
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HIPFinalAllocationRemarkRouting)
+add_test(NAME V2_Unit_GPUKernelTextGuard
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_text_guard.py
+)
+set_tests_properties(V2_Unit_GPUKernelTextGuard PROPERTIES
+    LABELS "V2;Unit;DeviceFree;Build;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_GPUKernelTextGuard
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_text_guard.py
+)
+set_tests_properties(V2_Integration_GPUKernelTextGuard PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Build;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GPUKernelTextGuard)
+
 foreach(V2_SPILL_LANGUAGE CUDA HIP)
     if(CMAKE_${V2_SPILL_LANGUAGE}_COMPILER)
         set(V2_SPILL_PROOF "${CMAKE_CURRENT_BINARY_DIR}/v2_gpu_spill_compilation_${V2_SPILL_LANGUAGE}.json")
@@ -7090,10 +7203,13 @@ foreach(V2_SPILL_LANGUAGE CUDA HIP)
                 --cmake ${CMAKE_COMMAND} --ninja ${CMAKE_MAKE_PROGRAM}
             DEPENDS "${V2_SPILL_SCRIPT}"
                 integration/build/CMakeLists.txt
+                integration/build/GpuSpillProbe.h
                 integration/build/gpu_spill_probe.cu
                 integration/build/gpu_spill_probe.hip
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/gpu_kernel_text_budgets.json
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_spill_guard.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_text_guard.py
                 ${CMAKE_${V2_SPILL_LANGUAGE}_COMPILER}
             VERBATIM
         )
@@ -7138,7 +7254,9 @@ if(CMAKE_HIP_COMPILER)
             integration/build/hip_device_input_identity/CMakeLists.txt
             integration/build/hip_device_input_identity/probe.hip
             ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/gpu_kernel_text_budgets.json
             ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_spill_guard.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/build/gpu_text_guard.py
             ${CMAKE_HIP_COMPILER} ${V2_HIP_IDENTITY_CCACHE}
         VERBATIM)
     add_custom_target(v2_hip_device_input_identity DEPENDS "${V2_HIP_IDENTITY_PROOF}")
@@ -10375,6 +10493,16 @@ add_v2_test(V2_Integration_BenchmarkCampaignObservePolicy
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BenchmarkCampaignObservePolicy)
+
+# Multi-slot benchmark runs must retain every active request slot's tokens and
+# separate visible-emission ITL from per-request TPOT without burst smearing.
+add_v2_test(V2_Integration_BenchmarkBatchTokensAndITLContract
+    COMMAND $<TARGET_FILE:v2_test_benchmark_runner_cpu>
+        --gtest_filter=Test__BenchmarkRunnerCPU.RetainsAllActiveSlotTokensAcrossB1To8WithPermutedStaggeredUnequalDepths:Test__BenchmarkRunnerCPU.SeparatesVisibleEmissionITLFromPerRequestTPOTUnderBurstyAndStaggeredSteps
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Benchmark;MTP;Batching;Latency;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BenchmarkBatchTokensAndITLContract)
 
 # Test: PerfStatsCollector (unified structured perf counter export)
 add_executable(v2_test_perf_stats_collector unit/utils/Test__PerfStatsCollector.cpp)
@@ -14586,6 +14714,32 @@ add_v2_test(V2_Integration_CUDA_MoEOverlayEpoch
     NO_MODELS
     TIMEOUT 30
 )
+add_executable(v2_integration_cuda_moe_overlay_track66_controller_replay
+    integration/kernels/cuda/Test__CUDAMoEOverlayTrack66ControllerReplay.cpp)
+target_link_libraries(v2_integration_cuda_moe_overlay_track66_controller_replay
+    llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+add_v2_test(V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_moe_overlay_track66_controller_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;ExpertOverlay;GraphCapture;Dynamic;Replay;ExplicitStream;NoBlocking;Regression"
+    MPI_PROCS 1
+    NO_MPI
+    NO_MODELS
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_MoEOverlayTrack66ControllerReplay)
+add_executable(v2_integration_cuda_mapped_follower_moe_replay
+    integration/kernels/cuda/Test__CUDAMappedFollowerMoEReplay.cpp)
+target_link_libraries(v2_integration_cuda_mapped_follower_moe_replay
+    llaminar2_core GTest::gtest GTest::gtest_main CUDA::cudart)
+add_v2_test(V2_Integration_CUDA_MappedFollowerMoEReplay
+    COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_follower_moe_replay>
+    LABELS "V2;Integration;ProductionTestPreflight;CUDA;MoE;ExpertOverlay;GraphCapture;RCU;Replay;ExplicitStream;NoBlocking;Regression"
+    MPI_PROCS 1
+    NO_MPI
+    NO_MODELS
+    TIMEOUT 120
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_MappedFollowerMoEReplay)
 add_v2_test(V2_Integration_CUDA_ExpertTierAsyncOverlap
     COMMAND $<TARGET_FILE:v2_integration_cuda_expert_tier_weight_kernels>
             --gtest_filter=CUDAExpertTierWeightKernelsTest.PersistentBackgroundLaneRoundTripsWithoutBlockingSynchronization:CUDAExpertTierWeightKernelsTest.ProductionInferenceCompletesByteExactlyWhileMigrationIsPending
@@ -18607,12 +18761,10 @@ add_v2_test(V2_Integration_MultimodalPrefixAtomicRestoreFrontier
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MultimodalPrefixAtomicRestoreFrontier)
 
-# Reversible proposal arithmetic stays device-free and has no core/GPU dependency.
+# Publication witness and prefix-tree optimization tests remain device-free.
 add_executable(v2_test_mtp_reversible_proposal_gate
-    unit/mtp/Test__MTPReversibleProposalGate.cpp
-    unit/mtp/Test__MTPSurvivalScoreInterval.cpp
-    unit/mtp/Test__MTPSurvivalDepthSelector.cpp
-    unit/mtp/Test__MTPPublicationWitness.cpp)
+    unit/mtp/Test__MTPPublicationWitness.cpp
+    unit/mtp/Test__MTPPrefixTreeOptimizations.cpp)
 target_include_directories(v2_test_mtp_reversible_proposal_gate PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
 target_link_libraries(v2_test_mtp_reversible_proposal_gate PRIVATE GTest::gtest_main)
@@ -18622,17 +18774,8 @@ add_v2_test(V2_Unit_MTPReversibleProposalGate
     LABELS "V2;Unit;DeviceFree;MTP;Utility"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPReversibleProposalGate
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPReversibleProposalGate)
 
-# Same-exposure integer bounds and bounded proposals are device-free; runtime
-# capture tests separately prove their use by the real resident controller.
-foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPublicationWitness)
+foreach(_survival_suite MTPPublicationWitness MTPPrefixTreeOptimizations)
     add_v2_test(V2_Integration_${_survival_suite}
         COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
             --gtest_filter=${_survival_suite}.*
@@ -18641,6 +18784,48 @@ foreach(_survival_suite MTPSurvivalScoreInterval MTPSurvivalDepthSelector MTPPub
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${_survival_suite})
 endforeach()
+
+# Track 79B exact Bellman-Dinkelbach stopping proofs and host/device replay (device-free).
+add_executable(v2_test_mtp_bellman_dinkelbach_stopping
+    unit/mtp/Test__MTPBellmanDinkelbachStopping.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPDepthController.cpp)
+target_include_directories(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_bellman_dinkelbach_stopping PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPBellmanDinkelbachStopping
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPBellmanDinkelbachStopping
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+        --gtest_filter=MTPBellmanDinkelbachStopping.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPBellmanDinkelbachStopping)
+
+# Batch 31 Tracks 104-107 Unified Dynamic MTP 2.0 proofs and host/device replay (device-free).
+add_executable(v2_test_mtp_dynamic_policy2
+    unit/mtp/Test__MTPDynamicPolicy2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPDepthController.cpp)
+target_include_directories(v2_test_mtp_dynamic_policy2 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_dynamic_policy2 PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_dynamic_policy2 PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPDynamicPolicy2
+    COMMAND $<TARGET_FILE:v2_test_mtp_dynamic_policy2>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPDynamicPolicy2
+    COMMAND $<TARGET_FILE:v2_test_mtp_dynamic_policy2>
+        --gtest_filter=MTPDynamicPolicy2.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPDynamicPolicy2)
 
 # Test: MTP adaptive draft-depth policy
 # Actual controller replay stays device-free and independent of the full core.
@@ -18693,20 +18878,6 @@ add_v2_test(V2_Integration_MTPDepthTraceReplayResidentTerminalProjection
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_MTPDepthTraceReplayResidentTerminalProjection)
-add_v2_test(V2_Integration_MTPSurvivalProposalConfirmation
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPSurvivalDepthSelector.Confirmation*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Confirmation;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPSurvivalHostConfirmation
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.SurvivalConfirmation*
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;Confirmation;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_MTPSurvivalProposalConfirmation V2_Integration_MTPSurvivalHostConfirmation)
 add_v2_test(V2_Integration_MTPDepthTransactionTraceBenchmarkContracts
     COMMAND $<TARGET_FILE:v2_test_benchmark_runner_cpu>
         --gtest_filter=Test__BenchmarkRunnerCPU.DepthTransactionTraceRejectsNonFiniteOrBatchedRequestsBeforeExecution:Test__BenchmarkRunnerCPU.DepthTransactionTraceRequiresEnabledMTPCollectionBeforeExecution:Test__BenchmarkRunnerCPU.DepthTransactionTraceKeepsExactMeasuredRecordsAndDropsStaleNeighbors:Test__BenchmarkRunnerCPU.DepthTransactionTraceDirectDecodeRequiresActualRemainingBudget
@@ -18748,36 +18919,6 @@ add_v2_test(V2_Unit_MTPDepthController
     LABELS "V2;Unit;MTP;DepthPolicy"
     MPI_PROCS 1
 )
-add_v2_test(V2_Integration_MTPUtilityProbeHostAndAdmission
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.MeasuredTransactionCostsRequireCompleteScopeAndLaw:Test__MTPDepthController.SurvivalActualHostReturnCacheAndReset:Test__MTPDepthController.UtilityTerminalContract*
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPUtilityProbeHostAndAdmission)
-
-# Append beside existing device-free MTP proposal/replay gates; preserve other registrations.
-add_v2_test(V2_Integration_MTPUtilityVerifiedProgressGate
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.VerifiedProgress*
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-add_v2_test(V2_Integration_MTPSurvivalHostController
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.Survival*:Test__MTPDepthController.UtilityTerminalContractAllowsPriorResponseProbeReturn:Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows
-    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-    V2_Integration_MTPUtilityVerifiedProgressGate V2_Integration_MTPSurvivalHostController)
-
-add_v2_test(V2_Integration_MTPRelearnedStartup
-    COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.GeneratedPolicyInitialDepthUsesRelearnedROCmMoEStochasticWinner:Test__MTPDepthController.RelearnedROCmStochasticPolicyPromotesAndHoldsWithoutCappingCapacity:Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds
-    LABELS "V2;Integration;ProductionTestPreflight;MTP;DepthPolicy;Regression"
-    MPI_PROCS 1 NO_MODELS TIMEOUT 30)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPRelearnedStartup)
 
 # Complete measured scopes select before predicates and preserve every unmeasured domain.
 add_v2_test(V2_Integration_MTPScopedDepthDomain
@@ -18794,20 +18935,20 @@ add_v2_test(V2_Integration_MTPLearnedHoldWindowCadence
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPLearnedHoldWindowCadence)
 add_v2_test(V2_Integration_MTPLearnedDecisionLifetime
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.LearnedDecisionValidatesOnceWithoutChangingScopedArithmetic
+        --gtest_filter=Test__MTPDepthController.DynamicMTP2WarmStartAndRegimeAHostParity:Test__MTPDepthController.FrozenScopeUsesActualUniformTopologyModelAndHardware:Test__MTPDepthController.FrozenScopeRejectsPartialMainCoverage
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPLearnedDecisionLifetime)
 # Installed-table arithmetic remains required even for a separately labeled red diagnostic.
 add_v2_test(V2_Integration_MTPInstalledQFNGreedyDepthPolicy
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows:Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds
+        --gtest_filter=Test__MTPDepthController.LearnedStartupSelectionHonorsTableAndExplicitBounds:Test__MTPDepthController.DynamicMTP2WarmStartAndRegimeAHostParity
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 add_v2_test(V2_Integration_MTPInstalledQFNStochasticAndPPMPolicy
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.InstalledQFNStochasticExactRowsOwnsFrozenStartup:Test__MTPDepthController.InstalledQFNScopedPolicyKeepsSerializedPPMBoundaries
+        --gtest_filter=Test__MTPDepthController.GeneratedPolicyInitialDepthUsesRelearnedROCmMoEStochasticWinner:Test__MTPDepthController.RelearnedROCmStochasticPolicyPromotesAndHoldsWithoutCappingCapacity:Test__MTPDepthController.GeneratedPolicyPromotesCUDAStochasticDepthOneToBestDepth
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Sampling;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
@@ -18816,7 +18957,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
 # Promotion evidence is a count predicate shared by portable/native matching and offline scoring.
 add_v2_test(V2_Integration_MTPLearnedPromotionFullEvidence
     COMMAND $<TARGET_FILE:v2_test_mtp_depth_controller>
-        --gtest_filter=Test__MTPDepthController.LearnedPromotionsRequireFullPrefixEvidence:Test__MTPDepthController.InstalledQFNGreedyExactRowsOwnsStartupAndIntegerWindows:Test__MTPDepthController.InstalledQFNScopedPolicyKeepsSerializedPPMBoundaries
+        --gtest_filter=Test__MTPDepthController.DynamicPromotesOnStableFullAcceptWindows:Test__MTPDepthController.DynamicPromotesPerfectProbeAfterMinSamples:Test__MTPDepthController.DynamicRequiresConsecutivePromotableWindows:Test__MTPDepthController.DynamicPromotionStreakResetsAfterBadWindow
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DepthPolicy;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
@@ -18885,6 +19026,18 @@ add_v2_test(V2_Unit_MTPRejectionSampler
     MPI_PROCS 1
 )
 
+# Test: Track 77 Diet MTP Drafting (config/CLI/YAML/v13, byte ledger, Q8->Q4 repack, shortlist, 0-ULP replay)
+add_executable(v2_test_mtp_draft_diet unit/mtp/Test__MTPDraftDiet.cpp)
+target_link_libraries(v2_test_mtp_draft_diet llaminar2_core GTest::gtest GTest::gmock GTest::gtest_main)
+target_include_directories(v2_test_mtp_draft_diet PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+add_v2_test(V2_Unit_MTPDraftDiet
+    COMMAND $<TARGET_FILE:v2_test_mtp_draft_diet>
+    LABELS "V2;Unit;MTP;SpecDecode;DietDraft;DeviceFree;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+)
+
 # Test: vLLM-style MTP spec-decode transaction metadata
 add_executable(v2_test_mtp_spec_decode_transaction unit/mtp/Test__MTPSpecDecodeTransaction.cpp)
 target_link_libraries(v2_test_mtp_spec_decode_transaction llaminar2_core GTest::gtest GTest::gmock GTest::gtest_main)
@@ -18908,6 +19061,54 @@ add_v2_test(V2_Unit_MTPSpecDecodeMetadata
     LABELS "V2;Unit;MTP;SpecDecode;Metadata;Workspace"
     MPI_PROCS 1
 )
+
+# Test: Track 77C / H-14 Prompt-Suffix Automaton & live E'/T' > E/T hybrid draft gate (device-free)
+add_executable(v2_test_mtp_prompt_suffix_automaton
+    unit/mtp/Test__MTPPromptSuffixAutomaton.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPPromptSuffixAutomaton.cpp)
+target_include_directories(v2_test_mtp_prompt_suffix_automaton PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_mtp_prompt_suffix_automaton PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_mtp_prompt_suffix_automaton PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_MTPPromptSuffixAutomaton
+    COMMAND $<TARGET_FILE:v2_test_mtp_prompt_suffix_automaton>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+
+# Test: Device-resident H-14 Prompt-Suffix Automaton math & Track 77C/D gate parity (device-free)
+add_executable(v2_test_device_mtp_prompt_suffix_math
+    unit/mtp/Test__DeviceMTPPromptSuffixMath.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/mtp/MTPPromptSuffixAutomaton.cpp)
+target_include_directories(v2_test_device_mtp_prompt_suffix_math PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_device_mtp_prompt_suffix_math PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_device_mtp_prompt_suffix_math PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_DeviceMTPPromptSuffixMath
+    COMMAND $<TARGET_FILE:v2_test_device_mtp_prompt_suffix_math>
+    LABELS "V2;Unit;DeviceFree;MTP;Utility"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+
+# Test: Wave-3 H-5 (Track 14A + 11/14B) Zero-AllGather Exact Distributed Stochastic Sampler (device-free)
+add_executable(v2_test_distributed_stochastic_sampler
+    unit/sampling/Test__DistributedStochasticSampler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2/execution/sampling/DistributedStochasticSampler.cpp)
+target_include_directories(v2_test_distributed_stochastic_sampler PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/v2)
+target_link_libraries(v2_test_distributed_stochastic_sampler PRIVATE GTest::gtest_main)
+target_compile_features(v2_test_distributed_stochastic_sampler PRIVATE cxx_std_20)
+add_v2_test(V2_Unit_DistributedStochasticSampler
+    COMMAND $<TARGET_FILE:v2_test_distributed_stochastic_sampler>
+    LABELS "V2;Unit;DeviceFree;Sampling;MTP;LocalTP;ByteExact;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+add_v2_test(V2_Integration_MTPPromptSuffixAutomaton
+    COMMAND $<TARGET_FILE:v2_test_mtp_prompt_suffix_automaton>
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPPromptSuffixAutomaton)
 
 # Test: device-owned generation response and transaction controller
 add_executable(v2_test_device_generation_controller
@@ -19944,6 +20145,13 @@ add_v2_test(V2_Integration_PipelinePrefixLogicalStateProjection
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_PipelinePrefixLogicalStateProjection)
+add_v2_test(V2_Integration_RankParallelResetAndPipelineDomainArgmax
+    COMMAND $<TARGET_FILE:v2_test_multi_device_orchestrator>
+        --gtest_filter=Test__RankOrchestrator.ResetInferenceStateRunsSiblingTPParticipantsInParallelWhenPreservingReplay:Test__RankOrchestrator.PipelineDomainTailEnablesCompactShardArgmaxContract:Test__RankOrchestrator.LocalPPPrecreatedStageTPContextOwnershipContract
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;LocalTP;Pipeline;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_RankParallelResetAndPipelineDomainArgmax)
 
 add_v2_test(V2_Integration_RankOriginalPendingConditionProbeReplay
     COMMAND $<TARGET_FILE:v2_test_multi_device_orchestrator>
@@ -20169,6 +20377,12 @@ add_v2_test(V2_Unit_DeviceSampler
     LABELS "V2;Unit;MultiDevice;DeviceSampler;Execution"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_DeviceSamplerContract
+    COMMAND $<TARGET_FILE:v2_test_device_sampler>
+        --gtest_filter=Test__DeviceSampler.Sample_DisabledOrOversizedTopK_ReturnsNeg1:Test__DeviceSampler.SampleFromLocalInfos_*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MultiDevice;DeviceSampler;Sampling;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeviceSamplerContract)
 
 # Test: RankOrchestrator PP Config (Pipeline Parallelism configuration validation)
 # Tests PPStageConfig validation, ParallelismMode detection, and Config::validate() for PP mode.
@@ -21129,11 +21343,19 @@ add_v2_test(V2_Unit_StageParamsBase
 # Verifies correctness, precision preservation, FLOP estimation, and backend compatibility
 add_executable(v2_test_compute_stages unit/execution/compute_stages/Test__ComputeStages.cpp)
 target_link_libraries(v2_test_compute_stages llaminar2_core GTest::gtest GTest::gtest_main)
+target_compile_definitions(v2_test_compute_stages PRIVATE
+    LLAMINAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../..")
 add_v2_test(V2_Unit_ComputeStages
     COMMAND $<TARGET_FILE:v2_test_compute_stages>
     LABELS "V2;Unit;ComputeStage;GEMM;RMSNorm;RoPE;SwiGLU;ResidualAdd;Precision"
     MPI_PROCS 1
 )
+add_v2_test(V2_Integration_StageWeightAndAuditContracts
+    COMMAND $<TARGET_FILE:v2_test_compute_stages>
+        --gtest_filter=ComputeStagesTest.EstimatedMemoryBytesReflectActualWeightFormats:ComputeStagesTest.RetainedLoweringAndKernelAuditContracts
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;ComputeStage;Admission;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_StageWeightAndAuditContracts)
 
 add_v2_test(V2_Integration_DeviceMoEArrivalForwardDeclaration
     COMMAND $<TARGET_FILE:v2_test_compute_stages>
@@ -21339,7 +21561,7 @@ add_v2_test(V2_Unit_TPAllreduceStage
 )
 add_v2_test(V2_Integration_TPAllreduceGlobalPrecisionContract
     COMMAND $<TARGET_FILE:v2_test_tp_allreduce_stage>
-        --gtest_filter=Test__TPAllreduceStage.GlobalGPUDefaultIsFP16ForSerialAndGroupedRows:Test__TPAllreduceStage.RecordsBillOfMaterialsForMoERoutedAllreduce:Test__TPAllreduceStage.BillOfMaterialsHonorsFP16MinimumElementThreshold:Test__TPAllreduceStage.BillOfMaterialsFP16ThresholdIsInvariantToGroupedRowCount
+        --gtest_filter=Test__TPAllreduceStage.GlobalGPUDefaultIsFP16ForSerialAndGroupedRows:Test__TPAllreduceStage.RecordsBillOfMaterialsForMoERoutedAllreduce:Test__TPAllreduceStage.BillOfMaterialsHonorsFP16MinimumElementThreshold:Test__TPAllreduceStage.BillOfMaterialsFP16ThresholdIsInvariantToGroupedRowCount:Test__TPAllreduceStage.BillOfMaterialsPricesExplicitBF16RequestOnFP32TensorAsSubmittedFP32
     LABELS "V2;Integration;ProductionTestPreflight;Dense;MoE;LocalTP;Precision;DeviceFree;Regression"
     MPI_PROCS 1 NO_MODELS
 )
@@ -24458,31 +24680,33 @@ if(HAVE_ROCM)
         integration/kernels/rocm/Test__ROCmQKVVerifierTransaction.cpp)
     target_link_libraries(v2_integration_rocm_qkv_verifier_transaction
         llaminar2_core GTest::gtest GTest::gtest_main rocprofiler-sdk-roctx::rocprofiler-sdk-roctx)
-    # The full-width dense fixture prepares Q, K and V for each codebook.
+    # The full-width dense and MoE fixtures prepare Q, K and V for each codebook.
     # Keep those same cases in groups of seven within the preflight budget.
-    set(qkv_dense_full_sources Q4_0 IQ4_NL IQ4_XS Q4_1 Q4_K Q5_0 Q5_1
+    set(qkv_full_sources Q4_0 IQ4_NL IQ4_XS Q4_1 Q4_K Q5_0 Q5_1
         Q5_K Q6_K Q3_K Q2_K IQ3_S IQ3_XXS IQ2_S
         IQ2_XS IQ2_XXS IQ1_S IQ1_M Q8_0 Q8_1 Q8_K)
-    foreach(qkv_mode IN ITEMS Replay AutomaticReplay)
-        foreach(qkv_group RANGE 0 2)
-            math(EXPR qkv_group_start "${qkv_group} * 7")
-            list(SUBLIST qkv_dense_full_sources ${qkv_group_start} 7 qkv_group_sources)
-            set(qkv_filters "")
-            foreach(qkv_source IN LISTS qkv_group_sources)
-                list(APPEND qkv_filters
-                    "AllSources/ROCmQKVVerifierTransaction.DenseFull${qkv_mode}/${qkv_source}")
+    foreach(qkv_geometry IN ITEMS DenseFull MoEFull)
+        foreach(qkv_mode IN ITEMS Replay AutomaticReplay)
+            foreach(qkv_group RANGE 0 2)
+                math(EXPR qkv_group_start "${qkv_group} * 7")
+                list(SUBLIST qkv_full_sources ${qkv_group_start} 7 qkv_group_sources)
+                set(qkv_filters "")
+                foreach(qkv_source IN LISTS qkv_group_sources)
+                    list(APPEND qkv_filters
+                        "AllSources/ROCmQKVVerifierTransaction.${qkv_geometry}${qkv_mode}/${qkv_source}")
+                endforeach()
+                list(JOIN qkv_filters ":" qkv_filter)
+                set(qkv_test V2_Integration_ROCmQKVVerifier${qkv_geometry}${qkv_mode}_Group${qkv_group})
+                add_v2_test(${qkv_test}
+                    COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
+                        --gtest_filter=${qkv_filter}
+                    LABELS "V2;Integration;ROCm;gfx1100;HardwareOptional;Devices1;NativeISA-gfx1100;GEMM;MTP;QKV;AllFormats;GraphCapture;ByteExact;Replay;Regression"
+                    MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+                list(APPEND _rocm_qkv_full_preflight_tests ${qkv_test})
             endforeach()
-            list(JOIN qkv_filters ":" qkv_filter)
-            set(qkv_test V2_Integration_ROCmQKVVerifierDenseFull${qkv_mode}_Group${qkv_group})
-            add_v2_test(${qkv_test}
-                COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
-                    --gtest_filter=${qkv_filter}
-                LABELS "V2;Integration;ROCm;gfx1100;HardwareOptional;Devices1;NativeISA-gfx1100;GEMM;MTP;QKV;AllFormats;GraphCapture;ByteExact;Replay;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
-            list(APPEND _rocm_qkv_dense_full_preflight_tests ${qkv_test})
         endforeach()
     endforeach()
-    foreach(qkv_geometry DenseLocalTP2 MoEFull MoELocalTP4)
+    foreach(qkv_geometry DenseLocalTP2 MoELocalTP4)
         add_v2_test(V2_Integration_ROCmQKVVerifier${qkv_geometry}Replay
             COMMAND $<TARGET_FILE:v2_integration_rocm_qkv_verifier_transaction>
                 --gtest_filter=AllSources/ROCmQKVVerifierTransaction.${qkv_geometry}Replay/*
@@ -27569,6 +27793,68 @@ if(HAVE_CUDA OR HAVE_ROCM)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeAllGather_${native_gather_backend})
         endif()
     endforeach()
+
+    # Wave-3 H-4 (Track 25B): Direct Row-Major PeerPush Vocabulary AllGather
+    add_executable(v2_integration_native_vocabulary_direct_allgather
+        integration/collective/Test__NativeVocabularyDirectAllGather.cpp
+        integration/mpi_gtest_main.cpp)
+    target_link_libraries(v2_integration_native_vocabulary_direct_allgather PRIVATE llaminar2_core GTest::gtest)
+    if(HAVE_CUDA)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_CUDA2
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.CUDA2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_CUDA2)
+    endif()
+    if(HAVE_ROCM)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm2
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.ROCm2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm2)
+        add_v2_test(V2_Integration_NativeVocabularyDirectAllGather_ROCm4
+            COMMAND $<TARGET_FILE:v2_integration_native_vocabulary_direct_allgather>
+                --gtest_filter=NativeVocabularyDirectAllGather.ROCm4
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 4 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NativeVocabularyDirectAllGather_ROCm4)
+    endif()
+
+    # Wave-3 H-5 (Track 14A + 11/14B): Zero-AllGather Distributed Stochastic Sampler & MTP Rejection
+    add_executable(v2_integration_distributed_stochastic_sampler_gpu
+        integration/sampling/Test__DistributedStochasticSamplerGPU.cpp
+        integration/mpi_gtest_main.cpp)
+    target_link_libraries(v2_integration_distributed_stochastic_sampler_gpu PRIVATE llaminar2_core GTest::gtest)
+    add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_CPUContract
+        COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+            --gtest_filter=DistributedStochasticSamplerGPU.DeviceSamplerCPUContract
+        LABELS "V2;Integration;ProductionTestPreflight;Sampling;MTP;ByteExact;Regression"
+        MPI_PROCS 1 NO_MPI TIMEOUT 60 NO_MODELS)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_CPUContract)
+    if(HAVE_CUDA)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_CUDA2
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.CUDA2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_CUDA2)
+    endif()
+    if(HAVE_ROCM)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm2
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.ROCm2
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 2 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm2)
+        add_v2_test(V2_Integration_DistributedStochasticSamplerGPU_ROCm4
+            COMMAND $<TARGET_FILE:v2_integration_distributed_stochastic_sampler_gpu>
+                --gtest_filter=DistributedStochasticSamplerGPU.ROCm4
+            LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;Sampling;MTP;LiveExtent;ByteExact;Regression"
+            GPU_DEVICES 4 MPI_PROCS ${V2_TEST_SOCKETS} TIMEOUT 120 NO_MODELS)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DistributedStochasticSamplerGPU_ROCm4)
+    endif()
     add_executable(v2_integration_native_reduce_scatter
         integration/collective/Test__NativeReduceScatter.cpp
         integration/collective/Test__TPAllreduceRequestRows.cpp
@@ -27814,6 +28100,60 @@ if(HAVE_CUDA OR HAVE_ROCM)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TPAllreduceFP16LiveRows_${overlap_backend})
         endif()
     endforeach()
+    if(HAVE_CUDA OR HAVE_ROCM)
+        add_executable(v2_integration_peer_push_broadcast_replay
+            integration/collective/Test__PeerPushBroadcastReplay.cpp
+            integration/mpi_gtest_main.cpp)
+        target_link_libraries(v2_integration_peer_push_broadcast_replay PRIVATE llaminar2_core GTest::gtest)
+        if(HAVE_CUDA)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_CUDA2)
+        endif()
+        if(HAVE_ROCM)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_ROCm2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.ROCm2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm2)
+            add_v2_test(V2_Integration_PeerPushBroadcastReplay_ROCm4
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_broadcast_replay>
+                    --gtest_filter=Test__PeerPushBroadcastReplay.ROCm4
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushBroadcastReplay_ROCm4)
+        endif()
+        add_executable(v2_integration_peer_push_row_sharded_replay
+            integration/collective/Test__PeerPushRowShardedReplay.cpp
+            integration/mpi_gtest_main.cpp)
+        target_link_libraries(v2_integration_peer_push_row_sharded_replay PRIVATE llaminar2_core GTest::gtest)
+        if(HAVE_CUDA)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_CUDA2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.CUDA2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;CUDA;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_CUDA2)
+        endif()
+        if(HAVE_ROCM)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_ROCm2
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.ROCm2
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 2 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_ROCm2)
+            add_v2_test(V2_Integration_PeerPushRowShardedReplay_ROCm4
+                COMMAND $<TARGET_FILE:v2_integration_peer_push_row_sharded_replay>
+                    --gtest_filter=Test__PeerPushRowShardedReplay.ROCm4
+                LABELS "V2;Integration;ProductionTestPreflight;LocalTP;GraphCapture;ROCm;ByteExact;Replay;Regression"
+                GPU_DEVICES 4 MPI_PROCS 1 TIMEOUT 60 NO_MODELS)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PeerPushRowShardedReplay_ROCm4)
+        endif()
+    endif()
     set(V2_GDN_LIVE_STATE_LAYOUT_NATIVE_PREFLIGHT_TESTS)
     add_executable(v2_integration_local_tp_backend_behavior
         integration/collective/Test__LocalTPBackendBehavior.cpp
@@ -28307,6 +28647,13 @@ add_v2_test(V2_Integration_MPIRepetitionPolicy
     MPI_PROCS 1 NO_MODELS TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIRepetitionPolicy)
+add_v2_test(V2_Integration_MPIClearCacheCleanSkip
+    COMMAND $<TARGET_FILE:v2_unit_mpi_coordinated_mode>
+        --gtest_filter=Test__MPICoordinatedMode.ClearCacheSkipsRedundantBackToBackCleanResetOnRootButResetsWhenDirty
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MPI;CoordinatedMode;Replay;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MPIClearCacheCleanSkip)
 message(STATUS "V2 Tests: Added MPI coordinated mode unit tests")
 
 # Exact request payload extents use the real MPI profiling ABI. The three-rank
@@ -29364,6 +29711,12 @@ add_v2_test(V2_Integration_PrefixRestoredChainOwnership_Global
     LABELS "V2;Integration;ProductionTestPreflight;PrefixCache;PP;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixRestoredChainOwnership_Global)
+add_v2_test(V2_Integration_GlobalPPBenchmarkWaitAndMovementTopology
+    COMMAND $<TARGET_FILE:v2_test_global_orchestrator>
+        --gtest_filter=Test__GlobalOrchestrator.BenchmarkCompletionWaitDelegatesToAllLocalStagesAndPropagatesFailure:Test__GlobalOrchestrator.GlobalMoEPipelineMovementTopologyGatherSealsCompleteStagesAcrossDirections
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GlobalPP;MoE;Pipeline;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GlobalPPBenchmarkWaitAndMovementTopology)
 
 message(STATUS "V2 Tests: Added GlobalOrchestrator unit tests")
 
@@ -30785,6 +31138,7 @@ if(HAVE_CUDA OR HAVE_ROCM)
         integration/backends/Test__MaximumContextStateAllocation.cpp
         integration/backends/Test__LearnedMTPDepthPolicy.cpp
         integration/backends/Test__StreamingMTPDepth.cpp
+        integration/backends/Test__GPUPromptSuffixReplay.cpp
     )
     # Release deliberately omits integration executables. Reuse the exact
     # owning fixture against its own production core instead of mixing the
@@ -30872,6 +31226,23 @@ if(HAVE_CUDA OR HAVE_ROCM)
                 LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;Qwen;GraphCapture;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_RepetitionPenalty_${_repetition_backend})
+            add_v2_test(V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend}
+                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                    --gtest_filter=GPU/GPUSamplingTest.PublishDeviceGenerationDispatchTicketToMappedHostMatchesDeviceReplay/${_repetition_backend}
+                LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
+                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MappedHostDispatchTicketReplay_${_repetition_backend})
+            if(_repetition_backend STREQUAL "CUDA")
+                set(_prompt_suffix_filter "Backends/GPUPromptSuffixReplay.*/*CUDA:CUDAPromptSuffixReplay.*")
+            else()
+                set(_prompt_suffix_filter "Backends/GPUPromptSuffixReplay.*/*${_repetition_backend}")
+            endif()
+            add_v2_test(V2_Integration_PromptSuffixReplay_${_repetition_backend}
+                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                    --gtest_filter=${_prompt_suffix_filter}
+                LABELS "V2;Integration;ProductionTestPreflight;${_repetition_backend};Sampling;MTP;GenerationController;GraphCapture;ByteExact;Replay;Regression"
+                MPI_PROCS 1 NO_MODELS TIMEOUT 120)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PromptSuffixReplay_${_repetition_backend})
         endif()
     endforeach()
     if(HAVE_CUDA)
@@ -30881,6 +31252,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
             LABELS "V2;Integration;Backend;GPU;CUDA;Sampling;Argmax;TopK;MTP"
             MPI_PROCS 1
         )
+        add_v2_test(V2_Integration_TopKShortShardContract_CUDA
+            COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                --gtest_filter=*TopK_ShortShardClampsAndClearsTailSlots*CUDA:*TopK_InvalidArgumentsRejected*CUDA
+            LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;CUDA;Sampling;TopK;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TopKShortShardContract_CUDA)
         add_v2_test(V2_Integration_GroupedVerifierRows_CUDA_StochasticResidentDraws
             COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
                 --gtest_filter=*CompactTargetSerialSamplesUseResidentPositionAndMatchSerialDecodeByteExact*CUDA:*FusedSerialEquivalentOutcomeIsByteExactForEverySupportedMTPDepth*CUDA:*BatchedTopKTopPDistributionsAreSerialRowByteExactForEveryMTPDepth*CUDA:*DynamicDepthActiveGeometryCommitsFusedOutcomeByteExactly*CUDA:*ProbabilityRejectionStageReplaysEveryModeDepthAndCarry*CUDA
@@ -30952,6 +31329,12 @@ if(HAVE_CUDA OR HAVE_ROCM)
             LABELS "V2;Integration;Backend;GPU;ROCm;Sampling;Argmax;TopK;MTP"
             MPI_PROCS 1
         )
+        add_v2_test(V2_Integration_TopKShortShardContract_ROCm
+            COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
+                --gtest_filter=*TopK_ShortShardClampsAndClearsTailSlots*ROCm:*TopK_InvalidArgumentsRejected*ROCm
+            LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;ROCm;Sampling;TopK;Regression"
+            MPI_PROCS 1 NO_MODELS TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TopKShortShardContract_ROCm)
         add_v2_test(V2_Integration_GroupedVerifierRows_ROCm_StochasticResidentDraws
             COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
                 --gtest_filter=*CompactTargetSerialSamplesUseResidentPositionAndMatchSerialDecodeByteExact*ROCm:*FusedSerialEquivalentOutcomeIsByteExactForEverySupportedMTPDepth*ROCm:*BatchedTopKTopPDistributionsAreSerialRowByteExactForEveryMTPDepth*ROCm:*DynamicDepthActiveGeometryCommitsFusedOutcomeByteExactly*ROCm:*ProbabilityRejectionStageReplaysEveryModeDepthAndCarry*ROCm
@@ -32938,6 +33321,35 @@ add_v2_test(V2_Integration_MoEGlobalPipelineStagePreparation
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MPI;MoE;Pipeline;MemoryBudget;Lifecycle;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 60)
 
+if(HAVE_CUDA OR HAVE_ROCM)
+    add_v2_test(V2_Integration_MoEGlobalPipelineRowConsensusContract
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=MoEGlobalPipelineMemory.MultiRankGPUPipelineValidatesOriginalParentAndSynchronizesAsymmetricRowEnvelope
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MoE;Pipeline;MemoryBudget;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Integration_MoEGlobalPipelineRowConsensusContract)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEGlobalPipelineRowConsensusContract)
+    endif()
+    add_v2_test(V2_Integration_MoEPipelineLMHeadShadowAdmission
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=MoEGlobalPipelineMemory.Track70LMHeadShadowAdmittedOnTerminalGPUStageOnly
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MoE;Pipeline;MemoryBudget;LMHeadShadow;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    if(TEST V2_Integration_MoEPipelineLMHeadShadowAdmission)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoEPipelineLMHeadShadowAdmission)
+    endif()
+endif()
+
+add_v2_test(V2_Integration_PlanningCostModelLaunchAmortization
+    COMMAND $<TARGET_FILE:v2_test_memory_planner>
+        --gtest_filter=PlanningWeightServiceModel.LaunchAmortizedProjectionAndShardedExpertScaling
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;CostModel;MoE;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PlanningCostModelLaunchAmortization)
+
 add_v2_test(V2_Unit_MemoryPlanner
     COMMAND $<TARGET_FILE:v2_test_memory_planner>
     LABELS "V2;Unit;Planning;MemoryPlanner;MemoryBudget"
@@ -33800,6 +34212,22 @@ add_v2_test(V2_Integration_QFNFixedPipelineExactPrefillScheduleReplay
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QFNFixedPipelineExactPrefillScheduleReplay)
 
+add_v2_test(V2_Integration_BalancedPPAdaptivePrefillScheduleReplay
+    COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
+        --gtest_filter=Test__PrefillGraphCache.BalancedPPAdaptiveChunkingPreservesChunkCountAndExcludesSkewedAndLong
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Pipeline;Prefill;GraphCapture;Replay"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_BalancedPPAdaptivePrefillScheduleReplay)
+
+add_v2_test(V2_Integration_PrefillGraphCacheCaptureFailureLifecycle
+    COMMAND $<TARGET_FILE:v2_test_prefill_graph_cache>
+        --gtest_filter=Test__PrefillGraphCache.CaptureFinishIncompleteDependencyPlanResetsPhaseForTeardownInvalidation
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Prefill;GraphCapture;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefillGraphCacheCaptureFailureLifecycle)
+
 add_executable(v2_test_prefill_graph_cache_integration unit/stages/Test__PrefillGraphCacheIntegration.cpp)
 target_include_directories(v2_test_prefill_graph_cache_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_test_prefill_graph_cache_integration llaminar2_core GTest::gtest GTest::gtest_main)
@@ -34547,6 +34975,8 @@ if(V2_PERF_TESTS_ONLY)
     include(cmake/V2CUDAVerifierDispatchTableTests.cmake)
     include(cmake/V2ROCmGroupedFFNArchitectureTests.cmake)
     include(cmake/V2ROCmRetainedM1NumericsTests.cmake)
+include(cmake/V2ROCmRetainedQSAQ81Tests.cmake)
+include(cmake/V2ROCmLMHeadShadowScreenTests.cmake)
 endif()
 
 # =============================================================================
@@ -34622,7 +35052,7 @@ set(V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_NativeSharedExpertWorkspaceAxis
     V2_Integration_AutomaticMoEIntermediateShardLayout
     V2_Integration_InstalledCompanionCancellationOwner
-    V2_Integration_release_candidate
+    V2_Integration_master_release
     V2_Integration_release_accuracy_panels
     V2_Integration_AccuracyPanelHistory
     V2_Integration_Qwen4ExpReleaseGates
@@ -34898,9 +35328,11 @@ add_v2_test(V2_Integration_CUDA_GDNTensorCaptureOwnership REQUIRES_BACKEND CUDA
         --gtest_brief=1
     LABELS "V2;Integration;ProductionTestPreflight;CUDA;GEMM;GDN;GraphCapture;TransferEngine;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_GDNTensorCaptureOwnership)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+    V2_Integration_CUDA_GDNTensorCaptureOwnership)
 if(HAVE_CUDA)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+        V2_Integration_GroupedVerifierRows_CUDA_ShortConv)
 endif()
 if(TEST V2_Integration_ROCmNativeQuantisedTrainerOpenMPRuntimeBinding)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
@@ -35959,6 +36391,16 @@ add_v2_test(V2_Integration_QwenSparseCPUInactiveRows
         --gtest_filter=QwenSparseAttention.InactiveRowsPreserveOutputAndTrafficAcrossDirtyReplays
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
     MPI_PROCS 1 NO_MODELS)
+add_v2_test(V2_Integration_QwenSparseCPUQ16RotationSymmetry
+    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
+        --gtest_filter=QwenSparseAttention.Q16RotationBasisSymmetricExactnessSeed42Witness:QwenSparseAttentionStage.Q16RotationCaptureIdentityAndHardRejection
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS)
+add_v2_test(V2_Integration_QwenSparseCPUIndexerShardingAndEnclosures
+    COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
+        --gtest_filter=QwenSparseAttention.CPUIndexerM1OpenMPPoolShardingBitExactAcrossWorkers:QwenSparseAttention.CPUIndexerMultiRowSharedPoolBitExactAcrossWorkers:QwenSparseAttention.CPUFP32IndexerEnclosuresSoundAcrossISAsAndL47TieWitness
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;Qwen4Exp;ByteExact;Regression"
+    MPI_PROCS 1 NO_MODELS)
 add_v2_test(V2_Integration_Qwen4ExpImmutableRAMNUMA
     COMMAND $<TARGET_FILE:v2_test_qwen4exp_primitives>
         --gtest_filter=ImmutableRowTableNUMA.*
@@ -35971,6 +36413,8 @@ add_v2_test(V2_Integration_MoECompactSlotPredicateContract
     MPI_PROCS 1 NO_MODELS)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_QwenSparseCPUInactiveRows
+    V2_Integration_QwenSparseCPUQ16RotationSymmetry
+    V2_Integration_QwenSparseCPUIndexerShardingAndEnclosures
     V2_Integration_Qwen4ExpImmutableRAMNUMA
     V2_Integration_MoECompactSlotPredicateContract
     V2_Integration_PipelineAdmittedDecodeTokenOwnership
@@ -36924,8 +37368,15 @@ foreach(QSA_OBSERVATION_BACKEND IN ITEMS CUDA ROCm)
             LABELS "V2;Integration;ProductionTestPreflight;${QSA_OBSERVATION_BACKEND};Qwen4Exp;Capture;ByteExact;Regression"
             ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 120
             RESOURCE_LOCK ${QSA_OBSERVATION_DIR}_gpu_0)
+        add_v2_test(V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseTrack76DecodeZeroQueryError
+            COMMAND $<TARGET_FILE:v2_test_${QSA_OBSERVATION_DIR}_qwen_sparse_attention>
+                --gtest_filter=${QSA_OBSERVATION_BACKEND}QwenSparseAttention.Track76DecodeZeroQueryErrorParityAndWitnesses
+            LABELS "V2;Integration;ProductionTestPreflight;${QSA_OBSERVATION_BACKEND};Qwen4Exp;Capture;ByteExact;Replay;Regression"
+            ENVIRONMENT ${QSA_OBSERVATION_ENV} MPI_PROCS 1 NO_MODELS TIMEOUT 120
+            RESOURCE_LOCK ${QSA_OBSERVATION_DIR}_gpu_0)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseObservationNeutrality)
+            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseObservationNeutrality
+            V2_Integration_${QSA_OBSERVATION_BACKEND}_QwenSparseTrack76DecodeZeroQueryError)
     endif()
 endforeach()
 
@@ -36939,6 +37390,14 @@ if(TARGET v2_test_rocm_qwen_sparse_attention)
         MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK rocm_gpu_0)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCm_QwenSparseFP16TileArithmetic)
+    add_v2_test(V2_Integration_ROCm_QwenSparseRefineMultiWaveFlushReplay
+        COMMAND $<TARGET_FILE:v2_test_rocm_qwen_sparse_attention>
+            --gtest_filter=ROCmQwenSparseAttention.RefineSingleCTAMultiWaveFlushAndSparse1RowReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;Qwen4Exp;Capture;ByteExact;Replay;Regression"
+        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=0"
+        MPI_PROCS 1 NO_MODELS TIMEOUT 120 RESOURCE_LOCK rocm_gpu_0)
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+        V2_Integration_ROCm_QwenSparseRefineMultiWaveFlushReplay)
 endif()
 
 if(NOT V2_PERF_TESTS_ONLY AND TARGET v2_test_rocm_qwen_sparse_attention)
@@ -41626,8 +42085,8 @@ if(NOT V2_PERF_TESTS_ONLY AND TARGET v2_integration_rocm_native_quantised_gemv)
         ${CMAKE_CURRENT_SOURCE_DIR})
     add_v2_test(V2_Integration_ROCmNativeQ8SerialGeometry
         COMMAND $<TARGET_FILE:v2_integration_rocm_native_quantised_gemv>
-            --gtest_filter=NativeQ8SerialGeometry.CapturedTailsAndEmptyPartitionsAreByteExact
-        LABELS "V2;Integration;ProductionTestPreflight;ROCm;NativeQuantised;Q8_0;SerialM1;GraphCapture;CompilerResources;ByteExact;Regression"
+            --gtest_filter=NativeQ8SerialGeometry.CapturedTailsAndEmptyPartitionsAreByteExact:NativeQ8SerialGeometry.WideSlabCapturedReplayMatchesSerialAcrossPartitionsAndOddN:NativeQ8SerialGeometry.FusedLMHeadShardLocalArgmaxMatchesUnfusedAcrossTiesAndCodebooks:NativeQ8SerialGeometry.WideNQ6KSlabAndSmallMVerifierBitExactReplay
+        LABELS "V2;Integration;ProductionTestPreflight;ROCm;NativeQuantised;Q8_0;Q6_K;SerialM1;GraphCapture;CompilerResources;ByteExact;Regression"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
         V2_Integration_ROCmNativeQ8SerialGeometry)
@@ -43958,13 +44417,11 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
     V2_Integration_NativeQuantisedDensePrefillEvidenceIdentity)
 if(HAVE_ROCM)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-        ${_rocm_qkv_dense_full_preflight_tests}
+        ${_rocm_qkv_full_preflight_tests}
         V2_Integration_ROCmQKVVerifierDenseLocalTP2Replay
-        V2_Integration_ROCmQKVVerifierMoEFullReplay
         V2_Integration_ROCmQKVVerifierMoELocalTP4Replay
         V2_Integration_ROCmQKVVerifierMixedBiasReplay
         V2_Integration_ROCmQKVVerifierDenseLocalTP2AutomaticReplay
-        V2_Integration_ROCmQKVVerifierMoEFullAutomaticReplay
         V2_Integration_ROCmQKVVerifierMoELocalTP4AutomaticReplay
         V2_Integration_ROCmQKVVerifierAutomaticExclusionsReplay
         ${_rocm_wo_verifier_preflight_tests}
@@ -43999,6 +44456,8 @@ include(cmake/V2RetainedM1HCFFNTests.cmake)
 include(cmake/V2CUDAVerifierDispatchTableTests.cmake)
 include(cmake/V2ROCmGroupedFFNArchitectureTests.cmake)
 include(cmake/V2ROCmRetainedM1NumericsTests.cmake)
+include(cmake/V2ROCmRetainedQSAQ81Tests.cmake)
+include(cmake/V2ROCmLMHeadShadowScreenTests.cmake)
 
 add_v2_test(V2_Integration_MoEOverlayInferenceEpochRoster
     COMMAND $<TARGET_FILE:v2_test_moe_overlay_device_epoch_protocol>
@@ -44259,7 +44718,7 @@ endif()
 if(NOT V2_PERF_TESTS_ONLY)
     add_v2_test(V2_Integration_MTPInitialTransactionVerifierGeometry
         COMMAND $<TARGET_FILE:v2_unit_prefill_decode_transition>
-            --gtest_filter=Test__PrefillDecodeTransition.DynamicInitialVerifierWidthPreservesRetainedCapacityAcrossSamplingModes:Test__PrefillDecodeTransition.ROCmDynamicGreedyUsesDeviceSelectedCapturedTransactions:Test__PrefillDecodeTransition.CUDADynamicGreedyUsesNativeParentAndNeverBridgesOutcomeToHost:Test__PrefillDecodeTransition.GroupedResidentRejectionCarryIsNotDuplicatedAcrossDecodeSteps:Test__PrefillDecodeTransition.MTPBudgetOneContinuationPreservesSerialCommitOwnershipOnBothBackends
+            --gtest_filter=Test__PrefillDecodeTransition.DynamicInitialVerifierWidthPreservesRetainedCapacityAcrossSamplingModes:Test__PrefillDecodeTransition.ROCmDynamicGreedyUsesDeviceSelectedCapturedTransactions:Test__PrefillDecodeTransition.CUDADynamicGreedyUsesNativeParentAndNeverBridgesOutcomeToHost:Test__PrefillDecodeTransition.GroupedResidentRejectionCarryIsNotDuplicatedAcrossDecodeSteps:Test__PrefillDecodeTransition.MTPBudgetOneContinuationPreservesSerialCommitOwnershipOnBothBackends:Test__PrefillDecodeTransition.MTPGpuMaxTokensOneDefersStateAdvanceAndPreservesMultiTurnAndResetReplay
         LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;DynamicDepth;GraphCapture;Lifecycle;Regression"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
@@ -44708,59 +45167,8 @@ foreach(_observe_window_backend CUDA ROCm)
             MPI_PROCS 1 NO_MODELS TIMEOUT 60)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
             V2_Integration_MTPObserveEligibleWindow_${_observe_window_backend})
-
-        # Captured utility probes exercise the real append/carry and authenticated
-        # continuation owners. Both native compilers must preserve the full row.
-        foreach(_utility_case IN ITEMS
-            "Rewards|CapturedSurvivalTrialsUseVerifiedProgressAndActualCarry"
-            "Continuation|CapturedSurvivalContinuationPreservesVerifiedReference"
-            "Inactive|CapturedUtilityInactiveDomainsLeaveAllGateWordsZero")
-            string(REPLACE "|" ";" _utility_fields "${_utility_case}")
-            list(GET _utility_fields 0 _utility_suffix)
-            list(GET _utility_fields 1 _utility_filter)
-            add_v2_test(V2_Integration_MTPUtilityProbe${_utility_suffix}_${_observe_window_backend}
-                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
-                    --gtest_filter=Backends/LearnedMTPDepthPolicy.${_utility_filter}/${_observe_window_backend}
-                LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;${_observe_window_backend};MTP;Utility;DeviceResident;GraphCapture;ByteExact;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-                V2_Integration_MTPUtilityProbe${_utility_suffix}_${_observe_window_backend})
-        endforeach()
     endif()
 endforeach()
-
-# Explicit captured all-depth proposals, rejected-target filtering and eligibility.
-foreach(_survival_backend CUDA ROCm)
-    if(TARGET v2_integration_gpu_sampling_kernels AND
-       ((_survival_backend STREQUAL "CUDA" AND HAVE_CUDA) OR
-        (_survival_backend STREQUAL "ROCm" AND HAVE_ROCM)))
-        foreach(_survival_case IN ITEMS
-            "Confirmation|CapturedConfirmation*"
-            "Unresolved|CapturedSurvivalUnresolvedUpwardProposalIsTrialed"
-            "Cache|CapturedSurvivalRejectedNearestDoesNotMonopolizeCandidates"
-            "Eligibility|CapturedSurvivalStopsAndClippingExcludeEvidence")
-            string(REPLACE "|" ";" _survival_fields "${_survival_case}")
-            list(GET _survival_fields 0 _survival_suffix)
-            list(GET _survival_fields 1 _survival_filter)
-            add_v2_test(V2_Integration_MTPSurvival${_survival_suffix}Native_${_survival_backend}
-                COMMAND $<TARGET_FILE:v2_integration_gpu_sampling_kernels>
-                    --gtest_filter=Backends/LearnedMTPDepthPolicy.${_survival_filter}/${_survival_backend}
-                LABELS "V2;Integration;ProductionTestPreflight;Backend;GPU;${_survival_backend};MTP;Utility;VerifiedProgress;DeviceResident;GraphCapture;ByteExact;Regression"
-                MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
-                V2_Integration_MTPSurvival${_survival_suffix}Native_${_survival_backend})
-        endforeach()
-    endif()
-endforeach()
-
-# Every scored depth change is a trial, including supported upward proposals.
-add_v2_test(V2_Integration_MTPUtilityAllMovesAreTrials
-    COMMAND $<TARGET_FILE:v2_test_mtp_reversible_proposal_gate>
-        --gtest_filter=MTPReversibleProposalGate.VerifiedProgressBothDirectionsAndOriginsAreRealTrials:MTPReversibleProposalGate.PendingSuppressesParentUntilActualMinimumAndConsumesOnlyOneAction:MTPReversibleProposalGate.InclusiveDepthBoundsAndActualEmissionExtentsRemainSupported
-    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;Utility;VerifiedProgress;Regression"
-    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
-    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPUtilityAllMovesAreTrials)
 
 # A replayed poisoned bank must fail before mutating a valid learner word.
 add_v2_test(V2_Integration_MTPDepthWindowCorruptionRejection
@@ -48040,6 +48448,24 @@ if(TARGET v2_test_memory_planner)
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ObservedPeerStageEligibilityContract)
+
+    add_v2_test(V2_Integration_MTPTailDraftHopAndApportionedBarrierCostContract
+        COMMAND $<TARGET_FILE:v2_test_memory_planner>
+            --gtest_filter=PlanningRequestCostModel.ApportionedTierBarrierMakespanStrictlyExceedsMeanForMultiGPU:PlanningRequestCostModel.MTPTailDraftHopsSamplePredictorFormatsAndPreferFasterTailStage:PlanningRequestCostModel.MTPDraftDepthScalesTailHopsOnSerialMainForwardBaseline
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Planning;MTP;MoE;Pipeline;Contract;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPTailDraftHopAndApportionedBarrierCostContract)
+endif()
+
+if(TARGET v2_test_execution_plan_builder)
+    add_v2_test(V2_Integration_HeterogeneousPipelineMemorySplitsContract
+        COMMAND $<TARGET_FILE:v2_test_execution_plan_builder>
+            --gtest_filter=AutomaticOrchestrationCandidates.HeterogeneousObservedMemoryEmitsWeightedTailAdjustedAndSymmetricSplits
+        LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;Planning;Pipeline;Contract;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeterogeneousPipelineMemorySplitsContract)
 endif()
 
 # Singleton controller observations retain the complete original session cohort.

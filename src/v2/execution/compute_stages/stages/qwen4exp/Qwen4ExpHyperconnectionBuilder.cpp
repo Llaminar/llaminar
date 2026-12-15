@@ -490,7 +490,8 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
 
 Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeReadRegion(
     ComputeGraph& graph,const std::string& previous_write,const std::string& read_name,
-    Qwen4ExpHCInjectionOwnership injection_ownership)
+    Qwen4ExpHCInjectionOwnership injection_ownership,
+    Qwen4ExpProjectionArithmetic arithmetic)
 {
     const auto* read_node=graph.getNode(read_name);
     const auto* read=read_node?dynamic_cast<const Qwen4ExpPrimitiveStage*>(read_node->stage.get()):nullptr;
@@ -534,12 +535,17 @@ Qwen4ExpFullNativeHCRegion Qwen4ExpHyperconnectionBuilder::describeFullNativeRea
         }
     }
     const auto& dp=down->getParams();const auto& up_params=up->getParams();
-    require(!dp.force_decode_equivalent_verifier_prefill&&!up_params.force_decode_equivalent_verifier_prefill&&
-        !dp.request_rows&&!up_params.request_rows&&!dp.hc_short_k_read&&!up_params.hc_short_k_read&&
+    const bool allow_verifier = (arithmetic == Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier);
+    require((allow_verifier || (!dp.force_decode_equivalent_verifier_prefill&&!up_params.force_decode_equivalent_verifier_prefill&&
+        !dp.request_rows&&!up_params.request_rows))&&!dp.hc_short_k_read&&!up_params.hc_short_k_read&&
         !dp.gated_norm&&!up_params.gated_norm,"Full HC initial implementation requires original ordinary HC projection declarations");
+    const Qwen4ExpProjectionArithmetic resolved_arithmetic =
+        (dp.force_decode_equivalent_verifier_prefill || up_params.force_decode_equivalent_verifier_prefill)
+            ? Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier
+            : Qwen4ExpProjectionArithmetic::Ordinary;
     Qwen4ExpHyperconnectionContext c{.device=read->device(),.mpi=up_params.mpi_ctx,.prefix=read_name+"_full_",
         .rows=read->getParams().rows,.hidden=n.hidden,.lowRank=dp.n,.epsilon=n.epsilon,
-        .arithmetic=Qwen4ExpProjectionArithmetic::Ordinary,.projectionRows=dp.verifier_row_range,
+        .arithmetic=resolved_arithmetic,.projectionRows=dp.verifier_row_range,
         .readNodeName=read_name,.upOperandPrecision=up_params.quantized_operand_precision,
         .upProjectionRows=up_params.verifier_row_range};
     return {std::move(c),previous_write,norm_name,down_name,up_name,read_name,injection_name};
@@ -556,7 +562,9 @@ std::shared_ptr<Qwen4ExpHCReadPhaseOwner> Qwen4ExpHyperconnectionBuilder::retain
 {
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
     const auto& c=region.context;
-    require(c.device.is_gpu()&&c.rows.capacity==1&&c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
+    require(c.device.is_gpu()&&c.rows.capacity==1&&
+        (c.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary||
+         c.arithmetic==Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier)&&
         c.readExecution==Qwen4ExpHCReadExecution::Staged,
         "Full native HC requires explicit original staged GPU ordinary M1 declarations");
     const auto primitive=[&](const std::string& name) {
@@ -570,7 +578,9 @@ std::shared_ptr<Qwen4ExpHCReadPhaseOwner> Qwen4ExpHyperconnectionBuilder::retain
         const auto* stage=node?dynamic_cast<const GEMMStage*>(node->stage.get()):nullptr;
         require(stage&&stage->device()==c.device,"Full HC projection lost its original participant");
         const auto& p=stage->getParams();
-        require(p.m==1&&!p.needs_allreduce&&p.output_range.empty()&&!p.force_decode_equivalent_verifier_prefill&&
+        require(p.m==1&&!p.needs_allreduce&&p.output_range.empty()&&
+            (!p.force_decode_equivalent_verifier_prefill||
+             c.arithmetic==Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier)&&
             !p.request_rows&&!p.projection_row_work&&!p.hc_short_k_read&&!p.gated_norm&&p.prepared_store&&p.prepared_ref&&p.prepared_store->contains(*p.prepared_ref)&&
             !p.do_swiglu,
             "Full HC projection requires its original prepared plain matrix identity");

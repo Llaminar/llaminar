@@ -214,11 +214,17 @@ namespace llaminar2
     RankOrchestrator::RankOrchestrator(
         std::shared_ptr<IModelContext> model_ctx,
         const Config &config,
-        std::unique_ptr<ILocalTPContext> tp_ctx)
+        std::unique_ptr<ILocalTPContext> tp_ctx,
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts)
         : model_ctx_(std::move(model_ctx)),
           config_(config),
           current_batch_size_(std::max(1, config.batch_size))
     {
+        if (tp_ctx && precreated_pp_stage_tp_contexts && !precreated_pp_stage_tp_contexts->empty())
+        {
+            throw std::invalid_argument(
+                "RankOrchestrator cannot adopt both a single TP context and precreated PP stage TP contexts");
+        }
         // This constructor is also called directly by serving and nested PP;
         // reject a test-only issuer before scratch or child setup can start.
         if (config_.test_runner_overrides.test_graph_allocation_admission &&
@@ -315,7 +321,7 @@ namespace llaminar2
             else
             {
                 // PP or TP_PP mode - create PP context and stage runners
-                initializePPDeviceRunners();
+                initializePPDeviceRunners(precreated_pp_stage_tp_contexts);
                 initializePPContext();
 
                 LOG_DEBUG("RankOrchestrator: Initialized PP mode with " << config_.pp_stages.size() << " stages");
@@ -951,6 +957,7 @@ namespace llaminar2
                             ?config_.moe_routed_expert_plan->continuation_domain_spec.effectiveDensePolicy():DenseParallelPolicy::TensorParallel;
                         const auto source=resolveQfnTPDeclaration(*directory,
                             mode_==ParallelismMode::TP && config_.pp_stages.empty() &&
+                                !config_.nested_pp_stage_config &&
                                 (!config_.moe_routed_expert_plan || config_.moe_routed_expert_plan->domains.size()==1)
                                 ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
                             config_.mtp,dense,members);
@@ -1359,8 +1366,10 @@ namespace llaminar2
                                                  runner_config.ngram_lookup_schedule = config_.ngram_lookup_schedule;
                                                  runner_config.ngram_table_placement = config_.ngram_table_placement;
                                                  runner_config.retained_host_services = config_.retained_host_services;
+                                                 runner_config.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
                                                  runner_config.ngram_replicated_ple_cohort = replicated_ple_cohort_;
                                                  runner_config.mtp = config_.mtp;
+                                                 runner_config.mtp_draft_diet = config_.mtp_draft_diet;
                                                  runner_config.routed_expert_compute_policy = config_.routed_expert_compute_policy;
                                                  runner_config.routed_expert_owner_order = config_.routed_expert_owner_order;
                                                  runner_config.moe_hot_expert_cache = config_.moe_hot_expert_cache;
@@ -1654,7 +1663,8 @@ namespace llaminar2
     // PP Mode Initialization
     // =========================================================================
 
-    void RankOrchestrator::initializePPDeviceRunners()
+    void RankOrchestrator::initializePPDeviceRunners(
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_pp_stage_tp_contexts)
     {
         if (config_.pp_stages.empty())
         {
@@ -1782,7 +1792,9 @@ namespace llaminar2
             runner_config.ngram_lookup_schedule = child_config.ngram_lookup_schedule;
             runner_config.ngram_table_placement = child_config.ngram_table_placement;
             runner_config.retained_host_services = child_config.retained_host_services;
+            runner_config.lm_head_shadow_screen_policy = child_config.lm_head_shadow_screen_policy;
             runner_config.mtp = child_config.mtp;
+            runner_config.mtp_draft_diet = child_config.mtp_draft_diet;
             runner_config.routed_expert_compute_policy = child_config.routed_expert_compute_policy;
             runner_config.routed_expert_owner_order = child_config.routed_expert_owner_order;
             runner_config.moe_hot_expert_cache = child_config.moe_hot_expert_cache;
@@ -1825,10 +1837,41 @@ namespace llaminar2
                 // composition and cannot substitute a model-wide expert map.
                 const Config &nested_config = child_config;
 
+                // Adopt the pre-created measured LOCAL TP context when provided
+                // by OrchestrationRunner so PeerPush/rank-ordered quotes billed
+                // to PMA transfer directly without duplicating communicators.
+                std::unique_ptr<ILocalTPContext> stage_tp_ctx;
+                if (precreated_pp_stage_tp_contexts)
+                {
+                    if (auto it = precreated_pp_stage_tp_contexts->find(static_cast<int>(stage_idx));
+                        it != precreated_pp_stage_tp_contexts->end())
+                    {
+                        stage_tp_ctx = std::move(it->second);
+                        precreated_pp_stage_tp_contexts->erase(it);
+                    }
+                }
+                if (stage_tp_ctx)
+                {
+                    if (stage_tp_ctx->devices() != stage_config.stage_devices)
+                    {
+                        throw std::invalid_argument(
+                            "Precreated LOCAL TP context devices disagree with PP stage " +
+                            std::to_string(stage_idx) + " devices");
+                    }
+                    if (stage_config.tp_backend != CollectiveBackendType::AUTO &&
+                        stage_tp_ctx->backend() != stage_config.tp_backend)
+                    {
+                        throw std::invalid_argument(
+                            "Precreated LOCAL TP context backend disagrees with PP stage " +
+                            std::to_string(stage_idx) + " backend");
+                    }
+                }
+
                 // Create the nested RankOrchestrator
                 // Note: model_ctx_ is the shared ModelContext — the nested MDO's
                 // createPPStageRunner uses the shared WeightManager from ModelContext
-                auto nested_mdo = std::make_unique<RankOrchestrator>(concrete_model_ctx, nested_config);
+                auto nested_mdo = std::make_unique<RankOrchestrator>(
+                    concrete_model_ctx, nested_config, std::move(stage_tp_ctx));
 
                 if (!nested_mdo)
                 {

@@ -233,11 +233,33 @@ namespace llaminar2::cuda::prefill_host
     }
 
     /**
+     * @brief Return whether a physical codebook's 32-element payload width
+     *        supports BK64 async operand staging (payload_bytes == 16 or 20).
+     */
+    constexpr bool codebookSupportsAsyncPrefillStaging(uint8_t codebook)
+    {
+        switch (codebook)
+        {
+        case 0:
+        case 4:
+        case llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook:
+        case llaminar2::kNativeQuantisedMXFP4Codebook:
+        case 5:
+        case 6:
+        case 7:
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    /**
      * @brief Validate one generated overlay tuple before it controls execution.
      *
      * BK256 launch identifiers exist only for Q4_0 and cannot preserve the
      * canonical public-M1 partition tree. Ordinary BK64 tiles cover every
-     * supported codebook and may select either direct or canonical arithmetic.
+     * supported codebook and may select either direct or canonical arithmetic,
+     * with async operand staging restricted to 16B/20B payload codebooks.
      */
     constexpr bool isValidDensePrefillOverlayConfig(
         uint8_t codebook,
@@ -250,7 +272,10 @@ namespace llaminar2::cuda::prefill_host
             codebook == 0 && config.bk256 && !config.canonical_kpart &&
             config.staging == PrefillStagingSchedule::RegisterDecode &&
             (config.tile_id == -3 || config.tile_id == -2);
-        const bool valid_bk64 = !config.bk256 && ordinary_tile;
+        const bool valid_staging =
+            config.staging == PrefillStagingSchedule::RegisterDecode ||
+            codebookSupportsAsyncPrefillStaging(codebook);
+        const bool valid_bk64 = !config.bk256 && ordinary_tile && valid_staging;
         return valid_bk256 || valid_bk64;
     }
 
@@ -287,12 +312,21 @@ namespace llaminar2::cuda::prefill_host
         if (profiler_override)
             return DensePrefillOverlayStatus::NotSelected;
 
-        // IQ4_XS owns physical24 kernels and resources, but retains exactly
-        // the source4 tile/staging/reduction schedule rather than losing its
-        // admitted cells when the physical metadata identity changes.
+        // IQ4_XS/MXFP4 reuse source4 (CB=4) and Q2_0 (CB=26, 8B payload) reuses
+        // Q4_0 (CB=0, 16B payload) for compatible ordinary BK64 overlays. Policy
+        // entries that are valid for the aliased policy codebook but unsupported
+        // by the physical codebook (CB=0-exclusive BK256 or 16B/20B-only async
+        // staging schedules) are skipped cleanly into the general BK64
+        // dispatcher, while genuinely malformed records remain fatal.
         const uint8_t policy_codebook = llaminar2::nativeQuantisedPolicyCodebook(codebook);
         if (!llaminar2::cuda::generated::selectCUDADensePrefillOverlay(
                 policy_codebook, M, N, K, config))
+        {
+            return DensePrefillOverlayStatus::NotSelected;
+        }
+        if (policy_codebook != codebook &&
+            !isValidDensePrefillOverlayConfig(codebook, config) &&
+            isValidDensePrefillOverlayConfig(policy_codebook, config))
         {
             return DensePrefillOverlayStatus::NotSelected;
         }

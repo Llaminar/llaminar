@@ -480,6 +480,7 @@ namespace llaminar2
                 onResetLayerSequenceState(layer, seq_idx);
         }
         wrap_warned_ = false;
+        clearQ81DataWritten();
         if(auto *aux=auxiliaryState())aux->reset({0,2147483647,0,batch_size_},context.execution_stream);
         return true;
     }

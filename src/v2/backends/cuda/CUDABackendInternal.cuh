@@ -107,6 +107,14 @@ using sampling_math::kSpeculativeBatchMetaCount;
         float *out_values, int *out_indices,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        const float *data, int rows, int cols, int row_stride,
+        float *out_values, int *out_indices,
+        int *chain_condition_tokens, int *chain_position_ids,
+        int chain_position_increment,
+        float *partial_vals, int *partial_idxs, int partial_capacity,
+        int device_idx, void *stream, int output_stride,
+        int *generation_control, int draft_slot);
     extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain(
         const float *data, int rows, int cols, int row_stride,
         float *out_values, int *out_indices,
@@ -114,6 +122,64 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int chain_position_increment,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool cudaOps_argmax_f32_rows_shard_local_to_pairs(
+        const float *data,
+        int rows,
+        int local_cols,
+        int row_stride,
+        int vocab_offset,
+        const int *verifier_input_tokens,
+        const int *generated_token_counts,
+        const MTPGreedyPenaltyPolicy *policy,
+        const int *active_rows,
+        float *out_pairs,
+        float *partial_vals,
+        int *partial_idxs,
+        int partial_capacity,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_pack_shard_top2_confidence_from_partials(
+        float *pairs_output,
+        const float *partial_vals,
+        const int *partial_idxs,
+        int scan_count,
+        int vocab_offset,
+        int indices_are_local,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int *generation_control,
+        int draft_slot,
+        int pair_stride,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_rows(
+        const float *gathered_pairs,
+        int rows,
+        int participants,
+        const int *active_rows,
+        float *out_values,
+        int *out_indices,
+        int output_stride,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_retain_mtp_first_transaction_draft_boundary(
         const uint32_t *data_words,
         int word_count,
@@ -583,6 +649,16 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int device_idx,
         void *stream,
         const sampling_math::DeviceGenerationInitialization &initialization);
+    extern "C" bool cudaOps_initialize_device_generation_dispatch_tickets_suffix(
+        uint64_t session_epoch,
+        uint64_t workspace_generation,
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *next_suffix_active,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream);
     extern "C" bool cudaOps_initialize_device_generation_dispatch_tickets(
         uint64_t session_epoch,
         uint64_t workspace_generation,
@@ -590,6 +666,25 @@ using sampling_math::kSpeculativeBatchMetaCount;
         int control_stride,
         int request_count,
         sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped_suffix(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        const uint32_t *next_suffix_active,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_publish_device_generation_dispatch_tickets(

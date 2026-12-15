@@ -1184,6 +1184,7 @@ namespace
         uint32_t payload_source_participant_mask = 0u;
         uint32_t payload_destination_participant_mask = 0u;
         uint64_t payload_edge_mask = 0ULL;
+#pragma unroll 1
         for (uint32_t buffer_index = 0u;
              buffer_index < metadata_buffer_count;
              ++buffer_index)
@@ -1196,6 +1197,7 @@ namespace
                     static_cast<unsigned long long>(buffer_index) *
                     static_cast<unsigned long long>(plan_capacity)];
 
+#pragma unroll 1
             for (uint32_t participant = 0u;
                  participant < config.participant_count &&
                  participant < static_cast<uint32_t>(kDeviceMoEMaxParticipants);
@@ -1219,6 +1221,7 @@ namespace
                 const uint32_t command_count =
                     min(header.command_count,
                         min(header.command_capacity, plan_capacity));
+#pragma unroll 1
                 for (uint32_t plan_index = 0u;
                      plan_index < command_count;
                      ++plan_index)

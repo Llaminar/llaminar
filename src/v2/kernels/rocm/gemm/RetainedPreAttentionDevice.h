@@ -19,6 +19,53 @@ enum class TrunkSource : std::uint32_t { PreviousWrite, PublishedTrunk };
 /** @brief Retain the original floating subgroup unless the prepared half leaf is selected explicitly. */
 enum class HalfGDNPolicy : std::uint32_t { SeparateOriginalSubgroup, RetainedPreparedFP16RNE };
 
+/**
+ * @brief Compile-time codebook specialization for resident ROCm GDN megakernels.
+ *
+ * Covers every quantized Unsloth QFN (qkv/z, ssm_out) codebook combination with dedicated
+ * compile-time specializations; `GeneralAll19` is an explicit slow compatibility layer only.
+ */
+enum class GDNCodebookMode : std::uint8_t {
+    AllQ8 = 0,
+    Q6K_Q8Out,
+    Q6K_Q6K,
+    Q8_Q6K,
+    Q5K_Q8Out,
+    Q5K_Q5K,
+    Q6K_Q5K,
+    Q5K_Q6K_Q8Out,
+    Q5K_Q6K_Q5K,
+    Q8_Q6K_Q8Out,
+    GeneralAll19,
+};
+
+/** @brief Classify (qkv, z, ssm_out) codebook IDs into a specialized or compat GDN mode. */
+constexpr GDNCodebookMode selectGDNCodebookMode(
+    std::uint8_t qkv_cb, std::uint8_t z_cb, std::uint8_t ssm_out_cb, bool full_gdn) noexcept
+{
+    if (!full_gdn)
+        return (qkv_cb == 19u && z_cb == 19u) ? GDNCodebookMode::AllQ8 : GDNCodebookMode::GeneralAll19;
+    if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 19u) return GDNCodebookMode::Q5K_Q6K_Q8Out;
+    if (qkv_cb == 7u && z_cb == 8u && ssm_out_cb == 7u)  return GDNCodebookMode::Q5K_Q6K_Q5K;
+    if (qkv_cb == 19u && z_cb == 8u && ssm_out_cb == 19u) return GDNCodebookMode::Q8_Q6K_Q8Out;
+    if (qkv_cb != z_cb)
+        return GDNCodebookMode::GeneralAll19;
+    if (qkv_cb == 19u && ssm_out_cb == 19u) return GDNCodebookMode::AllQ8;
+    if (qkv_cb == 8u && ssm_out_cb == 19u)  return GDNCodebookMode::Q6K_Q8Out;
+    if (qkv_cb == 8u && ssm_out_cb == 8u)   return GDNCodebookMode::Q6K_Q6K;
+    if (qkv_cb == 19u && ssm_out_cb == 8u)  return GDNCodebookMode::Q8_Q6K;
+    if (qkv_cb == 7u && ssm_out_cb == 19u)  return GDNCodebookMode::Q5K_Q8Out;
+    if (qkv_cb == 7u && ssm_out_cb == 7u)   return GDNCodebookMode::Q5K_Q5K;
+    if (qkv_cb == 8u && ssm_out_cb == 7u)   return GDNCodebookMode::Q6K_Q5K;
+    return GDNCodebookMode::GeneralAll19;
+}
+
+/** @brief Return whether @p mode uses the explicit slow all-19 compatibility layer. */
+constexpr bool isGDNCompatCodebookMode(GDNCodebookMode mode) noexcept
+{
+    return mode == GDNCodebookMode::GeneralAll19;
+}
+
 /** @brief Borrow original, fully prepared row-major FP16 weights and their raw FP32 publications. */
 struct PreparedHalfMatrix
 {
@@ -26,7 +73,7 @@ struct PreparedHalfMatrix
     std::size_t bytes = 0;
 };
 
-/** @brief Exact native FP16 GDN alpha/beta projections and their raw FP32 destinations. */
+/** @brief Exact native FP16 or FP32 GDN alpha/beta projections and their raw FP32 destinations. */
 struct PreparedHalfGDN
 {
     PreparedHalfMatrix alpha;
@@ -34,6 +81,7 @@ struct PreparedHalfGDN
     float* raw_alpha = nullptr;
     float* raw_beta = nullptr;
     int heads = 0;
+    bool is_fp32 = false;
 };
 
 /** @brief Immutable borrowed prepared matrix and original public FP32 destination. */

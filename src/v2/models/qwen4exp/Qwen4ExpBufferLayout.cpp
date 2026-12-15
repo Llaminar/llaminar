@@ -77,7 +77,11 @@ const std::vector<Qwen4ExpBufferDeclaration> declarations{
     {BufferId::QFN_QSA_REPLAY, {"qfn_qsa_replay", {"qfn_replay_words"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
     {BufferId::QFN_QSA_POOLED_KEYS, {"qfn_qsa_pooled_keys", {"qfn_qsa_requests", "qfn_pools", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
     {BufferId::QFN_QSA_PARTIAL_KEYS, {"qfn_qsa_partial_keys", {"qfn_qsa_requests", "4", "128"}, "fp32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::Sparse},
+    {BufferId::QFN_QSA_POOLED_KEYS_Q8, {"qfn_qsa_pooled_keys_q8", {"qfn_qsa_requests", "qfn_pools", "34"}, "int32", BufferSemantic::InOut}, Qwen4ExpBufferPlacement::SparseQ8},
+    {BufferId::QFN_QSA_QUERY_Q8_META, {"qfn_qsa_query_q8_meta", {"seq_len", "224"}, "int32", BufferSemantic::Scratch}, Qwen4ExpBufferPlacement::SparseQ8},
 };
+static_assert(sizeof(qwen4exp::QwenSparsePoolQ8Record) == 34 * sizeof(std::int32_t));
+static_assert(sizeof(qwen4exp::QwenSparseQueryQ8Meta) == 224 * sizeof(std::int32_t));
 } // namespace
 
 std::span<const Qwen4ExpBufferDeclaration> qwen4ExpBufferDeclarations()
@@ -233,9 +237,14 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
     const bool owns_sparse = std::any_of(geometry.sparse_decoder_layers.begin(), geometry.sparse_decoder_layers.end(),
         [first, end](auto layer) { return static_cast<int>(layer) >= first && static_cast<int>(layer) < end; });
     const bool gpu = dimensions.device.is_gpu();
+    const std::size_t pools = dimensions.context_tokens > 0
+        ? (static_cast<std::size_t>(dimensions.context_tokens) / geometry.compression_ratio +
+           (static_cast<std::size_t>(dimensions.context_tokens) % geometry.compression_ratio != 0))
+        : 0;
+    const bool sparse_q8 = owns_sparse && qwen4exp::usesQwenSparseQ8Screening(dimensions.device.type, pools);
     const bool host_storage = dimensions.ngram_lookup && *dimensions.ngram_lookup == ImmutableRowLookupExecution::HostProvider;
     const bool fixed_storage = dimensions.ngram_lookup==ImmutableRowLookupExecution::FixedHeadShardGPU;
-    const auto selected = [owns_ple, owns_sparse, gpu, host_storage, fixed_storage,
+    const auto selected = [owns_ple, owns_sparse, gpu, sparse_q8, host_storage, fixed_storage,
         pipeline_wire = dimensions.ngram_fixed_pipeline_scratch_words != 0,
         retained_rows = dimensions.retained_mtp_candidate_rows](Qwen4ExpBufferPlacement placement)
     {
@@ -249,6 +258,7 @@ void applyQwen4ExpBufferLayout(GraphSchema &schema, const Qwen4ExpMemoryGeometry
         case Qwen4ExpBufferPlacement::FixedHeadPipelineWire: return pipeline_wire;
         case Qwen4ExpBufferPlacement::Sparse: return owns_sparse;
         case Qwen4ExpBufferPlacement::SparseGPU: return owns_sparse && gpu;
+        case Qwen4ExpBufferPlacement::SparseQ8: return sparse_q8;
         case Qwen4ExpBufferPlacement::SparseMTP: return owns_sparse && retained_rows > 0;
         case Qwen4ExpBufferPlacement::PLEMTP: return owns_ple && retained_rows > 0;
         }

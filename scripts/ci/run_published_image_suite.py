@@ -7,7 +7,7 @@ This is a consumer of the production pipeline, not another test matrix or an
 image builder/publisher. A same-source installed test companion exports the
 canonical inventory; inference always uses immutable images pulled from GHCR.
 Complete Unit/preflight runs in both source-bound companions before HTTP work,
-because develop image publication itself performs no test execution.
+because master image publication itself performs no test execution.
 Both full HTTP suites must pass before either ISA may be benchmarked. Compact
 benchmark evidence and a deterministic SVG may be published to the branch;
 these phase-specific results are not full production-image certificates.
@@ -33,7 +33,7 @@ from production_artifacts import (digest, image_identity, positive, ratchet, val
                                   validate_image_e2e_coverage,
                                   validate_manifest, validate_prerequisites, write_json)
 import run_production_pipeline as pipeline
-from run_develop_image_gate import runtime_tag
+from run_image_gate import runtime_tag
 from release_accuracy_evidence import admit_accuracy
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,7 +50,7 @@ def git(*arguments: str) -> str:
 
 
 def branch_image(repository: str, branch: str) -> str:
-    """Use the develop gate's branch-tag convention and explicit ISA suffix."""
+    """Use the master image gate's branch-tag convention and explicit ISA suffix."""
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be OWNER/REPO")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}", branch):
@@ -78,7 +78,7 @@ def validate_pair(pair: dict) -> None:
 def pull_pair(args, directory: Path) -> dict:
     """Pull both tags once and authenticate the exact requested source tree.
 
-    PR gates use source-pinned develop tags and reject a mutable tag that
+    Release certification uses source-pinned master tags and rejects a mutable tag that
     advances to a newer commit while certification is starting.
     """
     base = args.image or branch_image(args.repository, args.branch)
@@ -470,7 +470,7 @@ def run_e2e_prerequisites(args, pair: dict, directory: Path) -> dict:
     Test companions compile the full production inventory. Runtime identities
     remain the pulled immutable pair; no locally built runtime may replace them.
     Canonical reports are embedded in the E2E receipt so benchmark and release
-    admission can authenticate this gate without assuming develop ran tests.
+    admission can authenticate this gate without assuming master CI ran tests.
     """
     evidence = {}
     for isa in ISAS:
@@ -824,7 +824,7 @@ def admit_benchmarks(benchmark_directory: Path, pair: dict, manifest: dict,
     baseline = json.loads((ROOT / "benchmarks/production/high_water.json").read_text())
     if (result.get("source") != pair["source"] or result.get("images") != pair["images"]
             or result.get("repository", "").lower() != pair["repository"].lower()
-            or result.get("branch") != "develop"
+            or result.get("branch") != "master"
             or result.get("scope") != ("release-preflight-and-benchmarks" if release_preflight else "full-http-e2e-and-benchmarks")
             or result.get("passed") is not True
             or result.get("regression_threshold_pct") != baseline["regression_threshold_pct"]

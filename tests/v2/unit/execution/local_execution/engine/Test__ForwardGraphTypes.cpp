@@ -8164,6 +8164,137 @@ TEST(Test__GraphSegmentCache, VariantSignatureChangeRecapturesBeforeReplay)
         << "Variant recapture already owns an explicit worker and must not resolve a second physical context.";
 }
 
+TEST(Test__GraphSegmentCache,
+     MaterializeWithoutLaunchSealsPostPreparationVariantSignature)
+{
+    class PrepSealedVariantStage final : public IComputeStage
+    {
+    public:
+        PrepSealedVariantStage(DeviceId device, uint64_t *prepared_variant)
+            : IComputeStage(device), prepared_variant_(prepared_variant)
+        {
+        }
+
+        bool execute(IDeviceContext *) override { return true; }
+        ComputeStageType type() const override { return ComputeStageType::GDN_PROJECTION; }
+        std::string name() const override { return "prep_sealed_variant_stage"; }
+        bool supportsBackend(ComputeBackendType) const override { return true; }
+        CoherencePolicy coherencePolicy() const override { return CoherencePolicy::NONE; }
+        bool isGraphCapturable() const override { return prepared_; }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+            return GraphLaunchPreparationPolicy::CaptureOnly;
+        }
+        bool prepareGraphLaunch(IDeviceContext *, void *stream) override
+        {
+            prepared_ = true;
+            setGPUStream(stream);
+            return true;
+        }
+        uint64_t graphCaptureVariantSignature() const override
+        {
+            return prepared_ ? *prepared_variant_ : 0x11u;
+        }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+
+    private:
+        bool prepared_ = false;
+        uint64_t *prepared_variant_ = nullptr;
+    };
+
+    uint64_t prepared_variant = 0x22u;
+    ComputeGraph graph;
+    graph.addNode(
+        "retained_gdn",
+        std::make_unique<PrepSealedVariantStage>(DeviceId::rocm(0), &prepared_variant),
+        DeviceId::rocm(0));
+
+    FakeReplayGPUContext gpu_ctx;
+    DeviceGraphExecutor executor;
+    BufferArena arena;
+    executor.setArena(&arena);
+    executor.setWorkerGPUContextResolver(
+        [&](DeviceId device) -> IWorkerGPUContext *
+        {
+            return device.is_gpu() ? &gpu_ctx : nullptr;
+        });
+    DeviceGraphExecutor::GraphSegmentCache cache;
+    llaminar2::testing::MockDeviceContext ctx(DeviceId::rocm(0), ComputeBackendType::GPU_ROCM);
+
+    ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+        graph,
+        &ctx,
+        cache,
+        gpu_ctx.defaultStream(),
+        &gpu_ctx,
+        /*collective_nodes=*/nullptr,
+        /*collectives_graph_capturable=*/false,
+        /*force_recapture=*/false,
+        /*defer_final_sync=*/true,
+        /*capture_boundary=*/{},
+        DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+        /*launch_dependency=*/{},
+        std::span<const BufferId>{},
+        /*retained_parent_composer=*/{},
+        DeviceGraphExecutor::GraphInitialSubmissionPolicy::MaterializeWithoutLaunch));
+    ASSERT_TRUE(cache.initialized);
+    ASSERT_FALSE(cache.needs_capture);
+    ASSERT_EQ(cache.segments.size(), 1u);
+    const IGPUGraphCapture *const original_capture = cache.segments.front().capture.get();
+    const uint64_t original_capture_count = cache.successful_capture_count;
+    const uint64_t sealed_signature = cache.capture_variant_signature;
+    EXPECT_EQ(sealed_signature, DeviceGraphCaptureController::computeCaptureVariantSignature(graph));
+
+    // Transaction 0 and steady replay must reuse the materialized executable
+    // without triggering a spurious variant recapture that bumps capture_generation.
+    for (int step = 0; step < 2; ++step)
+    {
+        graph.reset();
+        ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+            graph,
+            &ctx,
+            cache,
+            gpu_ctx.defaultStream(),
+            &gpu_ctx,
+            /*collective_nodes=*/nullptr,
+            /*collectives_graph_capturable=*/false,
+            /*force_recapture=*/false,
+            /*defer_final_sync=*/true,
+            /*capture_boundary=*/{},
+            DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+            /*launch_dependency=*/{},
+            std::span<const BufferId>{},
+            /*retained_parent_composer=*/{},
+            DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch));
+        EXPECT_EQ(cache.variant_recapture_count, 0u);
+        EXPECT_EQ(cache.successful_capture_count, original_capture_count);
+        EXPECT_EQ(cache.segments.front().capture.get(), original_capture);
+    }
+
+    // Genuine post-capture drift must still invalidate and recapture cleanly.
+    prepared_variant = 0x33u;
+    graph.reset();
+    ASSERT_TRUE(executor.executeWithCachedGraphReplay(
+        graph,
+        &ctx,
+        cache,
+        gpu_ctx.defaultStream(),
+        &gpu_ctx,
+        /*collective_nodes=*/nullptr,
+        /*collectives_graph_capturable=*/false,
+        /*force_recapture=*/false,
+        /*defer_final_sync=*/true,
+        /*capture_boundary=*/{},
+        DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph,
+        /*launch_dependency=*/{},
+        std::span<const BufferId>{},
+        /*retained_parent_composer=*/{},
+        DeviceGraphExecutor::GraphInitialSubmissionPolicy::CaptureInstantiateAndLaunch));
+    EXPECT_EQ(cache.variant_recapture_count, 1u);
+    EXPECT_NE(cache.capture_variant_signature, sealed_signature);
+}
+
 TEST(Test__GraphSegmentCache, ROCmRecaptureSkipsInPlaceGraphUpdate)
 {
     ComputeGraph graph;

@@ -63,6 +63,7 @@ namespace llaminar2
     {
         General, ///< Complete forwards, nested parents, and unbounded auxiliaries.
         BoundedFlatHelper, ///< At most 64 flat kernel/copy/memset nodes; no control or child nodes.
+        BoundedMegakernel, ///< At most 512 native nodes (persistent megakernel forwards & 1L sidecars).
     };
 
     /**
@@ -91,6 +92,11 @@ namespace llaminar2
         /** Both backends certify 128 retained 64-node helpers within this unit. */
         static constexpr std::size_t kBoundedFlatHelperReservationBytes =
             2ULL * 1024ULL * 1024ULL;
+        /** Native-node ceiling certified by the persistent megakernel family. */
+        static constexpr std::size_t kBoundedMegakernelMaxNodes = 448u;
+        /** Cold sm_86 CUDA measured exactly 4.00 MiB/graph (2 slabs) across all 32 QFN megakernel graphs (328-411 nodes). */
+        static constexpr std::size_t kCUDABoundedMegakernelReservationBytes =
+            4ULL * 1024ULL * 1024ULL;
 
         /**
          * @brief Validate a typed class and return its bounded-shape obligation.
@@ -102,9 +108,26 @@ namespace llaminar2
             switch (executable_class)
             {
             case GPUGraphExecutableClass::General:
+            case GPUGraphExecutableClass::BoundedMegakernel:
                 return false;
             case GPUGraphExecutableClass::BoundedFlatHelper:
                 return true;
+            }
+            throw std::invalid_argument("Unknown GPU graph executable memory class");
+        }
+
+        /** @brief Return the capture-enforced native node ceiling, or 0 if unbounded. */
+        [[nodiscard]] static std::size_t maxNodeCountForClass(
+            GPUGraphExecutableClass executable_class)
+        {
+            switch (executable_class)
+            {
+            case GPUGraphExecutableClass::General:
+                return 0u;
+            case GPUGraphExecutableClass::BoundedFlatHelper:
+                return kBoundedFlatHelperMaxNodes;
+            case GPUGraphExecutableClass::BoundedMegakernel:
+                return kBoundedMegakernelMaxNodes;
             }
             throw std::invalid_argument("Unknown GPU graph executable memory class");
         }
@@ -152,6 +175,10 @@ namespace llaminar2
                     "Native graph memory contracts require a CUDA or ROCm device");
             if (bounded)
                 return kBoundedFlatHelperReservationBytes;
+            if (executable_class == GPUGraphExecutableClass::BoundedMegakernel)
+                return device.is_cuda()
+                    ? kCUDABoundedMegakernelReservationBytes
+                    : kROCmExecutableReservationBytes;
             if (device.is_cuda())
                 return kCUDAExecutableReservationBytes;
             if (device.is_rocm())

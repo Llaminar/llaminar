@@ -248,6 +248,18 @@ MTPSpeculativeStatePublicationStage::DynamicMoECommitBoundaryBinding originalCom
         params.generated_token_counts_device =
             static_cast<int32_t *>(mtp_generated_token_counts_dev_);
         params.vocab_size = state_.vocab_size;
+        if (params.authority ==
+                MTPSpeculativeStatePublicationStage::Authority::BoundedGeneration &&
+            params.request_count == 1 &&
+            mtp_prompt_suffix_dev_ != nullptr &&
+            stochastic_draft_sample_tokens_dev_ != nullptr &&
+            mtp_max_draft_depth_ > 0)
+        {
+            params.prompt_suffix_storage_device = mtp_prompt_suffix_dev_;
+            params.prompt_suffix_draft_tokens_device =
+                static_cast<int32_t *>(stochastic_draft_sample_tokens_dev_);
+            params.prompt_suffix_draft_capacity = mtp_max_draft_depth_;
+        }
         params.require_captured_verifier_state =
             mtpSpecStatePublicationRequiresCapturedStage();
 
@@ -355,11 +367,22 @@ MTPSpeculativeStatePublicationStage::DynamicMoECommitBoundaryBinding originalCom
             }
             if (stage->type() == ComputeStageType::MOE_EXPERT_FFN)
             {
-                auto *moe_stage =
-                    dynamic_cast<MoEExpertComputeStage *>(stage);
-                if (!moe_stage ||
+                auto *publisher =
+                    dynamic_cast<IMoEGroupedVerifierHistogramPublisher *>(stage);
+                // Fused per-layer megakernels (e.g. RetainedCUDAMappedGroupedVerifierHCFFNStage)
+                // absorb MoERoutingStage into the same MOE_EXPERT_FFN node; register the
+                // routed layer boundary directly before registering the stage's histogram role.
+                const bool absorbed_router =
+                    publisher != nullptr &&
+                    dynamic_cast<MoEExpertComputeStage *>(stage) == nullptr;
+                if (!publisher ||
+                    (absorbed_router &&
+                     !histogram_boundaries.registerRoutedLayer(
+                         publisher->groupedVerifierHistogramLayerIndex(),
+                         node_name,
+                         &histogram_boundary_error)) ||
                     !histogram_boundaries.registerStage(
-                        moe_stage,
+                        publisher,
                         node_name,
                         &histogram_boundary_error))
                 {

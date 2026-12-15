@@ -26,7 +26,9 @@ namespace llaminar2 {
 inline bool usesRetainedGDNPreAttention(bool selected, DeviceId device, RoutedExpertComputePolicy placement,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_rocm() && placement == RoutedExpertComputePolicy::TensorSharded &&
+    return device.is_rocm() &&
+        (placement == RoutedExpertComputePolicy::TensorSharded ||
+         placement == RoutedExpertComputePolicy::Apportioned) &&
         useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
 }
 
@@ -60,8 +62,10 @@ inline bool qfnRetainedGDNPreAttentionEnabled(bool qualified)
 inline bool usesRetainedCUDAGDN(bool selected, DeviceId device,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_cuda() &&
-        useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
+    return selected && device.is_cuda() &&
+        phase == ForwardExecutionPhase::Decode &&
+        (role == ForwardExecutionRole::MainInference || role == ForwardExecutionRole::MTPCondition) &&
+        rows == 1 && requests == 1;
 }
 
 /**
@@ -85,8 +89,10 @@ inline bool qfnRetainedCUDAGDNEnabled(bool qualified)
 inline bool usesRetainedCUDAQSAAttention(bool selected, DeviceId device,
     ForwardExecutionPhase phase, ForwardExecutionRole role, int rows, int requests)
 {
-    return device.is_cuda() &&
-        useQwen4ExpRetainedM1HCFFN(selected, phase, role, rows, requests);
+    return selected && device.is_cuda() &&
+        phase == ForwardExecutionPhase::Decode &&
+        (role == ForwardExecutionRole::MainInference || role == ForwardExecutionRole::MTPCondition) &&
+        rows == 1 && requests == 1;
 }
 
 /** @brief Resolve retained CUDA QSA megakernel selection at the graph and PMA boundaries. */

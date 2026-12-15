@@ -55,6 +55,8 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "collective/backends/CollectiveProviderPreload.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 
 namespace llaminar2
 {
@@ -62,7 +64,8 @@ namespace llaminar2
     std::shared_ptr<MoERoutedExpertPlacementPlan> freezeMoEExpertOverlayPlanForModel(
         IModelContext &model_ctx,
         const std::shared_ptr<MoERoutedExpertPlacementPlan> &plan,
-        const MTPRuntimeConfig &mtp)
+        const MTPRuntimeConfig &mtp,
+        const std::optional<MoERoutedExpertStartupSeedingConfig> &startup_seeding)
     {
         if (!plan)
             return nullptr;
@@ -70,6 +73,7 @@ namespace llaminar2
         InferenceRunnerConfig runner_config;
         runner_config.moe_routed_expert_plan = plan;
         runner_config.mtp = mtp;
+        runner_config.moe_startup_seeding = startup_seeding;
         return resolveMoERoutedExpertPlacementPlanForModel(model_ctx, runner_config);
     }
 
@@ -274,15 +278,24 @@ namespace llaminar2
         // runtime owner to seal and must leave the model reusable by its owner.
         const auto& original_loader=model_ctx_->concreteLoader();
         original_loader.requireSharedPredictorSource(config_.shared_predictor,
-            original_loader.predictorMaterialization());
+            original_loader.predictorMaterialization(),
+            original_loader.predictorRepackQ4_0());
         if(config_.shared_predictor){
             // Automatic intent is resolved by the SAME metadata-only startup
             // authority used during planning, against this retained source inventory.
             auto predictor_request=config_;
             resolveMTPStartupPolicy(predictor_request,ModelMemoryProfile::fromLoader(original_loader));
+            const bool requested_predictor_active = retainsMTPGraphCapacity(predictor_request.mtp);
+            const bool requested_predictor_repack_q4_0 =
+                requested_predictor_active &&
+                resolveEffectiveMTPDraftDiet(
+                    predictor_request.mtp_draft_diet,
+                    mtpDraftDietPredictorExecutesOnCUDA(predictor_request))
+                    .repack_predictor_q4_0;
             original_loader.requireSharedPredictorSource(config_.shared_predictor,
-                retainsMTPGraphCapacity(predictor_request.mtp)?SharedPredictorMaterialization::Active:
-                    SharedPredictorMaterialization::Inactive);
+                requested_predictor_active ? SharedPredictorMaterialization::Active :
+                    SharedPredictorMaterialization::Inactive,
+                requested_predictor_repack_q4_0);
             // Carry the canonical startup result forward; later planning applies
             // the same idempotent resolver instead of reconstructing another policy.
             config_=std::move(predictor_request);
@@ -457,6 +470,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::initialize()
     {
+        request_state_clean_ = false;
         // Direct API callers share the public startup authority boundary.
         // Reject authored scope before MPI, planning, model or graph work.
         if (config_.mtp.depth_policy.scope != MTPDepthPolicyScope{})
@@ -595,6 +609,18 @@ namespace llaminar2
                     [&]
                     {
                         return freezeMoEExpertOverlayPlanForLoadedModel();
+                    }))
+            {
+                return false;
+            }
+
+            // Step 4c.25: Gather and seal the complete global pipeline movement
+            // topology across ranks once every rank has frozen its local stages.
+            if (!run_phase(
+                    "publishGlobalMoEPipelineMovementTopology",
+                    [&]
+                    {
+                        return publishGlobalMoEPipelineMovementTopology();
                     }))
             {
                 return false;
@@ -990,6 +1016,7 @@ namespace llaminar2
 
     bool OrchestrationRunner::initializeForDryRun()
     {
+        request_state_clean_ = false;
         // Direct API callers share the public startup authority boundary.
         // Reject authored scope before MPI, planning, model or graph work.
         if (config_.mtp.depth_policy.scope != MTPDepthPolicyScope{})
@@ -1064,6 +1091,13 @@ namespace llaminar2
                 }))
             return false;
         if (!run_phase(
+                "publishGlobalMoEPipelineMovementTopology",
+                [&]
+                {
+                    return publishGlobalMoEPipelineMovementTopology();
+                }))
+            return false;
+        if (!run_phase(
                 "initializeContinuationRequestGroup",
                 [&]
                 {
@@ -1102,7 +1136,7 @@ namespace llaminar2
         std::string retired_storage_request_failure;
         const bool was_inference_ready = initialization_lifecycle_.readyForInference();
         const bool has_live_resources =
-            created_native_context_source_ || plan_.runtime.native_context_preparation || runner_ || model_ctx_ || local_tp_ctx_ || local_pp_ctx_ ||
+            created_native_context_source_ || plan_.runtime.native_context_preparation || runner_ || model_ctx_ || local_tp_ctx_ || !pipeline_stage_local_tp_ctxs_.empty() || local_pp_ctx_ ||
             rank_pipeline_transfer_session_ ||
             moe_overlay_inference_transaction_coordinator_ ||
             moe_overlay_inference_transaction_follower_ ||
@@ -1131,6 +1165,81 @@ namespace llaminar2
             LOG_ERROR(
                 "[OrchestrationRunner] "
                 << model_context_reuse_seal_error_);
+        }
+
+        std::string routing_prior_export_error;
+        if (was_inference_ready &&
+            (!mpi_ctx_ || mpi_ctx_->rank() == mpi_coordinated_root_rank_))
+        {
+            const bool wants_export =
+                config_.moe_startup_seeding &&
+                !config_.moe_startup_seeding->export_prior_path.empty();
+            const bool is_observe =
+                config_.moe_rebalance.mode == MoERebalanceRuntimeMode::Observe;
+            if (wants_export &&
+                (!moe_expert_overlay_decode_histogram_ || !config_.moe_routed_expert_plan))
+            {
+                routing_prior_export_error =
+                    "--moe-routing-prior-export requires a host-observed ExpertOverlay histogram "
+                    "(--moe-residency-maintenance observe|dynamic on an ExpertOverlay topology)";
+                LOG_ERROR("[MoEStartupSeeding] Routing prior export failed: "
+                          << routing_prior_export_error);
+            }
+            else if ((wants_export || is_observe) &&
+                     moe_expert_overlay_decode_histogram_ &&
+                     config_.moe_routed_expert_plan)
+            {
+                try
+                {
+                    (void)moe_expert_overlay_decode_histogram_->syncRuntimeHistograms();
+                    int main_layers = -1;
+                    if (model_ctx_)
+                    {
+                        const auto meta = resolveMoERoutedExpertModelMetadataForModel(
+                            *model_ctx_, retainedMTPConfig());
+                        main_layers = meta.main_inference_layer_count;
+                    }
+                    if (wants_export)
+                    {
+                        (void)exportMoERoutedExpertRoutingPriorFromHistogram(
+                            *moe_expert_overlay_decode_histogram_,
+                            *config_.moe_routed_expert_plan,
+                            *config_.moe_startup_seeding,
+                            main_layers);
+                    }
+                    else
+                    {
+                        const auto observed = computeObservedTierZeroHitRate(
+                            *moe_expert_overlay_decode_histogram_,
+                            *config_.moe_routed_expert_plan,
+                            main_layers);
+                        if (observed.total_activations > 0)
+                        {
+                            LOG_INFO("[MoEOverlayObserve] Observed tier_0 hit rate="
+                                     << std::fixed << std::setprecision(2)
+                                     << (observed.hit_rate * 100.0) << "% ("
+                                     << observed.tier_zero_activations << "/"
+                                     << observed.total_activations
+                                     << " activations across "
+                                     << observed.layers_with_counts << " layers)");
+                        }
+                    }
+                }
+                catch (const std::exception &error)
+                {
+                    if (wants_export)
+                    {
+                        routing_prior_export_error = error.what();
+                        LOG_ERROR("[MoEStartupSeeding] Routing prior export failed: "
+                                  << routing_prior_export_error);
+                    }
+                    else
+                    {
+                        LOG_DEBUG("[MoEOverlayObserve] Skipping observed tier_0 hit-rate summary: "
+                                  << error.what());
+                    }
+                }
+            }
         }
 
         /*
@@ -1274,6 +1383,8 @@ namespace llaminar2
             }
         }
         moe_pipeline_stage_bindings_.clear();
+        global_pipeline_movement_topology_.reset();
+        request_state_clean_ = false;
         model_context_pipeline_host_restored_ = false;
         if (reusable_execution_workspaces_ &&
             !reusable_execution_workspaces_->valid())
@@ -1299,6 +1410,7 @@ namespace llaminar2
             MoEOverlayPrefillInterferenceOwner::OrchestrationScope;
         llaminar::v2::kernels::KernelFactory::clearCache();
         local_pp_ctx_.reset();
+        pipeline_stage_local_tp_ctxs_.clear();
         local_tp_ctx_.reset();
 
         std::exception_ptr prefix_persistence_failure;
@@ -1543,6 +1655,8 @@ namespace llaminar2
         LOG_DEBUG("OrchestrationRunner shut down");
         if (prefix_persistence_failure)
             std::rethrow_exception(prefix_persistence_failure);
+        if (!routing_prior_export_error.empty())
+            throw std::runtime_error("MoE routing prior export failed: " + routing_prior_export_error);
     }
 
     // =========================================================================
@@ -1729,30 +1843,99 @@ namespace llaminar2
 
     bool OrchestrationRunner::setupLocalTPContext()
     {
-        // A global graph constructs each stage's exact domain context itself.
-        // Do not allocate a duplicate rank-wide collective before that phase.
-        if (requiresNamedDomainGlobalGraph(config_))
+        // Pipeline graphs (both named-domain global PP and rank-local PP) own
+        // each stage's exact domain context rather than an enclosing rank-wide
+        // local_tp_ctx_.  Pre-create measured multi-GPU pipeline stage contexts
+        // here so their cold peer-push quotes enter the PMA BOM before
+        // AdmittedMoEPipelineMemory seals capacity, then move exact ownership
+        // into StageRunnerFactory::buildLocalTP or RankOrchestrator::initializePPDeviceRunners
+        // without duplicating communicators.
+        if (requiresNamedDomainGlobalGraph(config_) || plan_.usesLocalPP())
+        {
+            pipeline_stage_local_tp_ctxs_.clear();
+            plan_.runtime.rank_ordered_resources.clear();
+            auto precreate_stage_tp_context = [&](int stage_id,
+                                                  const std::vector<GlobalDeviceAddress> &devices,
+                                                  const std::vector<float> &weights,
+                                                  CollectiveBackendType backend,
+                                                  const std::shared_ptr<MoERoutedExpertPlacementPlan> &stage_overlay_plan) -> bool
+            {
+                if (devices.size() < 2)
+                    return true;
+                const bool all_cuda_local_tp =
+                    std::all_of(devices.begin(), devices.end(),
+                                [](const GlobalDeviceAddress &addr)
+                                { return addr.toLocalDeviceId().is_cuda(); }) &&
+                    (backend == CollectiveBackendType::NCCL ||
+                     backend == CollectiveBackendType::AUTO);
+                const bool admit_measured_peer_push =
+                    (stage_overlay_plan && stage_overlay_plan->usesGFX906MI50Kernels()) ||
+                    all_cuda_local_tp;
+                if (!admit_measured_peer_push)
+                    return true;
+                auto stage_ctx = createLocalTPContext(
+                    devices,
+                    weights,
+                    backend,
+                    RankOrderedQuotePolicy::MeasuredDomain);
+                if (!stage_ctx)
+                {
+                    return setError("Failed to create LOCAL TP context for pipeline stage " +
+                                    std::to_string(stage_id));
+                }
+                for (const auto &resource : stage_ctx->rankOrderedResources())
+                {
+                    const bool exists = std::any_of(
+                        plan_.runtime.rank_ordered_resources.begin(),
+                        plan_.runtime.rank_ordered_resources.end(),
+                        [&](const RankOrderedNativeResources &existing)
+                        { return existing.device == resource.device; });
+                    if (!exists)
+                        plan_.runtime.rank_ordered_resources.push_back(resource);
+                }
+                pipeline_stage_local_tp_ctxs_.emplace(stage_id, std::move(stage_ctx));
+                return true;
+            };
+            if (moe_pipeline_topology_)
+            {
+                for (const auto &stage : moe_pipeline_topology_->pipelineStages())
+                {
+                    const auto &stage_plan = stage.rankPlan();
+                    if (!stage_plan.usesLocalTP())
+                        continue;
+                    if (!precreate_stage_tp_context(
+                            stage.stageId(),
+                            stage_plan.local_tp_devices,
+                            stage_plan.local_tp_weights,
+                            stage_plan.local_tp_backend,
+                            stage.config().moe_routed_expert_plan))
+                    {
+                        return false;
+                    }
+                }
+            }
+            else if (plan_.usesLocalPP())
+            {
+                for (std::size_t stage_idx = 0; stage_idx < plan_.local_pp_stage_tp_info.size(); ++stage_idx)
+                {
+                    const auto &stage_tp = plan_.local_pp_stage_tp_info[stage_idx];
+                    if (!precreate_stage_tp_context(
+                            static_cast<int>(stage_idx),
+                            stage_tp.devices,
+                            stage_tp.tp_weights,
+                            stage_tp.tp_backend,
+                            nullptr))
+                    {
+                        return false;
+                    }
+                }
+            }
             return true;
+        }
         // Check if LOCAL TP is configured
         if (plan_.local_tp_devices.empty())
         {
             LOG_DEBUG("No LOCAL TP devices configured");
-            return true;
-        }
-
-        /*
-         * The overlay rank-role resolver has already reduced non-root ranks to
-         * endpoint-only plans with no local_tp_devices. If devices remain here,
-         * they are the continuation root's real dense LocalTP graph and must
-         * receive the same collective context as any other production LocalTP
-         * model. Overlay sparse-expert endpoints remain independent inside that
-         * graph; they do not justify dropping its dense TP authority.
-         *
-         * LOCAL PP is different: each nested stage owns its own TP context.
-         */
-        if (plan_.usesLocalPP())
-        {
-            LOG_DEBUG("LOCAL PP active — TP will be handled per-stage by nested MDOs");
             return true;
         }
 
@@ -1847,6 +2030,12 @@ namespace llaminar2
         weight_config.shared_predictor = config_.shared_predictor;
         weight_config.predictor_materialization = plan_.dspark_block || retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
+        weight_config.predictor_repack_q4_0 =
+            retainsMTPGraphCapacity(config_.mtp) &&
+            resolveEffectiveMTPDraftDiet(
+                config_.mtp_draft_diet,
+                mtpDraftDietPredictorExecutesOnCUDA(config_))
+                .repack_predictor_q4_0;
 
         /*
          * A process-resident parity campaign may retain the immutable model and
@@ -1866,7 +2055,8 @@ namespace llaminar2
 
             try {
                 model_ctx_->concreteLoader().requireSharedPredictorSource(config_.shared_predictor,
-                    weight_config.predictor_materialization);
+                    weight_config.predictor_materialization,
+                    weight_config.predictor_repack_q4_0);
             } catch(const std::invalid_argument& error) {
                 return setError(error.what());
             }
@@ -2465,6 +2655,13 @@ namespace llaminar2
                 for (const auto device : unique_gpus)
                     requireRankLocalGPUOwnership(owner_inventory, device,
                         "Native GPU preparation (" + std::string(purpose) + ")");
+                // Preload rank-local dynamic collective providers (RCCL/NCCL)
+                // deterministically before native preparation and before
+                // RetainedHostServiceProgram::originalEvidence() seals the
+                // process's PT_TLS envelope (pipeline stages and nested LocalPP
+                // create stage-local coordinators after capacity admission).
+                const int collective_world_size = overlay_world ? overlay_world->world_size() : 1;
+                (void)preloadLocalGPUCollectiveProviders(unique_gpus, collective_world_size > 1);
                 // Immutable inventory startup is a separately measured baseline.
                 // These ORIGINAL observations precede selected worker birth; no
                 // later free-memory sample may adopt that birth after growth.
@@ -3020,6 +3217,18 @@ namespace llaminar2
                 final_plan=std::move(selected.physical_plan);
             }
         }
+        if (!imported_model_context_reuse_authority_)
+        {
+            auto shadow_sel = selectLMHeadShadowAdmission(profile, device_configs, final_plan);
+            plan_.runtime.lm_head_shadow_screen_policy = shadow_sel.policy;
+            final_plan = std::move(shadow_sel.physical_plan);
+        }
+        else if (plan_.runtime.lm_head_shadow_screen_policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+        {
+            auto shadow_sel = selectLMHeadShadowAdmission(profile, device_configs, final_plan);
+            if (shadow_sel.policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+                final_plan = std::move(shadow_sel.physical_plan);
+        }
 
         // DeepSeek-V4 vision tower: admit the metadata-derived bytes of the
         // tower selected for this rank's continuation before it is loaded, so
@@ -3459,7 +3668,7 @@ namespace llaminar2
                 return setError("Named-domain graph has no topology builder");
             runner_ = buildNamedDomainGlobalGraph(
                 config_, plan_, cluster_inventory_, *plan_builder_, model_ctx_, mpi_ctx_,
-                moe_pipeline_stage_bindings_);
+                moe_pipeline_stage_bindings_, &pipeline_stage_local_tp_ctxs_);
             // Resolve before readiness, while every rank still follows the
             // common initialization schedule. The public frontend then runs
             // on the same tail that owns logits, with no vocabulary transfer.
@@ -3585,6 +3794,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =
@@ -3689,6 +3899,7 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto mdo_config = RankOrchestrator::Config::fromPlan(plan_);
+        mdo_config.mtp_draft_diet = config_.mtp_draft_diet;
         mdo_config.original_pipeline_mpi_ctx = mpi_ctx_;
         if (retained_prepared_weight_plan_validated_)
         {
@@ -3734,7 +3945,8 @@ namespace llaminar2
         std::vector<std::vector<GlobalDeviceAddress>> router_stages;
         for(const auto& stage:mdo_config.pp_stages)router_stages.push_back(stage.stage_devices);
         std::unique_ptr<RankOrchestrator> orch;
-        orch = std::make_unique<RankOrchestrator>(model_ctx_, mdo_config);
+        orch = std::make_unique<RankOrchestrator>(
+            model_ctx_, mdo_config, nullptr, &pipeline_stage_local_tp_ctxs_);
         GlobalBackendRouter::initForPipeline(PipelineRouterAdmission::admit(
             mpi_ctx_,router_stages,orch->pipelineGraphExecutionPlan()));
         runner_ = std::move(orch);
@@ -3805,6 +4017,7 @@ namespace llaminar2
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
         runner_config.dspark_cpu = dspark_cpu_requirements_;
+        runner_config.mtp_draft_diet = config_.mtp_draft_diet;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

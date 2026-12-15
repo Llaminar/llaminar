@@ -90,8 +90,9 @@ bool CPURingKVCache<KPrecision, VPrecision>::append_anchored(
                 if constexpr (VPrecision == ActivationPrecision::Q8_1)
                 {
                     auto *blocks = reinterpret_cast<Q8_1Block *>(destination);
-                    for (int block = 0; block < D / Q8_1Block::BLOCK_SIZE; ++block)
-                        simd::quantize_single_block(value + block * Q8_1Block::BLOCK_SIZE, blocks[block]);
+                    alignas(64) float rotated_v[D];
+                    const auto hpol = this->q81HadamardPolicy();
+                    kv_hadamard::quantizeHeadToQ81Host(value, blocks, rotated_v, D, hpol.v_basis, 0);
                 }
                 else
                 {

@@ -235,9 +235,9 @@ namespace llaminar2::test
             for (const auto predicate : {
                 "config_.moe_rebalance.mode!=MoERebalanceRuntimeMode::Dynamic",
                 "moe_pipeline_stage_bindings_.size()!=moe_pipeline_prepared_plan_->stages().size()",
-                "constboolall_no_peer=std::all_of(",
-                "binding&&binding->owners().authority->noPeerResidency().has_value()",
-                "if(all_no_peer)returntrue;"})
+                "constboolall_stationary_or_no_peer=std::all_of(",
+                "binding->owners().authority->noPeerResidency().has_value()||binding->owners().authority->stationaryTensorShardResidency().has_value()",
+                "if(all_stationary_or_no_peer)returntrue;"})
             {
                 const auto gate = pipeline.find(predicate);
                 if (gate == std::string::npos || gate >= pipeline_launch)

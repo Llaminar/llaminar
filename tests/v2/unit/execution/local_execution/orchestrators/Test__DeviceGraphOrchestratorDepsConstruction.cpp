@@ -30,6 +30,7 @@
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/factory/FactoryPPStageConfig.h"
 #include "config/PipelineConfig.h"
+#include "config/TPDomain.h"
 #include "config/TensorParallelConfig.h"
 #include "backends/DeviceId.h"
 #include "utils/DebugEnv.h"
@@ -718,6 +719,78 @@ TEST_F(Test__DeviceGraphOrchestratorDepsConstruction, DecodeCapturePolicy_Captur
         policy.graph_replay_plan_policy,
         DeviceGraphExecutor::GraphReplayPlanPolicy::
             AllowHeterogeneousBoundarySegmentation);
+}
+
+TEST_F(Test__DeviceGraphOrchestratorDepsConstruction,
+       DecodeCapturePolicy_HomogeneousGPUPPStageIgnoresCrossStageDomainConfig)
+{
+    ScopedEnvVars env({
+        {"LLAMINAR_GPU_GRAPHS", "1"},
+        {"LLAMINAR_GPU_GRAPH_CAPTURE_COLLECTIVES", "1"},
+    });
+
+    auto tp_ctx = std::make_shared<llaminar2::test::MockLocalTPContext>();
+    tp_ctx->setBackend(CollectiveBackendType::NCCL);
+    tp_ctx->setDevices({
+        GlobalDeviceAddress::cuda(0, 0, "worker-a"),
+        GlobalDeviceAddress::cuda(1, 0, "worker-a")});
+
+    auto stage_plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+    stage_plan->enabled = true;
+    RoutedExpertDomain stage0;
+    stage0.name = "implicit_moe_local_tp";
+    stage0.scope = ExecutionDomainScope::RANK_LOCAL;
+    stage0.backend = CollectiveBackendType::NCCL;
+    stage0.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+    stage0.participants = {
+        GlobalDeviceAddress::cuda(0, 0, "worker-a"),
+        GlobalDeviceAddress::cuda(1, 0, "worker-a")};
+    stage_plan->domains = {stage0};
+
+    GraphConfig cfg = mock_builder_->config();
+    cfg.tp_ctx = tp_ctx.get();
+    cfg.moe.routed_expert_plan = stage_plan;
+    mock_builder_->setConfig(cfg);
+
+    // Enclosing cluster domain_config lists BOTH CUDA stage_0 and ROCm stage_1.
+    TPDomain cuda_domain;
+    cuda_domain.type = TPDomainType::GPU_INTRA_RANK;
+    cuda_domain.name = "stage_0";
+    cuda_domain.domain_size = 2;
+    cuda_domain.devices = {DeviceId::cuda(0), DeviceId::cuda(1)};
+    TPDomain rocm_domain;
+    rocm_domain.type = TPDomainType::GPU_INTRA_RANK;
+    rocm_domain.name = "stage_1";
+    rocm_domain.domain_size = 4;
+    rocm_domain.devices = {DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2), DeviceId::rocm(3)};
+
+    auto deps = minimalDeps();
+    FactoryPPStageConfig pp_cfg;
+    pp_cfg.first_layer = 0;
+    pp_cfg.last_layer = 16;
+    pp_cfg.has_embedding = true;
+    pp_cfg.has_lm_head = false;
+    pp_cfg.generation_domain = DeviceGenerationExecutionDomain::HostedBoundary;
+    deps.pp_stage_config = pp_cfg;
+    DeviceGraphOrchestrator dgo(std::move(deps));
+    dgo.setDomainConfig(std::make_shared<MultiDomainTPConfig>(
+        MultiDomainTPConfig::createForTest({cuda_domain, rocm_domain})));
+
+    llaminar2::testing::MockDeviceContext gpu_ctx(
+        DeviceId::cuda(0), ComputeBackendType::GPU_CUDA);
+    const IForwardExecutionHost &host = dgo;
+
+    const auto policy = host.buildDecodeCapturePolicy(
+        /*has_collective_nodes=*/true,
+        &gpu_ctx);
+
+    EXPECT_FALSE(policy.heterogeneous_segmented_enabled)
+        << "A homogeneous CUDA PP stage must not treat another stage's ROCm domain_config as an intra-stage heterogeneous boundary.";
+    EXPECT_TRUE(policy.collectives_graph_capturable);
+    EXPECT_TRUE(policy.allow_cached_graph_replay);
+    EXPECT_EQ(
+        policy.graph_replay_plan_policy,
+        DeviceGraphExecutor::GraphReplayPlanPolicy::RequireFullGraph);
 }
 
 TEST_F(Test__DeviceGraphOrchestratorDepsConstruction, ExecutorAccessible)

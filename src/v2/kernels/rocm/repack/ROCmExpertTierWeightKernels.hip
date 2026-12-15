@@ -27,9 +27,11 @@ namespace llaminar2
     namespace
     {
         constexpr int kColumnsPerUnit = 64;
-        /// Cap background dynamic-rebalance repack CTAs so concurrent transfers stay strictly
-        /// inside the co-residency CU reservation and never starve resident decode barriers.
-        constexpr std::uint32_t kMaxBackgroundTierRepackBlocks = 8u;
+        /// Cap every background dynamic-rebalance repack and peer-copy kernel to
+        /// 2 CTAs per stream so up to 4 concurrent physical-fabric streams stay
+        /// strictly inside the 6-CU co-residency reservation (<= 8 CTAs total)
+        /// and can never starve resident decode grid barriers on gfx906/gfx1100.
+        constexpr std::uint32_t kMaxBackgroundTierRepackBlocks = 2u;
 
         // The coded and native single-scale converters own every resident unit:
         // Q6_K and IQ4_XS are superblock-coded, nibble units are compensation-free.
@@ -251,52 +253,60 @@ namespace llaminar2
                    unit_count <= layout.maximum_units_per_chunk &&
                    cpu_chunk_capacity >= layout.chunkBytes(unit_count,first_unit);
         }
-        /** @brief Copy one logical bit span without replacing bits owned by neighboring matrices. */
+        /** @brief Grid-stride copy of one logical bit span without replacing bits owned by neighboring matrices. */
         __global__ void copyCodedExpertBitsROCm(const uint8_t *source, void *destination, size_t bits,
             unsigned source_shift, unsigned destination_shift)
         {
             namespace sb = native_quantised_superblock;
-            const size_t bit = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
-            if (bit >= bits)
-                return;
-            const auto width = static_cast<unsigned>(bits - bit < 8 ? bits - bit : 8);
             const auto address = reinterpret_cast<uintptr_t>(destination);
             auto *word = reinterpret_cast<void *>(address & ~uintptr_t{3});
-            const auto value = sb::loadPackedBits(source, bit + source_shift, width);
-            sb::storePackedBits(word, bit + destination_shift + (address & 3u) * 8, width, value);
+            const unsigned dst_bias = destination_shift + static_cast<unsigned>((address & 3u) * 8u);
+            const size_t stride = size_t(gridDim.x) * blockDim.x * 8u;
+            for (size_t bit = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8u; bit < bits; bit += stride)
+            {
+                const auto width = static_cast<unsigned>(bits - bit < 8u ? bits - bit : 8u);
+                const auto value = sb::loadPackedBits(source, bit + source_shift, width);
+                sb::storePackedBits(word, bit + dst_bias, width, value);
+            }
         }
-        /** @brief Copy one live block; only the first live block of each source superblock writes its header. */
+        /** @brief Grid-stride copy of live blocks; only the first live block of each source superblock writes its header. */
         __global__ void copyCodedPeerRectangleROCm(ROCmCodedPeerProjectionRectangle r)
         {
             namespace sb = native_quantised_superblock;
-            const auto item = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (item >= size_t(r.rows) * r.blocks)
-                return;
-            const unsigned n = item % r.rows;
-            const unsigned kb = item / r.rows;
-            const auto from = sb::blockMajorAddress(r.src_block + kb, r.src_row + n, r.src_n,
-                nativeQuantisedLayoutPhase(r.source.metadata_layout));
-            const auto to = sb::blockMajorAddress(r.dst_block + kb, r.dst_row + n, r.dst_n,
-                nativeQuantisedLayoutPhase(r.destination.metadata_layout));
-            for (unsigned byte = 0; byte < r.payload_bytes; ++byte)
-                r.destination.payload[to.linear * r.payload_bytes + byte] = r.source.payload[from.linear * r.payload_bytes + byte];
+            const size_t total = size_t(r.rows) * r.blocks;
+            const size_t stride = size_t(gridDim.x) * blockDim.x;
             const auto bits = sb::superblockCodePlaneBits(r.codebook);
-            if (bits)
+            const auto src_phase = nativeQuantisedLayoutPhase(r.source.metadata_layout);
+            const auto dst_phase = nativeQuantisedLayoutPhase(r.destination.metadata_layout);
+            const auto src_shift = nativeQuantisedLayoutCodeBitShift(r.source.metadata_layout);
+            const auto dst_shift = nativeQuantisedLayoutCodeBitShift(r.destination.metadata_layout);
+            const auto address = reinterpret_cast<uintptr_t>(r.destination.scales);
+            auto *aligned = reinterpret_cast<void *>(address & ~uintptr_t{3});
+            const auto dst_bias = dst_shift + static_cast<unsigned>((address & 3u) * 8u);
+            const auto field = sb::superblockFieldBytes(r.codebook);
+            for (size_t item = size_t(blockIdx.x) * blockDim.x + threadIdx.x; item < total; item += stride)
             {
-                const auto src_bit = from.linear * bits + nativeQuantisedLayoutCodeBitShift(r.source.metadata_layout);
-                const auto code = sb::loadPackedBits(reinterpret_cast<const uint8_t *>(r.source.scales), src_bit, bits);
-                const auto address = reinterpret_cast<uintptr_t>(r.destination.scales);
-                auto *aligned = reinterpret_cast<void *>(address & ~uintptr_t{3});
-                const auto dst_bit = to.linear * bits + nativeQuantisedLayoutCodeBitShift(r.destination.metadata_layout) + (address & 3u) * 8;
-                sb::storePackedBits(aligned, dst_bit, bits, code);
-            }
-            if (kb == 0 || sb::superblockPhase(r.src_block + kb + nativeQuantisedLayoutPhase(r.source.metadata_layout)) == 0)
-            {
-                const auto field = sb::superblockFieldBytes(r.codebook);
-                const auto *input = reinterpret_cast<const uint8_t *>(r.source.mins) + from.superblock * field;
-                auto *output = reinterpret_cast<uint8_t *>(r.destination.mins) + to.superblock * field;
-                for (unsigned byte = 0; byte < field; ++byte)
-                    output[byte] = input[byte];
+                const unsigned n = static_cast<unsigned>(item % r.rows);
+                const unsigned kb = static_cast<unsigned>(item / r.rows);
+                const auto from = sb::blockMajorAddress(r.src_block + kb, r.src_row + n, r.src_n, src_phase);
+                const auto to = sb::blockMajorAddress(r.dst_block + kb, r.dst_row + n, r.dst_n, dst_phase);
+                for (unsigned byte = 0; byte < r.payload_bytes; ++byte)
+                    r.destination.payload[to.linear * r.payload_bytes + byte] =
+                        r.source.payload[from.linear * r.payload_bytes + byte];
+                if (bits)
+                {
+                    const auto src_bit = from.linear * bits + src_shift;
+                    const auto code = sb::loadPackedBits(reinterpret_cast<const uint8_t *>(r.source.scales), src_bit, bits);
+                    const auto dst_bit = to.linear * bits + dst_bias;
+                    sb::storePackedBits(aligned, dst_bit, bits, code);
+                }
+                if (kb == 0 || sb::superblockPhase(r.src_block + kb + src_phase) == 0)
+                {
+                    const auto *input = reinterpret_cast<const uint8_t *>(r.source.mins) + from.superblock * field;
+                    auto *output = reinterpret_cast<uint8_t *>(r.destination.mins) + to.superblock * field;
+                    for (unsigned byte = 0; byte < field; ++byte)
+                        output[byte] = input[byte];
+                }
             }
         }
     } // namespace
@@ -310,10 +320,10 @@ namespace llaminar2
             source == destination || source_shift > 7 || destination_shift > 7)
             return false;
         constexpr unsigned threads = 128;
-        const auto blocks = (bits - 1) / (threads * 8) + 1;
-        if (blocks > std::numeric_limits<int>::max())
-            return false;
-        copyCodedExpertBitsROCm<<<static_cast<unsigned>(blocks), threads, 0, static_cast<hipStream_t>(stream)>>>(
+        const auto needed = (bits - 1) / (threads * 8) + 1;
+        const unsigned blocks = static_cast<unsigned>(
+            needed < kMaxBackgroundTierRepackBlocks ? needed : kMaxBackgroundTierRepackBlocks);
+        copyCodedExpertBitsROCm<<<blocks, threads, 0, static_cast<hipStream_t>(stream)>>>(
             static_cast<const uint8_t *>(source), destination, bits, source_shift, destination_shift);
         return hipPeekAtLastError() == hipSuccess;
     }
@@ -334,10 +344,10 @@ namespace llaminar2
                 native_quantised_superblock::superblockPhase(r.dst_block + nativeQuantisedLayoutPhase(r.destination.metadata_layout)))
             return false;
         constexpr size_t threads = 128;
-        const auto grid = (size_t(rectangle.rows) * rectangle.blocks - 1) / threads + 1;
-        if (grid > std::numeric_limits<int>::max())
-            return false;
-        copyCodedPeerRectangleROCm<<<unsigned(grid), threads, 0, static_cast<hipStream_t>(stream)>>>(rectangle);
+        const auto needed = (size_t(rectangle.rows) * rectangle.blocks - 1) / threads + 1;
+        const unsigned grid = static_cast<unsigned>(
+            needed < kMaxBackgroundTierRepackBlocks ? needed : kMaxBackgroundTierRepackBlocks);
+        copyCodedPeerRectangleROCm<<<grid, threads, 0, static_cast<hipStream_t>(stream)>>>(rectangle);
         return hipPeekAtLastError() == hipSuccess;
     }
 

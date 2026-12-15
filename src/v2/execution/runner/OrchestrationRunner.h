@@ -85,6 +85,7 @@ namespace llaminar2
         const std::vector<int32_t> &tokens, const PromptEmbeddingRows &rows);
 
     class GlobalTPContext;
+    struct GlobalPPTopology;
     class CapturedTransferRankSession;
     enum class MTPRankParticipation;
 
@@ -138,7 +139,8 @@ namespace llaminar2
     std::shared_ptr<MoERoutedExpertPlacementPlan> freezeMoEExpertOverlayPlanForModel(
         IModelContext &model_ctx,
         const std::shared_ptr<MoERoutedExpertPlacementPlan> &plan,
-        const MTPRuntimeConfig &mtp);
+        const MTPRuntimeConfig &mtp,
+        const std::optional<MoERoutedExpertStartupSeedingConfig> &startup_seeding = std::nullopt);
 
     /**
      * @brief Concrete implementation of IOrchestrationRunner
@@ -344,6 +346,38 @@ namespace llaminar2
         MoEOptimizationStatus moeOptimizationStatus() const override;
         /** @copydoc IOrchestrationRunner::moeOptimizationMovementTopology */
         MoEOptimizationMovementTopology moeOptimizationMovementTopology() const override;
+
+        /** @brief One rank-local global pipeline stage's frozen movement metadata. */
+        struct GlobalPipelineStageMovementEntry
+        {
+            int stage_id = -1;
+            int first_layer = -1;
+            int main_last_layer = -1;
+            int routed_last_layer = -1;
+            bool terminal = false;
+            std::vector<GlobalDeviceAddress> participants;
+            MoEOptimizationMovementTopology topology;
+        };
+
+        /**
+         * @brief Gather and strictly seal movement topology across every global pipeline rank.
+         *
+         * Each global stage is published by its canonical owning rank (or first
+         * participating rank for global-TP stages) during cold setup so every rank
+         * holds the complete sealed pipeline topology without weakening
+         * MoEOptimizationStages::seal() or performing hot-path MPI collectives.
+         *
+         * @param global_topology Complete cluster-wide pipeline stage specification.
+         * @param local_stages Frozen stage movement entries physically owned by this rank.
+         * @param mpi_ctx Original all-rank MPI communicator shared by every stage.
+         * @return Sealed pipeline movement topology covering stages 0..S-1.
+         * @throws std::invalid_argument on incomplete, foreign, or contradictory stages.
+         */
+        [[nodiscard]] static MoEOptimizationMovementTopology
+        gatherGlobalMoEPipelineMovementTopology(
+            const GlobalPPTopology &global_topology,
+            const std::vector<GlobalPipelineStageMovementEntry> &local_stages,
+            const IMPIContext &mpi_ctx);
         MoEOptimizationMovementLedger
         moeOptimizationMovementLedger() const override;
 
@@ -583,6 +617,7 @@ namespace llaminar2
                     MPIWorkerCommandLifecycle::AcceptingCommands;
             }
             mpi_coordinated_mode_ = enabled;
+            request_state_clean_ = false;
         }
 
         /**
@@ -664,6 +699,12 @@ namespace llaminar2
          * Reuse retains the original certificate and never resamples already-owned bytes.
          */
         bool freezeMoEPipelinePlanForLoadedModel();
+
+        /**
+         * @brief Gather and seal the complete global pipeline movement topology across ranks.
+         * @return True when single-rank or after all ranks seal stages 0..S-1.
+         */
+        bool publishGlobalMoEPipelineMovementTopology();
 
         /**
          * @brief Freeze the one recipient group for prompt and prefix/KV state.
@@ -1713,6 +1754,16 @@ namespace llaminar2
         std::shared_ptr<const ResolvedRankOrchestration> moe_pipeline_topology_;
         /** Exact initial stage placements and their joint model-owned admission. */
         std::shared_ptr<const MoEPipelinePreparedPlan> moe_pipeline_prepared_plan_;
+        /** Complete sealed movement topology across all global pipeline stages (cold setup). */
+        std::optional<MoEOptimizationMovementTopology> global_pipeline_movement_topology_;
+        /**
+         * True after a complete request-boundary clearCache() when no request-state
+         * mutation or coordinated-mode transition has occurred since. Allows a
+         * redundant back-to-back entry clearCache() (e.g. immediately following a
+         * previous request's RAII exit cleanup) to avoid duplicating MPI barriers
+         * and GPU state scrubs while preserving strict host resets.
+         */
+        bool request_state_clean_ = false;
         /**
          * Sole topology-wide CPU/GPU admission proof for this runner.
          *
@@ -1758,6 +1809,7 @@ namespace llaminar2
         std::string model_context_reuse_seal_error_;
         std::shared_ptr<GlobalTPContext> cpu_expert_shard_ctx_; ///< Original declared CPU expert-domain owner; explicit terminal retirement before arena/PMA release.
         std::unique_ptr<ILocalTPContext> local_tp_ctx_;
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> pipeline_stage_local_tp_ctxs_;
         std::unique_ptr<ILocalPPContext> local_pp_ctx_;
 
         // The original all-rank channel session encloses runner/graph/alias
@@ -1887,10 +1939,17 @@ namespace llaminar2
             SamplingParams sampling_params;
             std::optional<DeviceResidentLogicalSequenceStateHandle>
                 resident_state;
+            enum class Origin : uint8_t
+            {
+                VerifierOrGenerationTerminal = 0,
+                DeferredBudgetOneDirectEmit = 1,
+            };
+
             sampling_math::DeviceGenerationLeadingRowDisposition
                 response_disposition =
                     sampling_math::DeviceGenerationLeadingRowDisposition::
                         PendingResponse;
+            Origin origin = Origin::VerifierOrGenerationTerminal;
 
             /**
              * @brief Construct a host-visible ready condition.
@@ -1913,6 +1972,7 @@ namespace llaminar2
                         sampling_math::
                             DeviceGenerationLeadingRowDisposition::
                                 PendingResponse,
+                    .origin = Origin::VerifierOrGenerationTerminal,
                 };
             }
 
@@ -1922,12 +1982,16 @@ namespace llaminar2
              * @param resident Exact terminal mailbox retained by the GPU.
              * @param disposition Whether the retained row is still owed to the
              *        response or was emitted by the preceding controller.
+             * @param condition_origin Whether this continuation came from a
+             *        completed verifier/generation loop or a deferred
+             *        budget-one direct emit.
              */
             [[nodiscard]] static ReadyMTPCondition deviceResident(
                 const SamplingParams &params,
                 DeviceResidentLogicalSequenceStateHandle resident,
                 sampling_math::DeviceGenerationLeadingRowDisposition
-                    disposition)
+                    disposition,
+                Origin condition_origin = Origin::VerifierOrGenerationTerminal)
             {
                 return ReadyMTPCondition{
                     .authority = Authority::DeviceResident,
@@ -1935,6 +1999,7 @@ namespace llaminar2
                     .sampling_params = params,
                     .resident_state = std::move(resident),
                     .response_disposition = disposition,
+                    .origin = condition_origin,
                 };
             }
 
@@ -1948,6 +2013,7 @@ namespace llaminar2
                 case Authority::HostVisible:
                     return host_token.has_value() && *host_token >= 0 &&
                            resident_valid &&
+                           origin == Origin::VerifierOrGenerationTerminal &&
                            response_disposition ==
                                sampling_math::
                                    DeviceGenerationLeadingRowDisposition::
@@ -1958,7 +2024,9 @@ namespace llaminar2
                            resident_state->coversRequest(0) &&
                            sampling_math::
                                valid_device_generation_leading_row_disposition(
-                                   response_disposition);
+                                   response_disposition) &&
+                           (origin != Origin::DeferredBudgetOneDirectEmit ||
+                            wasAlreadyEmitted());
                 }
                 return false;
             }
@@ -1975,6 +2043,12 @@ namespace llaminar2
                 return response_disposition ==
                        sampling_math::DeviceGenerationLeadingRowDisposition::
                            AlreadyEmitted;
+            }
+
+            /** @return true when a prior budget-one direct emit deferred its commit. */
+            [[nodiscard]] bool isDeferredBudgetOneDirectEmit() const noexcept
+            {
+                return origin == Origin::DeferredBudgetOneDirectEmit;
             }
         };
 

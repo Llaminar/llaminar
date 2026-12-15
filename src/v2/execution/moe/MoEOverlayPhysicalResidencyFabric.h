@@ -69,6 +69,14 @@ namespace llaminar2
     {
         int layer_idx = -1;
         std::array<MoEOverlayProjectionWeightManifest, 3> projections;
+        /**
+         * Relative per-transaction execution frequency weight used strictly for
+         * setup-time tier capacity priority (default 1 for ordinary main-graph
+         * layers; > 1 for higher-frequency layers such as learned speculative
+         * predictor layers executed multiple times per transaction). Does not
+         * alter physical weight layout or source-contract equality.
+         */
+        int execution_frequency_weight = 1;
 
         /** @return Whether every role appears exactly once with valid metadata. */
         [[nodiscard]] bool valid() const noexcept;
@@ -92,8 +100,12 @@ namespace llaminar2
             return *result;
         }
 
-        /** @brief Compare layer identity and all three projection contracts. */
-        bool operator==(const MoEOverlayLayerWeightManifest &) const = default;
+        /** @brief Compare layer identity and all three physical projection contracts. */
+        bool operator==(const MoEOverlayLayerWeightManifest &other) const noexcept
+        {
+            return layer_idx == other.layer_idx &&
+                   projections == other.projections;
+        }
     };
 
     /**

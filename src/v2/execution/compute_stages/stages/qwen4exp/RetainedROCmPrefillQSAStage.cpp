@@ -26,6 +26,8 @@
 #include "execution/compute_stages/stages/QGateSplitStage.h"
 #include "execution/compute_stages/stages/QKNormStage.h"
 #include "execution/compute_stages/stages/RoPEStage.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
+#include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.h"
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
 #include "execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.h"
@@ -35,6 +37,15 @@
 #include "execution/local_execution/graph/LocalMegakernelLowering.h"
 #include "kernels/IKVCache.h"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.h"
+namespace llaminar2::rocm::retained_prefill_qsa
+{
+    hipError_t prepareROCmRetainedPrefillQSAPre(
+        const PrefillQSAPreInvocation &invocation, int device, PrefillQSAPreAdmission &admission, bool reserve_coresidency);
+    hipError_t prepareROCmRetainedPrefillQSAPost(
+        const PrefillQSAPostInvocation &invocation, int device, PrefillQSAPostAdmission &admission, bool reserve_coresidency);
+    hipError_t prepareROCmRetainedPrefillPLE(
+        const PrefillPLEInvocation &invocation, int device, PrefillPLEAdmission &admission, bool reserve_coresidency);
+}
 #include "loaders/PreparedWeightStore.h"
 #include "tensors/Tensors.h"
 #include "transfer/TransferEngine.h"
@@ -54,6 +65,9 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+extern "C" bool rocmGemv_native_quantised_query_serial_m1_config(
+    std::uint8_t codebook_id, int N, int K, int *kb, int *target_waves_per_cu);
 
 namespace llaminar2
 {
@@ -217,14 +231,52 @@ namespace
         KVCacheAppendStage::Params kv_append;
         GEMMStage::Params key_proj;
         std::optional<GEMMStage::Params> query_proj;
+        bool direct_fp16_kv_only = false;
+        bool prepool_qsa_keys = false;
+        bool terminal_row_only = false;
+        bool reserve_coresidency = false;
     };
 
-    class RetainedROCmPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer
+    class RetainedROCmPrefillQSAPreStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillHCPrefixStage
     {
     public:
         explicit RetainedROCmPrefillQSAPreStage(PrefillQSAPreDecl decl)
             : IComputeStage(decl.device), decl_(std::move(decl))
         {
+            hc_prefix_desc_ = PrefillHCPrefixDescriptor{
+                .site_kind = PrefillSPHCSiteKind::QSA,
+                .device = decl_.device,
+                .row_capacity = decl_.row_capacity,
+                .hidden = decl_.hidden,
+                .low_rank = decl_.low_rank,
+                .hc_eps = decl_.hc_eps,
+                .hc_rows = decl_.hc_rows,
+                .prev_write = decl_.prev_write,
+                .branch_norm = decl_.branch_norm,
+                .injection = decl_.injection,
+                .hc_down = decl_.hc_down,
+                .hc_up = decl_.hc_up,
+                .read = decl_.read,
+                .iq4nl_hc_fast = false,
+            };
+            rebuildPorts();
+        }
+
+        const PrefillHCPrefixDescriptor &hcPrefixDescriptor() const noexcept override { return *hc_prefix_desc_; }
+        bool canSkipHCPrefix() const noexcept override { return !admission_.has_value() && !skip_hc_prefix_; }
+        void enableSkipHCPrefix() override
+        {
+            require(!admission_.has_value() && !skip_hc_prefix_,
+                "RetainedROCmPrefillQSAPre skip_hc_prefix must be enabled cold once");
+            skip_hc_prefix_ = true;
+            rebuildPorts();
+        }
+
+        void rebuildPorts()
+        {
+            inputs_.clear();
+            outputs_.clear();
+            weights_.clear();
             const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
             const std::size_t uH = static_cast<std::size_t>(decl_.hidden);
             const std::size_t uR = static_cast<std::size_t>(decl_.low_rank);
@@ -240,7 +292,11 @@ namespace
                 outputs_.push_back({t, id, off, bytes, {}});
             };
 
-            if (decl_.prev_write)
+            if (skip_hc_prefix_)
+            {
+                addIn(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
+            }
+            else if (decl_.prev_write)
             {
                 addIn(decl_.prev_write->residual.tensor, decl_.prev_write->residual.buffer, 0, uM * 4u * uH * sizeof(float));
                 addIn(decl_.prev_write->block.tensor, decl_.prev_write->block.buffer, 0, uM * uH * sizeof(float));
@@ -265,23 +321,30 @@ namespace
             }
 
             // Outputs matching all replaced stages (same arena buffer contracts)
-            addOut(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, 0, uM * 4u * uH * sizeof(float));
-            if (decl_.injection)
-                addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
-            addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
-            if (decl_.hc_up.hc_residual_down)
-                addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
-            addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
-            addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
-            // Core QSA outputs (indices remembered via named members below)
+            if (!skip_hc_prefix_)
+            {
+                addOut(decl_.branch_norm.output.tensor, decl_.branch_norm.output.buffer, 0, uM * 4u * uH * sizeof(float));
+                if (decl_.injection)
+                    addOut(dynamic_cast<TensorBase *>(decl_.injection->C), *decl_.injection->c_buffer_id, 0, uM * 4u * sizeof(float));
+                addOut(dynamic_cast<TensorBase *>(decl_.hc_down.C), *decl_.hc_down.c_buffer_id, 0, uM * uR * sizeof(float));
+                if (decl_.hc_up.hc_residual_down)
+                    addOut(decl_.hc_up.hc_residual_down->activated, decl_.hc_up.hc_residual_down->buffer, 0, uM * uR * sizeof(float));
+                addOut(dynamic_cast<TensorBase *>(decl_.hc_up.C), *decl_.hc_up.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
+                addOut(decl_.read.output.tensor, decl_.read.output.buffer, 0, uM * uH * sizeof(float));
+            }
+            // Core QSA outputs (indices remembered via named members below).
+            // Under K4a direct-to-FP16 KV staging, intermediate FP32 K/V are never written.
             idx_q_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_q), *decl_.split.output_q_buffer_id, 0, uM * q_elems * sizeof(float));
             idx_gate_ = outputs_.size();
             addOut(dynamic_cast<TensorBase *>(decl_.split.output_gate), *decl_.split.output_gate_buffer_id, 0, uM * q_elems * sizeof(float));
-            idx_k_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, uM * kv_elems * sizeof(float));
-            idx_v_ = outputs_.size();
-            addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, uM * kv_elems * sizeof(float));
+            if (!decl_.direct_fp16_kv_only)
+            {
+                idx_k_ = outputs_.size();
+                addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_k), *decl_.qkv.output_k_buffer_id, 0, uM * kv_elems * sizeof(float));
+                idx_v_ = outputs_.size();
+                addOut(dynamic_cast<TensorBase *>(decl_.qkv.output_v), *decl_.qkv.output_v_buffer_id, 0, uM * kv_elems * sizeof(float));
+            }
             idx_replay_ = outputs_.size();
             addOut(decl_.replay_stage.replay.tensor, decl_.replay_stage.replay.buffer,
                 decl_.replay_stage.replay.byteOffset, sizeof(llaminar2::qwen4exp::QwenSparseReplay));
@@ -428,13 +491,25 @@ namespace
 
             const auto &kva = decl_.kv_append;
             const auto *row_params_ptr = static_cast<const attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
+            const attention::AttentionKeyCachePolicy kv_key_policy{
+                .encoding = decl_.rope.skip_k
+                                ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                                : attention::AttentionKeyCacheEncoding::PostRotary,
+                .rope_theta = decl_.rope.theta_base,
+                .partial_rotary_factor = decl_.rope.partial_rotary_factor,
+            };
+            if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+                kva.kv_cache->configureQ81KeyCachePolicy(kv_key_policy);
             const auto kv_view = kva.kv_cache->acquireSparseAttentionNativeView(
-                kva.layer_idx, kva.seq_idx, row_params_ptr, attention::AttentionKeyCachePolicy{}, stream);
-            require(kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16 &&
+                kva.layer_idx, kva.seq_idx, row_params_ptr, kv_key_policy, stream);
+            const bool is_q8_1_kv =
+                (kv_view.keys.codec == TensorType::Q8_1 && kv_view.values.codec == TensorType::Q8_1);
+            require(((kv_view.keys.codec == TensorType::FP16 && kv_view.values.codec == TensorType::FP16) ||
+                     is_q8_1_kv) &&
                     kv_view.keys.data && kv_view.values.data &&
                     kv_view.keys.token_stride_bytes == kv_view.values.token_stride_bytes &&
                     kv_view.keys.head_stride_bytes == kv_view.values.head_stride_bytes,
-                "RetainedROCmPrefillQSAPre requires native FP16 ring KV banks");
+                "RetainedROCmPrefillQSAPre requires native FP16 or Q8_1 ring KV banks");
 
             int *ring_head = kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx);
             int *cached_tokens = kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx);
@@ -448,6 +523,7 @@ namespace
             inv.hidden = H;
             inv.low_rank = R;
             inv.hc_eps = decl_.hc_eps;
+            inv.skip_hc_prefix = skip_hc_prefix_;
 
             inv.has_previous_write = decl_.prev_write.has_value();
             if (decl_.prev_write)
@@ -474,9 +550,10 @@ namespace
 
             require(exportOperand(decl_.hc_down.prepared_store->gemmKernel(*decl_.hc_down.prepared_ref), R, 4 * H, false, inv.hc_down),
                 "RetainedROCmPrefillQSAPre failed to export hc_down operand");
-            inv.raw_down_out = static_cast<float *>(decl_.hc_down.C->gpu_data_ptr());
-            inv.activated_down_out = static_cast<float *>(
-                decl_.hc_up.hc_residual_down ? decl_.hc_up.hc_residual_down->activated->gpu_data_ptr() : decl_.hc_down.C->gpu_data_ptr());
+            // HC down raw/activated FP32 buffers are internal to the lowered megakernel (consumed via
+            // two-term Q8 scratch in Phase 3); skip unread FP32 HBM stores during Phase 2b.
+            inv.raw_down_out = nullptr;
+            inv.activated_down_out = nullptr;
             require(exportOperand(decl_.hc_up.prepared_store->gemmKernel(*decl_.hc_up.prepared_ref), 4 * H, R, false, inv.hc_up),
                 "RetainedROCmPrefillQSAPre failed to export hc_up operand");
             inv.read_logits_out = static_cast<float *>(decl_.hc_up.C->gpu_data_ptr());
@@ -493,6 +570,10 @@ namespace
 
             require(exportOperand(decl_.key_proj.prepared_store->gemmKernel(*decl_.key_proj.prepared_ref), 128, H, true, inv.qsa_key),
                 "RetainedROCmPrefillQSAPre failed to export qsa_key operand");
+            inv.prepool_qsa_keys = decl_.prepool_qsa_keys &&
+                (inv.qsa_key.encoding != native::WeightEncoding::NativeQuantised &&
+                 inv.qsa_key.encoding != native::WeightEncoding::Absent);
+            inv.terminal_row_only = decl_.terminal_row_only;
             if (decl_.query_proj)
             {
                 require(exportOperand(decl_.query_proj->prepared_store->gemmKernel(*decl_.query_proj->prepared_ref), 512, H, true, inv.qsa_query),
@@ -503,8 +584,9 @@ namespace
 
             inv.Q = static_cast<float *>(outPtr(idx_q_));
             inv.fa_gate = static_cast<float *>(outPtr(idx_gate_));
-            inv.K = static_cast<float *>(outPtr(idx_k_));
-            inv.V = static_cast<float *>(outPtr(idx_v_));
+            inv.direct_fp16_kv_only = decl_.direct_fp16_kv_only;
+            inv.K = inv.direct_fp16_kv_only ? nullptr : static_cast<float *>(outPtr(idx_k_));
+            inv.V = inv.direct_fp16_kv_only ? nullptr : static_cast<float *>(outPtr(idx_v_));
             inv.qsa_key_out = static_cast<float *>(outPtr(idx_key_));
             inv.q_norm_gamma = decl_.q_norm ? weightPtr(decl_.q_norm->gamma) : nullptr;
             inv.k_norm_gamma = decl_.k_norm ? weightPtr(decl_.k_norm->gamma) : nullptr;
@@ -541,13 +623,20 @@ namespace
             inv.kv_values_data = const_cast<void *>(kv_view.values.data);
             inv.kv_token_stride_bytes = kv_view.keys.token_stride_bytes;
             inv.kv_head_stride_bytes = kv_view.keys.head_stride_bytes;
+            inv.kv_is_q8_1 = is_q8_1_kv;
+            inv.kv_k_hadamard_basis = is_q8_1_kv
+                ? kv_view.keys.q81_hadamard_basis
+                : llaminar2::kv_hadamard::KVHadamardBasis::None;
+            inv.kv_v_hadamard_basis = is_q8_1_kv
+                ? kv_view.values.q81_hadamard_basis
+                : llaminar2::kv_hadamard::KVHadamardBasis::None;
             inv.replay_out = static_cast<llaminar2::qwen4exp::QwenSparseReplay *>(outPtr(idx_replay_));
             inv.row_params_out = static_cast<llaminar2::attention::AttentionDeviceParams *>(outPtr(idx_row_params_));
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillQSAPreAdmission adm{};
-            const hipError_t st = native::prepareROCmRetainedPrefillQSAPre(inv, device().ordinal, adm);
+            const hipError_t st = native::prepareROCmRetainedPrefillQSAPre(inv, device().ordinal, adm, decl_.reserve_coresidency);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmPrefillQSAPre admission failed: " + std::string(hipGetErrorString(st)));
             admission_ = adm;
@@ -573,6 +662,7 @@ namespace
                 "rocm_retained_prefill_qsa_pre_launched", 1.0,
                 "graph_capture", device().toString(),
                 {{"general_codebooks", admission_->general_codebooks ? "1" : "0"},
+                 {"direct_fp16_kv_only", decl_.direct_fp16_kv_only ? "1" : "0"},
                  {"grid", std::to_string(admission_->grid)}});
             return true;
         }
@@ -586,6 +676,10 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.low_rank));
             mix(static_cast<std::uint64_t>(decl_.prev_write.has_value()));
             mix(static_cast<std::uint64_t>(decl_.query_proj.has_value()));
+            mix(static_cast<std::uint64_t>(decl_.direct_fp16_kv_only));
+            mix(static_cast<std::uint64_t>(decl_.prepool_qsa_keys));
+            mix(static_cast<std::uint64_t>(decl_.terminal_row_only));
+            mix(static_cast<std::uint64_t>(skip_hc_prefix_));
             mix(reinterpret_cast<std::uintptr_t>(decl_.rope.position_ids_device));
             if (admission_)
             {
@@ -594,6 +688,10 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
                 mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_keys_data));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.kv_values_data));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_is_q8_1));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_k_hadamard_basis));
+                mix(static_cast<std::uint64_t>(admission_->invocation.kv_v_hadamard_basis));
                 mix(workspace_id_);
             }
             return h ? h : 1u;
@@ -630,6 +728,8 @@ namespace
         }
 
         PrefillQSAPreDecl decl_;
+        std::optional<PrefillHCPrefixDescriptor> hc_prefix_desc_;
+        bool skip_hc_prefix_ = false;
         std::vector<BufferLeaseSlot> inputs_;
         std::vector<BufferLeaseSlot> outputs_;
         std::vector<TensorBase *> weights_;
@@ -653,6 +753,8 @@ namespace
         const std::int32_t *live_rows_fallback = nullptr;
         AttentionOutputGateStage::Params gate;
         GEMMStage::Params wo;
+        bool terminal_row_only = false;
+        bool reserve_coresidency = false;
     };
 
     class RetainedROCmPrefillQSAPostStage final : public IComputeStage, public IWorkspaceConsumer
@@ -768,11 +870,12 @@ namespace
                                   decl_.hidden, decl_.feature_dim, false, inv.wo),
                 "RetainedROCmPrefillQSAPost failed to export Wo operand");
             inv.wo_out = static_cast<float *>(outputs_[1].tensor->gpu_data_ptr());
+            inv.terminal_row_only = decl_.terminal_row_only;
             inv.scratch = scratch_->data();
             inv.scratch_bytes = scratch_bytes;
 
             native::PrefillQSAPostAdmission adm{};
-            const hipError_t st = native::prepareROCmRetainedPrefillQSAPost(inv, device().ordinal, adm);
+            const hipError_t st = native::prepareROCmRetainedPrefillQSAPost(inv, device().ordinal, adm, decl_.reserve_coresidency);
             if (st != hipSuccess)
                 throw std::runtime_error("RetainedROCmPrefillQSAPost admission failed: " + std::string(hipGetErrorString(st)));
             admission_ = adm;
@@ -808,6 +911,7 @@ namespace
             mix(static_cast<std::uint64_t>(decl_.row_capacity));
             mix(static_cast<std::uint64_t>(decl_.hidden));
             mix(static_cast<std::uint64_t>(decl_.feature_dim));
+            mix(static_cast<std::uint64_t>(decl_.terminal_row_only));
             if (admission_)
             {
                 mix(reinterpret_cast<std::uintptr_t>(admission_->function));
@@ -858,13 +962,337 @@ namespace
         std::uint64_t workspace_id_ = 0;
         std::optional<native::PrefillQSAPostAdmission> admission_;
     };
+
+    struct PrefillPLEDecl
+    {
+        DeviceId device;
+        std::string terminal_name;
+        int row_capacity = 0;
+        int hidden = 0;
+        float eps = 1e-6f;
+        decltype(Qwen4ExpPrimitiveStage::Params::rows) rows;
+        std::optional<Qwen4ExpIntBinding> ngram_ids;
+        GEMMStage::Params key_proj;
+        GEMMStage::Params value_proj;
+        Qwen4ExpPrimitiveStage::BranchRMSNorm key_norm;
+        Qwen4ExpPrimitiveStage::BranchRMSNorm query_norm;
+        Qwen4ExpPrimitiveStage::PLEGate gate;
+        Qwen4ExpPrimitiveStage::BranchRMSNorm conv_norm;
+        Qwen4ExpPrimitiveStage::PLEConv conv;
+        bool reserve_coresidency = false;
+    };
+
+    class RetainedROCmPrefillPLEStage final : public IComputeStage, public IWorkspaceConsumer
+    {
+    public:
+        explicit RetainedROCmPrefillPLEStage(PrefillPLEDecl decl)
+            : IComputeStage(decl.device), decl_(std::move(decl))
+        {
+            const std::size_t uM = static_cast<std::size_t>(decl_.row_capacity);
+            const std::size_t uH = static_cast<std::size_t>(decl_.hidden);
+            auto addIn = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
+                require(t != nullptr, "RetainedROCmPrefillPLE input tensor missing");
+                inputs_.push_back({t, id, off, bytes, {}});
+            };
+            auto addOut = [&](TensorBase *t, BufferId id, std::size_t off, std::size_t bytes) {
+                require(t != nullptr, "RetainedROCmPrefillPLE output tensor missing");
+                outputs_.push_back({t, id, off, bytes, {}});
+            };
+
+            idx_emb_ = inputs_.size();
+            addIn(const_cast<TensorBase *>(dynamic_cast<const TensorBase *>(decl_.key_proj.A)), *decl_.key_proj.a_buffer_id, 0, uM * uH * sizeof(float));
+            idx_prior_ = inputs_.size();
+            addIn(decl_.conv.priorHistory.tensor, decl_.conv.priorHistory.buffer,
+                  decl_.conv.priorHistory.byteOffset, 9u * 4u * uH * sizeof(float));
+            idx_trunk_in_ = inputs_.size();
+            addIn(decl_.conv.residual.tensor, decl_.conv.residual.buffer,
+                  decl_.conv.residual.byteOffset, uM * 4u * uH * sizeof(float));
+            if (decl_.ngram_ids)
+            {
+                idx_ids_ = inputs_.size();
+                addIn(decl_.ngram_ids->tensor, decl_.ngram_ids->buffer,
+                      decl_.ngram_ids->byteOffset, uM * 16u * sizeof(std::int64_t));
+            }
+            if (decl_.rows.liveRows)
+            {
+                if (const auto *b = std::get_if<Qwen4ExpIntBinding>(&decl_.rows.liveRows->value))
+                    addIn(b->tensor, b->buffer, b->byteOffset, sizeof(std::int32_t));
+            }
+
+            idx_key_out_ = outputs_.size();
+            addOut(dynamic_cast<TensorBase *>(decl_.key_proj.C), *decl_.key_proj.c_buffer_id, 0, uM * 4u * uH * sizeof(float));
+            idx_val_out_ = outputs_.size();
+            addOut(dynamic_cast<TensorBase *>(decl_.value_proj.C), *decl_.value_proj.c_buffer_id, 0, uM * uH * sizeof(float));
+            idx_gated_out_ = outputs_.size();
+            addOut(decl_.gate.gated.tensor, decl_.gate.gated.buffer,
+                   decl_.gate.gated.byteOffset, uM * 4u * uH * sizeof(float));
+            idx_norm_out_ = outputs_.size();
+            addOut(decl_.conv_norm.output.tensor, decl_.conv_norm.output.buffer,
+                   decl_.conv_norm.output.byteOffset, uM * 4u * uH * sizeof(float));
+            idx_trunk_out_ = outputs_.size();
+            addOut(decl_.conv.output.tensor, decl_.conv.output.buffer,
+                   decl_.conv.output.byteOffset, uM * 4u * uH * sizeof(float));
+
+            weights_.push_back(const_cast<TensorBase *>(decl_.key_norm.gain.tensor));
+            weights_.push_back(const_cast<TensorBase *>(decl_.query_norm.gain.tensor));
+            weights_.push_back(const_cast<TensorBase *>(decl_.conv_norm.gain.tensor));
+            weights_.push_back(const_cast<TensorBase *>(decl_.conv.weights.tensor));
+        }
+
+        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_PLE_CONV; }
+        std::string name() const override { return decl_.terminal_name; }
+        bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
+        bool isGraphCapturable() const override { return admission_.has_value(); }
+        bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
+        bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+            return GraphLaunchPreparationPolicy::CaptureOnly;
+        }
+        CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
+
+        StageBufferContract bufferContract() const override
+        {
+            StageBufferContract c;
+            auto hasOut = [&](BufferId id) {
+                return std::any_of(outputs_.begin(), outputs_.end(), [&](const auto &o) { return o.id == id; });
+            };
+            auto hasIn = [&](BufferId id) {
+                return std::any_of(inputs_.begin(), inputs_.end(), [&](const auto &in) { return in.id == id; });
+            };
+            auto added = [](const auto &views, BufferId id) {
+                return std::any_of(views.begin(), views.end(), [&](const auto &v) { return v.id == id; });
+            };
+            for (const auto &in : inputs_)
+            {
+                if (hasOut(in.id))
+                {
+                    if (!added(c.inouts, in.id)) c.addPreallocatedInOut(in.id);
+                }
+                else if (!added(c.inputs, in.id)) c.addInput(in.id);
+            }
+            for (const auto &out : outputs_)
+            {
+                if (!hasIn(out.id) && !added(c.outputs, out.id)) c.addOutput(out.id);
+            }
+            for (auto *w : weights_) if (w) c.addWeight(w);
+            c.addPreparedWeight(const_cast<ITensor *>(decl_.key_proj.B), decl_.key_proj.prepared_store, *decl_.key_proj.prepared_ref);
+            c.addPreparedWeight(const_cast<ITensor *>(decl_.value_proj.B), decl_.value_proj.prepared_store, *decl_.value_proj.prepared_ref);
+            return c;
+        }
+
+        StageBufferRequirements getBufferRequirements() const override { return {}; }
+
+        WorkspaceRequirements getWorkspaceRequirements(int, int = 0, int = 0) const override
+        {
+            WorkspaceRequirements req;
+            const std::size_t bytes = native::retainedROCmPrefillPLEScratchBytes(
+                decl_.row_capacity, decl_.hidden);
+            req.buffers.emplace_back(kPreScratchBank, bytes, 64, true,
+                WorkspaceExecutionRegime::Any, WorkspaceContentLifetime::SerialGraphFamily);
+            return req;
+        }
+
+        void bindWorkspace(DeviceWorkspaceManager *workspace) override
+        {
+            if (admission_ && workspace_ != workspace)
+                throw std::logic_error("RetainedROCmPrefillPLE workspace changed while captured");
+            workspace_ = workspace;
+        }
+
+        void unbindWorkspace() override
+        {
+            if (admission_)
+                throw std::logic_error("RetainedROCmPrefillPLE must retire before workspace unbind");
+            workspace_ = nullptr;
+        }
+
+        bool hasWorkspace() const override { return workspace_ != nullptr; }
+        DeviceWorkspaceManager *getWorkspace() const override { return workspace_; }
+
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
+        {
+            require(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
+                    reinterpret_cast<std::uintptr_t>(stream) > 2 && !isGraphCaptureActive(),
+                "RetainedROCmPrefillPLE requires valid context, workspace, and cold stream");
+            if (admission_)
+            {
+                validateStorage(stream);
+                return true;
+            }
+            setGPUStream(stream);
+            for (auto &in : inputs_)
+                in.lease = TransferEngine::instance().retainCapturedDeviceStorage(*in.tensor, device(), in.offset + in.bytes);
+            for (auto &out : outputs_)
+                out.lease = TransferEngine::instance().retainCapturedDeviceStorage(*out.tensor, device(), out.offset + out.bytes);
+
+            const std::size_t scratch_bytes = native::retainedROCmPrefillPLEScratchBytes(
+                decl_.row_capacity, decl_.hidden);
+            scratch_ = workspace_->retainBuffer(kPreScratchBank, 0, scratch_bytes);
+            require(scratch_ && scratch_->data(), "RetainedROCmPrefillPLE failed to retain scratch bank");
+            auto *hip_stream = static_cast<hipStream_t>(stream);
+            if (hipMemsetAsync(scratch_->data(), 0, kBarrierInitBytes, hip_stream) != hipSuccess)
+                throw std::runtime_error("RetainedROCmPrefillPLE failed to zero barrier counters");
+
+            auto ptrAt = [](const BufferLeaseSlot &s) -> void * {
+                return static_cast<std::uint8_t *>(s.tensor->gpu_data_ptr()) + s.offset;
+            };
+            native::PrefillPLEInvocation inv{};
+            inv.row_capacity = decl_.row_capacity;
+            inv.live_rows = resolveLiveRowsDevicePtr(decl_.rows.liveRows, nullptr, device());
+            inv.hidden = decl_.hidden;
+            inv.eps = decl_.eps;
+            if (idx_ids_ != std::size_t(-1))
+                inv.ngram_ids = static_cast<const std::int64_t *>(ptrAt(inputs_[idx_ids_]));
+            inv.embedding = static_cast<const float *>(ptrAt(inputs_[idx_emb_]));
+            require(exportOperand(decl_.key_proj.prepared_store->gemmKernel(*decl_.key_proj.prepared_ref),
+                                  4 * decl_.hidden, decl_.hidden, true, inv.w_key),
+                "RetainedROCmPrefillPLE failed to export ple_key operand");
+            require(exportOperand(decl_.value_proj.prepared_store->gemmKernel(*decl_.value_proj.prepared_ref),
+                                  decl_.hidden, decl_.hidden, true, inv.w_value),
+                "RetainedROCmPrefillPLE failed to export ple_value operand");
+            auto resolveExactBpp = [](const native::MatrixOperand &op, int N, int K) -> int {
+                const int bpr = K >> 5;
+                if (op.encoding != native::WeightEncoding::NativeQuantised || bpr <= 0)
+                    return bpr;
+                int kb = 0;
+                const std::uint8_t cb = op.quantised.source_identity_present
+                    ? op.quantised.source_codebook_id
+                    : op.quantised.codebook_id;
+                if (rocmGemv_native_quantised_query_serial_m1_config(cb, N, K, &kb, nullptr) &&
+                    kb > 0 && kb <= bpr)
+                    return (bpr + kb - 1) / kb;
+                return bpr;
+            };
+            inv.key_bpp = resolveExactBpp(inv.w_key, 4 * decl_.hidden, decl_.hidden);
+            inv.value_bpp = resolveExactBpp(inv.w_value, decl_.hidden, decl_.hidden);
+            inv.key_norm_gain = static_cast<const float *>(decl_.key_norm.gain.tensor->gpu_data_ptr());
+            inv.query_norm_gain = static_cast<const float *>(decl_.query_norm.gain.tensor->gpu_data_ptr());
+            inv.conv_norm_gain = static_cast<const float *>(decl_.conv_norm.gain.tensor->gpu_data_ptr());
+            inv.conv_weights = static_cast<const float *>(decl_.conv.weights.tensor->gpu_data_ptr());
+            inv.prior_conv_history = static_cast<const float *>(ptrAt(inputs_[idx_prior_]));
+            inv.key_buf = static_cast<float *>(ptrAt(outputs_[idx_key_out_]));
+            inv.value_buf = static_cast<float *>(ptrAt(outputs_[idx_val_out_]));
+            inv.gated_buf = static_cast<float *>(ptrAt(outputs_[idx_gated_out_]));
+            inv.normalized_out = static_cast<float *>(ptrAt(outputs_[idx_norm_out_]));
+            inv.trunk_in_out = static_cast<float *>(ptrAt(outputs_[idx_trunk_out_]));
+            inv.scratch = scratch_->data();
+            inv.scratch_bytes = scratch_bytes;
+
+            native::PrefillPLEAdmission adm{};
+            const hipError_t st = native::prepareROCmRetainedPrefillPLE(inv, device().ordinal, adm, decl_.reserve_coresidency);
+            if (st != hipSuccess)
+                throw std::runtime_error("RetainedROCmPrefillPLE admission failed: " + std::string(hipGetErrorString(st)));
+            admission_ = adm;
+            prepared_stream_ = stream;
+            workspace_id_ = workspace_->id();
+            return true;
+        }
+
+        bool execute(IDeviceContext *ctx) override
+        {
+            require(ctx && ctx->deviceId() == device(), "RetainedROCmPrefillPLE participant changed");
+            const auto execution = gpuExecution();
+            validateStorage(execution.nativeStream());
+            for (const auto &in : inputs_) execution.requirePreparedInput(in.tensor);
+            for (const auto &out : outputs_) execution.requirePreparedOutput(out.tensor);
+            const hipError_t st = native::launchROCmRetainedPrefillPLE(
+                *admission_, static_cast<hipStream_t>(execution.nativeStream()));
+            if (st != hipSuccess)
+                throw std::runtime_error("RetainedROCmPrefillPLE launch failed: " + std::string(hipGetErrorString(st)));
+            for (const auto &out : outputs_) execution.publish(out.tensor);
+            PerfStatsCollector::addCounter("qfn_prefill_megakernel",
+                "rocm_retained_prefill_ple_launched", 1.0,
+                "graph_capture", device().toString(),
+                {{"general_codebooks", admission_->general_codebooks ? "1" : "0"},
+                 {"dedup_enabled", admission_->invocation.ngram_ids ? "1" : "0"},
+                 {"grid", std::to_string(admission_->grid)}});
+            return true;
+        }
+
+        std::uint64_t graphCaptureVariantSignature() const override
+        {
+            std::uint64_t h = 0xcbf29ce484222325ull ^ 0x504c455052454631ull;
+            auto mix = [&](std::uint64_t v) { h = (h ^ v) * 0x100000001b3ull; };
+            mix(static_cast<std::uint64_t>(decl_.row_capacity));
+            mix(static_cast<std::uint64_t>(decl_.hidden));
+            mix(decl_.ngram_ids.has_value() ? 1ull : 0ull);
+            if (admission_)
+            {
+                mix(reinterpret_cast<std::uintptr_t>(admission_->function));
+                mix(admission_->grid);
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.scratch));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.live_rows));
+                mix(reinterpret_cast<std::uintptr_t>(admission_->invocation.ngram_ids));
+                mix(static_cast<std::uint64_t>(admission_->invocation.key_bpp));
+                mix(static_cast<std::uint64_t>(admission_->invocation.value_bpp));
+                mix(workspace_id_);
+            }
+            return h ? h : 1u;
+        }
+
+        void invalidateKernelDynamicState() override
+        {
+            admission_.reset();
+            scratch_.reset();
+            for (auto &in : inputs_) in.lease.reset();
+            for (auto &out : outputs_) out.lease.reset();
+            prepared_stream_ = nullptr;
+            workspace_id_ = 0;
+        }
+
+        StageDumpInfo buildDumpInfoImpl() const override
+        {
+            StageDumpInfo info;
+            info.addScalarInt("rocm_retained_prefill_ple", 1);
+            return info;
+        }
+
+    private:
+        void validateStorage(void *stream) const
+        {
+            if (!admission_ || !workspace_ || workspace_->id() != workspace_id_ ||
+                prepared_stream_ != stream || !scratch_ ||
+                scratch_->data() != admission_->invocation.scratch)
+                throw std::logic_error("RetainedROCmPrefillPLE workspace/stream identity changed");
+            for (const auto &in : inputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*in.lease, *in.tensor, device(), in.offset + in.bytes);
+            for (const auto &out : outputs_)
+                TransferEngine::instance().requireCapturedDeviceStorage(*out.lease, *out.tensor, device(), out.offset + out.bytes);
+        }
+
+        PrefillPLEDecl decl_;
+        std::vector<BufferLeaseSlot> inputs_;
+        std::vector<BufferLeaseSlot> outputs_;
+        std::vector<TensorBase *> weights_;
+        std::size_t idx_emb_ = 0;
+        std::size_t idx_prior_ = 0;
+        std::size_t idx_trunk_in_ = 0;
+        std::size_t idx_ids_ = std::size_t(-1);
+        std::size_t idx_key_out_ = 0;
+        std::size_t idx_val_out_ = 0;
+        std::size_t idx_gated_out_ = 0;
+        std::size_t idx_norm_out_ = 0;
+        std::size_t idx_trunk_out_ = 0;
+        DeviceWorkspaceManager *workspace_ = nullptr;
+        std::shared_ptr<const WorkspaceBufferLease> scratch_;
+        void *prepared_stream_ = nullptr;
+        std::uint64_t workspace_id_ = 0;
+        std::optional<native::PrefillPLEAdmission> admission_;
+    };
 } // namespace
 
 bool lowerRetainedROCmPrefillQSA(
     ComputeGraph &graph,
     const std::string &layerPrefix,
-    const std::string &previousInputBoundary)
+    const std::string &previousInputBoundary,
+    bool terminalRowOnly,
+    bool *terminalRowOnlyApplied,
+    bool reserveCoresidency)
 {
+    if (terminalRowOnlyApplied) *terminalRowOnlyApplied = false;
     using Primitive = Qwen4ExpPrimitiveStage;
     const std::string qkv_name = layerPrefix + "qkv_proj";
     const std::string split_name = layerPrefix + "q_gate_split";
@@ -926,8 +1354,10 @@ bool lowerRetainedROCmPrefillQSA(
         rp.Q_out || rp.K_out || rp.operand_set != RoPEOperandSet::QueryAndOptionalKey ||
         !prep || !prep->rowParameters || rprep.rowCapacity != M ||
         !kva.kv_cache || !kva.kv_cache->isGraphCaptureReady() ||
-        kva.kv_cache->k_precision() != ActivationPrecision::FP16 ||
-        kva.kv_cache->v_precision() != ActivationPrecision::FP16 ||
+        !((kva.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::FP16) ||
+          (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1 &&
+           kva.kv_cache->v_precision() == ActivationPrecision::Q8_1)) ||
         kva.num_tokens != M || kva.batch_size != 1 ||
         kva.append_semantics != KVCacheAppendSemantics::Standard ||
         qkv.n_k != kva.kv_cache->local_n_kv_heads() * kHeadDim ||
@@ -935,6 +1365,7 @@ bool lowerRetainedROCmPrefillQSA(
         !kva.kv_cache->mutableDeviceRingHeadPtr(kva.layer_idx, kva.seq_idx) ||
         !kva.kv_cache->mutableDeviceCachedTokenCountPtr(kva.layer_idx, kva.seq_idx) ||
         kp.m != M || kp.n != 128 || kp.k != H || kp.bias || kp.bias_tensor ||
+        kp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         !kp.prepared_store || !kp.prepared_ref || !kp.C || !kp.c_buffer_id || kp.A != qkv.input)
     {
         LOG_DEBUG("[RetainedROCmPrefillQSA] " << layerPrefix << " param guard skipped lowering");
@@ -945,6 +1376,7 @@ bool lowerRetainedROCmPrefillQSA(
     {
         const auto &qp = query_stage->getParams();
         if (qp.m != M || qp.n != 512 || qp.k != H || qp.bias || qp.bias_tensor ||
+            qp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
             !qp.prepared_store || !qp.prepared_ref || !qp.C || !qp.c_buffer_id || qp.A != qkv.input)
             return false;
     }
@@ -991,6 +1423,7 @@ bool lowerRetainedROCmPrefillQSA(
     const auto &up = up_stage->getParams();
 
     if (norm_stage->getParams().rows.capacity != M ||
+        dp.quantized_operand_precision != QuantizedActivationOperandPrecision::SingleQ8 ||
         up.quantized_operand_precision != QuantizedActivationOperandPrecision::TwoTermQ8 ||
         !up.hc_residual_down.has_value() ||
         dp.m != M || up.m != M || dp.n <= 0 || (dp.n % 32) != 0 ||
@@ -1059,6 +1492,187 @@ bool lowerRetainedROCmPrefillQSA(
         }
     }
 
+    // Enable K4a Direct-to-FP16 KV staging (36 -> 6 GiB) iff kv_append consumes qkv's local K/V
+    // directly and no external node outside this lowered region consumes K_PROJ/V_PROJ from it.
+    bool direct_fp16_kv_only = (kva.K == qkv.output_k && kva.V == qkv.output_v &&
+                                (!rp.K || rp.K == qkv.output_k));
+    if (direct_fp16_kv_only)
+    {
+        std::vector<std::string> member_names;
+        if (!region.previous_write.empty()) member_names.push_back(region.previous_write);
+        member_names.push_back(region.branch_norm);
+        member_names.push_back(region.down);
+        member_names.push_back(region.up);
+        member_names.push_back(region.read);
+        if (!region.injection.empty()) member_names.push_back(region.injection);
+        member_names.push_back(qkv_name);
+        member_names.push_back(split_name);
+        if (q_norm_stage) member_names.push_back(q_norm_name);
+        if (k_norm_stage) member_names.push_back(k_norm_name);
+        member_names.push_back(rope_name);
+        member_names.push_back(replay_name);
+        member_names.push_back(key_proj_name);
+        if (query_stage) member_names.push_back(query_proj_name);
+        member_names.push_back(kv_append_name);
+
+        const auto isMember = [&](const std::string &nm) {
+            return std::find(member_names.begin(), member_names.end(), nm) != member_names.end();
+        };
+        const BufferId k_buf = *qkv.output_k_buffer_id;
+        const BufferId v_buf = *qkv.output_v_buffer_id;
+        bool seen_region = false;
+        bool k_live = true;
+        bool v_live = true;
+        for (const auto &node_name : graph.getExecutionOrder())
+        {
+            if (isMember(node_name))
+            {
+                seen_region = true;
+                continue;
+            }
+            if (!seen_region || (!k_live && !v_live)) continue;
+            const auto *node = graph.getNode(node_name);
+            if (!node || !node->stage) continue;
+            const auto contract = node->stage->bufferContract();
+            auto containsBuf = [](const auto &views, BufferId id) {
+                return std::any_of(views.begin(), views.end(), [&](const auto &view) {
+                    return view.id == id;
+                });
+            };
+            const bool reads_k = containsBuf(contract.inputs, k_buf) || containsBuf(contract.inouts, k_buf);
+            const bool reads_v = containsBuf(contract.inputs, v_buf) || containsBuf(contract.inouts, v_buf);
+            if ((k_live && reads_k) || (v_live && reads_v))
+            {
+                direct_fp16_kv_only = false;
+                break;
+            }
+            if (containsBuf(contract.outputs, k_buf)) k_live = false;
+            if (containsBuf(contract.outputs, v_buf)) v_live = false;
+        }
+    }
+
+    // Enable exact 4-token linear commutation pre-pooling for floating qsa_key iff
+    // qsa_indexer is an ordinary FP32 single-request stage without RetainCandidates
+    // and no external stage other than qsa_indexer / qsa_commit_partial reads rawKey.
+    const std::string indexer_name = layerPrefix + "qsa_indexer";
+    const std::string commit_name = layerPrefix + "qsa_commit_partial";
+    const std::string retain_name = layerPrefix + "qsa_retain_candidates";
+    auto *indexer_node_mut = graph.getNode(indexer_name);
+    auto *indexer_stage_mut = indexer_node_mut
+        ? dynamic_cast<QwenSparseAttentionStage *>(indexer_node_mut->stage.get())
+        : nullptr;
+    const bool key_is_floating = kp.B != nullptr &&
+        (kp.B->native_type() == TensorType::BF16 ||
+         kp.B->native_type() == TensorType::FP16 ||
+         kp.B->native_type() == TensorType::FP32);
+    bool prepool_qsa_keys = false;
+    if (key_is_floating && indexer_stage_mut != nullptr && !graph.getNode(retain_name))
+    {
+        const auto *idx_op = std::get_if<QwenSparseAttentionStage::Indexer>(
+            &indexer_stage_mut->getParams().operation);
+        if (idx_op && !idx_op->transactionPrior.has_value() &&
+            idx_op->representation == qwen4exp::QwenSparseScalar::FP32 &&
+            idx_op->rawKey.tensor == kp.C && idx_op->rawKey.buffer == *kp.c_buffer_id &&
+            idx_op->rawKey.byteOffset == 0)
+        {
+            prepool_qsa_keys = true;
+            const BufferId raw_key_buf = *kp.c_buffer_id;
+            bool seen_key_proj = false;
+            for (const auto &node_name : graph.getExecutionOrder())
+            {
+                if (node_name == key_proj_name) { seen_key_proj = true; continue; }
+                if (!seen_key_proj) continue;
+                if (node_name == indexer_name || node_name == commit_name) continue;
+                const auto *node = graph.getNode(node_name);
+                if (!node || !node->stage) continue;
+                const auto contract = node->stage->bufferContract();
+                auto containsBuf = [](const auto &views, BufferId id) {
+                    return std::any_of(views.begin(), views.end(), [&](const auto &view) {
+                        return view.id == id;
+                    });
+                };
+                if (containsBuf(contract.inputs, raw_key_buf) || containsBuf(contract.inouts, raw_key_buf))
+                {
+                    prepool_qsa_keys = false;
+                    break;
+                }
+                if (containsBuf(contract.outputs, raw_key_buf))
+                    break;
+            }
+        }
+    }
+
+    // Pre-check Post-Attention lowering eligibility + Track 31B terminal-row-only lightcone qualification
+    // BEFORE lowering Pre-Attention so Pre, Indexer, Attention, Post, and wo_allreduce commit atomically!
+    const auto *gate_node = graph.getNode(gate_name);
+    const auto *wo_node = graph.getNode(wo_name);
+    const auto *gate_stage = gate_node ? dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get()) : nullptr;
+    const auto *wo_stage = wo_node ? dynamic_cast<const GEMMStage *>(wo_node->stage.get()) : nullptr;
+    bool post_eligible = false;
+    if (gate_stage && wo_stage)
+    {
+        const auto &gp = gate_stage->getParams();
+        const auto &wp = wo_stage->getParams();
+        post_eligible = (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % 64) == 0 &&
+            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
+            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
+            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
+            wp.quantized_operand_precision == QuantizedActivationOperandPrecision::SingleQ8 &&
+            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
+            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
+            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false));
+    }
+
+    const std::string attention_name = layerPrefix + "attention";
+    const std::string wo_allreduce_name = layerPrefix + "wo_allreduce";
+    const std::string trim_attn_name = layerPrefix + "trim_attn_stage";
+    auto *attention_node_mut = graph.getNode(attention_name);
+    auto *attention_stage_mut = attention_node_mut
+        ? dynamic_cast<QwenSparseAttentionStage *>(attention_node_mut->stage.get())
+        : nullptr;
+    auto *wo_allreduce_node_mut = graph.getNode(wo_allreduce_name);
+    auto *wo_allreduce_stage_mut = wo_allreduce_node_mut
+        ? dynamic_cast<TPAllreduceStage *>(wo_allreduce_node_mut->stage.get())
+        : nullptr;
+
+    bool use_terminal_row_only = false;
+    if (terminalRowOnly && post_eligible && indexer_stage_mut != nullptr &&
+        attention_stage_mut != nullptr && !graph.getNode(retain_name) &&
+        graph.getNode(trim_attn_name) != nullptr && M > 16)
+    {
+        const auto *idx_op = std::get_if<QwenSparseAttentionStage::Indexer>(
+            &indexer_stage_mut->getParams().operation);
+        const auto *attn_op = std::get_if<QwenSparseAttentionStage::SelectedAttention>(
+            &attention_stage_mut->getParams().operation);
+        const bool ar_ok = (!wo_allreduce_node_mut) ||
+            (wo_allreduce_stage_mut != nullptr &&
+             wo_allreduce_stage_mut->params().sidebands.empty() &&
+             wo_allreduce_stage_mut->params().sideband_workspace_bindings.empty() &&
+             !wo_allreduce_stage_mut->params().request_rows &&
+             wo_allreduce_stage_mut->params().count == static_cast<std::size_t>(M) * static_cast<std::size_t>(H));
+        if (idx_op && !idx_op->transactionPrior.has_value() &&
+            attn_op &&
+            attn_op->arithmetic == qwen4exp::QwenSparseAttentionArithmetic::TileFP16WithFP32Totals &&
+            !attn_op->native.keyPolicy.transformsOnRead() &&
+            attn_op->native.cache.k_precision() == ActivationPrecision::FP16 &&
+            attn_op->native.cache.v_precision() == ActivationPrecision::FP16 &&
+            attn_op->queryHeads > 0 && ar_ok)
+        {
+            use_terminal_row_only = true;
+        }
+    }
+
+    if (kva.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+    {
+        kva.kv_cache->configureQ81KeyCachePolicy({
+            .encoding = rp.skip_k
+                            ? attention::AttentionKeyCacheEncoding::PreRotaryDeviceTransform
+                            : attention::AttentionKeyCacheEncoding::PostRotary,
+            .rope_theta = rp.theta_base,
+            .partial_rotary_factor = rp.partial_rotary_factor,
+        });
+    }
+
     // Lower Pre-Attention megakernel (15 stages -> 1 persistent cooperative megakernel!)
     PrefillQSAPreDecl pre_decl{
         .device = dev,
@@ -1083,6 +1697,10 @@ bool lowerRetainedROCmPrefillQSA(
         .kv_append = kva,
         .key_proj = kp,
         .query_proj = query_stage ? std::optional{query_stage->getParams()} : std::nullopt,
+        .direct_fp16_kv_only = direct_fp16_kv_only,
+        .prepool_qsa_keys = prepool_qsa_keys,
+        .terminal_row_only = use_terminal_row_only,
+        .reserve_coresidency = reserveCoresidency,
     };
 
     const auto post_live_rows_input = pre_decl.hc_rows.liveRows;
@@ -1115,6 +1733,8 @@ bool lowerRetainedROCmPrefillQSA(
                 .terminal = pre_terminal,
                 .replacement = std::make_unique<RetainedROCmPrefillQSAPreStage>(std::move(pre_decl)),
             });
+            if (prepool_qsa_keys && indexer_stage_mut)
+                indexer_stage_mut->enablePrepooledRawKeys();
             pre_lowered = true;
         }
         catch (const std::exception &e)
@@ -1125,58 +1745,183 @@ bool lowerRetainedROCmPrefillQSA(
     }
 
     // Lower Post-Attention megakernel (attn_output_gate + wo_proj -> 1 persistent cooperative megakernel!)
-    const auto *gate_node = graph.getNode(gate_name);
-    const auto *wo_node = graph.getNode(wo_name);
-    const auto *gate_stage = gate_node ? dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get()) : nullptr;
-    const auto *wo_stage = wo_node ? dynamic_cast<const GEMMStage *>(wo_node->stage.get()) : nullptr;
-    if (gate_stage && wo_stage)
+    bool post_lowered = false;
+    if (post_eligible)
     {
         const auto &gp = gate_stage->getParams();
         const auto &wp = wo_stage->getParams();
-        if (gp.seq_len == M && gp.feature_dim > 0 && (gp.feature_dim % 64) == 0 &&
-            gp.input && gp.input == gp.output && gp.input_buffer_id && gp.output_buffer_id &&
-            *gp.input_buffer_id == *gp.output_buffer_id && gp.gate && gp.gate_buffer_id &&
-            wp.m == M && wp.n == H && wp.k == gp.feature_dim && wp.A == gp.output &&
-            !wp.bias && !wp.bias_tensor && wp.alpha == 1.0f && wp.beta == 0.0f &&
-            wp.prepared_store && wp.prepared_ref && wp.C && wp.c_buffer_id &&
-            isEngineSupported(wp.prepared_store, wp.prepared_ref, std::nullopt, wp.B, dev, H, gp.feature_dim, false))
+        PrefillQSAPostDecl post_decl{
+            .device = dev,
+            .terminal_name = wo_name,
+            .row_capacity = M,
+            .hidden = H,
+            .feature_dim = gp.feature_dim,
+            .live_rows_input = post_live_rows_input,
+            .live_rows_fallback = post_live_rows_fallback,
+            .gate = gp,
+            .wo = wp,
+            .terminal_row_only = use_terminal_row_only,
+            .reserve_coresidency = reserveCoresidency,
+        };
+        GraphComposer composer(graph);
+        GraphNodeRef post_terminal = composer.ref(wo_name);
+        std::vector<GraphNodeRef> post_members{composer.ref(gate_name), post_terminal};
+        try
         {
-            PrefillQSAPostDecl post_decl{
-                .device = dev,
-                .terminal_name = wo_name,
-                .row_capacity = M,
-                .hidden = H,
-                .feature_dim = gp.feature_dim,
-                .live_rows_input = post_live_rows_input,
-                .live_rows_fallback = post_live_rows_fallback,
-                .gate = gp,
-                .wo = wp,
-            };
-            GraphComposer composer(graph);
-            GraphNodeRef post_terminal = composer.ref(wo_name);
-            std::vector<GraphNodeRef> post_members{composer.ref(gate_name), post_terminal};
-            try
-            {
-                (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
-                    .members = std::move(post_members),
-                    .terminal = post_terminal,
-                    .replacement = std::make_unique<RetainedROCmPrefillQSAPostStage>(std::move(post_decl)),
-                });
-            }
-            catch (...)
-            {
-                // Leave Post-Attention stages untouched if region contract rejects lowering.
-            }
+            (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+                .members = std::move(post_members),
+                .terminal = post_terminal,
+                .replacement = std::make_unique<RetainedROCmPrefillQSAPostStage>(std::move(post_decl)),
+            });
+            post_lowered = true;
+        }
+        catch (...)
+        {
+            if (use_terminal_row_only)
+                throw std::logic_error("[RetainedROCmPrefillQSA] Track 31B terminal-row-only post lowering failed after pre commit");
         }
     }
 
+    if (use_terminal_row_only && post_lowered)
+    {
+        indexer_stage_mut->enableTerminalRowOnly();
+        attention_stage_mut->enableTerminalRowOnly();
+        if (wo_allreduce_node_mut && wo_allreduce_stage_mut)
+        {
+            TPAllreduceStage::Params ar_params = wo_allreduce_stage_mut->params();
+            ar_params.count = static_cast<std::size_t>(H);
+            ar_params.live_rows.reset();
+            wo_allreduce_node_mut->stage = std::make_unique<TPAllreduceStage>(std::move(ar_params));
+        }
+        if (terminalRowOnlyApplied) *terminalRowOnlyApplied = true;
+    }
+
     return pre_lowered;
+}
+
+bool lowerRetainedROCmPrefillPLE(
+    ComputeGraph &graph,
+    const std::string &plePrefix,
+    bool reserveCoresidency)
+{
+    using Primitive = Qwen4ExpPrimitiveStage;
+    const std::string hash_name = plePrefix + "hash";
+    const std::string key_name = plePrefix + "key";
+    const std::string val_name = plePrefix + "value";
+    const std::string key_norm_name = plePrefix + "key_norm";
+    const std::string query_norm_name = plePrefix + "query_norm";
+    const std::string gate_name = plePrefix + "gate";
+    const std::string conv_norm_name = plePrefix + "conv_norm";
+    const std::string conv_name = plePrefix + "convolution";
+
+    auto getStage = [&](const std::string &n) -> const IComputeStage * {
+        const auto *node = graph.getNode(n);
+        return node ? node->stage.get() : nullptr;
+    };
+    const auto *key_st = dynamic_cast<const GEMMStage *>(getStage(key_name));
+    const auto *val_st = dynamic_cast<const GEMMStage *>(getStage(val_name));
+    const auto *kn_st = dynamic_cast<const Primitive *>(getStage(key_norm_name));
+    const auto *qn_st = dynamic_cast<const Primitive *>(getStage(query_norm_name));
+    const auto *gate_st = dynamic_cast<const Primitive *>(getStage(gate_name));
+    const auto *cn_st = dynamic_cast<const Primitive *>(getStage(conv_norm_name));
+    const auto *conv_st = dynamic_cast<const Primitive *>(getStage(conv_name));
+    if (!key_st || !val_st || !kn_st || !qn_st || !gate_st || !cn_st || !conv_st)
+        return false;
+
+    const auto &kp = key_st->getParams();
+    const auto &vp = val_st->getParams();
+    const auto *kn_op = std::get_if<Primitive::BranchRMSNorm>(&kn_st->getParams().operation);
+    const auto *qn_op = std::get_if<Primitive::BranchRMSNorm>(&qn_st->getParams().operation);
+    const auto *gate_op = std::get_if<Primitive::PLEGate>(&gate_st->getParams().operation);
+    const auto *cn_op = std::get_if<Primitive::BranchRMSNorm>(&cn_st->getParams().operation);
+    const auto *conv_op = std::get_if<Primitive::PLEConv>(&conv_st->getParams().operation);
+    if (!kn_op || !qn_op || !gate_op || !cn_op || !conv_op)
+        return false;
+
+    const DeviceId dev = kp.device_id;
+    const int M = kp.m;
+    const int H = kp.k;
+    if (!dev.is_rocm() || M <= 1 || H <= 0 || (H % 64) != 0 ||
+        kp.n != 4 * H || vp.m != M || vp.n != H || vp.k != H ||
+        kp.A != vp.A || !kp.a_buffer_id || !vp.a_buffer_id || *kp.a_buffer_id != *vp.a_buffer_id ||
+        !kp.c_buffer_id || !vp.c_buffer_id ||
+        !kp.prepared_store || !kp.prepared_ref || !vp.prepared_store || !vp.prepared_ref ||
+        kp.force_decode_equivalent_verifier_prefill || vp.force_decode_equivalent_verifier_prefill ||
+        kp.bias || kp.bias_tensor || vp.bias || vp.bias_tensor ||
+        kp.alpha != 1.0f || kp.beta != 0.0f || vp.alpha != 1.0f || vp.beta != 0.0f ||
+        kn_op->hidden != H || qn_op->hidden != H || gate_op->hidden != H ||
+        cn_op->hidden != H || conv_op->channels != 4 * H ||
+        kn_op->epsilon != qn_op->epsilon || kn_op->epsilon != cn_op->epsilon ||
+        conv_op->residual.tensor != conv_op->output.tensor ||
+        conv_op->residual.buffer != conv_op->output.buffer ||
+        conv_op->residual.byteOffset != conv_op->output.byteOffset ||
+        qn_op->input.tensor != conv_op->residual.tensor ||
+        qn_op->input.buffer != conv_op->residual.buffer ||
+        !isEngineSupported(kp.prepared_store, kp.prepared_ref, std::nullopt, kp.B, dev, 4 * H, H, true) ||
+        !isEngineSupported(vp.prepared_store, vp.prepared_ref, std::nullopt, vp.B, dev, H, H, true))
+        return false;
+
+    std::optional<Qwen4ExpIntBinding> ngram_ids;
+    if (const auto *hash_st = dynamic_cast<const Primitive *>(getStage(hash_name)))
+    {
+        if (const auto *hash_op = std::get_if<Primitive::NgramHash>(&hash_st->getParams().operation))
+            ngram_ids = hash_op->outputWords;
+    }
+
+    PrefillPLEDecl decl{
+        .device = dev,
+        .terminal_name = conv_name,
+        .row_capacity = M,
+        .hidden = H,
+        .eps = kn_op->epsilon,
+        .rows = conv_st->getParams().rows,
+        .ngram_ids = ngram_ids,
+        .key_proj = kp,
+        .value_proj = vp,
+        .key_norm = *kn_op,
+        .query_norm = *qn_op,
+        .gate = *gate_op,
+        .conv_norm = *cn_op,
+        .conv = *conv_op,
+        .reserve_coresidency = reserveCoresidency,
+    };
+
+    GraphComposer composer(graph);
+    GraphNodeRef terminal = composer.ref(conv_name);
+    std::vector<GraphNodeRef> members{
+        composer.ref(key_name),
+        composer.ref(val_name),
+        composer.ref(key_norm_name),
+        composer.ref(query_norm_name),
+        composer.ref(gate_name),
+        composer.ref(conv_norm_name),
+        terminal,
+    };
+    try
+    {
+        (void)lowerLocalMegakernelRegion(graph, LocalMegakernelRegionSpec{
+            .members = std::move(members),
+            .terminal = terminal,
+            .replacement = std::make_unique<RetainedROCmPrefillPLEStage>(std::move(decl)),
+        });
+        return true;
+    }
+    catch (const std::exception &e)
+    {
+        LOG_WARN("[RetainedROCmPrefillPLE] " << plePrefix << " lowering exception: " << e.what());
+        return false;
+    }
 }
 } // namespace llaminar2
 #else
 namespace llaminar2
 {
-bool lowerRetainedROCmPrefillQSA(ComputeGraph &, const std::string &, const std::string &)
+bool lowerRetainedROCmPrefillQSA(ComputeGraph &, const std::string &, const std::string &, bool, bool *applied, bool)
+{
+    if (applied) *applied = false;
+    return false;
+}
+bool lowerRetainedROCmPrefillPLE(ComputeGraph &, const std::string &, bool)
 {
     return false;
 }

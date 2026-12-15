@@ -81,6 +81,7 @@
 
 #include "../../../backends/cuda/CUDAGraphCapture.h"
 #include "../../attention/AttentionDeviceParams.h"
+#include "../../common/KVHadamardQ81Contract.h"
 #include "CUDAFlashAttentionLaunchPolicy.h"
 #include "CUDAFlashAttentionHardware.h"
 #include "../../../tensors/TensorType.h"
@@ -1756,7 +1757,8 @@ namespace
         int max_num_splits,
         int kv_len,
         int min_kv_per_split,
-        const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params)
+        const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params,
+        llaminar2::kv_hadamard::KVHadamardBasis v_basis = llaminar2::kv_hadamard::KVHadamardBasis::None)
     {
         const int head_idx = blockIdx.x;
         const int batch_idx = blockIdx.y;
@@ -1774,7 +1776,8 @@ namespace
             (batch_idx * n_heads + head_idx) * max_num_splits;
 
         __shared__ float global_l;
-        __shared__ float split_scales[32];
+        __shared__ float split_scales[llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits];
+        __shared__ float hadamard_head[256];
 
         if (tid == 0)
         {
@@ -1796,6 +1799,25 @@ namespace
 
         float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
         float *O_out = O + (batch_idx * n_heads + head_idx) * head_dim;
+        if (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
+        {
+            float out_val = 0.0f;
+            if (tid < head_dim)
+            {
+                float O_sum = 0.0f;
+                for (int s = 0; s < row_num_splits; s++)
+                {
+                    const float *O_s = O_partial + (base_idx + s) * head_dim;
+                    O_sum += split_scales[s] * O_s[tid];
+                }
+                out_val = O_sum * inv_l;
+            }
+            out_val = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(
+                out_val, hadamard_head, tid, head_dim, v_basis, 0);
+            if (tid < head_dim)
+                O_out[tid] = out_val;
+            return;
+        }
         const int output_begin =
             (head_dim * output_tile) / output_tiles;
         const int output_end =
@@ -2049,6 +2071,10 @@ namespace
     }
 
 #if LLAMINAR_CUDA_FLASH_ATTENTION_SHARD_IS(6) // decode/parameter shard
+#include "CUDAFlashAttentionDecodeGQA.cuh"
+#endif
+
+#if LLAMINAR_CUDA_FLASH_ATTENTION_SHARD_IS(6) // decode/parameter shard
     /**
      * @brief Reduce grouped verifier partials with each row's serial split count.
      *
@@ -2083,7 +2109,7 @@ namespace
             (verifier_row * n_heads + head_idx) * max_num_splits;
 
         __shared__ float global_l;
-        __shared__ float split_scales[32];
+        __shared__ float split_scales[llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits];
 
         if (tid == 0)
         {
@@ -2175,7 +2201,13 @@ namespace
      * on SM80. Splits, KV traversal and the ordered warp fold are unchanged.
      */
     template <int HeadDim>
-    __global__ __launch_bounds__(256, HeadDim == 256 ? 3 : 4) void flash_decoding_q8kv_kernel(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    // sm_80 ptxas allocates ~2-4 more registers than sm_86..121 for flash_decoding_q8kv_kernel.
+    __global__ __launch_bounds__(256, HeadDim >= 192 ? 2 : 3)
+#else
+    __global__ __launch_bounds__(256, HeadDim == 256 ? 3 : 4)
+#endif
+    void flash_decoding_q8kv_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K_cache,
         const void *__restrict__ V_cache,
@@ -2189,7 +2221,9 @@ namespace
         float softmax_scale,
         const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params,
         int head_start = 0,
-        int gqa_n_rep = 0)
+        int gqa_n_rep = 0,
+        llaminar2::kv_hadamard::KVHadamardBasis k_basis = llaminar2::kv_hadamard::KVHadamardBasis::None,
+        int rotary_dim = 0)
     {
         static_assert(HeadDim > 0 && HeadDim <= 256 && HeadDim % 32 == 0);
         constexpr int head_dim = HeadDim;
@@ -2201,10 +2235,14 @@ namespace
 
         int kv_stride = kv_len;
         int kv_len_runtime = kv_len;
+        int ring_row_origin = 0;
+        int ring_row_capacity = 0;
         if (device_params)
         {
             kv_len_runtime = device_params->kv_len;
             kv_stride = device_params->kv_stride;
+            ring_row_origin = device_params->ring_row_origin;
+            ring_row_capacity = device_params->ring_row_capacity;
         }
 
         const int head_idx = blockIdx.x;
@@ -2240,11 +2278,20 @@ namespace
 
         extern __shared__ char smem[];
         float *Q_shared = reinterpret_cast<float *>(smem);
+        __shared__ float block_m[8];
+        __shared__ float block_l[8];
+        __shared__ float block_O[8 * 256];
 
         const float *Q_ptr = Q + (batch_idx * n_heads + head_idx) * head_dim;
-        for (int d = tid; d < head_dim; d += num_threads)
+        float q_tid = (tid < head_dim) ? Q_ptr[tid] : 0.0f;
+        if (k_basis != llaminar2::kv_hadamard::KVHadamardBasis::None)
         {
-            Q_shared[d] = Q_ptr[d];
+            q_tid = llaminar2::kv_hadamard::applyForwardHadamardBlockCoop(
+                q_tid, block_O, tid, head_dim, k_basis, rotary_dim);
+        }
+        if (tid < head_dim)
+        {
+            Q_shared[tid] = q_tid;
         }
         __syncthreads();
 
@@ -2264,9 +2311,12 @@ namespace
 
         for (int kv_pos = kv_start + warp_id; kv_pos < kv_end; kv_pos += num_warps)
         {
+            const int phys_pos = (ring_row_capacity > 0)
+                                     ? ((ring_row_origin + kv_pos) % ring_row_capacity)
+                                     : kv_pos;
             // K dot product: inline Q8_1 dequant
             const GpuQ8_1BlockInline *Kq = reinterpret_cast<const GpuQ8_1BlockInline *>(
-                K_base + kv_pos * row_byte_stride);
+                K_base + static_cast<size_t>(phys_pos) * row_byte_stride);
 
             float partial_dot = 0.0f;
             // Expose a bounded number of independent key loads. Full unroll
@@ -2292,7 +2342,7 @@ namespace
 
             // V accumulation: inline Q8_1 dequant
             const GpuQ8_1BlockInline *Vq = reinterpret_cast<const GpuQ8_1BlockInline *>(
-                V_base + kv_pos * row_byte_stride);
+                V_base + static_cast<size_t>(phys_pos) * row_byte_stride);
 
 #pragma unroll
             for (int o_idx = 0; o_idx < MAX_DIMS_PER_LANE; ++o_idx)
@@ -2310,9 +2360,6 @@ namespace
         }
 
         // Inter-warp reduction (identical to FP32/FP16 variants)
-        __shared__ float block_m[8];
-        __shared__ float block_l[8];
-        __shared__ float block_O[8 * 256];
 
         if (lane_id == 0)
         {
@@ -2800,6 +2847,66 @@ __global__ void dequant_q8_1_to_fp32_kernel(const GpuQ8_1Block *__restrict__ src
     float scale = __half2float(h_scale);
 
     dst[row * cols + col] = scale * static_cast<float>(blk.qs[elem_idx]);
+}
+
+/** @brief Dequantize Hadamard-rotated Q8_1 heads to spatial FP32 (applying inverse Hadamard R^T). */
+__global__ void dequant_q8_1_to_fp32_hadamard_kernel(
+    const GpuQ8_1Block *__restrict__ src,
+    float *__restrict__ dst,
+    int total_heads,
+    int head_dim,
+    llaminar2::kv_hadamard::KVHadamardBasis basis,
+    int rotary_dim)
+{
+    __shared__ float s_head[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim)
+        return;
+    const int bph = head_dim / 32;
+    const int blk_in_head = tid >> 5;
+    const int lane = tid & 31;
+    for (int head_idx = static_cast<int>(blockIdx.x);
+         head_idx < total_heads;
+         head_idx += static_cast<int>(gridDim.x))
+    {
+        const GpuQ8_1Block &blk = src[static_cast<size_t>(head_idx) * bph + blk_in_head];
+        __half h_scale;
+        memcpy(&h_scale, &blk.d, sizeof(__half));
+        float val = __half2float(h_scale) * static_cast<float>(blk.qs[lane]);
+        val = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(val, s_head, tid, head_dim, basis, rotary_dim);
+        dst[static_cast<size_t>(head_idx) * head_dim + tid] = val;
+    }
+}
+
+/** @brief Dynamic Hadamard-aware Q8_1->FP32 dequantization reading live kv_len from device_params. */
+__global__ void dequant_q8_1_to_fp32_hadamard_dynamic_kernel(
+    const GpuQ8_1Block *__restrict__ src,
+    float *__restrict__ dst,
+    int heads_per_row,
+    int head_dim,
+    llaminar2::kv_hadamard::KVHadamardBasis basis,
+    int rotary_dim,
+    const llaminar2::attention::AttentionDeviceParams *__restrict__ device_params)
+{
+    __shared__ float s_head[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= head_dim)
+        return;
+    const int total_heads = device_params->kv_len * heads_per_row;
+    const int bph = head_dim / 32;
+    const int blk_in_head = tid >> 5;
+    const int lane = tid & 31;
+    for (int head_idx = static_cast<int>(blockIdx.x);
+         head_idx < total_heads;
+         head_idx += static_cast<int>(gridDim.x))
+    {
+        const GpuQ8_1Block &blk = src[static_cast<size_t>(head_idx) * bph + blk_in_head];
+        __half h_scale;
+        memcpy(&h_scale, &blk.d, sizeof(__half));
+        float val = __half2float(h_scale) * static_cast<float>(blk.qs[lane]);
+        val = llaminar2::kv_hadamard::applyInverseHadamardBlockCoop(val, s_head, tid, head_dim, basis, rotary_dim);
+        dst[static_cast<size_t>(head_idx) * head_dim + tid] = val;
+    }
 }
 
 /**
@@ -3974,7 +4081,8 @@ static int nativeKVDecodeLaunch(
     if (!Q || !K || !V || !O || !O_partial || !m_partial || !l_partial ||
         !stream || total_rows <= 0 || query_rows <= 0 || kv_len <= 0 ||
         n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 ||
-        num_splits <= 0 || num_splits > 32 ||
+        num_splits <= 0 ||
+        num_splits > llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits ||
         (row_local && (!device_params || total_rows >
             llaminar2::attention::kMaxGroupedVerifierAttentionRows)))
         return -1;
@@ -3983,14 +4091,62 @@ static int nativeKVDecodeLaunch(
 
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
-    const dim3 phase_grid(n_heads, num_splits, total_rows);
-    flash_decoding_nativekv_kernel<KV_TYPE, ROW_MODE>
-        <<<phase_grid, 256, head_dim * sizeof(float), cuda_stream>>>(
-            Q, static_cast<const NativeKVElement<KV_TYPE> *>(K),
-            static_cast<const NativeKVElement<KV_TYPE> *>(V),
-            O_partial, m_partial, l_partial, kv_len, n_heads, n_kv_heads,
-            head_dim, num_splits, scale, device_params, query_rows,
-            head_start, gqa_n_rep);
+    const bool aligned_16b =
+        ((reinterpret_cast<uintptr_t>(K) | reinterpret_cast<uintptr_t>(V)) & 0xFu) == 0u;
+    const bool use_gqa_kernel =
+        aligned_16b && (head_dim == 64 || head_dim == 128 || head_dim == 256);
+    if (use_gqa_kernel)
+    {
+        const int gqa_sub =
+            llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
+                n_heads, n_kv_heads, num_splits, head_start, gqa_n_rep);
+        const bool use_tc_sm80 =
+            (KV_TYPE != NativeKVType::FP32) &&
+            (llaminar2::cuda::fa2_policy::bindCUDAFA2Hardware(
+                 llaminar2::cudaHardwareMetadata().at(device_idx))
+                 .sm_major >= 8);
+        constexpr int row_mode =
+            (ROW_MODE == FlashDecodeRowMode::OrdinaryBatch)
+                ? 0
+                : (ROW_MODE == FlashDecodeRowMode::SharedKVVerifier ? 1 : 2);
+        const auto *k_typed = static_cast<const NativeKVElement<KV_TYPE> *>(K);
+        const auto *v_typed = static_cast<const NativeKVElement<KV_TYPE> *>(V);
+        if (head_dim == 256)
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 256>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
+        }
+        else if (head_dim == 128)
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 128>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
+        }
+        else
+        {
+            launchGQADecodeBySubgroup<KV_TYPE, 64>(
+                gqa_sub, row_mode, n_heads, n_kv_heads, num_splits, total_rows,
+                query_rows, kv_len, scale, Q, k_typed, v_typed,
+                O_partial, m_partial, l_partial, device_params,
+                head_start, gqa_n_rep, use_tc_sm80, cuda_stream);
+        }
+    }
+    else
+    {
+        const dim3 phase_grid(n_heads, num_splits, total_rows);
+        flash_decoding_nativekv_kernel<KV_TYPE, ROW_MODE>
+            <<<phase_grid, 256, head_dim * sizeof(float), cuda_stream>>>(
+                Q, static_cast<const NativeKVElement<KV_TYPE> *>(K),
+                static_cast<const NativeKVElement<KV_TYPE> *>(V),
+                O_partial, m_partial, l_partial, kv_len, n_heads, n_kv_heads,
+                head_dim, num_splits, scale, device_params, query_rows,
+                head_start, gqa_n_rep);
+    }
     // Surface a failed producer before submitting its dependent reduction.
     if (cudaGetLastError() != cudaSuccess)
         return -1;
@@ -4567,6 +4723,134 @@ extern "C"
      * Q8_1 blocks and dequantized inline in the attention inner loop,
      * eliminating the separate dequant kernel and FP32 workspace buffers.
      */
+    int cudaFlashAttn_decode_q8_1_hadamard(
+        const float *Q, const void *K_cache_q8, const void *V_cache_q8, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len,
+        int n_heads, int n_kv_heads, int head_dim,
+        int num_splits,
+        const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream,
+        int device_idx,
+        int head_start,
+        int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim)
+    {
+        // Each public width maps to a compiled accumulator geometry; reject
+        // malformed block geometry before either captured phase is submitted.
+        if (!stream || head_dim <= 0 || head_dim > 256 || head_dim % 32 != 0)
+            return -1;
+        const auto k_basis = static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(k_basis_raw);
+        const auto v_basis = static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(v_basis_raw);
+        if (!llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(k_basis, head_dim, rotary_dim) ||
+            !llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(v_basis, head_dim, 0))
+            return -1;
+        if (cudaSetDevice(device_idx) != cudaSuccess)
+            return -1;
+        cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+
+        float softmax_scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+
+        // Phase 1: Compute partial attention per split (Q8_1 KV, fused dequant)
+        {
+            const uintptr_t kv_ptr_bits =
+                reinterpret_cast<uintptr_t>(K_cache_q8) | reinterpret_cast<uintptr_t>(V_cache_q8);
+            const bool q81_tc_aligned =
+                (head_dim == 64) ? ((kv_ptr_bits & 0x7u) == 0u) : ((kv_ptr_bits & 0xFu) == 0u);
+            const bool use_q81_tc =
+                q81_tc_aligned &&
+                (head_dim == 64 || head_dim == 128 || head_dim == 256) &&
+                n_heads > 0 && n_kv_heads > 0 && batch_size > 0 &&
+                num_splits > 0 &&
+                num_splits <= llaminar2::attention_workspace::kMaximumCUDAGQADecodeSplits &&
+                (llaminar2::cuda::fa2_policy::bindCUDAFA2Hardware(
+                     llaminar2::cudaHardwareMetadata().at(device_idx))
+                     .sm_major >= 8);
+
+            if (use_q81_tc)
+            {
+                const int gqa_sub =
+                    llaminar2::cuda::fa2_policy::selectGQADecodeSubgroupForSplits(
+                        n_heads, n_kv_heads, num_splits, head_start, gqa_n_rep);
+                if (head_dim == 256)
+                {
+                    launchQ81GQADecodeBySubgroup<256>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, k_basis, rotary_dim, cuda_stream);
+                }
+                else if (head_dim == 128)
+                {
+                    launchQ81GQADecodeBySubgroup<128>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, k_basis, rotary_dim, cuda_stream);
+                }
+                else
+                {
+                    launchQ81GQADecodeBySubgroup<64>(
+                        gqa_sub, n_heads, n_kv_heads, num_splits, batch_size, kv_len,
+                        softmax_scale, Q, K_cache_q8, V_cache_q8,
+                        O_partial, m_partial, l_partial, device_params,
+                        head_start, gqa_n_rep, k_basis, rotary_dim, cuda_stream);
+                }
+            }
+            else
+            {
+                dim3 grid(n_heads, num_splits, batch_size);
+                int block_size = 256;
+                size_t smem_size = head_dim * sizeof(float);
+
+                const auto launch = [&]<int HeadDim>()
+                {
+                    flash_decoding_q8kv_kernel<HeadDim>
+                        <<<grid, block_size, smem_size, cuda_stream>>>(
+                            Q, K_cache_q8, V_cache_q8,
+                            O_partial, m_partial, l_partial,
+                            kv_len, n_heads, n_kv_heads,
+                            num_splits, softmax_scale, device_params,
+                            head_start, gqa_n_rep, k_basis, rotary_dim);
+                };
+                switch (head_dim)
+                {
+                case 32: launch.template operator()<32>(); break;
+                case 64: launch.template operator()<64>(); break;
+                case 96: launch.template operator()<96>(); break;
+                case 128: launch.template operator()<128>(); break;
+                case 160: launch.template operator()<160>(); break;
+                case 192: launch.template operator()<192>(); break;
+                case 224: launch.template operator()<224>(); break;
+                case 256: launch.template operator()<256>(); break;
+                }
+            }
+        }
+
+        // Phase 2: Reduce partials (and apply inverse Hadamard R^T once when v_basis != None)
+        {
+            const bool need_full_head_block =
+                (v_basis != llaminar2::kv_hadamard::KVHadamardBasis::None);
+            const int output_tiles = (!need_full_head_block && head_dim >= 256) ? 2 : 1;
+            dim3 grid(n_heads, batch_size, output_tiles);
+            const int block_size = need_full_head_block
+                                       ? head_dim
+                                       : min((head_dim + output_tiles - 1) / output_tiles, 256);
+
+            flash_decoding_reduce_fp32_kernel<<<grid, block_size, 0, cuda_stream>>>(
+                O_partial, m_partial, l_partial, O,
+                n_heads, head_dim, num_splits,
+                kv_len,
+                /*min_kv_per_split=*/16,
+                device_params,
+                v_basis);
+        }
+
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
     int cudaFlashAttn_decode_q8_1(
         const float *Q, const void *K_cache_q8, const void *V_cache_q8, float *O,
         float *O_partial, float *m_partial, float *l_partial,
@@ -4579,61 +4863,13 @@ extern "C"
         int head_start,
         int gqa_n_rep)
     {
-        // Each public width maps to a compiled accumulator geometry; reject
-        // malformed block geometry before either captured phase is submitted.
-        if (!stream || head_dim <= 0 || head_dim > 256 || head_dim % 32 != 0)
-            return -1;
-        if (cudaSetDevice(device_idx) != cudaSuccess)
-            return -1;
-        cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
-
-        float softmax_scale = 1.0f / sqrtf(static_cast<float>(head_dim));
-
-        // Phase 1: Compute partial attention per split (Q8_1 KV, fused dequant)
-        {
-            dim3 grid(n_heads, num_splits, batch_size);
-            int block_size = 256;
-            size_t smem_size = head_dim * sizeof(float);
-
-            const auto launch = [&]<int HeadDim>()
-            {
-                flash_decoding_q8kv_kernel<HeadDim>
-                    <<<grid, block_size, smem_size, cuda_stream>>>(
-                        Q, K_cache_q8, V_cache_q8,
-                        O_partial, m_partial, l_partial,
-                        kv_len, n_heads, n_kv_heads,
-                        num_splits, softmax_scale, device_params,
-                        head_start, gqa_n_rep);
-            };
-            switch (head_dim)
-            {
-            case 32: launch.template operator()<32>(); break;
-            case 64: launch.template operator()<64>(); break;
-            case 96: launch.template operator()<96>(); break;
-            case 128: launch.template operator()<128>(); break;
-            case 160: launch.template operator()<160>(); break;
-            case 192: launch.template operator()<192>(); break;
-            case 224: launch.template operator()<224>(); break;
-            case 256: launch.template operator()<256>(); break;
-            }
-        }
-
-        // Phase 2: Reduce partials (same as FP32 — operates on FP32 partials)
-        {
-            const int output_tiles = head_dim >= 256 ? 2 : 1;
-            dim3 grid(n_heads, batch_size, output_tiles);
-            const int block_size =
-                min((head_dim + output_tiles - 1) / output_tiles, 256);
-
-            flash_decoding_reduce_fp32_kernel<<<grid, block_size, 0, cuda_stream>>>(
-                O_partial, m_partial, l_partial, O,
-                n_heads, head_dim, num_splits,
-                kv_len,
-                /*min_kv_per_split=*/16,
-                device_params);
-        }
-
-        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+        return cudaFlashAttn_decode_q8_1_hadamard(
+            Q, K_cache_q8, V_cache_q8, O, O_partial, m_partial, l_partial,
+            batch_size, kv_len, n_heads, n_kv_heads, head_dim, num_splits,
+            device_params, stream, device_idx, head_start, gqa_n_rep,
+            static_cast<std::uint8_t>(llaminar2::kv_hadamard::KVHadamardBasis::None),
+            static_cast<std::uint8_t>(llaminar2::kv_hadamard::KVHadamardBasis::None),
+            0);
     }
 
     /**
@@ -5019,6 +5255,51 @@ extern "C"
             return -1;
         }
         return 0;
+    }
+
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
+        const void *src, float *dst,
+        int rows, int cols, int head_dim,
+        std::uint8_t basis_raw, int rotary_dim,
+        void *stream)
+    {
+        if (!src || !dst || rows <= 0 || cols <= 0 || head_dim <= 0)
+            return -1;
+        const auto basis = static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(basis_raw);
+        if (basis == llaminar2::kv_hadamard::KVHadamardBasis::None)
+            return cudaFlashAttn_dequant_q8_1_to_fp32(src, dst, rows, cols, stream);
+        if (!llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(basis, head_dim, rotary_dim) ||
+            head_dim > 256 || (head_dim % 32) != 0 || (cols % head_dim) != 0)
+            return -1;
+        const int total_heads = rows * (cols / head_dim);
+        const int blocks = min(total_heads, 65535);
+        cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+        dequant_q8_1_to_fp32_hadamard_kernel<<<blocks, head_dim, 0, cuda_stream>>>(
+            static_cast<const GpuQ8_1Block *>(src), dst, total_heads, head_dim, basis, rotary_dim);
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
+    }
+
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
+        const void *src, float *dst,
+        int cols, int head_dim, int max_kv_len,
+        std::uint8_t basis_raw, int rotary_dim,
+        const void *device_params, void *stream)
+    {
+        if (!src || !dst || !device_params || cols <= 0 || head_dim <= 0 || max_kv_len <= 0)
+            return -1;
+        const auto basis = static_cast<llaminar2::kv_hadamard::KVHadamardBasis>(basis_raw);
+        if (basis == llaminar2::kv_hadamard::KVHadamardBasis::None)
+            return cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(src, dst, cols, max_kv_len, device_params, stream);
+        if (!llaminar2::kv_hadamard::isValidKVHadamardBasisForGeometry(basis, head_dim, rotary_dim) ||
+            head_dim > 256 || (head_dim % 32) != 0 || (cols % head_dim) != 0)
+            return -1;
+        const int heads_per_row = cols / head_dim;
+        const int blocks = min(max_kv_len * heads_per_row, 65535);
+        cudaStream_t cuda_stream = static_cast<cudaStream_t>(stream);
+        dequant_q8_1_to_fp32_hadamard_dynamic_kernel<<<blocks, head_dim, 0, cuda_stream>>>(
+            static_cast<const GpuQ8_1Block *>(src), dst, heads_per_row, head_dim, basis, rotary_dim,
+            static_cast<const llaminar2::attention::AttentionDeviceParams *>(device_params));
+        return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
 
 #endif

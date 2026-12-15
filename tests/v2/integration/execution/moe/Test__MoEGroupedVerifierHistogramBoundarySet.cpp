@@ -348,4 +348,64 @@ namespace llaminar2::test
                 totals, topology),
             std::invalid_argument);
     }
+
+    /**
+     * @brief Fused MoE megakernels that absorb `MoERoutingStage` into a single
+     *        `MOE_EXPERT_FFN` node implementing `IMoEGroupedVerifierHistogramPublisher`
+     *        register both the routed layer and the publisher boundary across both
+     *        static (`StaticNoPublication`) and dynamic (`DeferredAcceptedRows`) modes.
+     */
+    TEST(MoEGroupedVerifierHistogramBoundarySet,
+         FusedMoEMegakernelRegistersRoutedLayerAndBoundaryForStaticAndDynamic)
+    {
+        // Static mode: absorbed router + expert FFN registers routed layer and StaticNoPublication.
+        {
+            RecordingBoundaryStage fused_static;
+            fused_static.role = MoEGroupedVerifierHistogramRole::StaticNoPublication;
+            fused_static.layer = 7;
+            fused_static.stream = nullptr;
+
+            MoEGroupedVerifierHistogramBoundarySet boundaries;
+            std::string error;
+            ASSERT_TRUE(boundaries.registerRoutedLayer(
+                fused_static.groupedVerifierHistogramLayerIndex(),
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+            ASSERT_TRUE(boundaries.registerStage(
+                &fused_static,
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+
+            MoEGroupedVerifierHistogramBoundaryResolution resolution;
+            ASSERT_TRUE(boundaries.resolve(resolution, &error)) << error;
+            EXPECT_TRUE(resolution.publishers.empty());
+            EXPECT_EQ(resolution.publication_stream, nullptr);
+        }
+
+        // Dynamic mode: absorbed router + expert FFN registers routed layer and DeferredAcceptedRows.
+        {
+            void *const stream = reinterpret_cast<void *>(uintptr_t{0xC0DE});
+            RecordingBoundaryStage fused_dynamic;
+            fused_dynamic.role = MoEGroupedVerifierHistogramRole::DeferredAcceptedRows;
+            fused_dynamic.layer = 7;
+            fused_dynamic.stream = stream;
+
+            MoEGroupedVerifierHistogramBoundarySet boundaries;
+            std::string error;
+            ASSERT_TRUE(boundaries.registerRoutedLayer(
+                fused_dynamic.groupedVerifierHistogramLayerIndex(),
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+            ASSERT_TRUE(boundaries.registerStage(
+                &fused_dynamic,
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+
+            MoEGroupedVerifierHistogramBoundaryResolution resolution;
+            ASSERT_TRUE(boundaries.resolve(resolution, &error)) << error;
+            ASSERT_EQ(resolution.publishers.size(), 1u);
+            EXPECT_EQ(resolution.publishers[0], &fused_dynamic);
+            EXPECT_EQ(resolution.publication_stream, stream);
+        }
+    }
 }

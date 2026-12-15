@@ -455,6 +455,86 @@ namespace llaminar2
         }
 
         /**
+         * @brief Broadcast an FP32 activation buffer over FP16 transport on an explicit stream.
+         *
+         * Applies identical per-element RN rounding `FP32 -> FP16 -> FP32` to @p local_recv
+         * on BOTH root (even in-place) and non-root participants so every participant observes
+         * bit-identical outputs and row-level batch invariance across M=1..512+. Directly
+         * graph-capturable with zero host sync or allocation.
+         */
+        virtual bool broadcastFP32ViaFP16OnStream(
+            const void *root_send,
+            void *local_recv,
+            size_t count,
+            int root_device_index,
+            int device_index,
+            void *producer_stream,
+            const std::string &stage_name)
+        {
+            (void)root_send;
+            (void)local_recv;
+            (void)count;
+            (void)root_device_index;
+            (void)device_index;
+            (void)producer_stream;
+            (void)stage_name;
+            return false;
+        }
+
+        /** @brief Whether row-sharded PeerPush collectives (Sequence-Parallel HC) are ready on this TP group. */
+        virtual bool supportsPeerPushRowShardedOnStream() const noexcept { return false; }
+
+        /** @brief Export immutable device-resident PeerPushBinding for fused persistent megakernels. */
+        virtual bool exportPeerPushBinding(int /*device_index*/, struct PeerPushBinding & /*out_binding*/) const noexcept
+        {
+            return false;
+        }
+
+        /** @brief Enqueue rank-ordered row-sharded PeerPush ReduceScatter (FP32 or FP32ViaFP16) on one stream. */
+        virtual bool peerPushReduceScatterRowsOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)via_fp16; (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact contiguous row-sharded PeerPush AllGatherFP32 on one stream. */
+        virtual bool peerPushAllGatherRowsFP32OnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue dynamic-owner PeerPush broadcast of global row `(live - 1)` on one stream. */
+        virtual bool peerPushBroadcastLastRowFP32OnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+            (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+            (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /**
          * @brief Execute graph-visible grouped send/recv operations on one participant.
          *
          * This is the directed counterpart to allgatherRawOnStream() for

@@ -276,7 +276,8 @@ public:
      */
     static Qwen4ExpFullNativeHCRegion describeFullNativeReadRegion(
         ComputeGraph& graph,const std::string& previous_write,const std::string& read,
-        Qwen4ExpHCInjectionOwnership injection);
+        Qwen4ExpHCInjectionOwnership injection,
+        Qwen4ExpProjectionArithmetic arithmetic = Qwen4ExpProjectionArithmetic::Ordinary);
     /** @return Original preparation-only root preserving the exact source/row/workspace leases. */
     static std::shared_ptr<Qwen4ExpHCReadPhaseOwner> retainFullNativeReadPhase(
         ComputeGraph& graph,const Qwen4ExpFullNativeHCRegion& region);

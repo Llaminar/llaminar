@@ -94,21 +94,37 @@ namespace llaminar2
     /**
      * @brief Exact ROCm small-payload direct-push launch geometry for FP16/FP32ViaFP16 collectives.
      *
-     * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 3-wave 192-thread
-     * Mode 2 CTAs (1,536 elements/block, 16B Half8 bursts), cutting PCIe atomic flag
-     * writes while keeping multi-wave uncached HBM2 latency hiding and exact ascending
-     * rank order. Because `ceil(elements / 1536) <= ceil(elements / 1024)`, every layout
-     * admitted for `elements` automatically owns sufficient flag lanes for Mode 2.
+     * Small FP16 / FP32-via-FP16 allreduces (<= 32,768 elements) use 5-wave 320-thread
+     * Mode 2 CTAs (2,560 FP16 elements/block = 5,120 bytes/block, 16B Half8 bursts),
+     * fitting H=2,560 hidden-state allreduces into a single CTA with zero idle threads,
+     * halving remote PCIe release flag atomics and eliminating inter-CTA straggler tail
+     * skew while keeping exact ascending rank order. Single-shot FP32 allgathers
+     * (`launchROCmPeerPushAllGatherFP32`) launch with Mode 1 geometry
+     * (`PeerPushLayout::blocksFor(capacity_elements)` x 256 threads) and adapt
+     * dynamically on device to whichever epoch lane is active (`Mode 1 +0` when
+     * lossless FP32 allreduces are active, or `Mode 2 +5` with 1,280 floats/block
+     * when FP16 / FP32-via-FP16 allreduces are active), eliminating both cross-GPU
+     * Mode 1 <-> Mode 2 transition barriers on every decode token (`lm_head_allgather`
+     * and the next token's `embedding_allreduce`) across BOTH FP32 and FP16 decode
+     * modes. Because `ceil(elements / 1280) <= ceil(elements / 1024)` and
+     * `ceil(elements / 2560) <= ceil(elements / 1024)`, every admitted layout owns
+     * sufficient flag lanes for both Mode 1 and Mode 2.
      *
-     * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) and single-shot FP32 allgathers
-     * (`launchROCmPeerPushAllGatherFP32`) always stay in Mode 1 (`PeerPushLayout::blocksFor`,
-     * 256 threads x 4 floats = 1,024 elements/block): 1x16B Float4/thread avoids the
-     * two-phase read/reduce stall of 2xFloat4 while sharing Mode 1 epochs with AllGather
-     * so decode never pays a Mode 1 <-> Mode 2 transition barrier.
+     * Lossless FP32 allreduces (`launchROCmPeerPushFP32`) stay in Mode 1
+     * (`PeerPushLayout::blocksFor`, 256 threads x 4 floats = 1,024 elements/block).
      */
-    inline constexpr std::size_t rocmPeerPushSmallThreads = 192u;
+    inline constexpr std::size_t rocmPeerPushSmallThreads = 320u;
     inline constexpr std::size_t rocmPeerPushSmallElementsPerBlock = 8u * rocmPeerPushSmallThreads;
     inline constexpr std::size_t rocmPeerPushSmallMaxElements = 32768u;
+    inline constexpr std::size_t rocmPeerPushAllGatherMode2ElementsPerBlock = 4u * rocmPeerPushSmallThreads;
+    static_assert(rocmPeerPushAllGatherMode2ElementsPerBlock * sizeof(float) ==
+                  rocmPeerPushSmallElementsPerBlock * 2u,
+                  "Mode 2 FP32 AllGather and FP16 AllReduce must share exact per-block inbox byte boundaries");
+
+    [[nodiscard]] constexpr std::size_t rocmPeerPushAllGather1ShotBlocksFor(std::size_t elements) noexcept
+    {
+        return elements ? (elements - 1u) / rocmPeerPushAllGatherMode2ElementsPerBlock + 1u : 0u;
+    }
 
     [[nodiscard]] constexpr bool rocmPeerPushFP16UsesSmallDirect(
         const PeerPushLayout &layout, std::size_t elements) noexcept
@@ -158,18 +174,62 @@ namespace llaminar2
     bool launchROCmPeerPushReduceFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
+    /** @brief One 32-bit-aligned field inside a multi-field packed direct-push broadcast. */
+    struct PeerPushPackedBroadcastField
+    {
+        const void *send_ptr = nullptr; ///< Source device buffer on root (may alias recv_ptr).
+        void *recv_ptr = nullptr;       ///< Destination device buffer on every participant.
+        std::uint32_t offset_words = 0; ///< Packed 32-bit word offset within the wire packet.
+        std::uint32_t words = 0;        ///< Positive 32-bit word count for this field.
+    };
+
     /**
-     * @brief Enqueue one lossless FP32 rooted direct-push broadcast on its exact stream.
+     * @brief Bounded by-value packet collapsing up to 8 small 32-bit broadcasts into 1 launch.
+     *
+     * Used by pipeline metadata fanout (`Verifier` tok/pos/len, `CommittedState`,
+     * `Condition`) so 3–7 separate fields cross a direct-P2P clique in one epoch
+     * and one kernel launch without temporary device staging or host sync.
+     */
+    struct PeerPushPackedBroadcastPacket
+    {
+        static constexpr unsigned kMaxFields = 8u;
+        static constexpr std::uint32_t kMaxTotalWords = 512u;
+        PeerPushPackedBroadcastField fields[kMaxFields]{};
+        std::uint32_t field_count = 0u;
+        std::uint32_t total_words = 0u;
+    };
+
+    /**
+     * @brief Enqueue one bit-exact 32-bit (FP32/INT32) rooted direct-push broadcast on its exact stream.
+     *
+     * Supports arbitrary positive element counts via 2-slot streaming reuse of the
+     * existing per-block inbox slices without allocating extra device memory.
+     *
      * @param binding Prepared original participant and storage identities.
-     * @param input Root FP32 source buffer; may alias output.
-     * @param output Participant destination buffer.
+     * @param input Root 32-bit-aligned source buffer; may alias output.
+     * @param output Participant 32-bit-aligned destination buffer.
      * @param root Original communicator index broadcasting its buffer.
-     * @param count Exact live FP32 element count (must fit admitted bank capacity).
+     * @param count Exact live 32-bit element count.
      * @param stream Exact non-default producer/consumer stream.
      * @return Whether arguments and the launch were accepted.
      */
     bool launchROCmPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
+
+    /**
+     * @brief Enqueue one fused FP32->FP16->FP32 rooted direct-push broadcast on its exact stream.
+     *
+     * Converts root FP32 activations to FP16 on the fly, streams 2x fewer bytes over P2P
+     * across the existing 2-slot inbox (arbitrary positive count, zero extra VRAM), and
+     * writes the identical widened FP32(FP16(x)) bit pattern to output on BOTH root and
+     * non-root participants so all ranks stay bit-identical and batch-invariant.
+     */
+    bool launchROCmPeerPushBroadcastFP32ViaFP16(const PeerPushBinding &binding, const float *input,
+        float *output, int root, std::size_t count, void *stream);
+
+    /** @brief Enqueue one bit-exact packed multi-field 32-bit ROCm direct-push broadcast. */
+    bool launchROCmPeerPushBroadcastPacked(const PeerPushBinding &binding,
+        const PeerPushPackedBroadcastPacket &packet, int root, void *stream);
 
     /**
      * @brief Enqueue one direct-push FP16 allreduce sum in ascending rank order.
@@ -235,6 +295,43 @@ namespace llaminar2
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 
     /**
+     * @brief Enqueue one ROCm rank-ordered FP32 row-sharded ReduceScatter (0-ULP vs PeerPushFP32).
+     *
+     * Partitions `[0, live)` contiguously across `P` ranks with `chunk = ceil(live / P)`.
+     * Rank `r` receives exact ascending rank-order `0..P-1` sums for rows
+     * `[min(live, r*chunk), min(live, (r+1)*chunk))` stored contiguously at `output[0..r_count)`.
+     */
+    bool launchROCmPeerPushReduceScatterRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm rank-ordered FP32->FP16->FP32 row-sharded ReduceScatter (0-ULP vs PeerPushFP32ViaFP16).
+     */
+    bool launchROCmPeerPushReduceScatterRowsFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm bit-exact uint32 contiguous row-sharded AllGather (`local[r_count, cols] -> global[live, cols]`).
+     */
+    bool launchROCmPeerPushAllGatherRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one ROCm bit-exact broadcast of global row `(live - 1)` from its dynamic owner rank to all ranks.
+     *
+     * Copies `trunk_shard[local_last, 0..trunk_cols)` -> `trunk_row0[0..trunk_cols)` and
+     * optional `gates_shard[local_last, 0..gate_cols)` -> `gates_row0[0..gate_cols)`.
+     */
+    bool launchROCmPeerPushBroadcastLastRowFP32(const PeerPushBinding &binding,
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
      * @brief Query the CUDA direct peer-push kernel's cold simultaneous block capacity on the current GPU.
      * @param capacity Host result; not an execution-state observation.
      * @return False on runtime/property failure. Never called during capture or replay.
@@ -250,9 +347,23 @@ namespace llaminar2
     bool launchCUDAPeerPushReduceFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
 
-    /** @brief Enqueue one lossless CUDA FP32 rooted direct-push broadcast (arbitrary count) on its exact stream. */
+    /** @brief Enqueue one bit-exact 32-bit (FP32/INT32) CUDA rooted direct-push broadcast (arbitrary count) on its exact stream. */
     bool launchCUDAPeerPushBroadcastFP32(const PeerPushBinding &binding, const float *input,
         float *output, int root, std::size_t count, void *stream);
+
+    /**
+     * @brief Enqueue one fused CUDA FP32->FP16->FP32 rooted direct-push broadcast (arbitrary count) on its exact stream.
+     *
+     * Writes the exact widened FP32(FP16(x)) value on BOTH root and non-root participants
+     * so every rank stays bit-identical and batch-invariant across M=1..512+ while halving
+     * P2P wire bytes with zero extra VRAM.
+     */
+    bool launchCUDAPeerPushBroadcastFP32ViaFP16(const PeerPushBinding &binding, const float *input,
+        float *output, int root, std::size_t count, void *stream);
+
+    /** @brief Enqueue one bit-exact packed multi-field 32-bit CUDA direct-push broadcast. */
+    bool launchCUDAPeerPushBroadcastPacked(const PeerPushBinding &binding,
+        const PeerPushPackedBroadcastPacket &packet, int root, void *stream);
 
     /** @brief Enqueue one CUDA FP16 direct-push allreduce sum in exact ascending rank order. */
     bool launchCUDAPeerPushFP16(const PeerPushBinding &binding, const void *input, void *output,
@@ -262,5 +373,38 @@ namespace llaminar2
     /** @brief Enqueue one fused CUDA FP32->FP16->rank-ordered-sum->FP32 direct-push allreduce. */
     bool launchCUDAPeerPushFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
         const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /**
+     * @brief Enqueue one bit-exact CUDA FP32 direct-push allgather on its exact stream.
+     *
+     * Preserves exact 32-bit raw bit patterns (including NaNs and bit-packed integer
+     * indices), maintains rank-major capacity stride `rows * columns`, writes only
+     * `[0, live * columns)` per participant, and leaves inactive tails untouched.
+     */
+    bool launchCUDAPeerPushAllGatherFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA rank-ordered FP32 row-sharded ReduceScatter (0-ULP vs CUDAPeerPushFP32). */
+    bool launchCUDAPeerPushReduceScatterRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA rank-ordered FP32->FP16->FP32 row-sharded ReduceScatter (0-ULP vs CUDAPeerPushFP32ViaFP16). */
+    bool launchCUDAPeerPushReduceScatterRowsFP32ViaFP16(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA bit-exact uint32 contiguous row-sharded AllGather (`local[r_count, cols] -> global[live, cols]`). */
+    bool launchCUDAPeerPushAllGatherRowsFP32(const PeerPushBinding &binding, const float *input, float *output,
+        const std::int32_t *live_rows, std::size_t rows, std::size_t columns,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
+
+    /** @brief Enqueue one CUDA bit-exact broadcast of global row `(live - 1)` from its dynamic owner rank to all ranks. */
+    bool launchCUDAPeerPushBroadcastLastRowFP32(const PeerPushBinding &binding,
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
         unsigned long long *payload_bytes, unsigned long long *metadata_bytes, void *stream);
 }

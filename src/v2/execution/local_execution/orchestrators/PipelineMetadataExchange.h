@@ -38,8 +38,12 @@ public:
     size_t fieldCount() const noexcept;
     /** @return Number of INT32 elements in one bank; throws for an invalid index. */
     size_t elements(size_t field) const;
+    /** @return Sum of INT32 elements across all fields in this family. */
+    size_t totalElements() const noexcept;
     /** @return Exact role/row/field-qualified identity for one channel operation. */
     CapturedTransferMessage message(size_t field) const;
+    /** @return Exact packed single-message identity covering all fields in one RTT. */
+    CapturedTransferMessage packedMessage() const noexcept;
     /** @return Stable semantic label, shared by native and heterogeneous paths. */
     const char *name() const noexcept;
 private:

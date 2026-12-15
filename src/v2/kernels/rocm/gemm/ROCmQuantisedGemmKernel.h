@@ -102,6 +102,8 @@
 #include "kernels/rocm/gdn/ROCmGatedNormSingleQ8.h"
 #include "../../../tensors/BlockStructures.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
+#include "collective/PeerPushReduction.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 
 #include <limits>
 #include <memory>
@@ -337,7 +339,7 @@ namespace llaminar2
          * Future: DeviceGemmXdl for gfx908+ (MFMA instructions).
          */
 
-        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer
+        class ROCmQuantisedGemmKernel : public ITensorGemm, public IWorkspaceConsumer, public ILMHeadShadowProvider
         {
         public:
             /**
@@ -784,6 +786,96 @@ namespace llaminar2
 
             bool exportNativeQuantisedSourceIdentity(
                 NativeQuantisedSourceIdentity &out) const override;
+
+            /** @brief Result of attempting the single-launch fused wide-N Q8_0 M=1 LM-head + shard-local argmax path. */
+            enum class FusedShardLocalArgmaxStatus
+            {
+                FusedLaunched,   ///< Single-launch fused Q8_0 slab GEMV+argmax executed directly into pairs output.
+                GeneralRequired, ///< Shape, bias, or codebook requires standard all-codebook GEMM + ShardLocalArgmax.
+                Error,           ///< Fatal stream, workspace, or HIP launch failure.
+            };
+
+            /**
+             * @brief Attempt single-launch fused M=1 LM-head GEMV + shard-local argmax into `(val, global_id)` pairs.
+             *
+             * Preserves exact serial-M1 Q8_0 K-partition arithmetic and lowest-global-ID tie-breaking
+             * without writing or rereading the `[1, N]` local logits tensor.
+             */
+            FusedShardLocalArgmaxStatus multiply_m1_fused_shard_local_argmax(
+                const TensorBase *hidden_states,
+                TensorBase *pairs_output,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                float *partial_vals_device,
+                int32_t *partial_idxs_device,
+                int partial_capacity,
+                uint32_t *completion_counter_device,
+                DeviceWorkspaceManager *workspace);
+
+            // =========================================================================
+            // ILMHeadShadowProvider interface (Track 70 Certified Q4_0_L2opt Screen)
+            // =========================================================================
+
+            [[nodiscard]] std::optional<LMHeadShadowSourceDescriptor> queryLMHeadShadowSource() override;
+
+            bool buildLMHeadShadowWeights(
+                const LMHeadShadowMutableDeviceView &dst_view,
+                void *stream) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeed(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefine(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                DeviceWorkspaceManager *workspace) override;
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowScreenAndSeedFusedAllGather(
+                const TensorBase *hidden_states,
+                TensorBase *seed_pair_out,
+                int n,
+                int k,
+                int activation_row_offset,
+                int vocab_offset,
+                const TensorBase *bias,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
+
+            LMHeadShadowLaunchStatus launchLMHeadShadowCompactAndRefineFusedAllGather(
+                const TensorBase *gathered_seed_pairs,
+                TensorBase *final_pair_out,
+                int n,
+                int k,
+                int seed_participants,
+                int gather_offset_floats,
+                int vocab_offset,
+                const LMHeadShadowDeviceView &shadow,
+                const LMHeadShadowLaunchWorkspace &ws,
+                const ::llaminar2::PeerPushBinding &pp_binding,
+                int fused_ag_offset_floats,
+                DeviceWorkspaceManager *workspace);
 
             /**
              * @brief Prepare weights for efficient execution (ITensorGemm interface)

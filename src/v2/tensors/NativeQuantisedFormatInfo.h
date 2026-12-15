@@ -75,15 +75,49 @@ namespace llaminar2
         return codebook == 4 || codebook == kNativeQuantisedIQ4XSSourceScaleCodebook;
     }
 
+    /** @brief Test the IQ2 family (IQ2_S=13, IQ2_XS=14, IQ2_XXS=15) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 13 || codebook == 14 || codebook == 15;
+    }
+
+    /** @brief Test the IQ1 family (IQ1_S=16, IQ1_M=17) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ1FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 16 || codebook == 17;
+    }
+
+    /** @brief Test the symmetric IQ2 mixed gate/up pair (e.g. UD-IQ1_S Layer 18 IQ2_S/IQ2_XXS).
+     * @param gate Physical gate codebook.
+     * @param up Physical up codebook.
+     * @return True iff one role is IQ2_S (13) and the other is IQ2_XXS (15).
+     */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2GateUpPair(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return (gate == 13 && up == 15) || (gate == 15 && up == 13);
+    }
+
     /** @brief Validate paired gate/up payload compatibility without conflating scales.
      * @param gate Physical gate codebook.
      * @param up Physical up codebook.
-     * @return Equal codebooks or the two members of the IQ4 LUT family.
+     * @return Equal codebooks, the IQ4 LUT family, or the symmetric {IQ2_S, IQ2_XXS} pair.
      */
     [[nodiscard]] inline constexpr bool areNativeQuantisedGateUpCodebooksCompatible(
         uint8_t gate, uint8_t up) noexcept
     {
-        return gate == up || (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up));
+        return gate == up ||
+               (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up)) ||
+               isNativeQuantisedIQ2GateUpPair(gate, up);
+    }
+
+    /** @brief Validate independent gate/up compatibility for backends that decode gate and up per-matrix (e.g. CUDA). */
+    [[nodiscard]] inline constexpr bool areNativeQuantisedIndependentGateUpCodebooksCompatible(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return areNativeQuantisedGateUpCodebooksCompatible(gate, up) ||
+               (isNativeQuantisedIQ2FamilyCodebook(gate) && isNativeQuantisedIQ2FamilyCodebook(up)) ||
+               (isNativeQuantisedIQ1FamilyCodebook(gate) && isNativeQuantisedIQ1FamilyCodebook(up));
     }
 
 
@@ -440,6 +474,23 @@ namespace llaminar2
         if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
             return 64u;
         return source.is_superblock ? 256u : 32u;
+    }
+
+    /**
+     * @brief Return the smallest legal K-column cut quantum for prepared native storage.
+     *
+     * Raw GGUF reads still obey `nativeQuantisedSourceBlockElements(source)`.
+     * Prepared CPU/CUDA/ROCm storage expands each 64-element Q2_0 source block into
+     * two independent 32-element K32 execution blocks sharing `Q2_0Block::d`, so Q2_0
+     * can cut on 32-element boundaries from a minimal 64-element encoded cover without
+     * padding or requantization. Every other codebook cuts at its source block width.
+     */
+    [[nodiscard]] inline constexpr size_t nativeQuantisedPreparedCutElements(
+        const NativeQuantisedFormatInfo &source) noexcept
+    {
+        if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
+            return 32u;
+        return nativeQuantisedSourceBlockElements(source);
     }
 
     /** @return Exact reusable payload and planes of native expert storage. */

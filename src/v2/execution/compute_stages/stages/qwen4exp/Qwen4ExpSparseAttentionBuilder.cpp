@@ -91,6 +91,8 @@ void validateRequestLeases(const AttentionConsumerBinding &consumer,
         add(b.query,m*512*sizeof(float));add(b.rawKey,m*128*sizeof(float));
         add(b.priorPartial,4*128*sizeof(float));
         add(b.pooledKeys,std::size_t(policy.blockCapacity)*128*sizeof(float));
+        if(b.pooledKeysQ8)add(*b.pooledKeysQ8,std::size_t(policy.blockCapacity)*sizeof(qwen4exp::QwenSparsePoolQ8Record));
+        if(b.queryQ8Meta)add(*b.queryQ8Meta,m*sizeof(qwen4exp::QwenSparseQueryQ8Meta));
         add(b.preparedQuery,m*512*sizeof(float));add(b.scores,m*policy.blockCapacity*sizeof(float));
         add(b.selected,m*qwen4exp::QwenSparseSelected*sizeof(int));add(b.selectedCount,m*sizeof(int));
         if(b.rowParameters)add(*b.rowParameters,m*sizeof(attention::AttentionDeviceParams));
@@ -187,6 +189,8 @@ qwen4exp::QwenSparsePoolSelection Qwen4ExpSparseAttentionBuilder::poolSelectionF
     if(phase==ForwardExecutionPhase::Decode && (device.is_rocm() || device.is_cuda()) &&
         rowCapacity<=attention::kMaxGroupedVerifierAttentionRows)
         return qwen4exp::QwenSparsePoolSelection::Bounded1024_1024;
+    if(phase==ForwardExecutionPhase::Prefill && device.is_rocm())
+        return qwen4exp::QwenSparsePoolSelection::Bounded512_512;
     return qwen4exp::QwenSparsePoolSelection::Installed;
 }
 
@@ -346,7 +350,7 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
             .operation=Stage::Indexer{b.query,b.rawKey,b.priorPartial,b.pooledKeys,w.queryNorm,w.keyNorm,w.cosine,w.sine,
                 b.preparedQuery,b.scores,b.selected,b.selectedCount,p.blockCapacity,p.positionCapacity,p.rotaryDimension,
                 p.epsilon,p.representation,p.rotarySource,p.ropeTheta,b.retained ? std::optional{b.retained->transactionPrior} : std::nullopt,
-                p.poolSelection,queryDemand}}),std::move(indexerDependencies)});
+                p.poolSelection,queryDemand,false,false,b.pooledKeysQ8,b.queryQ8Meta}}),std::move(indexerDependencies)});
         const auto coreOffset=firstRow*c.queryHeads*256*sizeof(float);
         Stage::SelectedAttention attention{{*c.cache,c.cacheLayer,request.sequence,c.keyPolicy},
             Qwen4ExpFloatBinding(c.preparedQuery.tensor,c.preparedQuery.buffer,coreOffset),b.selected,b.selectedCount,
@@ -355,6 +359,7 @@ std::vector<std::string> Qwen4ExpSparseAttentionBuilder::appendRequests(ComputeG
         attention.arithmetic=p.attentionArithmetic;
         attention.executionPhase=p.executionPhase;
         attention.retainedMtpCandidateRows=p.retainedMtpCandidateRows;
+        attention.kvRotation=c.kvRotation;
         attention.keyRotarySource=p.rotarySource==qwen4exp::QwenSparseRotarySource::AnalyticTheta ?
             qwen4exp::QwenSparseRotarySource::CanonicalEngineTheta : p.rotarySource;
         if(c.keyPolicy.transformsOnRead() && p.rotarySource==qwen4exp::QwenSparseRotarySource::TablePlanes) {

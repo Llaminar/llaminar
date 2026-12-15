@@ -98,7 +98,9 @@ namespace llaminar2
                       << memory_contract_error << " context=" << perf_context);
             return false;
         }
-        if (!graph_only_child)
+        if (!graph_only_child &&
+            graph.computeNodeBudgetMode() ==
+                GraphComputeNodeBudgetMode::PersistentMegakernelPerLayer)
         {
             const std::size_t segment_layer_count =
                 countDistinctModelLayersInComputeGraph(segment.stage_names);
@@ -335,13 +337,17 @@ namespace llaminar2
                       << memory_contract_error);
             return false;
         }
-        const std::size_t model_layer_count =
-            countDistinctModelLayersInComputeGraph(graph.getExecutionOrder());
-        enforceRecordedModelGraphComputeNodeBudget(
-            parent->computeNodeCount(),
-            model_layer_count,
-            parent->backendName(),
-            "DeviceGraphCaptureController::composeRetainedParent(" + segment_cache.perf_context + ")");
+        if (graph.computeNodeBudgetMode() ==
+            GraphComputeNodeBudgetMode::PersistentMegakernelPerLayer)
+        {
+            const std::size_t model_layer_count =
+                countDistinctModelLayersInComputeGraph(graph.getExecutionOrder());
+            enforceRecordedModelGraphComputeNodeBudget(
+                parent->computeNodeCount(),
+                model_layer_count,
+                parent->backendName(),
+                "DeviceGraphCaptureController::composeRetainedParent(" + segment_cache.perf_context + ")");
+        }
         if (!parent->instantiate())
         {
             LOG_ERROR(
