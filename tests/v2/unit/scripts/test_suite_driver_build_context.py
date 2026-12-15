@@ -88,6 +88,10 @@ class SuiteDriverBuildContextTests(unittest.TestCase):
                 self.assertEqual(references, [reference, reference])
                 self.assertEqual(checked, [(suite.ROOT / 'scripts/ci/install_opencode_client.py').resolve(),
                                            (suite.ROOT / 'scripts/ci/opencode-client').resolve()])
+                df_text = (suite.ROOT / 'scripts/ci/Dockerfile.published-suite-driver').read_text(encoding='utf-8')
+                builder_stage, final_stage = df_text.split('FROM ${RUNTIME_IMAGE}\n', 1)
+                self.assertIn('nodejs node-gyp', builder_stage)
+                self.assertNotIn('node-gyp', final_stage)
 
     def test_foreign_or_changed_from_reference_fails_before_certifying_tools(self):
         runtime = runtime_identity(local=True)
