@@ -226,6 +226,8 @@ Focused regressions (all registered in `tests/v2/CMakeLists.txt`):
 | Vision | `V2_Unit_DeepSeekV4ImagePreprocess`, `V2_Integration_PromptEmbeddingMapLifecycle` |
 | Expert clamp | `V2_Integration_CUDA_MoEClampedExpertArithmetic_Limit{7,10}`, `V2_Integration_ROCm_MoEClampedExpertArithmetic_Limit{7,10}Group{0,1,2}` (22 source formats), `V2_Integration_CUDA_MoEOverlayCPUArithmeticAllFormats` |
 | CUDA prefill kernels | `DeepSeekV4CUDAKernels.*` replays (prefill note), `V2_Integration_DeepSeek4GroupedBarrierLifetime` |
+| CUDA DSpark (model-free, preflight) | `V2_Integration_CUDA_DeepSeekV4DSparkGreedyMarkovReplay`, `…DSparkHCTapeReplay`, the draft ingress, QKV, block-attention and post replays, committed and counted context, compact verifier and verifier bank publication |
+| CUDA DSpark (real-model lane) | `V2_Integration_CUDA_DeepSeekV4DSparkSerialGreedyReference`, `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` on the tiny pair below: greedy DSpark windows equal serial greedy decode, with accepted multi-row commits, and replay identically after a request reset |
 | Accuracy tooling | `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay`, `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |
 
 Last real-weight end-to-end cells on one GB10 (UD-IQ3_XXS, Release, 32,768 context, greedy, 768 tokens,
@@ -252,8 +254,49 @@ Request used for those cells: `stream:false`, `temperature:0`, `seed:42`, `enabl
 
 The two-H100 TP2 lane is covered in the prefill and accuracy notes.
 
+### DSpark tiny pair
+
+The two real-model CUDA DSpark tests read a tiny native pair from
+`LLAMINAR_DSPARK_TINY_PAIR_DIRECTORY` (default `/opt/llaminar-models/DeepSeek-V4-DSpark-Tiny`), the runner
+model store that also holds the MTP sidecars. They are labelled `RealModel;FullModel`, require `V2_Models`
+and the two files, and are not in ProductionTestPreflight. CI never fetches the pair from corpora or LFS.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `target.gguf` | 159,487,168 | `c1505f74a7ce2a67ca7065ae1332393d956af46fbb00874889a999ab9557871b` |
+| `draft.gguf` | 43,068,960 | `31fd9d4cef77583af3b5d7c1794f610855e43c3cab718856aa656f37e6887bd7` |
+
+The tests check both hashes and fail on a missing, unreadable or different file. If the files are absent,
+CTest does not run the tests: the console lists them as failed (`Not Run`) and `ctest` exits 8, but JUnit
+XML records them as `<skipped message="Required Files Missing"/>`. No CI workflow selects `RealModel`
+tests, so like the MTP sidecar admission tests they run in full `ctest` runs on model hosts.
+
+Recipe (Torch 2.15.0+cpu, transformers 4.57.6, huggingface-hub 0.36.2, llama.cpp
+`15fcfc7357f8de73671d39e7d8c594e1beb3052d` with its `gguf-py`, and `ref/` holding the DeepSeek-V4-Flash
+`config.json`, `tokenizer.json`, `tokenizer_config.json` and `generation_config.json`; Torch 2.11 does not
+reproduce the pair):
+
+```bash
+python3 scripts/deepseek4/make_tiny_checkpoint.py --dspark --ref ref --out tiny-hf --seed 1234 \
+  --dspark-markov-chain 113805,55517,119894,84708,125925,3764,121113,5061,112733,128900,123286,37046
+python3 llama.cpp/convert_hf_to_gguf.py tiny-hf --no-nextn --outfile target.gguf
+python3 llama.cpp/convert_hf_to_gguf.py tiny-hf --dspark --target-model-dir tiny-hf --outfile draft.gguf
+```
+
+The target is the seeded random native FP8/MXFP4 model. The draft keeps every seeded tensor except the
+Markov head, which proposes `t[i+1]` after `t[i]` for the target's own 12-token serial greedy output, so
+proposals are accepted and multi-row verifier windows commit. The draft's `fc.weight` is Q8_0, which the
+CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to serial greedy decode,
+5 transactions, 7 accepted rows, identical after a reset.
+
 ## Open items
 
+- CUDA DSpark controller replay: a model-free preflight replay of the recorded transactions (proposal ids,
+  verifier rows, accept counts, committed tokens and bank state, then reset) through the CUDA
+  accept/commit/bank-publication path. The window API used by the real-model test runs the captured
+  parent including its forward graphs, so no seam drives the controller alone yet. The observable record
+  (5 transactions, 7 accepted rows, tokens, logs) was taken on H100 on 2026-12-15 and is retained on the
+  measuring host.
 - Separate graph: `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
   in `QwenGraphBase*.cpp` and `Qwen35MoEGraph*.cpp`, the DSpark committed-Q8 projection in
   `CUDANativeQuantisedPrefillShard7.cu` and the builder dispatch in `QwenStandardGraphConfigBuilder.cpp` move
