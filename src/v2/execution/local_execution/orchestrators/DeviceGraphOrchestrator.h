@@ -31,6 +31,7 @@
 #pragma once
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
+#include "kernels/common/DeviceMTPPromptSuffixMath.h"
 #include "../../../execution/moe/MoEOverlayFinitePlacementGraphs.h"
 #include "backends/ReadAheadNativeResourceFamily.h"
 #include "../graph/RetainedStorageTerminalCapture.h"
@@ -2834,6 +2835,13 @@ namespace llaminar2
                 coordinator,
             int continuation_participant_index) override;
 
+        /**
+         * @return Whether routed MTP draft sidecars have positive frozen quota
+         *         on any external ExpertOverlay tier and thus require remote
+         *         follower transactions.
+         */
+        [[nodiscard]] bool mtpDraftRequiresRemoteMoEOverlay() const noexcept;
+
         bool supportsPrefillChunkSchedule(int seq_len) const override;
 
         bool forwardPrefillChunkSchedule(
@@ -4073,6 +4081,8 @@ namespace llaminar2
             // Note: host_resident_released_ is NOT reset here —
             // the host data is gone and cannot be re-uploaded.
             device_sampling_counter_ = 0;
+            mtp_draft_shortlist_prompt_tokens_.clear();
+            mtp_draft_shortlist_published_session_epoch_.reset();
             ++session_epoch_;
             recordLivePrefixSessionReset(reset_reason,
                                          preserve_replay_safe_graphs);
@@ -4715,6 +4725,8 @@ namespace llaminar2
          * result.
          */
         bool mtpSidecarRequiresLogitsGather(bool kv_cache_only) const;
+        /** @return True when ROCm QFN device-token sidecars use compact 8-byte shard-local argmax PeerPush. */
+        bool shouldUseCompactMTPDraftShardArgmax() const;
 
         bool allPositionVerifierGraphWritesLocalLogits(int graph_token_count = -1) const;
         bool activeAllPositionLogitsAreColumnParallel(int graph_token_count = -1) const;
@@ -4939,6 +4951,8 @@ namespace llaminar2
          * bit can accidentally authorize segmentation.
          */
         bool hasHeterogeneousCollectiveExecutionDomain() const;
+        /** @brief True only when this stage's local TP/MoE overlay spans mixed device types (excludes cross-stage PP). */
+        bool hasStageLocalHeterogeneousCollectiveDomain() const;
 
         /**
          * @brief Check whether a proven heterogeneous collective domain can
@@ -7389,6 +7403,7 @@ namespace llaminar2
             int first_seq_idx = 0;
             bool uses_device_token_ids = false;
             bool uses_device_position_ids = false;
+            bool compact_shard_argmax = false;
             int condition_token_slot = -1;
             void *condition_token_device = nullptr;
             const void *position_ids_device = nullptr;
@@ -7410,11 +7425,10 @@ namespace llaminar2
                 if (graph)
                 {
                     graph->reset();
-                    for (const auto &node_name : graph->getExecutionOrder())
+                    for (IComputeStage *stage : graph->getExecutionStages())
                     {
-                        ComputeNode *node = graph->getNode(node_name);
-                        if (node && node->stage)
-                            node->stage->resetSessionState();
+                        if (stage)
+                            stage->resetSessionState();
                     }
                 }
             }
@@ -7433,11 +7447,10 @@ namespace llaminar2
                 if (graph)
                 {
                     graph->reset();
-                    for (const auto &node_name : graph->getExecutionOrder())
+                    for (IComputeStage *stage : graph->getExecutionStages())
                     {
-                        ComputeNode *node = graph->getNode(node_name);
-                        if (node && node->stage)
-                            node->stage->resetSessionStatePreservingCapturedReplay();
+                        if (stage)
+                            stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -7462,6 +7475,7 @@ namespace llaminar2
                 batch_size = 1;
                 uses_device_token_ids = false;
                 uses_device_position_ids = false;
+                compact_shard_argmax = false;
                 condition_token_slot = -1;
                 condition_token_device = nullptr;
                 position_ids_device = nullptr;
@@ -8171,13 +8185,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8280,13 +8292,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8381,13 +8391,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8521,6 +8529,12 @@ namespace llaminar2
             /** Ordinary sampler recordings and the complete hosted transaction.
              * Destroyed after their enclosing parent, before its arena/stream. */
             std::array<std::unique_ptr<IGPUGraphCapture>, OrdinaryGenerationGraphPlan::child_recordings> ordinary_children;
+            /** Optional 1-kernel unguarded Kind::NextToken send launched on AlreadyEmitted continuation entry. */
+            std::unique_ptr<IGPUGraphCapture> ordinary_early_next_token_initial_send;
+            /** Retained conditional/unguarded channel bindings outliving all captured sampler/initial-send graphs. */
+            std::shared_ptr<const void> ordinary_early_next_token_bindings;
+            /** Immutable capture identity for early sampler Kind::NextToken bindings (0 when inactive/sibling). */
+            uint64_t ordinary_early_next_token_identity = 0;
             /** Command arrival, inbound activation and outbound activation
              * recordings. They borrow this participant's stable arena only. */
             std::array<std::unique_ptr<IGPUGraphCapture>, 3> pipeline_children;
@@ -8545,8 +8559,80 @@ namespace llaminar2
             /** Immutable initial frontier selects sampling versus consumption. */
             sampling_math::DeviceGenerationLeadingRowDisposition ordinary_leading =
                 sampling_math::DeviceGenerationLeadingRowDisposition::PendingResponse;
+            /**
+             * @brief Flattened ordered-timeline executable for one homogeneous
+             *        hosted MTP draft-depth branch on `loop.stream`.
+             *
+             * Collapses acquire -> full/chained sidecars + draft publications ->
+             * verifier preparation + grouped verifier -> state/terminal-hidden
+             * publication -> release -> dispatch-ticket publication into a
+             * single flat HIP graph executable per depth (chunked only when the
+             * cumulative compute nodes exceed `kMaxRecordedGPUGraphComputeNodes`).
+             * Preserves complete capture identity via `source_captures` and
+             * `ticket_publisher_capture`.
+             */
+            struct HostedUnifiedBranchTransaction
+            {
+                std::vector<std::unique_ptr<IGPUGraphCapture>> chunks;
+                std::vector<const IGPUGraphCapture *> source_captures;
+                const IGPUGraphCapture *ticket_publisher_capture = nullptr;
+                size_t unconditional_fragment_count = 0;
+                bool includes_overlay_epoch_boundaries = false;
+                bool includes_ticket_publisher = false;
+
+                [[nodiscard]] bool valid() const noexcept
+                {
+                    if (chunks.empty() || unconditional_fragment_count == 0)
+                        return false;
+                    for (const auto &chunk : chunks)
+                    {
+                        if (!chunk || !chunk->hasExecutable())
+                            return false;
+                    }
+                    return true;
+                }
+
+                void reset() noexcept
+                {
+                    for (auto &chunk : chunks)
+                    {
+                        if (chunk)
+                            chunk->reset();
+                    }
+                    chunks.clear();
+                    source_captures.clear();
+                    ticket_publisher_capture = nullptr;
+                    unconditional_fragment_count = 0;
+                    includes_overlay_epoch_boundaries = false;
+                    includes_ticket_publisher = false;
+                }
+            };
+
             /** Exact semantic branch inventory for hosted heterogeneous replay. */
             std::vector<HostedDeviceGenerationFragment> hosted_fragments;
+            /** Flattened per-depth executables for homogeneous ROCm hosted MTP. */
+            std::array<
+                HostedUnifiedBranchTransaction,
+                sampling_math::DeviceGenerationPolicy::
+                        kMaximumSupportedDraftDepth +
+                    1>
+                hosted_unified_branches{};
+            /** Flattened zero-sidecar per-depth executables selected when H-14 prompt-suffix is active. */
+            std::array<
+                HostedUnifiedBranchTransaction,
+                sampling_math::DeviceGenerationPolicy::
+                        kMaximumSupportedDraftDepth +
+                    1>
+                hosted_suffix_unified_branches{};
+            bool hosted_unified_enabled = false;
+            /** True when ordinary `hosted_transaction` already embeds `ticketPublisher` as its terminal step. */
+            bool ordinary_hosted_transaction_includes_ticket_publisher = false;
+            /** Embedded ticket-publisher capture identity for reuse checks. */
+            const uint32_t *hosted_ticket_maintenance_due = nullptr;
+            const uint32_t *hosted_ticket_next_suffix_active = nullptr;
+            const sampling_math::DeviceGenerationDispatchTicket *hosted_ticket_device_ptr = nullptr;
+            const sampling_math::DeviceGenerationDispatchTicket *hosted_mapped_ticket_device_ptr = nullptr;
+            const IRetainedGraphStorageBoundary *hosted_ticket_storage_boundary = nullptr;
             /** Flat source-fragment span owned by each legal draft depth. */
             std::array<
                 size_t,
@@ -8616,6 +8702,9 @@ namespace llaminar2
                     capture->reset();
                 for (auto &child : ordinary_children)
                     child.reset();
+                ordinary_early_next_token_initial_send.reset();
+                ordinary_early_next_token_bindings.reset();
+                ordinary_early_next_token_identity = 0;
                 for (auto &child : pipeline_children)
                     child.reset();
                 ordinary_sampling_identity.reset();
@@ -8645,6 +8734,17 @@ namespace llaminar2
                 valid = false;
                 launched = false;
                 hosted_advance.reset();
+                for (auto &branch : hosted_unified_branches)
+                    branch.reset();
+                for (auto &branch : hosted_suffix_unified_branches)
+                    branch.reset();
+                hosted_unified_enabled = false;
+                ordinary_hosted_transaction_includes_ticket_publisher = false;
+                hosted_ticket_maintenance_due = nullptr;
+                hosted_ticket_next_suffix_active = nullptr;
+                hosted_ticket_device_ptr = nullptr;
+                hosted_mapped_ticket_device_ptr = nullptr;
+                hosted_ticket_storage_boundary = nullptr;
                 source_fragments.clear();
                 hosted_fragments.clear();
                 read_ahead_resources.reset();
@@ -8686,13 +8786,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -8729,13 +8827,11 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
+                    if (exec_stage)
                     {
-                        node->stage
-                            ->resetSessionStatePreservingCapturedReplay();
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                     }
                 }
             }
@@ -9517,11 +9613,10 @@ namespace llaminar2
                 if (!graph)
                     return;
                 graph->reset();
-                for (const auto &node_name : graph->getExecutionOrder())
+                for (IComputeStage *exec_stage : graph->getExecutionStages())
                 {
-                    ComputeNode *node = graph->getNode(node_name);
-                    if (node && node->stage)
-                        node->stage->resetSessionStatePreservingCapturedReplay();
+                    if (exec_stage)
+                        exec_stage->resetSessionStatePreservingCapturedReplay();
                 }
             }
 
@@ -9934,6 +10029,8 @@ namespace llaminar2
             last_device_generation_dispatch_ticket_;
         /** Typed scheduler/ticket/terminal lifecycle for hosted generation. */
         HostedDeviceGenerationCursor hosted_device_generation_cursor_{};
+        /** True while enqueueing ticket observation for a unified branch that already ran ticket_publisher. */
+        bool hosted_ticket_published_by_unified_branch_ = false;
 
         /**
          * @brief Device representation stored in a stochastic verifier row slot.
@@ -11542,6 +11639,20 @@ namespace llaminar2
         std::optional<uint64_t>
             mtp_request_stop_tokens_published_session_epoch_;
 
+        // Track 77 Lever B: offline special token IDs (loaded once from GGUF) and
+        // request-scoped prompt token IDs published once per request into workspace
+        // `kLMHeadDraftShortlistBufferName` before captured decode starts.
+        bool mtp_draft_shortlist_specials_loaded_ = false;
+        std::vector<int32_t> mtp_draft_shortlist_special_tokens_;
+        std::vector<int32_t> mtp_draft_shortlist_prompt_tokens_;
+        std::optional<uint64_t> mtp_draft_shortlist_published_session_epoch_;
+        uint64_t mtp_draft_shortlist_published_workspace_id_ = 0;
+
+        // Device-resident H-14 prompt-suffix automaton (arena-owned GPU flat image + persistent host staging).
+        void *mtp_prompt_suffix_dev_ = nullptr;
+        prompt_suffix::DevicePromptSuffixLayout mtp_prompt_suffix_layout_{};
+        std::vector<uint8_t> mtp_prompt_suffix_host_staging_;
+
         /**
          * @brief Immutable host policy staged for one admission-time GPU write.
          *
@@ -11654,6 +11765,22 @@ namespace llaminar2
          * @return Selected weight set, or nullptr after logging a configuration error.
          */
         const FrozenModelWeightSet *selectMTPDecodeWeightSet(const char *caller) const;
+
+        /**
+         * @brief Return cached immutable ModelWeightBindings for the active MTP decode weight set.
+         *
+         * Avoids repeating full-model binding scans (`discoverNextNMTPLayers` over tens of
+         * thousands of frozen bindings) on every MTP sidecar / shifted-commit hot-path step.
+         * Invalidated automatically whenever frozen/replicated weight sets are replaced.
+         *
+         * @param caller Short method name used in diagnostics.
+         * @return Cached immutable bindings pointer, or nullptr on configuration error.
+         */
+        const ModelWeightBindings *selectMTPDecodeWeightBindings(const char *caller) const;
+
+        mutable const FrozenModelWeightSet *cached_mtp_weight_bindings_source_ = nullptr;
+        mutable DeviceId cached_mtp_weight_bindings_device_{};
+        mutable std::optional<ModelWeightBindings> cached_mtp_weight_bindings_;
 
         /**
          * @brief Reject weight publication after an owned graph binds its source addresses.
@@ -12243,7 +12370,8 @@ namespace llaminar2
          * @throws std::logic_error For missing or divergent admitted overlay ownership. */
         std::optional<OrdinaryGenerationForward> materializeOrdinaryGenerationForward(
             const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
-            OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode);
+            OrdinaryForwardPurpose purpose = OrdinaryForwardPurpose::OutputGeneratingDecode,
+            bool compact_shard_argmax = false);
 
         /** @brief Authenticate the immutable serving-domain export contract.
          * @return Hosted only for a declared host-serviced ExpertOverlay body.
@@ -12638,6 +12766,52 @@ namespace llaminar2
          */
         bool publishMTPRequestStopTokensOnDevice(
             void *producer_stream,
+            const char *producer);
+
+        /** @brief Load offline special token IDs once from the bound model context for Track 77 Lever B. */
+        void ensureMTPDraftShortlistSpecialTokensLoaded();
+
+        /** @brief Record prompt token IDs at prefill ingress for Track 77 Lever B shortlist augmentation. */
+        void recordMTPDraftShortlistPromptTokens(const int *tokens, int seq_len, bool replace);
+
+        /** @brief Compute guaranteed offline special-token rows on this shard outside prefix_cols. */
+        [[nodiscard]] int computeMTPDraftShortlistMinimumLiveExtra();
+
+        /** @brief Publish request-owned Track 77 Lever B draft shortlist into workspace on @p producer_stream. */
+        bool publishMTPDraftShortlistOnDevice(
+            void *producer_stream,
+            const char *producer);
+
+        /** @brief Whether device-resident H-14 prompt-suffix drafting is enabled by runtime policy. */
+        [[nodiscard]] static bool isMTPPromptSuffixEnabled() noexcept;
+
+        /** @brief Stable device pointer to `DevicePromptSuffixHeader::next_suffix_active`, or nullptr when absent. */
+        [[nodiscard]] const uint32_t *mtpPromptSuffixNextActiveFlagDevice() const noexcept
+        {
+            if (!mtp_prompt_suffix_dev_)
+                return nullptr;
+            return reinterpret_cast<const uint32_t *>(
+                reinterpret_cast<const std::byte *>(mtp_prompt_suffix_dev_) +
+                offsetof(prompt_suffix::DevicePromptSuffixHeader, next_suffix_active));
+        }
+
+        /** @brief Stable device pointer to `DevicePromptSuffixHeader::next_neural_active`, or nullptr when absent. */
+        [[nodiscard]] const uint32_t *mtpPromptSuffixNextNeuralFlagDevice() const noexcept
+        {
+            if (!mtp_prompt_suffix_dev_)
+                return nullptr;
+            return reinterpret_cast<const uint32_t *>(
+                reinterpret_cast<const std::byte *>(mtp_prompt_suffix_dev_) +
+                offsetof(prompt_suffix::DevicePromptSuffixHeader, next_neural_active));
+        }
+
+        /**
+         * @brief Upload (on Fresh) and initialize the device-resident H-14 prompt-suffix
+         *        automaton on @p producer_stream before dispatch-ticket publication.
+         */
+        bool publishMTPPromptSuffixAutomatonOnDevice(
+            void *producer_stream,
+            const DeviceGenerationAdmissionRequest &request,
             const char *producer);
 
         /**

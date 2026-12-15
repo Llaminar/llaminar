@@ -398,9 +398,10 @@ TEST(Qwen4ExpSparseAttentionBuilder, SelectorPolicyIsExplicitAndCaptureSealed)
 }
 
 /**
- * @test Production selector declaration uses typed phase and backend at every decode capacity.
+ * @test Production selector declaration uses typed phase and backend at every capacity.
  * @details Calling the pure helper does not create a native context or query hardware.
- * In particular M1 Prefill and CPU/CUDA grouped Decode must remain Installed.
+ * ROCm Prefill selects Bounded512_512 (2 CTAs/CU LDS fit); ROCm/CUDA Decode <=16 selects
+ * Bounded1024_1024; CPU/CUDA/Vulkan/Metal Prefill and non-ROCm/CUDA Decode remain Installed.
  */
 TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBackend)
 {
@@ -414,11 +415,12 @@ TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBac
             SCOPED_TRACE(int(type));
             SCOPED_TRACE(ordinal);
             const DeviceId device(type,ordinal);
+            const auto expectedPrefill = (type==DeviceType::ROCm) ? Selection::Bounded512_512 : Selection::Installed;
             for(int capacity=1;capacity<=16;++capacity)
             {
                 SCOPED_TRACE(capacity);
-                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),Selection::Installed);
-                if(type==DeviceType::ROCm)
+                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),expectedPrefill);
+                if(type==DeviceType::ROCm || type==DeviceType::CUDA)
                     EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Decode,device,capacity),Selection::Bounded1024_1024);
                 else
                     EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Decode,device,capacity),Selection::Installed);
@@ -426,7 +428,7 @@ TEST(Qwen4ExpSparseAttentionBuilder, ProductionPoolSelectionUsesTypedPhaseAndBac
             for(int capacity:{17,33,512,1024,2048,std::numeric_limits<int>::max()})
             {
                 SCOPED_TRACE(capacity);
-                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),Selection::Installed);
+                EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Prefill,device,capacity),expectedPrefill);
                 EXPECT_EQ(Builder::poolSelectionForInvocation(Phase::Decode,device,capacity),Selection::Installed);
             }
         }
@@ -499,8 +501,9 @@ TEST(Qwen4ExpSparseAttentionBuilder, Phase33ResolvesExactPhaseAndCanonicalRetain
             phase==P::Prefill?A::TileFP16WithFP32Totals:A::TileFP16WithFP32Totals33);
     }
     for(int ordinal:{0,1,2})EXPECT_EQ(Builder::attentionArithmeticForInvocation(P::Decode,DeviceId(DeviceType::CPU,ordinal),1,1,0,A::FixedFP32,S::Uniform),A::FixedFP32);
-    for(const auto device:{DeviceId::cpu(),DeviceId::cuda(0),DeviceId(DeviceType::ROCm,-1),DeviceId::invalid()})
+    for(const auto device:{DeviceId::cpu(),DeviceId(DeviceType::ROCm,-1),DeviceId::invalid()})
         EXPECT_THROW(Builder::attentionArithmeticForInvocation(P::Decode,device,1,1,0,A::TileFP16WithFP32Totals,S::Prefill8Decode33),std::invalid_argument);
+    EXPECT_EQ(Builder::attentionArithmeticForInvocation(P::Decode,DeviceId::cuda(0),1,1,0,A::TileFP16WithFP32Totals,S::Prefill8Decode33),A::TileFP16WithFP32Totals33);
     for(const auto base:{A::FixedFP32,A::TileFP16WithFP32Totals33,static_cast<A>(255)})
         EXPECT_THROW(Builder::attentionArithmeticForInvocation(P::Decode,DeviceId::rocm(0),1,1,0,base,S::Prefill8Decode33),std::invalid_argument);
     EXPECT_THROW(Builder::attentionArithmeticForInvocation(static_cast<P>(255),DeviceId::rocm(0),1,1,0,A::TileFP16WithFP32Totals,S::Prefill8Decode33),std::invalid_argument);

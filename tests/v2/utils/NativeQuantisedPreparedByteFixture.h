@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedWeightView.h"
 #include "tensors/IQQuantTables.h"
 #include "tensors/MXFP4Format.h"

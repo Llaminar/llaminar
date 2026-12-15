@@ -1057,14 +1057,19 @@ namespace llaminar2
         if(gated_norm) {
             if(rows||precision!=QuantizedActivationOperandPrecision::SingleQ8||!weight)
                 throw std::invalid_argument("Gated-norm composite requires its explicit ordinary SingleQ8 projection");
+            const int total_m = seq_len * batch_size;
+            std::optional<DeviceRowRange> prefill_rows;
+            if (device.is_gpu() && total_m > 1 && batch_size == 1)
+                prefill_rows = prefillCollectiveRows(device, total_m);
             const std::string node=prefix+"gdn_out_proj";
             graph.addNode(node,ComputeStageFactory::createGEMM({
                 .device_id=device,.A=buffers.attn_output,.B=weight,.C=buffers.attn_proj,
-                .gated_norm=std::move(gated_norm),.m=seq_len*batch_size,
+                .gated_norm=std::move(gated_norm),.m=total_m,
                 .n=static_cast<int>(weight->shape()[0]),.k=static_cast<int>(weight->shape()[1]),
                 .alpha=1.f,.beta=0.f,.transpose_B=false,.gemm_context=GemmContext::ATTN,
                 .a_buffer_id=buffers.idFor(BufferId::ATTN_OUTPUT),
                 .c_buffer_id=buffers.idFor(BufferId::ATTN_PROJ),
+                .prefill_live_rows=prefill_rows,
                 .prepared_ref=preparedRefForGraphWeight(binding,device),.prepared_store=prepared_weight_store_,
                 .quantized_operand_precision=precision}),device);
             graph.addDependency(node,dependency);return node;
@@ -1400,6 +1405,8 @@ namespace llaminar2
             force_decode_equivalent_gdn_verifier_prefill;
         proj_params.verifier_row_range = projectionVerifierRows(
             device, seq_len, batch_size, sequence_lengths_device);
+        if (!force_decode_equivalent_gdn_verifier_prefill && total_tokens > 1)
+            proj_params.prefill_live_rows = prefillCollectiveRows(device, total_tokens);
 
         proj_params.qkv_operand_precision = Qwen4ExpProjectionWorkspace::gdnQKVPrecision(
             config_.qfn_gdn_qkv_activation, config_.flash_next != nullptr,
@@ -1494,6 +1501,13 @@ namespace llaminar2
             qk_contract=GDNPreparedQKBinding{bank,
                 n_k_heads,n_v_heads,d_k,d_v,true};
         }
+        // Resident MTP condition passes the absolute target-cache length in
+        // `sequence_lengths_device` for attention and pipeline handoff; a
+        // scalar M=1 condition step always owns exactly one GDN row.
+        const int32_t *const gdn_live_lengths_device =
+            (config_.live_mtp_request_batch_condition && total_tokens == 1)
+                ? nullptr
+                : sequence_lengths_device;
         ShortConv1dStage::Params conv_params;
         conv_params.device_id = device;
         conv_params.input = buffers.get(BufferId::GDN_QKV);
@@ -1509,7 +1523,7 @@ namespace llaminar2
         conv_params.request_count = batch_size;
         conv_params.request_seq_len = seq_len;
         conv_params.request_seq_lens_host = sequence_lengths;
-        conv_params.request_seq_lens_device = sequence_lengths_device;
+        conv_params.request_seq_lens_device = gdn_live_lengths_device;
         conv_params.channels = qkv_dim;
         conv_params.kernel_size = config_.gdn.conv_kernel_size;
         conv_params.layer_idx = layer_idx;
@@ -1569,7 +1583,7 @@ namespace llaminar2
         rec_params.request_count = batch_size;
         rec_params.request_seq_len = seq_len;
         rec_params.request_seq_lens_host = sequence_lengths;
-        rec_params.request_seq_lens_device = sequence_lengths_device;
+        rec_params.request_seq_lens_device = gdn_live_lengths_device;
         rec_params.n_heads = n_v_heads;   // Recurrence runs with value head count
         rec_params.n_k_heads = n_k_heads; // Key head count for QKV split
         rec_params.d_k = d_k;
@@ -1720,9 +1734,9 @@ namespace llaminar2
             config_.qfn_gdn_output_activation,config_.flash_next!=nullptr,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.role:WeightRole::Other,
             layer_bindings.ssm_out?layer_bindings.ssm_out->identity.canonical_name:std::string_view{});
-        const bool fused_normalization=device.is_rocm()&&!projection_rows&&
+        const bool fused_normalization=device.is_rocm()&&!projection_rows&&batch_size==1&&
             !buffers.attn_output->isMapped()&&!buffers.attn_proj->isMapped()&&
-            gatedNormSingleQ8Geometry(total_tokens,value_dim,normalization)&&
+            gatedNormSingleQ8BatchedGeometry(total_tokens,value_dim,normalization)&&
             precision==QuantizedActivationOperandPrecision::SingleQ8&&gdn_layer->ssm_out&&
             gdn_layer->ssm_out->shape().size()==2&&gdn_layer->ssm_out->shape()[1]==static_cast<size_t>(value_dim)&&
             native_quantised_formats::forQuantType(tensorTypeName(gdn_layer->ssm_out->native_type()));
@@ -1760,7 +1774,7 @@ namespace llaminar2
                 device,
                 sequence_lengths_device);
         std::string terminal_node = addWoAllreduce(
-            graph, prefix, buffers, gdn_layer->ssm_out,
+            graph, prefix, buffers, gdn_layer->ssm_out, layer_bindings.ssm_out,
             total_tokens, layer_idx, device,
             local_projection_ready,
             "gdn_wo_allreduce");
@@ -1829,7 +1843,7 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(),predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->n_kv_heads()!=predictor->layout().kvHeads() ||
+            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer()!=GraphAttentionConsumer::Dense || batch_size!=1 || first_seq_idx!=0 ||
@@ -1869,10 +1883,24 @@ namespace llaminar2
         const int k = config_.d_model;
         const int k_n = static_cast<int>(layer.wk->shape()[0]);
         const int v_n = static_cast<int>(layer.wv->shape()[0]);
+        // Large shifted-prefill buckets (total_tokens > 16) populate the
+        // predictor KV cache via ordinary fast fused K/V prefill GEMM with
+        // device-counted live rows, while small (<= 16) predictor rows retain
+        // exact decode-equivalent small-M GEMV.
+        const bool predictor_decode_equivalent_kv =
+            predictor != nullptr && total_tokens <= 16;
         const bool force_decode_equivalent_kv_prefill =
             (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&
             total_tokens > 1 &&
-            (predictor || config_.usesMTPGroupedDecodeEquivalentRows());
+            (predictor_decode_equivalent_kv ||
+             (!predictor && config_.usesMTPGroupedDecodeEquivalentRows()));
+        std::optional<DeviceRowRange> kv_prefill_live_rows;
+        if (predictor && !force_decode_equivalent_kv_prefill &&
+            device.is_gpu() && total_tokens > 1 &&
+            predictor->rows().tokens().countOwner() != nullptr)
+        {
+            kv_prefill_live_rows = predictor->rows().tokens();
+        }
 
         const std::string kv_projection = prefix + "kv_proj";
         graph.addNode(kv_projection,
@@ -1894,7 +1922,11 @@ namespace llaminar2
                           .output_v_buffer_id = buffers.idFor(BufferId::V_PROJ),
                           .force_decode_equivalent_verifier_prefill =
                               force_decode_equivalent_kv_prefill,
-                          .verifier_row_range = predictor ? std::optional{predictor->rows().tokens()} : std::nullopt,
+                          .verifier_row_range =
+                              predictor_decode_equivalent_kv
+                                  ? std::optional{predictor->rows().tokens()}
+                                  : std::nullopt,
+                          .prefill_live_rows = kv_prefill_live_rows,
                           .prepared_ref_k = preparedRefForGraphWeight(wk_binding, device),
                           .prepared_ref_v = preparedRefForGraphWeight(wv_binding, device),
                           .prepared_store = prepared_weight_store_,
@@ -1985,7 +2017,7 @@ namespace llaminar2
             Qwen4ExpPredictorResidualBinding::requireFrozenSource(identity.source(), predictor->weights());
             predictor->requireLayerSource(layer);
             predictor->rows().requireCompactCPUQuery();
-            if (!kv_cache || kv_cache->n_kv_heads()!=predictor->layout().kvHeads() ||
+            if (!kv_cache || kv_cache->local_n_kv_heads()!=predictor->layout().kvHeads() ||
                 kv_cache->kv_head_start()!=predictor->layout().kvHeadStart())
                 throw std::invalid_argument("Dense0 predictor cache must own its exact admitted local KV heads and global origin");
             if (identity.consumer() != GraphAttentionConsumer::Dense || batch_size != 1 ||
@@ -2102,6 +2134,8 @@ namespace llaminar2
                               .force_decode_equivalent_verifier_prefill = force_decode_equivalent_qkv_verifier_prefill,
                               .verifier_row_range = predictor ? std::optional{predictor->rows().tokens()} : projectionVerifierRows(
                                   device, seq_len, batch_size, sequence_lengths_device),
+                              .prefill_live_rows = (!predictor && !force_decode_equivalent_qkv_verifier_prefill && total_tokens > 1)
+                                  ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                               .prepared_ref_q = preparedRefForGraphWeight(wq_binding, device),
                               .prepared_ref_k = preparedRefForGraphWeight(wk_binding, device),
                               .prepared_ref_v = preparedRefForGraphWeight(wv_binding, device),
@@ -2229,7 +2263,7 @@ namespace llaminar2
                 layer_idx, seq_len, batch_size, device, sequence_lengths_device,
                 prefix + "attn_output_gate");
         std::string terminal = addWoAllreduce(
-            graph, prefix, buffers, layer.wo,
+            graph, prefix, buffers, layer.wo, wo_binding,
             total_tokens, layer_idx, device, wo_projection, "wo_allreduce",
             predictor ? &predictor->layout() : nullptr,
             predictor ? std::optional{predictor->rows().tokens()} : std::nullopt);

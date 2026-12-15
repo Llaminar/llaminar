@@ -66,15 +66,17 @@ namespace llaminar2
         }
     }
 
-    std::vector<PlanningWeightServiceSample> PlanningWeightServiceModel::samples(const PlanningModelMetadata &model)
+    std::vector<PlanningWeightServiceSample> PlanningWeightServiceModel::samples(
+        const PlanningModelMetadata &model, bool include_mtp_predictor)
     {
         const auto &profile = model.memoryProfile();
+        const int layer_limit = include_mtp_predictor ? profile.totalLayerCount() : model.mainLayerCount();
         using Shape = std::pair<size_t, size_t>;
         std::map<std::pair<std::string, FloatingActivationOperandPrecision>, std::map<Shape, Representative>> ordinary;
         std::map<int, std::array<const TensorSizeInfo *, 3>> layers;
         for (const auto &tensor : profile.tensors)
         {
-            if (tensor.layer_index >= model.mainLayerCount()) continue;
+            if (tensor.layer_index >= layer_limit) continue;
             const auto role = inferWeightRole(tensor.name);
             const auto kind = planningOrdinaryWeightKind(role);
             if (isRoutedExpertRole(role))
@@ -104,20 +106,28 @@ namespace llaminar2
             }
         }
         std::vector<PlanningWeightServiceSample> result;
+        constexpr size_t kMaximumSourceRows = 1024;
         for (const auto &[format, shapes] : ordinary)
         {
             // Weight frequency by arithmetic volume. Repeated tiny K/V or
             // router projections must not displace the substantial repeated
             // FFN work just because their source directory has more entries.
+            // On an equal-volume tie (e.g. transpose-paired projections such as
+            // (320, 10240) vs (10240, 320)), prefer wider sampled output rows
+            // min(N, kMaximumSourceRows) so GPU calibration saturates SM/CU
+            // tile waves instead of attributing skinny-N wave starvation to the
+            // entire format family.
             const auto best = std::max_element(shapes.begin(), shapes.end(), [](const auto &a, const auto &b) {
                 const long double left = static_cast<long double>(a.second.count) * a.first.first * a.first.second;
                 const long double right = static_cast<long double>(b.second.count) * b.first.first * b.first.second;
                 if (left != right) return left < right;
+                const size_t left_n = std::min(a.first.first, size_t{kMaximumSourceRows});
+                const size_t right_n = std::min(b.first.first, size_t{kMaximumSourceRows});
+                if (left_n != right_n) return left_n < right_n;
                 return a.first > b.first;
             });
             const auto &tensor = *best->second.source;
             const size_t n = tensor.elements / tensor.K;
-            constexpr size_t kMaximumSourceRows = 1024;
             if (n <= kMaximumSourceRows) result.emplace_back(PlanningModelSampleRequest{tensor.name, PlanningWholeMatrix{}});
             else result.emplace_back(PlanningModelSampleRequest{tensor.name, PlanningMatrixRows{0, kMaximumSourceRows}});
         }
@@ -158,7 +168,11 @@ namespace llaminar2
         std::optional<AutomaticOrchestrationRequest> request;
         bool separate_host_source = false;
         acceptPlanningCostPreparation(context.mpi(), [&] {
-            selected = samples(context.metadata());
+            const bool include_mtp_predictor =
+                context.metadata().memoryProfile().mtp_layer_count > 0 &&
+                (context.request().mtp.enabled ||
+                 context.request().mtp_activation_policy == MTPActivationPolicy::Automatic);
+            selected = samples(context.metadata(), include_mtp_predictor);
             request = std::get<AutomaticOrchestrationRequest>(resolveOrchestrationIntent(context.request()));
             const auto &policy=context.request().ngram_table_policy;
             const auto &tensors=context.metadata().memoryProfile().tensors;
@@ -191,9 +205,11 @@ namespace llaminar2
                     auto matrix = PlanningMatrixSamplePublication::describe(context.mpi(), [&] {
                         return PlanningMatrixSamplePlan::resolve(context.rootSource(), value);
                     });
-                    // M is bounded setup work, not a model prompt or a new CLI
-                    // horizon. Price other M explicitly using the family model.
-                    const PlanningProjectionServicePlan plan(std::move(matrix), 64);
+                    // M=2048 is bounded setup work (32 BM=64 tiles x <=16 BN=64 tiles =
+                    // up to 512 CTAs) so capped (N<=1024) GPU projections cross full
+                    // SM/CU wave saturation on wide GPUs (e.g. 82-SM 328-CTA waves) rather
+                    // than measuring partial-wave latency. Price other M via the family model.
+                    const PlanningProjectionServicePlan plan(std::move(matrix), 2048);
                     return PlanningKernelServiceCatalog::collect(context.mpi(), context.inventory(), *request, plan,
                         [&](const auto &authority) -> PlanningLoadedKernelSample {
                             return plan.matrix().load(context.rootSource(), authority, DeviceId::cpu());
@@ -312,28 +328,54 @@ namespace llaminar2
         const auto &shape = weight.geometry.matrix();
         if (!rows || !shape || shape->instances != 1 || !shape->rows || !shape->columns)
             throw std::invalid_argument("Projection service requires a positive single-matrix invocation");
-        const auto &catalog = projection(weight.executionFormat(), weight.operand_precision);
+        return projectionVolumeSeconds(rank, device, weight.executionFormat(), weight.operand_precision,
+            static_cast<double>(shape->rows) * shape->columns,
+            static_cast<double>(shape->rows + shape->columns), rows);
+    }
+
+    double PlanningWeightServiceModel::projectionVolumeSeconds(int rank, DeviceId device,
+        std::string_view format, FloatingActivationOperandPrecision operand_precision,
+        double total_elements, double activation_width_sum, size_t rows) const
+    {
+        if (!rows || !std::isfinite(total_elements) || total_elements <= 0 ||
+            !std::isfinite(activation_width_sum) || activation_width_sum <= 0)
+            throw std::invalid_argument("Projection volume service requires positive rows and matrix extent");
+        const auto &catalog = projection(format, operand_precision);
         const auto &plan = std::get<PlanningProjectionServicePlan>(catalog.source());
         const auto &observed = std::get<PlanningProjectionObservations>(catalog.serviceFor(rank, device).observation);
         const auto &decode = observed.phases.at(0);
         const auto &prefill = observed.phases.at(1);
-        const double elements = static_cast<double>(shape->rows) * shape->columns;
-        const double ratio = elements / (static_cast<double>(plan.matrix().geometry().n) * plan.matrix().geometry().k);
+        const double ratio = total_elements / (static_cast<double>(plan.matrix().geometry().n) * plan.matrix().geometry().k);
+        // A single projection (or fused same-format layer volume) larger than the
+        // bounded calibration slice executes rows * ratio sample-equivalents in one
+        // invocation. When prefill proves sublinear launch scaling, amortize fixed
+        // per-launch latency across the actual work volume instead of multiplying
+        // tiny-slice launch overhead linearly by ratio (e.g. 60x-242x on LMHead).
+        const double effective_rows =
+            prefill.service.unitsPerSecond() > decode.service.unitsPerSecond()
+                ? static_cast<double>(rows) * std::max(1.0, ratio)
+                : static_cast<double>(rows);
         const double arithmetic = planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-            rows, 2.0 * rows * elements);
+            effective_rows, 2.0 * rows * total_elements);
         // Prepared byte extent is an explicit traffic proxy, never an allocation
         // admission. Borrowing floating kernels report zero owned preparation;
         // their already-admitted runtime source still has to be read, including
         // the larger FP32 representation when the model contract promotes it.
         const double weight_bytes = (observed.prepared_bytes ? observed.prepared_bytes : plan.matrix().executionPayloadBytes()) * ratio;
-        const double activation_bytes = sizeof(float) * static_cast<double>(rows) * (shape->rows + shape->columns);
+        const double activation_bytes = sizeof(float) * static_cast<double>(rows) * activation_width_sum;
         return positive(std::max(arithmetic, memorySeconds(rank, device, weight_bytes + activation_bytes)));
     }
 
     double PlanningWeightServiceModel::expertSeconds(int rank, DeviceId device,
         const PlanningRoutedExpertWeightWork &work, size_t token_rows) const
     {
-        const auto expectation = work.uniformExpectation(token_rows);
+        return expertSecondsForExpectation(rank, device, work, token_rows, work.uniformExpectation(token_rows));
+    }
+
+    double PlanningWeightServiceModel::expertSecondsForExpectation(int rank, DeviceId device,
+        const PlanningRoutedExpertWeightWork &work, size_t token_rows,
+        PlanningExpertWorkExpectation expectation) const
+    {
         if (token_rows == 0 || ((!work.projection_ownership || work.shard_work) && expectation.routed_rows == 0)) return 0;
         if (work.projection_ownership && !device.is_gpu() && !work.shard_work)
             throw std::invalid_argument("Projection-distributed expert service requires its admitted GPU endpoint");
@@ -376,7 +418,11 @@ namespace llaminar2
                     for (const auto &operand : work.gate_up_down)
                     {
                         const auto matrix = work.projectionMatrix(operand.role);
-                        const auto issued = work.projectionExpectation(operand.role, token_rows);
+                        const bool replicated_role = work.projection_ownership->hasMovableProjectionSet() &&
+                            work.projection_ownership->projection(operand.role).residence != MoEProjectionResidence::ExpertOwner;
+                        const auto issued = replicated_role
+                            ? work.projectionExpectation(operand.role, token_rows)
+                            : expectation;
                         if (issued.routed_rows == 0) continue;
                         // The bounded witness timed this exact format triplet,
                         // not three independent projection rates. Attribute its
@@ -385,8 +431,13 @@ namespace llaminar2
                         // extrapolation. Never divide complete FFNs by TP width:
                         // a zero gate/up owner still computes every down route.
                         const double grouped_rows = std::max(1.0, issued.routed_rows / issued.nonempty_experts);
+                        const double effective_rows =
+                            (work.shard_work && device.is_gpu() &&
+                             prefill.service.unitsPerSecond() > decode.service.unitsPerSecond())
+                                ? std::max(grouped_rows, issued.routed_rows)
+                                : grouped_rows;
                         arithmetic += planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-                            grouped_rows, 2.0 * issued.routed_rows * matrix.rows * matrix.columns);
+                            effective_rows, 2.0 * issued.routed_rows * matrix.rows * matrix.columns);
                         if (device.is_gpu())
                             traffic += gpuProjectionBytes(operand, matrix) * issued.nonempty_experts;
                         traffic += sizeof(float) * issued.routed_rows * (matrix.rows + matrix.columns);
@@ -396,9 +447,19 @@ namespace llaminar2
                 // A nonempty group necessarily contains at least one row.
                 // log1p/expm1 hit probabilities can round a few ULPs above the
                 // one-token expectation; preserve that mathematical boundary.
+                // A TensorSharded GPU participant runs all active experts for the
+                // layer inside one cooperative kernel launch rather than launching
+                // one standalone single-expert stage per route; when prefill proves
+                // sublinear launch scaling, amortize the single-expert launch floor
+                // over the layer's live routed invocations.
                 const double rows_per_group = std::max(1.0, expectation.routed_rows / expectation.nonempty_experts);
+                const double effective_rows =
+                    (work.shard_work && device.is_gpu() &&
+                     prefill.service.unitsPerSecond() > decode.service.unitsPerSecond())
+                        ? std::max(rows_per_group, expectation.routed_rows)
+                        : rows_per_group;
                 const double arithmetic = planningArithmeticSeconds(decode.service, prefill.rows, prefill.service,
-                    rows_per_group, 2 * expectation.routed_rows * elements);
+                    effective_rows, 2 * expectation.routed_rows * elements);
                 const double source_elements = 3.0 * observed.input_width * observed.intermediate_width;
                 const double bytes = observed.prepared_bytes ? observed.prepared_bytes : plan.description().source_bytes;
                 const double traffic = bytes * (elements / source_elements) * expectation.nonempty_experts +

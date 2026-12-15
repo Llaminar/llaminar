@@ -14,14 +14,43 @@
 #ifdef HAVE_ROCM
 
 #include "../IGPUGraphCapture.h"
+#include "../IEarlyPacketPublication.h"
 #include "../NativeParallelGraphBranch.h"
 #include "../GPUProjectionSubmission.h"
 #include <hip/hip_runtime.h>
+#include <functional>
 #include <optional>
+#include <vector>
 
 namespace llaminar2
 {
     class AMDDeviceContext;
+
+    /**
+     * @brief Own one early packet's HIP native producer and consumer edges.
+     *
+     * Mirrors @ref CUDAEarlyPacketPublication using HIP stream-capture
+     * dependency queries and updates so mapped remote-lane and host-ticket
+     * packets begin immediately after the retained route prefix retires while
+     * the local FFN suffix executes concurrently on remaining CUs.
+     */
+    class HIPEarlyPacketPublication final : public IEarlyPacketPublication
+    {
+    public:
+        /** @copydoc IEarlyPacketPublication::prepare */
+        void prepare(void *stream) override;
+        /** @copydoc IEarlyPacketPublication::recordCompletedProducer */
+        void recordCompletedProducer(void *stream) override;
+        /** @copydoc IEarlyPacketPublication::recordConsumer */
+        bool recordConsumer(void *stream, const std::function<bool()> &record) override;
+
+    private:
+        hipGraph_t graph_ = nullptr;
+        hipStream_t stream_ = nullptr;
+        unsigned long long capture_id_ = 0;
+        std::vector<hipGraphNode_t> producer_frontier_;
+        std::vector<hipGraphNode_t> packet_frontier_;
+    };
 
     /// HIP Graph capture/replay implementation for AMD ROCm GPUs.
     ///
@@ -91,6 +120,7 @@ namespace llaminar2
             return resident_memory_bytes_;
         }
         size_t nodeCount() const override;
+        [[nodiscard]] std::size_t computeNodeCount() const override { return compute_node_count_; }
         /** @copydoc IGPUGraphCapture::inspectFlatGraphStructure */
         bool inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,std::span<std::byte> scratch,
             GPUFlatGraphStructure& observed,std::string* error=nullptr)const override;
@@ -146,6 +176,9 @@ namespace llaminar2
         /** @brief Destroy every setup-owned timing event without touching graph work. */
         void destroyOrderedTimelineTimingEvents() noexcept;
 
+        /** @brief Enforce Layer-1 compute-node budget on `graph_`, resetting before rethrow. */
+        std::size_t enforceComputeNodeBudgetOrReset(const char *operation);
+
         hipStream_t stream_ = nullptr;        ///< Non-owned stream
         int device_ordinal_ = -1;             ///< Immutable HIP resource owner.
         hipGraph_t graph_ = nullptr;          ///< Captured graph (owned)
@@ -155,6 +188,7 @@ namespace llaminar2
         std::optional<GPUProjectionSubmission> projection_submission_; ///< Whole native capture interval.
         bool native_capture_active_ = false; ///< Only native end may retire this interval.
         size_t node_count_ = 0;               ///< Cached node count from last capture
+        std::size_t compute_node_count_ = 0u; ///< Cached compute (kernel) node count from last capture/composition
         std::size_t resident_memory_bytes_ = 0u; ///< Setup-observed opaque driver VRAM.
         std::vector<OrderedTimelineTimingEvents>
             ordered_timeline_timing_events_; ///< Empty on the uninstrumented path.

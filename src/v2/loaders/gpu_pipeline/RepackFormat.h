@@ -42,6 +42,7 @@ enum class RepackFormat : uint8_t {
     Q8_1    = 19,  ///< Symmetric 8-bit plus precomputed sum (32-element blocks, 36 bytes)
     Q8_K    = 20,  ///< FP32-scaled signed 8-bit K-quant (256-element source blocks, 292 bytes)
     MXFP4   = 21,  ///< OCP MXFP4 (32-element blocks, 17 bytes: E8M0 + FP4 codes)
+    Q2_0    = 22,  ///< Symmetric 2-bit (64-element blocks, 18 bytes -> two 32-element 8-byte VNNI blocks)
     RAW_FP  = 255, ///< Floating-point passthrough (no repack, direct H2D copy)
 };
 
@@ -100,6 +101,7 @@ enum class RepackFormat : uint8_t {
         return 12;
     case RepackFormat::Q2_K:
     case RepackFormat::IQ2_XXS:
+    case RepackFormat::Q2_0:
         return 8;
     case RepackFormat::IQ3_S:
         return 13;
@@ -184,6 +186,7 @@ inline std::optional<RepackFormat> codebookIdToRepackFormat(uint8_t codebook_id,
         case 19: return RepackFormat::Q8_0;
         case 20: return RepackFormat::Q8_1;
         case kNativeQuantisedMXFP4Codebook: return RepackFormat::MXFP4;
+        case kNativeQuantisedQ2_0Codebook: return RepackFormat::Q2_0;
         default: return std::nullopt;
         }
     } else {

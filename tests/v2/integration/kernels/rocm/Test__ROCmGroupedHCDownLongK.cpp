@@ -152,7 +152,8 @@ void expectGraph(const Capture& capture, hipStream_t stream, int m, bool optedIn
             EXPECT_NE(name.find(leaf), name.npos);
             EXPECT_EQ(launch.gridDim.x, optedIn ? 10u : 5u);
             EXPECT_EQ(launch.gridDim.y, 16u);
-            EXPECT_EQ(launch.gridDim.z, unsigned((m + 3) / 4));
+            const unsigned row_tile = (optedIn && m > 4) ? 8u : 4u;
+            EXPECT_EQ(launch.gridDim.z, unsigned((m + int(row_tile) - 1) / int(row_tile)));
             EXPECT_EQ(launch.blockDim.x, optedIn ? 640u : 64u);
             ++producers;
         }

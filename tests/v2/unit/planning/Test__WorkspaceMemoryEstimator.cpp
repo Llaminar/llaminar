@@ -448,6 +448,7 @@ size_t rocmAttentionDescriptorBytes(
         .partial_output_floor_bytes = family.partial_output_bytes,
         .partial_m_floor_bytes = family.partial_m_bytes,
         .partial_l_floor_bytes = family.partial_l_bytes,
+        .include_split_done_counters = true,
     }).total_bytes_with_alignment();
 }
 
@@ -888,8 +889,17 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t removed_unadmitted_summaries =
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.max_context_rows) -
         rocmAttentionDescriptorBytes(geometry, 14, 2, 64, geometry.resident_graph_rows);
-    const std::size_t runtime_serial_family_bytes = 199837188ULL - removed_unadmitted_summaries;
-    const std::size_t aligned_canonical_admission_bytes = 199837440ULL - removed_unadmitted_summaries;
+    // Account for ROCm's SerialGraphFamily buffers declared by Attention
+    // (SPLIT_DONE_COUNTERS = 16 * 14 * 4 = 896B) and LMHeadStage
+    // (ROCM_LM_HEAD_ARGMAX_COMPLETION = 256B aligned).
+    constexpr std::size_t rocm_split_done_counters_bytes = 896ULL;
+    constexpr std::size_t lm_head_argmax_completion_bytes = 256ULL;
+    const std::size_t serial_family_control_bytes =
+        rocm_split_done_counters_bytes + lm_head_argmax_completion_bytes;
+    const std::size_t runtime_serial_family_bytes =
+        199837188ULL + serial_family_control_bytes - removed_unadmitted_summaries;
+    const std::size_t aligned_canonical_admission_bytes =
+        199837440ULL + serial_family_control_bytes - removed_unadmitted_summaries;
     const std::size_t admitted =
         WorkspaceMemoryEstimator::estimate(profile, geometry);
     EXPECT_EQ(admitted, aligned_canonical_admission_bytes);
@@ -1130,7 +1140,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 
     std::size_t expected = 0u;
     std::size_t exercised_codebooks = 0u;
-    for (int raw = 0; raw <= static_cast<int>(TensorType::MXFP4); ++raw)
+    for (int raw = 0; raw <= static_cast<int>(TensorType::Q2_0); ++raw)
     {
         const TensorType type = static_cast<TensorType>(raw);
         if (!isNativeQuantisedFormat(type) && !isInt8VnniFormat(type))
@@ -1146,15 +1156,20 @@ TEST(Test__WorkspaceMemoryEstimator,
         EXPECT_EQ(actual, expected) << "codebook=" << tensorTypeName(type);
         ++exercised_codebooks;
     }
-    EXPECT_EQ(exercised_codebooks, 22u);
+    EXPECT_EQ(exercised_codebooks, 23u);
     // The old observation included 128 half-gate slots in graph workspace.
     // Model-owned prepared gates retire that complete bank, independently of
     // the original quantized expert codebook or the selected router precision.
     constexpr size_t retired_half_router_bank_bytes =
         128ULL * 256ULL * 2048ULL * sizeof(uint16_t);
-    // The grouped classifier adds one four-byte device publication. Both
-    // projection roles share the same 256-byte-aligned workspace region.
-    EXPECT_EQ(expected, 240642048ULL + 256ULL)
+    // The grouped classifier adds one four-byte device publication, and the
+    // ROCm FP16 split-K router workspace reserves ROCM_ROUTER_FP16_HIDDEN
+    // (72 * 2048 * 2B = 294,912B) plus the expanded split-K partials delta
+    // ((72 * 256 * 8 - 256 * 16) * 4B = 573,440B) for the 72-row compact bank.
+    constexpr size_t rocm_fp16_router_workspace_delta =
+        (72ULL * 2048ULL * sizeof(uint16_t)) +
+        ((72ULL * 256ULL * 8ULL - 256ULL * 16ULL) * sizeof(float));
+    EXPECT_EQ(expected, 240642048ULL + 256ULL + rocm_fp16_router_workspace_delta)
         << "The nine-row Qwen3.6-35B mapped/compact follower family must "
            "retain the exact typed ROCm MoE and NativeQuantised workspace ABI.";
     EXPECT_GE(expected, 365474564ULL - retired_half_router_bank_bytes)

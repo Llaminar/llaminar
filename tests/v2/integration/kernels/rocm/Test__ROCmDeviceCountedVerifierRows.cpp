@@ -471,7 +471,8 @@ static void proveDeviceCountedRows(
                     << inspection_error;
                 const auto producer = std::find_if(nodes.begin(), nodes.end(), [](const auto &node)
                 {
-                    return node.name.find("gemv_native_quantised_small_m_kernel_t") != std::string::npos;
+                    return node.name.find("gemv_native_quantised_small_m_") != std::string::npos &&
+                           node.name.find("reduce") == std::string::npos;
                 });
                 ASSERT_NE(producer, nodes.end());
                 ASSERT_TRUE(producer->valid());

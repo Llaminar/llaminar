@@ -24,6 +24,7 @@
 #pragma once
 
 #include "../../../backends/DeviceId.h"
+#include "../../../backends/GPUGraphComputeNodeBudget.h"
 #include "../../../backends/IGPUGraphCapture.h"
 #include "../../../backends/IWorkerGPUContext.h"
 #include "../../../utils/Logger.h"
@@ -729,13 +730,26 @@ namespace llaminar2
 
             clearSoftwareCaptureState();
             active_ = false;
-            if (!capture_.endCapture())
+            try
             {
-                LOG_ERROR(
-                    "[ScopedBackendGraphCapture] Fatal failure closing "
-                    "abandoned backend graph capture for "
-                    << operation_);
-                std::terminate();
+                if (!capture_.endCapture())
+                {
+                    LOG_ERROR(
+                        "[ScopedBackendGraphCapture] Fatal failure closing "
+                        "abandoned backend graph capture for "
+                        << operation_);
+                    std::terminate();
+                }
+            }
+            catch (const GPUGraphComputeNodeBudgetExceededError &error)
+            {
+                // The abandoned stream capture was already exited cleanly before
+                // the budget check threw; log and continue unwinding instead of
+                // terminating during an unrelated earlier exception.
+                LOG_WARN(
+                    "[ScopedBackendGraphCapture] Abandoned capture for "
+                    << operation_ << " exceeded compute-node budget: "
+                    << error.what());
             }
         }
 

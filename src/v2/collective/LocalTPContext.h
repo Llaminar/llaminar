@@ -151,6 +151,35 @@ namespace llaminar2
             int device_index,
             void *producer_stream,
             const std::string &stage_name) override;
+        bool broadcastFP32ViaFP16OnStream(
+            const void *root_send,
+            void *local_recv,
+            size_t count,
+            int root_device_index,
+            int device_index,
+            void *producer_stream,
+            const std::string &stage_name) override;
+        bool supportsPeerPushRowShardedOnStream() const noexcept override;
+        bool exportPeerPushBinding(int device_index, PeerPushBinding &out_binding) const noexcept override;
+        bool peerPushReduceScatterRowsOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushAllGatherRowsFP32OnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushBroadcastLastRowFP32OnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
         bool groupedP2PRawOnStream(
             const std::vector<CollectiveP2POp> &ops,
             int device_index,
@@ -554,6 +583,7 @@ namespace llaminar2
         std::vector<NativeCollectiveRows> grouped_onstream_allreduce_rows_;
         std::vector<bool> grouped_onstream_allreduce_seen_;
         bool grouped_onstream_allreduce_graph_capture_active_{false};
+        bool grouped_onstream_allreduce_fused_fp32_via_fp16_{false};
         size_t grouped_onstream_allreduce_sideband_count_{0};
         std::vector<LocalTPCollectiveSidebandBuffer> grouped_onstream_allreduce_reference_sidebands_;
         std::vector<std::vector<LocalTPCollectiveSidebandBuffer>> grouped_onstream_allreduce_sidebands_;
@@ -759,7 +789,8 @@ namespace llaminar2
                                                const std::string &stage_name,
                                                const std::string &precision,
                                                const std::vector<LocalTPCollectiveSidebandBuffer> *sidebands = nullptr,
-                                               const NativeCollectiveRows *live_rows = nullptr);
+                                               const NativeCollectiveRows *live_rows = nullptr,
+                                               bool fused_fp32_via_fp16 = false);
 
         /**
          * @brief Enqueue the required per-device asynchronous GPU allreduce.

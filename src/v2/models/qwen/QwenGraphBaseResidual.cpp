@@ -9,8 +9,17 @@
  */
 #include "QwenGraphBase.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
 #include "../qwen4exp/Qwen4ExpHCUpArithmetic.h"
+#include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
+#ifdef HAVE_ROCM
+#include "../qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
+#include "../../execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.h"
+#endif
+#include "../../loaders/PreparedWeightStore.h"
+#include "../../tensors/NativeQuantisedFormatInfo.h"
+#include "../../utils/DebugEnv.h"
 #include <stdexcept>
 #include <utility>
 
@@ -53,6 +62,16 @@ bool usesHCUpCorrection(const GraphConfig &config,const Qwen4ExpPreparedProjecti
 {
     return resolveQwen4ExpHCUpArithmetic(config.qfn_hc_up_activation,
         tensorTypeName(up.tensor()->native_type()))==Qwen4ExpHCUpArithmetic::QuantizedTwoTermQ8;
+}
+
+/** @brief Return whether a prepared projection is a native signed-Q8 (codebook 19) matrix. */
+bool isOriginalSignedQ8Projection(const Qwen4ExpPreparedProjection &projection)
+{
+    DeviceNativeQuantisedMatrixDesc source{};
+    const auto *engine = projection.store().gemmKernel(projection.ref());
+    return engine && engine->inspectPreparedNativeQuantisedMatrixDesc(source) &&
+           source.codebook_id == 19 && source.source_identity_present &&
+           canonicalDeviceVnniCodebookId(source.source_codebook_id) == 19;
 }
 
 /** @brief Keep projection scratch distinct from both original and normalized branches. */
@@ -210,6 +229,16 @@ Qwen4ExpHyperconnectionBuilder::BlockRead QwenGraphBase::addBranchBlockRead(
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(!predictor&&device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+    {
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    }
     if(!predictor&&config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -221,6 +250,74 @@ Qwen4ExpHyperconnectionBuilder::BlockRead QwenGraphBase::addBranchBlockRead(
         context.downPublication=Qwen4ExpHCDownPublication::ReducerEpilogue;
         if(config_.qfn_hc_down_lookahead_candidate)
             context.downProducerProgram=HCDownProducerProgram::TwoK32Lookahead;
+    }
+    if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       usesHCUpCorrection(config_,prepared_read.up)&&
+       context.readExecution==Qwen4ExpHCReadExecution::Staged&&
+       context.branchNormExecution==Qwen4ExpHCBranchNormExecution::Staged&&
+       context.downPublication==Qwen4ExpHCDownPublication::Staged)
+    {
+        const bool rocm_retained_ffn = !attention && device.is_rocm() &&
+            useQwen4ExpRetainedM1HCFFN(
+                qfnRetainedM1HCFFNEnabled(config_.moe.routed_expert_plan &&
+                    config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+                    !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+                    config_.flash_next->hasRetainedM1HCFFNSources(layer_idx)),
+                forward_input_construction_->execution_phase,
+                forward_input_construction_->execution_role,
+                forward_input_construction_->seq_len,
+                forward_input_construction_->batch_size);
+        const bool rocm_mapped_retained_ffn = !attention && device.is_rocm() &&
+            config_.moe.routed_expert_plan &&
+            config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+            hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            qfnROCmMappedRetainedM1HCFFNCandidate();
+        const bool cuda_retained_ffn = !attention && device.is_cuda() &&
+            config_.moe.routed_expert_plan &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan) &&
+            qfnCUDAMappedRetainedM1HCFFNCandidate();
+#ifdef HAVE_ROCM
+        const bool rocm_retained_gdn_pre_attention = attention && device.is_rocm() &&
+            config_.flash_next->mixers().at(static_cast<std::size_t>(layer_idx)) == Qwen4ExpMixer::GatedDeltaNet &&
+            usesRetainedGDNPreAttention(
+                qfnRetainedGDNPreAttentionEnabled(
+                    config_.moe.routed_expert_plan &&
+                    config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+                    config_.flash_next->supportsRetainedGDN(
+                        static_cast<std::size_t>(layer_idx), debugEnv().gemm.gdn_projection_arithmetic)),
+                device, config_.moe.routed_compute_policy,
+                forward_input_construction_->execution_phase,
+                forward_input_construction_->execution_role,
+                forward_input_construction_->seq_len,
+                forward_input_construction_->batch_size);
+        const bool rocm_retained_qsa_pre_attention = attention && device.is_rocm() &&
+            config_.flash_next->mixers().at(static_cast<std::size_t>(layer_idx)) == Qwen4ExpMixer::SparseAttention &&
+            usesRetainedROCmQSAAttention(
+                qfnRetainedROCmQSAAttentionEnabled(
+                    config_.moe.routed_expert_plan &&
+                    config_.moe.routed_expert_plan->usesGFX906MI50Kernels()),
+                device,
+                forward_input_construction_->execution_phase,
+                forward_input_construction_->execution_role,
+                forward_input_construction_->seq_len,
+                forward_input_construction_->batch_size);
+        if(device.is_rocm()&&!rocm_retained_ffn&&!rocm_mapped_retained_ffn&&
+           !rocm_retained_gdn_pre_attention&&!rocm_retained_qsa_pre_attention&&
+           context.hidden%32==0&&context.lowRank>=64&&context.lowRank<=512&&context.lowRank%32==0&&
+           isOriginalSignedQ8Projection(prepared_read.down)&&
+           isOriginalSignedQ8Projection(prepared_read.up)&&
+           weights.inject->tensor&&weights.inject->tensor->native_type()==TensorType::FP32)
+        {
+            // Fuse all five participant-local HC read+inject stages into one
+            // exact resident 1024-thread kernel across all admitted ROCm topologies.
+            context.readExecution=Qwen4ExpHCReadExecution::PersistentOriginalPhases;
+        }
+#endif
+        (void)cuda_retained_ffn;
     }
     return Qwen4ExpHyperconnectionBuilder::appendRead(graph, context,
         {prepared_read,
@@ -251,16 +348,33 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
         throw std::invalid_argument("Dense0 KV-only HC read must retain its original rows and participant");
     const auto prepared_read=readWeights(predictor ? predictor->weights().fa_block.flash_next.attention :
         layerWeightBindingsForGraph(layer_idx).flash_next.attention,prepared_weight_store_,device);
+    // Large shifted-prefill buckets (rows > 16) use ordinary fast prefill GEMM
+    // with device-counted live rows on HC read_down while retaining exact
+    // TwoTermQ8 live-row correction on read_up; M <= 16 keeps exact decode-
+    // equivalent verifier arithmetic.
+    const bool predictor_decode_equivalent = predictor && rows <= 16;
     auto context=mixerContext(config_, mpi_ctx_.get(), prefix + "hc_attn_", prefix + "attn_norm",
         predictor ? predictor->rows().primitives() : modelExtensionRows(rows,device),device,
-        predictor ? std::optional{predictor->rows().tokens()} : std::nullopt);
-    if (predictor) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
+        predictor_decode_equivalent ? std::optional{predictor->rows().tokens()} : std::nullopt);
+    if (predictor_decode_equivalent) context.arithmetic=Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier;
     else if (usesHCUpCorrection(config_,prepared_read.up))
-        context.upProjectionRows = singleRequestProjectionQueryRows(rows, device);
+        context.upProjectionRows = predictor
+            ? std::optional{predictor->rows().tokens()}
+            : singleRequestProjectionQueryRows(rows, device);
     if(!predictor&&config_.qfn_hc_norm_q8_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(!predictor&&device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+    {
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    }
     if(!predictor&&config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -272,6 +386,25 @@ void QwenGraphBase::addBranchAttentionReadOnly(ComputeGraph &graph,
         context.downPublication=Qwen4ExpHCDownPublication::ReducerEpilogue;
         if(config_.qfn_hc_down_lookahead_candidate)
             context.downProducerProgram=HCDownProducerProgram::TwoK32Lookahead;
+    }
+    if(!predictor&&device.is_gpu()&&rows==1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       usesHCUpCorrection(config_,prepared_read.up)&&
+       context.readExecution==Qwen4ExpHCReadExecution::Staged&&
+       context.branchNormExecution==Qwen4ExpHCBranchNormExecution::Staged&&
+       context.downPublication==Qwen4ExpHCDownPublication::Staged)
+    {
+        if(device.is_rocm()&&!context.rows.liveRows&&context.hidden%32==0)
+            context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+        if(device.is_rocm()&&context.lowRank>=64&&context.lowRank<=512&&4*context.hidden>=4*context.lowRank&&
+           isOriginalSignedQ8Projection(prepared_read.up))
+            context.readExecution=Qwen4ExpHCReadExecution::ProducerGridShortK;
+        if(device.is_rocm()&&context.lowRank>=64&&context.lowRank<=512&&context.lowRank%32==0&&
+           context.hidden%8==0&&isOriginalSignedQ8Projection(prepared_read.down))
+            context.downPublication=Qwen4ExpHCDownPublication::ReducerEpilogue;
     }
     Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph,context,
         prepared_read,
@@ -296,6 +429,14 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
         context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+    if(device.is_rocm()&&rows>1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Prefill&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       context.hidden%32==0&&
+       native_quantised_formats::forQuantType(tensorTypeName(prepared_read.down.tensor()->native_type())))
+        context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
     if(config_.qfn_hc_short_k_read_candidate&&device.is_gpu()&&rows==1&&
        forward_input_construction_&&forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
        forward_input_construction_->execution_role==ForwardExecutionRole::MainInference)
@@ -308,11 +449,51 @@ std::string QwenGraphBase::addBranchHeadRead(ComputeGraph &graph, TensorBase *hi
         if(config_.qfn_hc_down_lookahead_candidate)
             context.downProducerProgram=HCDownProducerProgram::TwoK32Lookahead;
     }
-    return Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph, context,
+    if(device.is_gpu()&&rows==1&&forward_input_construction_&&
+       forward_input_construction_->execution_phase==ForwardExecutionPhase::Decode&&
+       (forward_input_construction_->execution_role==ForwardExecutionRole::MainInference||
+        forward_input_construction_->execution_role==ForwardExecutionRole::MTPCondition)&&
+       context.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&!context.projectionRows&&
+       usesHCUpCorrection(config_,prepared_read.up)&&
+       context.readExecution==Qwen4ExpHCReadExecution::Staged&&
+       context.branchNormExecution==Qwen4ExpHCBranchNormExecution::Staged&&
+       context.downPublication==Qwen4ExpHCDownPublication::Staged)
+    {
+        if(device.is_rocm()&&!context.rows.liveRows&&context.hidden%32==0)
+            context.branchNormExecution=Qwen4ExpHCBranchNormExecution::PublishOriginalSingleQ8;
+        if(device.is_rocm()&&context.lowRank>=64&&context.lowRank<=512&&4*context.hidden>=4*context.lowRank&&
+           isOriginalSignedQ8Projection(prepared_read.up))
+            context.readExecution=Qwen4ExpHCReadExecution::ProducerGridShortK;
+        if(device.is_rocm()&&context.lowRank>=64&&context.lowRank<=512&&context.lowRank%32==0&&
+           context.hidden%8==0&&isOriginalSignedQ8Projection(prepared_read.down))
+            context.downPublication=Qwen4ExpHCDownPublication::ReducerEpilogue;
+    }
+    const std::string terminal = Qwen4ExpHyperconnectionBuilder::appendFinalRead(graph, context,
         prepared_read,
         readBuffers(buffers_.layer_buffers, hidden, input_buffer_id,
                     normalized_out, BufferId::NORMALIZED),
         dependency.empty() ? std::vector<std::string>{} : std::vector<std::string>{dependency});
+#ifdef HAVE_ROCM
+    if (device.is_rocm() && config_.usesMTPGroupedDecodeEquivalentRows() &&
+        lowerRetainedROCmGroupedVerifierHCHead(graph, "hc_head_", "final_norm", dependency))
+    {
+        return terminal;
+    }
+#endif
+    const bool lower_tail_write_norm = !dependency.empty() && forward_input_construction_ &&
+        ((device.is_gpu() && rows > 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Prefill &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)) ||
+         (device.is_rocm() && rows == 1 &&
+          forward_input_construction_->execution_phase == ForwardExecutionPhase::Decode &&
+          (forward_input_construction_->execution_role == ForwardExecutionRole::MainInference ||
+           forward_input_construction_->execution_role == ForwardExecutionRole::MTPCondition)));
+    if (lower_tail_write_norm)
+    {
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, dependency);
+    }
+    return terminal;
 }
 
 std::string QwenGraphBase::addEmbeddingTrunkExpansion(ComputeGraph &graph,

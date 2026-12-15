@@ -317,10 +317,13 @@ class Cell final
             "Dense compact graph selected foreign native function");
         require(p.kernelParams && p.kernelParams[0], "Dense compact argument absent");
         const bool vector = !capturing && std::string(name).find("kernel_vector4") != std::string::npos;
+        const unsigned expected_shared = capturing
+            ? unsigned(dk == 64 ? 1552 : 7184)
+            : (vector ? unsigned(((std::size_t(rows) * (128u + 32u + 1u) * sizeof(float)) + 15u) & ~std::size_t(15u)) : 0u);
         require(p.gridDim.x == unsigned(requests * heads) && p.gridDim.z == 1 &&
-            p.gridDim.y == unsigned(capturing ? (dv + 31) / 32 : geometry.matrixTileCount(vector ? 2048 : 4096)) &&
-            p.blockDim.x == unsigned(capturing || vector ? 128 : 256) && p.blockDim.y == 1 && p.blockDim.z == 1 &&
-            p.sharedMemBytes == unsigned(capturing ? (dk == 64 ? 1552 : 7184) : 0),
+            p.gridDim.y == unsigned(capturing ? (dv + 31) / 32 : geometry.matrixTileCount(4096)) &&
+            p.blockDim.x == unsigned(capturing ? 128 : 256) && p.blockDim.y == 1 && p.blockDim.z == 1 &&
+            p.sharedMemBytes == expected_shared,
             "Dense compact launch geometry differs");
         if (capturing)
         {
@@ -2630,6 +2633,145 @@ TEST(Test__ROCmGDNPaddedRealLength, QFNAcceptedVectorPublication)
     verifyQFNAcceptedVectorPublication(false, 0);
 }
 
+/**
+ * @brief Replay multi-layer batched vector4 accepted-prefix publication (both tiles_y=4 and tiles_y=2).
+ * @param ordinal Physical gfx906 participant shared across all layers and retained graphs.
+ */
+static void verifyQFNAcceptedVectorBatchedPublication(int ordinal)
+{
+    ASSERT_TRUE(hasROCm());
+    checkHip(hipSetDevice(ordinal), "bind batched accepted publication participant");
+    using namespace rocm_dense_compact_test;
+    struct BatchedConfig {
+        int layers;
+        int capacity;
+    };
+    const std::array<BatchedConfig, 3> configs{{
+        {4, 8},
+        {6, 8},
+        {2, 16},
+    }};
+    for (const auto& cfg : configs)
+    {
+        HipStreamHandle stream;
+        std::vector<std::unique_ptr<Cell>> owners;
+        std::vector<std::unique_ptr<HipFloatBuffer>> mirrors;
+        owners.reserve(cfg.layers);
+        mirrors.reserve(cfg.layers);
+        for (int layer = 0; layer < cfg.layers; ++layer)
+        {
+            auto cell = std::make_unique<Cell>(12, 4, 128, 128, 1, cfg.capacity,
+                Layout::ValueMajorKeyContiguous, true, false, false, GDNDenseRetentionProgram{},
+                GDNDenseCompactTerminalKind::RetainedPrefixesOnly, layer,
+                GDNDenseAcceptedSelectionKind::OwnRequestFlattenedRows);
+            mirrors.push_back(std::make_unique<HipFloatBuffer>(cell->initial_host.size(), Cell::Poison));
+            owners.push_back(std::move(cell));
+        }
+        std::vector<int> shared_accepted_host(1, -1);
+        HipIntBuffer shared_accepted(shared_accepted_host);
+        const auto shared_selection = GDNDenseAcceptedSelection::ownRequestFlattenedRows(
+            owners.front()->geometry, shared_accepted.ptr, 1, 1);
+
+        for (const bool with_mirror : {false, true})
+        {
+            std::vector<GDNDenseCompactAcceptedPrefixInput> batch_inputs;
+            batch_inputs.reserve(cfg.layers);
+            for (int layer = 0; layer < cfg.layers; ++layer)
+            {
+                const auto& cell = *owners[layer];
+                const auto mirror_view = with_mirror
+                    ? GDNDenseCompactRequestZeroMirror::borrow(
+                          cell.geometry, mirrors[layer]->ptr, mirrors[layer]->count)
+                    : GDNDenseCompactRequestZeroMirror::none();
+                batch_inputs.push_back({cell.transaction(), shared_selection, cell.initial.ptr, mirror_view});
+            }
+            HipCapturedGraph publish(stream.stream, [&] {
+                return launchROCmDenseCompactAcceptedPrefixBatched(
+                    batch_inputs.data(), batch_inputs.size(), stream.stream, true);
+            });
+            const auto node = eventLeaf(publish);
+            const char* name = hipKernelNameRefByPtr(node.func, stream.stream);
+            ASSERT_NE(name, nullptr);
+            ASSERT_NE(std::string_view(name).find("rocm_gdn_dense_compact_accepted_prefix_batched_vector4"),
+                std::string_view::npos);
+            const unsigned expected_tiles_y = (static_cast<unsigned>(cfg.layers * 12) < 60u) ? 4u : 2u;
+            ASSERT_EQ(node.gridDim.x, static_cast<unsigned>(cfg.layers * 12));
+            ASSERT_EQ(node.gridDim.y, expected_tiles_y);
+            ASSERT_EQ(node.blockDim.x, 256u);
+            hipFuncAttributes attrs{};
+            checkHip(hipFuncGetAttributes(&attrs, node.func), "batched accepted resources");
+            ASSERT_EQ(attrs.localSizeBytes, 0u);
+
+            const std::vector<int> live_cases = (cfg.capacity == 16)
+                ? std::vector<int>{16, 9, 0}
+                : std::vector<int>{8, 7, 0};
+            for (const int live : live_cases)
+            {
+                std::vector<std::vector<float>> expected_states(cfg.layers);
+                std::vector<std::vector<float>> expected_mirrors(cfg.layers);
+                std::vector<std::vector<float>> all_snapshots(cfg.layers);
+                std::vector<std::vector<float>> all_retained(cfg.layers);
+                for (int layer = 0; layer < cfg.layers; ++layer)
+                {
+                    auto& cell = *owners[layer];
+                    cell.reset();
+                    mirrors[layer]->fill(Cell::Poison);
+                    cell.live_host[0] = live;
+                    cell.accepted_host[0] = -1;
+                    cell.publishCounts();
+                    cell.capture->launch(cell.stream.stream);
+                    cell.dense->launch(cell.stream.stream);
+                    cell.finish();
+                    expected_states[layer] = cell.initial_host;
+                    expected_mirrors[layer].assign(mirrors[layer]->count, Cell::Poison);
+                    all_snapshots[layer] = cell.snapshots.toHost();
+                    all_retained[layer] = cell.compact.toHost();
+                }
+
+                std::vector<int> selected_rows{-1};
+                if (live > 0)
+                {
+                    selected_rows.push_back(live - 1);
+                    selected_rows.push_back(0);
+                    if (live >= 4) selected_rows.push_back(3);
+                    if (live >= 7) selected_rows.push_back(6);
+                    if (live >= 8) selected_rows.push_back(7);
+                    if (live >= 15) selected_rows.push_back(14);
+                    selected_rows.push_back(-1);
+                }
+                for (const int selected_row : selected_rows)
+                {
+                    shared_accepted_host[0] = selected_row;
+                    checkHip(hipMemcpyAsync(shared_accepted.ptr, shared_accepted_host.data(),
+                        sizeof(int), hipMemcpyHostToDevice, stream.stream), "batched accepted row");
+                    publish.launch(stream.stream);
+                    checkHip(hipStreamSynchronize(stream.stream), "batched accepted join");
+                    for (int layer = 0; layer < cfg.layers; ++layer)
+                    {
+                        const auto& cell = *owners[layer];
+                        if (selected_row >= 0)
+                        {
+                            std::copy_n(all_snapshots[layer].begin() +
+                                std::size_t(selected_row) * cell.state_stride,
+                                cell.state_stride, expected_states[layer].begin());
+                            if (with_mirror)
+                                std::copy_n(expected_states[layer].begin(), cell.state_stride,
+                                    expected_mirrors[layer].begin());
+                        }
+                        equal(cell.initial.toHost(), expected_states[layer],
+                            "batched vector4 accepted in-place state");
+                        equal(mirrors[layer]->toHost(), expected_mirrors[layer],
+                            "batched vector4 request-zero mirror");
+                    }
+                }
+                for (int layer = 0; layer < cfg.layers; ++layer)
+                    equal(owners[layer]->compact.toHost(), all_retained[layer],
+                        "batched vector4 immutable compact storage");
+            }
+        }
+    }
+}
+
 /** @test The original qualified MI50 plan uses aligned accepted-state publication without an override. */
 TEST(Test__ROCmGDNPaddedRealLength, QFNAcceptedVectorPublicationDefault)
 {
@@ -2639,6 +2781,7 @@ TEST(Test__ROCmGDNPaddedRealLength, QFNAcceptedVectorPublicationDefault)
     if (ordinal < 0)
         GTEST_SKIP() << "Requires an original 60-CU gfx906 participant";
     verifyQFNAcceptedVectorPublication(true, ordinal);
+    verifyQFNAcceptedVectorBatchedPublication(ordinal);
 }
 
 TEST(Test__ROCmGDNPaddedRealLength, QFNAcceptedVectorUnalignedOutputs)

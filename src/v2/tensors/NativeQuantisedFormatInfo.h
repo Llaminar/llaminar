@@ -40,16 +40,22 @@ namespace llaminar2
      */
     inline constexpr std::uint8_t kNativeQuantisedMXFP4Codebook = 25;
 
+    /** @brief Q2_0 physical codebook: 8-byte packed 2-bit payload (q - 1 in {-1,0,+1,+2}) + FP16 scale. */
+    inline constexpr std::uint8_t kNativeQuantisedQ2_0Codebook = 26;
+
     /**
      * @brief Map a physical codebook to the codebook whose tuned dispatch policy it reuses.
      * @param codebook Physical or source codebook.
      * @return 4 for the IQ4-shaped nibble-LUT tuples (IQ4_XS source scale, MXFP4),
-     *         otherwise @p codebook unchanged.
+     *         0 for Q2_0 (single-scale nibble-LUT policy), otherwise @p codebook unchanged.
      */
     [[nodiscard]] inline constexpr uint8_t nativeQuantisedPolicyCodebook(uint8_t codebook) noexcept
     {
-        return codebook == kNativeQuantisedIQ4XSSourceScaleCodebook || codebook == kNativeQuantisedMXFP4Codebook
-                   ? uint8_t{4} : codebook;
+        if (codebook == kNativeQuantisedIQ4XSSourceScaleCodebook || codebook == kNativeQuantisedMXFP4Codebook)
+            return uint8_t{4};
+        if (codebook == kNativeQuantisedQ2_0Codebook)
+            return uint8_t{0};
+        return codebook;
     }
 
     /** @brief Test the common IQ4 lookup-table payload family.
@@ -61,15 +67,49 @@ namespace llaminar2
         return codebook == 4 || codebook == kNativeQuantisedIQ4XSSourceScaleCodebook;
     }
 
+    /** @brief Test the IQ2 family (IQ2_S=13, IQ2_XS=14, IQ2_XXS=15) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 13 || codebook == 14 || codebook == 15;
+    }
+
+    /** @brief Test the IQ1 family (IQ1_S=16, IQ1_M=17) for independent gate/up dispatch. */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ1FamilyCodebook(uint8_t codebook) noexcept
+    {
+        return codebook == 16 || codebook == 17;
+    }
+
+    /** @brief Test the symmetric IQ2 mixed gate/up pair (e.g. UD-IQ1_S Layer 18 IQ2_S/IQ2_XXS).
+     * @param gate Physical gate codebook.
+     * @param up Physical up codebook.
+     * @return True iff one role is IQ2_S (13) and the other is IQ2_XXS (15).
+     */
+    [[nodiscard]] inline constexpr bool isNativeQuantisedIQ2GateUpPair(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return (gate == 13 && up == 15) || (gate == 15 && up == 13);
+    }
+
     /** @brief Validate paired gate/up payload compatibility without conflating scales.
      * @param gate Physical gate codebook.
      * @param up Physical up codebook.
-     * @return Equal codebooks or the two members of the IQ4 LUT family.
+     * @return Equal codebooks, the IQ4 LUT family, or the symmetric {IQ2_S, IQ2_XXS} pair.
      */
     [[nodiscard]] inline constexpr bool areNativeQuantisedGateUpCodebooksCompatible(
         uint8_t gate, uint8_t up) noexcept
     {
-        return gate == up || (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up));
+        return gate == up ||
+               (isNativeQuantisedIQ4LUTCodebook(gate) && isNativeQuantisedIQ4LUTCodebook(up)) ||
+               isNativeQuantisedIQ2GateUpPair(gate, up);
+    }
+
+    /** @brief Validate independent gate/up compatibility for backends that decode gate and up per-matrix (e.g. CUDA). */
+    [[nodiscard]] inline constexpr bool areNativeQuantisedIndependentGateUpCodebooksCompatible(
+        uint8_t gate, uint8_t up) noexcept
+    {
+        return areNativeQuantisedGateUpCodebooksCompatible(gate, up) ||
+               (isNativeQuantisedIQ2FamilyCodebook(gate) && isNativeQuantisedIQ2FamilyCodebook(up)) ||
+               (isNativeQuantisedIQ1FamilyCodebook(gate) && isNativeQuantisedIQ1FamilyCodebook(up));
     }
 
 
@@ -221,6 +261,8 @@ namespace llaminar2
             17, 6, true, true, false, 1.125f};
         inline constexpr NativeQuantisedFormatInfo MXFP4{
             kNativeQuantisedMXFP4Codebook, 16, false, false, false, 12.0f};
+        inline constexpr NativeQuantisedFormatInfo Q2_0{
+            kNativeQuantisedQ2_0Codebook, 8, false, false, false, 2.0f};
 
         /**
          * @brief Exhaustive set of quantized source formats accepted by the
@@ -231,7 +273,7 @@ namespace llaminar2
          * adding it here therefore fails totality gates rather than silently
          * omitting it from cross-tier correctness coverage.
          */
-        inline constexpr std::array<NativeQuantisedSourceFormat, 22>
+        inline constexpr std::array<NativeQuantisedSourceFormat, 23>
             kAllSourceFormats{{
                 {"IQ4_NL", &IQ4_NL},
                 {"Q8_0", &Q8_0},
@@ -255,6 +297,7 @@ namespace llaminar2
                 {"IQ1_S", &IQ1_S},
                 {"IQ1_M", &IQ1_M},
                 {"MXFP4", &MXFP4},
+                {"Q2_0", &Q2_0},
             }};
 
         /**
@@ -410,6 +453,37 @@ namespace llaminar2
         bool has_mins = false;
         bool has_emins = false;
     };
+
+    /**
+     * @brief Return the exact number of elements in one indivisible source GGUF block.
+     *
+     * Simple 32-value formats return 32, Q2_0 returns 64 (two 32-value K32 blocks
+     * sharing one FP16 scale), and 256-value K/IQ superblocks return 256.
+     */
+    [[nodiscard]] inline constexpr size_t nativeQuantisedSourceBlockElements(
+        const NativeQuantisedFormatInfo &source) noexcept
+    {
+        if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
+            return 64u;
+        return source.is_superblock ? 256u : 32u;
+    }
+
+    /**
+     * @brief Return the smallest legal K-column cut quantum for prepared native storage.
+     *
+     * Raw GGUF reads still obey `nativeQuantisedSourceBlockElements(source)`.
+     * Prepared CPU/CUDA/ROCm storage expands each 64-element Q2_0 source block into
+     * two independent 32-element K32 execution blocks sharing `Q2_0Block::d`, so Q2_0
+     * can cut on 32-element boundaries from a minimal 64-element encoded cover without
+     * padding or requantization. Every other codebook cuts at its source block width.
+     */
+    [[nodiscard]] inline constexpr size_t nativeQuantisedPreparedCutElements(
+        const NativeQuantisedFormatInfo &source) noexcept
+    {
+        if (source.codebook_id == kNativeQuantisedQ2_0Codebook)
+            return 32u;
+        return nativeQuantisedSourceBlockElements(source);
+    }
 
     /** @return Exact reusable payload and planes of native expert storage. */
     [[nodiscard]] inline constexpr NativeQuantisedReusableDeviceAllocationFormat

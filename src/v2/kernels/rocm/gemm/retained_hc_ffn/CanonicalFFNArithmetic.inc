@@ -130,14 +130,29 @@ __device__ __forceinline__ float canonicalRouterPartial128(const float* hidden,c
  }
  return sum;
 }
-/** @brief Map two original logical router waves onto one physical wave, retaining all three original trees. */
+/** @brief Evaluate one expert via canonical K_PART=8 `v_dot2_f32_f16` (even K) or 128-lane scalar (odd K). */
 template<bool Lookahead=false>
 __device__ __forceinline__ float canonicalRouter128(const float* hidden,const uint16_t* gate_weights,
  int width,int experts,int expert,unsigned lane) {
     using llaminar2::rocm::moe_wave_contract::rocm_moe_wave_reduce_sum_f32;
+    if((width&1)==0) {
+        const int pair_count=width>>1;
+        const int part_pairs=(pair_count+llaminar2::rocm::router_native::kROCmFP16RouterKParts-1)/
+            llaminar2::rocm::router_native::kROCmFP16RouterKParts;
+        float part_sum=0.0f;
+        if(expert<experts&&lane<static_cast<unsigned>(llaminar2::rocm::router_native::kROCmFP16RouterKParts)) {
+            const int k0=static_cast<int>(lane)*part_pairs;
+            const int k1=min(k0+part_pairs,pair_count);
+            const __half2* w2=reinterpret_cast<const __half2*>(
+                reinterpret_cast<const __half*>(gate_weights)+static_cast<size_t>(expert)*width);
+            for(int i=k0;i<k1;++i)
+                part_sum=llaminar2::rocm::router_native::router_fp16_fdot2_pair(
+                    llaminar2::rocm::router_native::router_fp16_pack_hidden_pair(hidden[i<<1],hidden[(i<<1)+1]),
+                    *reinterpret_cast<const uint32_t*>(&w2[i]),part_sum);
+        }
+        return llaminar2::rocm::router_native::router_fp16_reduce_kparts8(part_sum);
+    }
     float first=0.f,second=0.f;
-    // One current logical-wave address site, then its completed root. Do not
-    // retain both future hidden/weight address chains through the first wave.
 #pragma unroll 1
     for(unsigned bank=0;bank<2;++bank) {
         float value=canonicalRouterPartial128<Lookahead>(hidden,reinterpret_cast<const __half*>(gate_weights),

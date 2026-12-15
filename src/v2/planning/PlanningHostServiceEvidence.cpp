@@ -8,6 +8,7 @@
  * capacity, and candidate rank compaction never substitutes root's runtime facts.
  */
 #include "planning/PlanningHostServiceEvidence.h"
+#include "collective/backends/CollectiveProviderPreload.h"
 #include "planning/AutomaticPlanningStartup.h"
 #include "planning/PlanningPublication.h"
 #include "planning/ExecutionRankMembership.h"
@@ -148,6 +149,17 @@ PlanningHostServiceBudgets collectPlanningHostServiceBudgets(
             throw std::invalid_argument("CPU service discovery request differs from its original rank/source");
         std::vector<RetainedHostServiceClassProjection> classes;
         if (expected.back()) {
+            // Load rank-local dynamic collective DSOs (RCCL/NCCL) before sealing
+            // originalEvidence() so subsequent in-process execution never adds
+            // post-declaration PT_TLS modules (librccl.so / librocm_smi64.so /
+            // libllaminar_nccl.so) after planning froze the CPU service BOM.
+            const auto& local = context.inventory().ranks.at(rank);
+            std::vector<DeviceId> local_gpus;
+            local_gpus.reserve(local.gpus.size());
+            for (const auto& device : local.gpus)
+                if (device.type == DeviceType::CUDA || device.type == DeviceType::ROCm)
+                    local_gpus.push_back({device.type, device.local_device_id});
+            (void)preloadLocalGPUCollectiveProviders(local_gpus, context.inventory().world_size > 1);
             // One original evidence session prices both roles. No native creator
             // runs here, and CPU-only ranks never hash GPU provider closures.
             auto original = RetainedHostServiceBudgetProjection::original();

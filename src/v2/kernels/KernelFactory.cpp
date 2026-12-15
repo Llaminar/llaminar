@@ -4081,9 +4081,16 @@ namespace llaminar
                         "KVCacheConfig::estimateBytes received a non-storage activation precision");
                 }
 
+                const auto kv_family =
+                    (is_hybrid() ||
+                     (prefer_native_q8_1_ring &&
+                      precision == ::llaminar2::ActivationPrecision::Q8_1 &&
+                      device.is_gpu() &&
+                      effective_layers > 0))
+                        ? ::llaminar2::KVCacheFamily::Hybrid
+                        : ::llaminar2::KVCacheFamily::AttentionOnly;
                 return ::llaminar2::KVCacheMemoryEstimator::estimate(
-                    is_hybrid() ? ::llaminar2::KVCacheFamily::Hybrid
-                                : ::llaminar2::KVCacheFamily::AttentionOnly,
+                    kv_family,
                     effective_layers, batch_size, max_seq_len,
                     effective_kv_heads, head_dim, prec_str, device);
             }
@@ -4155,8 +4162,10 @@ namespace llaminar
                     else if (config.device.is_cuda())
                     {
 #ifdef HAVE_CUDA
-                    // TQ precision uses a separate non-template class
-                    if (config.precision == llaminar2::ActivationPrecision::Q8_1 ||
+                    // TQ precision uses a separate non-template class; hybrid MTP sidecars
+                    // opt into native linear Hadamard Q8_1 ring storage via prefer_native_q8_1_ring.
+                    if ((config.precision == llaminar2::ActivationPrecision::Q8_1 &&
+                         !config.prefer_native_q8_1_ring) ||
                         config.precision == llaminar2::ActivationPrecision::TQ4 ||
                         config.precision == llaminar2::ActivationPrecision::TQ8)
                     {
@@ -4185,8 +4194,10 @@ namespace llaminar
                     else if (config.device.is_rocm())
                     {
 #ifdef HAVE_ROCM
-                    // TQ precision uses a separate non-template class
-                    if (config.precision == llaminar2::ActivationPrecision::Q8_1 ||
+                    // TQ precision uses a separate non-template class; hybrid MTP sidecars
+                    // opt into native linear Hadamard Q8_1 ring storage via prefer_native_q8_1_ring.
+                    if ((config.precision == llaminar2::ActivationPrecision::Q8_1 &&
+                         !config.prefer_native_q8_1_ring) ||
                         config.precision == llaminar2::ActivationPrecision::TQ4 ||
                         config.precision == llaminar2::ActivationPrecision::TQ8)
                     {
@@ -4835,6 +4846,7 @@ namespace llaminar
                 // 6-bit format
                 case llaminar2::TensorType::Q6_K:
                 // K-quant formats
+                case llaminar2::TensorType::Q2_0:
                 case llaminar2::TensorType::Q2_K:
                 case llaminar2::TensorType::Q3_K:
                 // I-quant formats

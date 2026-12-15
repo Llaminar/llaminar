@@ -140,6 +140,17 @@ struct ResidualWriteBranchRMSNormArgs
     float *normalized = nullptr; ///< [rows,4,H] distinct normalized next-branch output.
 };
 
+/** @brief Fused residual write + next-branch norm + consumer-owned SingleQ8 bank publication. */
+struct ResidualWriteBranchRMSNormSingleQ8Args
+{
+    ResidualWriteBranchRMSNormArgs writeNorm; ///< Original FP32 write+norm contract and retained outputs.
+    std::int8_t *codes = nullptr; ///< Original HC-down QUANT_A bank, [rows, 4H] bytes.
+    float *scales = nullptr; ///< Original HC-down SCALES_A_BLOCKWISE bank, [rows, 4H/32] words.
+    const float *injectWeight = nullptr; ///< Optional fused [4, 4H] FP32 injection projection weight.
+    float *injectOutput = nullptr; ///< Optional fused [rows, 4] FP32 injection logits output (may exact-alias writeNorm.gateLogits).
+    float *injectPartials = nullptr; ///< Optional disjoint [rows, 4, 4] FP32 per-branch injection partials scratch.
+};
+
 /** @brief Exact PLE suffix hash, without mutation of committed token history. */
 struct NgramHashArgs
 {
@@ -274,6 +285,9 @@ public:
      * @throws std::invalid_argument For invalid geometry, epsilon or operand overlap.
      */
     virtual void residualWriteBranchRMSNorm(const ResidualWriteBranchRMSNormArgs &args, void *stream) const = 0;
+    /** @brief Explicit GPU write+norm+SingleQ8 publication; CPU inference does not advertise this candidate. */
+    virtual void residualWriteBranchRMSNormSingleQ8(const ResidualWriteBranchRMSNormSingleQ8Args&, void*) const
+    {throw std::logic_error("HC write+branch norm SingleQ8 requires its explicit GPU implementation");}
     /** @brief Produce sixteen exact ngram IDs per live row without changing history.
      * @param args Complete immutable operand and admitted-geometry binding.
      * @param stream Exact non-default GPU stream; ignored by the CPU implementation.

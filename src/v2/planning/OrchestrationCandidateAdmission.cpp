@@ -14,6 +14,7 @@
 #include "planning/PlanningAdmissionPreparation.h"
 #include "config/OrchestrationStartupPolicy.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "planning/MoEOverlayMemoryPlanInputs.h"
 #include "planning/MoEOverlayPlanningInputs.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -264,6 +265,12 @@ namespace llaminar2
                 placements.push_back(std::move(selected.placement));
                 final_plan=std::move(selected.physical_plan);
             }
+            {
+                auto shadow_sel = selectLMHeadShadowAdmission(profile, memory.device_inputs, final_plan);
+                for (auto &rank : ranks)
+                    rank.runtime.lm_head_shadow_screen_policy = shadow_sel.policy;
+                final_plan = std::move(shadow_sel.physical_plan);
+            }
             auto certificate=std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(final_plan);
             publishCandidateTables(placements,ranks,memory.device_inputs);
             for (auto &rank : ranks)
@@ -299,6 +306,7 @@ namespace llaminar2
         if (rows.empty()) throw std::invalid_argument("Candidate overlay has no captured-prefill row choices");
         std::string last_capacity_error;
         std::optional<MoEOverlayCapacityDraft> selected_draft;
+        std::optional<LMHeadShadowAdmissionRequest> selected_shadow_req;
         std::vector<MoEOverlayLocalCapacityPlannerResult> selected_local;
         std::vector<int> selected_segments;
         for (const int candidate_rows : rows)
@@ -341,9 +349,84 @@ namespace llaminar2
                     segments.push_back(inputs.prefill_segment_rows);
                     budgets.insert(budgets.end(), local.back().physical_budgets.begin(), local.back().physical_budgets.end());
                 }
-                auto draft=MoEOverlayCapacityAdmission::resolveCapacityDraft(
-                    overlay_plan,profile.expert_count,manifest,budgets,capacity_policy);
-                selected_draft.emplace(std::move(draft));
+                std::vector<DevicePlanConfig> candidate_devices;
+                for (const auto &rank_local : local)
+                    candidate_devices.insert(candidate_devices.end(),
+                                             rank_local.device_inputs.begin(),
+                                             rank_local.device_inputs.end());
+                auto candidate_shadow_req = buildLMHeadShadowAdmissionRequest(profile, candidate_devices);
+                std::vector<PhysicalMemoryAllocatorIdentity> fallback_allocators;
+                for (const auto &tier : overlay_plan.routed_tiers)
+                {
+                    if (!tier.fallback)
+                        continue;
+                    for (const auto &domain : overlay_plan.domains)
+                    {
+                        if (domain.name != tier.domain)
+                            continue;
+                        for (std::size_t idx = 0; idx < domain.participants.size(); ++idx)
+                        {
+                            const int world_rank =
+                                (idx < domain.world_ranks.size() && domain.world_ranks[idx] >= 0)
+                                    ? domain.world_ranks[idx]
+                                    : (domain.owner_rank >= 0 ? domain.owner_rank : 0);
+                            fallback_allocators.push_back({
+                                .world_rank = world_rank,
+                                .device = domain.participants[idx].toLocalDeviceId(),
+                            });
+                        }
+                    }
+                }
+                std::optional<MoEOverlayCapacityDraft> draft;
+                const bool wide_cuda_mtp_shadow =
+                    retainsMTPGraphCapacity(candidate.config.mtp) &&
+                    !candidate_shadow_req.participants.empty() &&
+                    std::all_of(candidate_shadow_req.participants.begin(),
+                                candidate_shadow_req.participants.end(),
+                                [](const LMHeadShadowParticipantCharge &p) {
+                                    return p.resource.device.is_cuda() && p.vocab_local >= 96000;
+                                });
+                const bool allow_q6k_for_mtp =
+                    retainsMTPGraphCapacity(candidate.config.mtp) &&
+                    (resolveEffectiveMTPDraftDiet(candidate.config.mtp_draft_diet).usesQ4ShadowDraftHead() ||
+                     wide_cuda_mtp_shadow);
+                if (lmHeadShadowShouldPreReserveAheadOfOverlayExperts(
+                        candidate_shadow_req, fallback_allocators, allow_q6k_for_mtp))
+                {
+                    PhysicalMemoryPlanBuilder base_builder;
+                    for (const auto &b : budgets)
+                        base_builder.add(b.bom());
+                    const auto sel = selectLMHeadShadowAdmission(candidate_shadow_req, base_builder.build());
+                    if (sel.policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
+                    {
+                        auto cert = std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(sel.physical_plan);
+                        std::vector<MoEOverlayBoundPhysicalMemoryBudget> reserved;
+                        reserved.reserve(budgets.size());
+                        for (const auto &b : budgets)
+                        {
+                            reserved.emplace_back(
+                                b.resourceId(), cert,
+                                PhysicalMemoryAllocatorIdentity{b.worldRank(), b.device()});
+                        }
+                        try
+                        {
+                            draft.emplace(MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                                overlay_plan, profile.expert_count, manifest, reserved, capacity_policy));
+                            candidate_shadow_req.pre_reserved_in_base_plan = true;
+                        }
+                        catch (const MoEOverlayCapacityExhausted &)
+                        {
+                            candidate_shadow_req.pre_reserved_in_base_plan = false;
+                        }
+                    }
+                }
+                if (!draft)
+                {
+                    draft.emplace(MoEOverlayCapacityAdmission::resolveCapacityDraft(
+                        overlay_plan, profile.expert_count, manifest, budgets, capacity_policy));
+                }
+                selected_draft.emplace(std::move(*draft));
+                selected_shadow_req = std::move(candidate_shadow_req);
                 selected_local=std::move(local);
                 selected_segments=std::move(segments);
                 break;
@@ -370,11 +453,16 @@ namespace llaminar2
         // This extension is outside every row/quota catch. No incomplete PMA
         // certificate exists and a table rejection cannot change the frozen draft.
         const auto requests=candidateTableRequests(profile,ranks,devices);
-        auto capacities=selected_draft->admit(requests);
+        const auto shadow_req = selected_shadow_req.has_value()
+            ? *selected_shadow_req
+            : buildLMHeadShadowAdmissionRequest(profile,devices);
+        auto capacities=selected_draft->admit(requests, shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
         if(capacities.size()!=1u)
             throw std::logic_error("Candidate overlay final admission lost its exact stage");
         auto capacity=std::move(capacities.front());
         publishCandidateTables(capacity.ngram_table_placements,ranks,devices);
+        for (auto &rank : ranks)
+            rank.runtime.lm_head_shadow_screen_policy = capacity.lm_head_shadow_screen_policy;
         for (auto &rank : ranks)
             rank.runtime.attention_participants =
                 projectAdmittedQwenSparseAttentionPrograms(profile, devices, rank.rank);

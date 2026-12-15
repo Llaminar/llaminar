@@ -449,6 +449,9 @@ namespace llaminar2
         std::uint16_t payoff_rejected_cycles = 0u;
         /** Candidate cycles rejected by committed movement hysteresis. */
         std::uint16_t residency_rejected_cycles = 0u;
+        /** Authoritative economy mode bits (e.g. Track 100 asynchronous wall-time pricing). */
+        std::uint32_t economy_flags = 0u;
+        std::uint32_t economy_flags_pad = 0u;
     };
 
     static_assert(
@@ -481,8 +484,8 @@ namespace llaminar2
         sizeof(MoEOverlayDeviceControllerGroupRecord) == 128u,
         "Each independently published group record must occupy two cache lines");
     static_assert(
-        sizeof(MoEOverlayDeviceControllerCommandHeader) == 192u,
-        "The immutable controller command ABI must remain exactly three cache lines");
+        sizeof(MoEOverlayDeviceControllerCommandHeader) == 256u,
+        "The immutable controller command ABI must remain exactly four cache lines");
     static_assert(
         sizeof(MoEOverlayDeviceMovementCommand) == 64u,
         "Each parallel movement command must occupy exactly one cache line");

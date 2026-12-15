@@ -49,6 +49,31 @@ namespace llaminar2
         ROCmLegacyPrecisionQueries legacy_precision;
     };
     /**
+     * @brief Parse the major GFX architecture generation from an admitted `isa_target`
+     *        (e.g. `"gfx906"` or `"gfx906:sramecc+:xnack-"` -> `9`, `"gfx1100"` -> `11`).
+     * @return Positive major generation, or `0` if unrecognized.
+     */
+    [[nodiscard]] inline int rocmHardwareArchMajor(const ROCmDeviceHardware &hardware) noexcept
+    {
+        const std::string &isa = hardware.isa_target;
+        if (isa.rfind("gfx", 0) != 0)
+            return 0;
+        const std::size_t colon = isa.find(':');
+        const std::size_t core_len = (colon == std::string::npos ? isa.size() : colon) - 3u;
+        if (core_len < 3u)
+            return 0;
+        const std::size_t major_digits = core_len - 2u;
+        int major = 0;
+        for (std::size_t i = 0u; i < major_digits; ++i)
+        {
+            const char ch = isa[3u + i];
+            if (ch < '0' || ch > '9')
+                return 0;
+            major = major * 10 + (ch - '0');
+        }
+        return major;
+    }
+    /**
      * @brief Observe the exact native stream-wait capability at the once-only discovery boundary.
      * @param ordinal Exact visible native participant.
      * @param query Native hipDeviceGetAttribute adapter or a recorded source returning native status.

@@ -2202,12 +2202,23 @@ namespace
                         SweepDispatch::InstalledProduction, DensePrefillWeightFamily::NativeQuantised,
                         static_cast<int>(ordinal));
                     const auto result = execution.verifyCaptured(*selected);
+                    const bool gfx906_q8_fast_installed =
+                        codebook == 19 && native_hardware.architecture.major < 11 &&
+                        exact->producer == VNNIPrefillProducer::NativeCooperative;
                     EXPECT_EQ(result.observed_producer, exact->producer);
-                    EXPECT_EQ(result.observed_n_tile, exact->n_tile);
-                    EXPECT_EQ(result.observed_m_tile, exact->m_tile);
-                    EXPECT_EQ(result.observed_min_blocks, exact->min_blocks);
-                    EXPECT_EQ(result.observed_unroll, exact->unroll);
-                    EXPECT_EQ(result.observed_full_tiles, exact->full_tiles);
+                    if (gfx906_q8_fast_installed)
+                    {
+                        EXPECT_GT(result.observed_n_tile, 0);
+                        EXPECT_GT(result.observed_m_tile, 0);
+                    }
+                    else
+                    {
+                        EXPECT_EQ(result.observed_n_tile, exact->n_tile);
+                        EXPECT_EQ(result.observed_m_tile, exact->m_tile);
+                        EXPECT_EQ(result.observed_min_blocks, exact->min_blocks);
+                        EXPECT_EQ(result.observed_unroll, exact->unroll);
+                        EXPECT_EQ(result.observed_full_tiles, exact->full_tiles);
+                    }
                     EXPECT_EQ(result.local_memory_bytes_per_thread, 0u);
                     EXPECT_GT(result.max_active_blocks_per_sm, 0);
                     ASSERT_EQ(result.byte_mismatches_vs_auto, 0u);

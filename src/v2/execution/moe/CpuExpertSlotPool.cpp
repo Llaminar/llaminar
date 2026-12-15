@@ -155,7 +155,7 @@ namespace llaminar2
             case CpuEncoding::NibbleLUTSourceScale:
             case CpuEncoding::Q4KSuperblockCoded:
             case CpuEncoding::NibbleLUT:
-                packed.payload_bytes = 16;
+                packed.payload_bytes = source->payload_bytes;
                 break;
             case CpuEncoding::SignedInt8SingleScale:
                 packed.payload_bytes = 32;

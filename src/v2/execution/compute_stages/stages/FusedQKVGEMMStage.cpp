@@ -10,6 +10,7 @@
 
 #include "execution/diagnostics/QueryKVGeometryObservation.h"
 #include "FusedQKVGEMMStage.h"
+#include "StageWeightBytesEstimate.h"
 #include "kernels/common/VerifierProjectionBundle.h"
 #include "../ComputeStageUtils.h"
 #include "../../../utils/DebugEnv.h"
@@ -56,6 +57,19 @@ namespace llaminar2
         append(params_.original_output_slice_q);
         append(params_.original_output_slice_k);
         append(params_.original_output_slice_v);
+        if (params_.prefill_live_rows)
+        {
+            const auto mix = [&](uint64_t word) { signature = (signature ^ word) * 1099511628211ULL; };
+            const auto row_identity = params_.prefill_live_rows->captureIdentity();
+            declared = true;
+            mix(0x50524546494c4c02ULL);
+            mix(reinterpret_cast<std::uintptr_t>(row_identity.count));
+            mix(row_identity.count_capacity);
+            mix(row_identity.first_physical_row);
+            mix(row_identity.physical_rows);
+            mix(row_identity.repeats_per_row);
+            mix(row_identity.schema_version);
+        }
         return declared ? signature : 0;
     }
 
@@ -409,6 +423,11 @@ namespace llaminar2
         }
         else
         {
+            std::optional<ITensorGemm::PrefillLiveRowsScope> prefill_live_rows_scope;
+            if (params_.prefill_live_rows.has_value() && params_.m > 1 && params_.device_id.is_gpu())
+            {
+                prefill_live_rows_scope.emplace(*params_.prefill_live_rows);
+            }
             success = anchorKernel()->multiply_fused_tensor(
                 input_base,
                 cached_projections_,
@@ -521,17 +540,23 @@ namespace llaminar2
     size_t FusedQKVGEMMStage::estimatedMemoryBytes() const
     {
         // Input: m * k reads (shared)
-        size_t input_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
+        const size_t input_bytes = static_cast<size_t>(params_.m) * params_.k * sizeof(float);
 
         const int projected_columns =
             (includesQuery() ? params_.n_q : 0) + params_.n_k + params_.n_v;
-        size_t output_bytes = static_cast<size_t>(params_.m) *
-                              projected_columns * sizeof(float);
+        const size_t output_bytes = static_cast<size_t>(params_.m) *
+                                    projected_columns * sizeof(float);
 
-        // Weight reads (approximate - actual depends on quantization format)
-        // Quantized weights are ~4-8 bits/element, but we estimate conservatively
-        size_t weight_bytes = static_cast<size_t>(params_.k) *
-                              projected_columns * sizeof(float) / 4;
+        size_t weight_bytes = 0;
+        if (includesQuery())
+        {
+            weight_bytes += estimatedWeightMatrixBytes(
+                params_.wq, static_cast<size_t>(params_.n_q), static_cast<size_t>(params_.k));
+        }
+        weight_bytes += estimatedWeightMatrixBytes(
+            params_.wk, static_cast<size_t>(params_.n_k), static_cast<size_t>(params_.k));
+        weight_bytes += estimatedWeightMatrixBytes(
+            params_.wv, static_cast<size_t>(params_.n_v), static_cast<size_t>(params_.k));
 
         return input_bytes + output_bytes + weight_bytes;
     }

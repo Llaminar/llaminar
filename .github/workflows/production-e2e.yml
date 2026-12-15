@@ -9,7 +9,7 @@ permissions:
 
 # All image consumers share the same physical accelerator inventory with CI.
 concurrency:
-  group: llaminar-develop-image-gate
+  group: llaminar-xeon-gpu-gate
   cancel-in-progress: false
   queue: max
 
@@ -34,7 +34,7 @@ jobs:
           if [[ -d "$legacy" ]]; then
             docker run --rm --user 0:0 --entrypoint /bin/rm \
               --mount "type=bind,src=$legacy,dst=/legacy" \
-              "ghcr.io/${GITHUB_REPOSITORY,,}:develop-avx2" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
               -rf /legacy/published-e2e /legacy/published-benchmarks
           fi
       - uses: actions/checkout@v6

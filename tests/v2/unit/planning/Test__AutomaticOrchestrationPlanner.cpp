@@ -1138,3 +1138,185 @@ TEST(AutomaticOrchestrationPlanner, ParallelAdmissionRetiresAfterCapacityAndCall
         [](const auto&,const auto &work){return OrchestrationCostEstimate(work,1,.01,"fresh original worker scopes");});
     EXPECT_EQ(recovered.counts().evaluated,2u);
 }
+
+/** @test Long-context auto startup (> 2048 tokens) scales default prompt proportionally without mutating explicit workloads. */
+TEST(AutomaticOrchestrationPlanner, LongContextDefaultWorkloadScalesPromptProportionally)
+{
+    test::PlanningGGUFFixture file;
+    PlanningModelSource source(file.path());
+    const auto observed = inventory(DeviceType::CUDA);
+
+    // 1. max_seq_len=65536 with unset workload => prompt=32768, generation=256 (multi-chunk PP overlap active!).
+    {
+        auto cfg = request(source, DeviceType::CUDA);
+        cfg.max_seq_len = 65536;
+        cfg.prefill_max_bucket_size = 512;
+        cfg.kv_cache_precision = "fp16";
+        std::optional<OrchestrationPlanningWorkload> seen;
+        const auto startup = AutomaticPlanningStartup::run(cfg, observed, {},
+            [&](const AutomaticPlanningPreparation &ctx) -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
+                seen = ctx.workload();
+                return [](const auto &cand, const auto &work) {
+                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, .01, "long-ctx oracle");
+                };
+            }, collectPlanningHostServiceBudgets,
+            [](const AutomaticPlanningPreparation &ctx) { return nativeBudgets(ctx.inventory()); });
+        ASSERT_TRUE(startup.root_selection);
+        ASSERT_TRUE(seen.has_value());
+        EXPECT_EQ(*seen, OrchestrationPlanningWorkload(32768, 256));
+    }
+
+    // 2. max_seq_len <= 8192 retains canonical {256, 256}; explicit workload overrides scaling.
+    for (const auto &[ctx_len, explicit_wl, expected] : std::vector<
+             std::tuple<int, std::optional<OrchestrationPlanningWorkload>, OrchestrationPlanningWorkload>>{
+             {2048, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {4096, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {8192, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
+             {65536, OrchestrationPlanningWorkload(512, 128), OrchestrationPlanningWorkload(512, 128)}})
+    {
+        auto cfg = request(source, DeviceType::CUDA);
+        cfg.max_seq_len = ctx_len;
+        cfg.prefill_max_bucket_size = 256;
+        cfg.automatic_planning.workload = explicit_wl;
+        std::optional<OrchestrationPlanningWorkload> seen;
+        const auto startup = AutomaticPlanningStartup::run(cfg, observed, {},
+            [&](const AutomaticPlanningPreparation &ctx) -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
+                seen = ctx.workload();
+                return [](const auto &cand, const auto &work) {
+                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, .01, "ctx oracle");
+                };
+            }, collectPlanningHostServiceBudgets,
+            [](const AutomaticPlanningPreparation &ctx) { return nativeBudgets(ctx.inventory()); });
+        ASSERT_TRUE(startup.root_selection);
+        ASSERT_TRUE(seen.has_value());
+        EXPECT_EQ(*seen, expected);
+    }
+}
+
+/** @test Track 87: Two-pass relative frontier F_delta & interval frontier F_int eliminate cycles,
+ *        achieve 100% permutation invariance (6/6 and 120/120), 0% jitter inversions at eta=0.5%,
+ *        and protect same-switch peer cliques inside AutomaticOrchestrationPlanner::select. */
+TEST(AutomaticOrchestrationPlanner, Track87NoiseRobustFrontierInvarianceAndZeroJitterInversion)
+{
+    // 1. ABC (times 8, 6, 4; keys 3, 2, 1): pairwise epsilon=3 cycles, while F_delta (delta=1) picks A in all 6/6 orders!
+    {
+        std::vector<PlanningFrontierRecord> abc{
+            {0, 8.0, 4.0, 12.0, 3}, // A
+            {1, 6.0, 3.0, 9.0, 2},  // B
+            {2, 4.0, 2.0, 6.0, 1},  // C
+        };
+        std::sort(abc.begin(), abc.end(), [](auto &x, auto &y) { return x.canonical_id < y.canonical_id; });
+        int perms = 0;
+        do {
+            EXPECT_EQ(planningSelectRelativeFrontier(abc, {1u, 1u}), std::optional<std::size_t>{0u});
+            EXPECT_EQ(planningSelectIntervalFrontier(abc), std::optional<std::size_t>{0u});
+            ++perms;
+        } while (std::next_permutation(abc.begin(), abc.end(),
+                     [](auto &x, auto &y) { return x.canonical_id < y.canonical_id; }));
+        EXPECT_EQ(perms, 6);
+    }
+
+    // 2. PQRSX all 120/120 permutations always pick P (id=0), excluding slower X (t=9 > 8) and tying R (t=8 > 7).
+    {
+        std::vector<PlanningFrontierRecord> pqrsx{
+            {0, 7.0, 5.25, 10.5, 3}, // P
+            {1, 7.0, 5.25, 10.5, 3}, // Q
+            {2, 8.0, 6.00, 12.0, 3}, // R
+            {3, 4.0, 3.00, 6.00, 1}, // S
+            {4, 9.0, 6.75, 13.5, 4}, // X
+        };
+        int perms = 0;
+        do {
+            EXPECT_EQ(planningSelectRelativeFrontier(pqrsx, {1u, 1u}), std::optional<std::size_t>{0u});
+            EXPECT_EQ(planningSelectIntervalFrontier(pqrsx), std::optional<std::size_t>{0u});
+            ++perms;
+        } while (std::next_permutation(pqrsx.begin(), pqrsx.end(),
+                     [](auto &x, auto &y) { return x.canonical_id < y.canonical_id; }));
+        EXPECT_EQ(perms, 120);
+    }
+
+    // 3. Sharp recovery threshold delta_min = 2/199 under eta = 1/200: recovers at 2/199, fails strictly below!
+    {
+        const double eta = 1.0 / 200.0;
+        const std::array pair{
+            PlanningFrontierRecord{0, 1.0 + eta, 1.0, (1.0 + eta) / (1.0 - eta), 10}, // better key reads high
+            PlanningFrontierRecord{1, 1.0 - eta, (1.0 - eta) / (1.0 + eta), 1.0, 1},  // worse key reads low
+        };
+        EXPECT_EQ(planningSelectRelativeFrontier(pair, {2u, 199u}), std::optional<std::size_t>{0u});
+        EXPECT_EQ(planningSelectIntervalFrontier(pair), std::optional<std::size_t>{0u});
+        // Strictly below 2/199 (e.g., 1999999 / 199000000 < 2/199): fails to recover better key.
+        EXPECT_EQ(planningSelectRelativeFrontier(pair, {1999999u, 199000000u}), std::optional<std::size_t>{1u});
+        // Zero tolerance delta=0 recovers exact minimum (id=1).
+        EXPECT_EQ(planningSelectRelativeFrontier(pair, {0u, 1u}), std::optional<std::size_t>{1u});
+    }
+
+    // 4. Deterministic 10,000-trial jitter Monte Carlo (uniform [-0.005, +0.005]):
+    //    exact equality inverts ~50% of pairs; relative F_{2/199} and covering intervals invert 0%!
+    {
+        std::uint64_t rng = 2687ull;
+        auto next_unit = [&]() {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            return static_cast<double>((rng >> 11) & ((1ull << 53) - 1ull)) / static_cast<double>(1ull << 53);
+        };
+        const double eta = 0.005;
+        int exact_inversions = 0, rel_inversions = 0, int_inversions = 0;
+        for (int trial = 0; trial < 10000; ++trial)
+        {
+            const double t_clique = 1.0 + (2.0 * next_unit() - 1.0) * eta;
+            const double t_split = 1.0 + (2.0 * next_unit() - 1.0) * eta;
+            const std::array rows{
+                PlanningFrontierRecord{0, t_clique, t_clique / (1.0 + eta), t_clique / (1.0 - eta), 2},
+                PlanningFrontierRecord{1, t_split, t_split / (1.0 + eta), t_split / (1.0 - eta), 1},
+            };
+            if (planningSelectRelativeFrontier(rows, {0u, 1u}) != 0u) ++exact_inversions;
+            if (planningSelectRelativeFrontier(rows, {2u, 199u}) != 0u) ++rel_inversions;
+            if (planningSelectIntervalFrontier(rows) != 0u) ++int_inversions;
+        }
+        EXPECT_GT(exact_inversions, 4500);
+        EXPECT_EQ(rel_inversions, 0);
+        EXPECT_EQ(int_inversions, 0);
+    }
+
+    // 5. End-to-end AutomaticOrchestrationPlanner::select recovers same-switch peer clique
+    //    over cross-switch pair when synthetic jitter makes cross-switch appear 0.4% faster!
+    {
+        test::PlanningGGUFFixture file;
+        PlanningModelSource source(file.path());
+        auto observed = inventory(DeviceType::ROCm);
+        observed.ranks[0].gpus.clear();
+        // 4 ROCm GPUs: (0,1) on switch A ("0000:86:00.0"), (2,3) on switch B ("0000:af:00.0").
+        for (int i = 0; i < 4; ++i)
+        {
+            DeviceInfo g;
+            g.type = DeviceType::ROCm; g.local_device_id = i;
+            g.memory_bytes = 64ull << 30; g.free_memory_bytes = 48ull << 30;
+            g.compute_units = 64; g.uuid = "sw-gpu-" + std::to_string(i);
+            g.numa_node = observed.ranks[0].cpu.numa_node;
+            g.pci_bus_address = "0000:2" + std::to_string(i) + ":00.0";
+            g.pcie_upstream_bdfs = {i < 2 ? "0000:86:00.0" : "0000:af:00.0", "0000:80:00.0"};
+            observed.ranks[0].gpus.push_back(std::move(g));
+        }
+        observed.ranks[0].p2p_rocm_count = 4;
+        observed.ranks[0].p2p_rocm.assign(16, true);
+        observed.buildNodeAggregations();
+
+        auto cfg = request(source, DeviceType::ROCm);
+        cfg.automatic_planning.only_strategies = std::vector{OrchestrationStrategy::TensorParallel};
+        cfg.automatic_planning.device_counts = {{DeviceType::ROCm, 2}};
+
+        const auto jitter_eval = [](const AdmittedOrchestrationCandidate &cand, const OrchestrationPlanningWorkload &work) {
+            const auto &devs = cand.config().tp_devices;
+            const bool same_switch = (devs.size() == 2u) &&
+                ((devs[0].device_ordinal < 2) == (devs[1].device_ordinal < 2));
+            // Give cross-switch a tiny 0.4% measurement jitter advantage (inside +/-0.5% frontier!).
+            const double req_s = same_switch ? 1.004 : 1.000;
+            return OrchestrationCostEstimate(work, req_s * 0.5, (req_s * 0.5) / work.generationTokens(),
+                "synthetic 0.4% jitter oracle");
+        };
+        const auto selected = AutomaticOrchestrationPlanner::select(cfg, source, observed, memory(), {64, 128}, jitter_eval);
+        ASSERT_EQ(selected.candidate().config().tp_devices.size(), 2u);
+        const int d0 = selected.candidate().config().tp_devices[0].device_ordinal;
+        const int d1 = selected.candidate().config().tp_devices[1].device_ordinal;
+        EXPECT_EQ(d0 < 2, d1 < 2) << "Relative frontier F_{2/199} must recover same-switch clique under 0.4% jitter!";
+    }
+}

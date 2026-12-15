@@ -354,6 +354,14 @@ namespace llaminar2
         std::vector<RankOrderedNativeResources> rankOrderedResources() const;
         /** @return Whether this original communicator quoted the prepared small-row transport. */
         bool hasRankOrderedPeerPush() const noexcept { return !rank_ordered_resources_.empty(); }
+        /** @return Whether fused FP32-via-FP16 direct peer push is prepared and ready. */
+        bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept;
+        /** @copydoc ICollectiveBackend::allreduceFP32ViaFP16MultiOnStreams */
+        bool allreduceFP32ViaFP16MultiOnStreams(
+            const std::vector<void *> &buffers,
+            size_t count,
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {});
         /** @copydoc ICollectiveBackend::prepareRankOrderedResources */
         bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory);
         /** @brief Retire the original model's peer attachment after its graph owner releases all readers. */
@@ -387,6 +395,35 @@ namespace llaminar2
                                            int device_idx,
                                            void *stream);
 
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(const void *send_buf,
+                                                      void *recv_buf,
+                                                      size_t count,
+                                                      int root,
+                                                      int device_idx,
+                                                      void *stream);
+        bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept;
+        bool exportPeerPushBinding(int device_idx, struct PeerPushBinding &out_binding) const noexcept;
+        bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
+        bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
+        bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
+
         bool groupedP2PSingleDeviceOnStream(
             const std::vector<CollectiveP2POp> &ops,
             int device_idx,
@@ -398,6 +435,12 @@ namespace llaminar2
                                      CollectiveDataType dtype,
                                      int root,
                                      const std::vector<void *> &streams);
+
+        bool supportsPackedBroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastPackedSingleDeviceOnStream(const PeerPushPackedBroadcastPacket &packet,
+                                                 int root,
+                                                 int device_idx,
+                                                 void *stream);
 
         /**
          * @brief Allgather across all local GPUs

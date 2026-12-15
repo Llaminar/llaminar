@@ -1275,6 +1275,24 @@ namespace llaminar2
                     throw std::invalid_argument("Tensor-sharded GPU/CPU routed experts require compact mapped route publication");
                 selected = {.ordinary_prefill = Transport::MappedSparse, .decode = Transport::MappedSparse};
             }
+            else if (bound->topology == RoutedExpertPlacementTopology::TieredOverlay &&
+                     bound->routed_tiers.size() > 1u &&
+                     continuation->routed_compute_policy == RoutedExpertComputePolicy::Apportioned &&
+                     diagnostic != MoEOverlayNodeLocalRouteTransport::NativeCollective)
+            {
+                // Multi-tier Apportioned continuations own only a sparse subset of routed
+                // slots; a dense collective across continuation peers would communicate
+                // unowned zero rows for every remote-tier route, violating Communication
+                // Volume. Pure-GPU DeviceResident continuations use compact MappedSparse
+                // across both ordinary prefill and decode/verifier (fusing peer routes and
+                // shared partials into Region 1 + Region 2 within the bounded megakernel
+                // node budget), while HostResident (GPU+CPU) preserves NativeCollective
+                // for single-row ticketed decode.
+                selected.ordinary_prefill = MoEOverlayNodeLocalRouteTransport::MappedSparse;
+                if (resolveMoEOverlayAuthorityExecutionKind(*bound) ==
+                    MoEOverlayAuthorityExecutionKind::DeviceResident)
+                    selected.decode = MoEOverlayNodeLocalRouteTransport::MappedSparse;
+            }
             if (plan.observed_route_transport && *plan.observed_route_transport!=selected)
                 throw std::invalid_argument("MoE route hardware binding changed its immutable transport policy");
             bound->observed_route_transport=selected;

@@ -152,11 +152,50 @@ enum DeviceGenerationControlIndex : int
     kDeviceGenerationControlDepthUtilityKeeps = 106,
     /** Trials returned to their incumbent, including estimated-utility ties. */
     kDeviceGenerationControlDepthUtilityReturns = 107,
-    kDeviceGenerationControlCount = 108,
+    /** Track 105 exact 32-byte `uint16_t[16]` accepted-prefix histogram (8 int32 words). */
+    kDeviceGenerationControlMtp2PrefixHist0 = 108,
+    kDeviceGenerationControlMtp2PrefixHist1 = 109,
+    kDeviceGenerationControlMtp2PrefixHist2 = 110,
+    kDeviceGenerationControlMtp2PrefixHist3 = 111,
+    kDeviceGenerationControlMtp2PrefixHist4 = 112,
+    kDeviceGenerationControlMtp2PrefixHist5 = 113,
+    kDeviceGenerationControlMtp2PrefixHist6 = 114,
+    kDeviceGenerationControlMtp2PrefixHist7 = 115,
+    /** Track 106 active per-hop prefix survival `S_d` (FP32 bitcast). */
+    kDeviceGenerationControlMtp2SurvivalBits = 116,
+    /** Track 106 online renewal numerator `EMA(L)` (FP32 bitcast, preserved across continuations). */
+    kDeviceGenerationControlMtp2EmaLBits = 117,
+    /** Track 106 online renewal denominator `EMA(T)` in us (FP32 bitcast, preserved across continuations). */
+    kDeviceGenerationControlMtp2EmaTBits = 118,
+    /** Track 106 online renewal rate `lambda = EMA(L)/EMA(T)` in tok/us (FP32 bitcast). */
+    kDeviceGenerationControlMtp2LambdaBits = 119,
+    /** Track 106 per-hop continuation word (`1` = issue next draft hop, `0` = stop & verify). */
+    kDeviceGenerationControlMtp2PerHopContinueFlag = 120,
+    /** Track 106 actual drafts issued during the active transaction (`0..15`). */
+    kDeviceGenerationControlMtp2IssuedDraftCount = 121,
+    /** Track 107 packed Q15 per-hop draft confidences (16 x uint16 in 8 int32 words). */
+    kDeviceGenerationControlMtp2DraftConfQ0 = 122,
+    kDeviceGenerationControlMtp2DraftConfQ1 = 123,
+    kDeviceGenerationControlMtp2DraftConfQ2 = 124,
+    kDeviceGenerationControlMtp2DraftConfQ3 = 125,
+    kDeviceGenerationControlMtp2DraftConfQ4 = 126,
+    kDeviceGenerationControlMtp2DraftConfQ5 = 127,
+    kDeviceGenerationControlMtp2DraftConfQ6 = 128,
+    kDeviceGenerationControlMtp2DraftConfQ7 = 129,
+    /** Immutable admission flag: `1` when captured graph supports mid-transaction per-hop stopping. */
+    kDeviceGenerationControlMtp2PerHopStopEnabled = 130,
+    /** 8-byte alignment pad so trailing 64-bit QSA terminal counters stay naturally aligned. */
+    kDeviceGenerationControlMtp2ReservedPad = 131,
+    kDeviceGenerationControlCount = 132,
 };
 /** The mutable comparison and its response-local reporting have disjoint ranges. */
 static_assert(kDeviceGenerationControlDepthUtilityWindowEmitted + 1 ==
               kDeviceGenerationControlDepthUtilityProbes);
 static_assert(kDeviceGenerationControlDepthUtilityReturns + 1 ==
+              kDeviceGenerationControlMtp2PrefixHist0);
+static_assert(kDeviceGenerationControlMtp2PrefixHist7 -
+              kDeviceGenerationControlMtp2PrefixHist0 + 1 == 8);
+static_assert(kDeviceGenerationControlMtp2ReservedPad + 1 ==
               kDeviceGenerationControlCount);
+static_assert(kDeviceGenerationControlCount % 2 == 0);
 } // namespace llaminar2::sampling_math

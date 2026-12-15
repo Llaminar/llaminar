@@ -22,10 +22,15 @@
 #define CUDA_WARN_IF_FAIL(call) ((void)(call))
 #define HIP_WARN_IF_FAIL(call) ((void)(call))
 namespace llaminar2 {
-using cudaError_t=int;using hipError_t=int;using hipGraph_t=void*;
+using cudaError_t=int;using hipError_t=int;using cudaGraph_t=void*;using hipGraph_t=void*;
 constexpr int cudaSuccess=0,hipSuccess=0;
 struct SDK {static inline int fail=0,activate=0,exec=0,graph=0;static void reset(int f){fail=f;activate=exec=graph=0;}};
+struct CudaConditionalNodeRegistry {
+ static CudaConditionalNodeRegistry& instance(){static CudaConditionalNodeRegistry r;return r;}
+ void unregisterGraph(cudaGraph_t){}
+};
 int cudaSetDevice(int){++SDK::activate;return SDK::fail==1?1:0;}
+int cudaStreamEndCapture(void*,cudaGraph_t*out){*out=nullptr;return 0;}
 int cudaGraphExecDestroy(void*){++SDK::exec;return SDK::fail==2?1:0;}
 int cudaGraphDestroy(void*){++SDK::graph;return SDK::fail==3?1:0;}
 int hipGraphExecDestroy(void*){++SDK::exec;return SDK::fail==2?1:0;}
@@ -40,10 +45,12 @@ struct Common {
  std::shared_ptr<const void> definition_scope_=std::make_shared<const std::byte>();
  detail::NativeCapturedFragmentFrontiers<void*,void*> fragment_frontiers_;
  bool native_capture_active_=false;int device_ordinal_=0;
+ void*stream_=nullptr;
  void*exec_=reinterpret_cast<void*>(0x100);void*graph_=reinterpret_cast<void*>(0x200);
- std::size_t resident_memory_bytes_=1024,node_count_=5;int cleanup=0;
+ std::size_t resident_memory_bytes_=1024,node_count_=5,compute_node_count_=3u;int cleanup=0;
  bool activateOwner(const char*){++SDK::activate;return SDK::fail!=1;}
  int endNativeCapture(hipGraph_t*out){*out=nullptr;native_capture_active_=false;return 0;}
+ void releaseNativeCaptureSubmission(){native_capture_active_=false;}
  bool endCapture(){native_capture_active_=false;return true;}
  void destroyOrderedTimelineTimingEvents(){++cleanup;}
 };

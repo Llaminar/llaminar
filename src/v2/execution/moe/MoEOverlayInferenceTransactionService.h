@@ -1070,6 +1070,27 @@ namespace llaminar2
             return config_.graph_plan;
         }
 
+        /**
+         * @brief Bind whether speculative MTP draft sidecars require remote follower tickets.
+         *
+         * Setup-only contract called by symmetric continuation participants
+         * before any outer command starts. When every routed MTP predictor
+         * layer has frozen zero quota on all external tiers (100% resident in
+         * the continuation tier), draft sidecars execute purely locally and
+         * speculative sequences contain only the grouped verifier follower
+         * transaction. Symmetric participants must declare identical intent.
+         *
+         * @param required True when MTPDraft graphs publish remote follower tickets.
+         * @param error Optional stable rejection diagnostic.
+         * @return True when bound cleanly or matched an identical prior binding.
+         */
+        bool bindMTPDraftRemoteParticipation(
+            bool required,
+            std::string *error = nullptr);
+
+        /** @return Whether speculative sequences expect remote MTPDraft tickets. */
+        [[nodiscard]] bool mtpDraftRequiresRemoteFollower() const noexcept;
+
     private:
         /** @brief Preallocated poll-only fence aggregating participant events. */
         class CompletionFenceSet;
@@ -1099,6 +1120,7 @@ namespace llaminar2
             ExecutionSequenceState state = ExecutionSequenceState::Idle;
             int draft_depth = -1;
             int next_graph_ordinal = 0;
+            bool mtp_draft_remote = true;
             std::uint64_t placement_epoch = 0;
             std::uint64_t sequence_id = 0;
             /** Host RCU lifetime matching @ref placement_epoch. */
@@ -1120,7 +1142,9 @@ namespace llaminar2
             /** @return Exact number of graph groups required by this shape. */
             [[nodiscard]] int expectedGraphCount() const noexcept
             {
-                return draft_depth == 0 ? 1 : draft_depth + 1;
+                if (draft_depth == 0)
+                    return 1;
+                return mtp_draft_remote ? draft_depth + 1 : 1;
             }
 
             /** @brief Reset to the only reusable state. */
@@ -1129,6 +1153,7 @@ namespace llaminar2
                 state = ExecutionSequenceState::Idle;
                 draft_depth = -1;
                 next_graph_ordinal = 0;
+                mtp_draft_remote = true;
                 placement_epoch = 0;
                 sequence_id = 0;
                 placement_epoch_lease.reset();
@@ -1266,6 +1291,7 @@ namespace llaminar2
         MoEOverlayInterferenceProbeTicket declared_prefill_probe_ticket_{};
         bool declared_prefill_probe_released_ = false;
         bool declared_prefill_terminal_published_ = false;
+        std::optional<bool> bound_mtp_draft_remote_participation_;
         std::string failure_;
         /**
          * Original host parent; survives command/request reset. Declared after

@@ -24,7 +24,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace llaminar2::qwen4exp
@@ -131,22 +133,160 @@ void preparePool(const std::array<const float*,4>&raw,const float*weight,int pos
  * Every head retains the declared ordered native FMA chains/fold, finite check,
  * ReLU, increasing-head addition and final separate FP32 scale.
  */
+[[gnu::always_inline]] inline float scoreSinglePool(const float *query, const float *pool, ISALevel isa) noexcept
+{
+    float score = 0.0f;
+    const float *headPool = pool;
+    for (int head = 0; head < 4; ++head)
+    {
+        headPool = followScoreHead(headPool, score);
+        const auto value = ::llaminar2::cpu::qsa_native::dot<128>(query + std::size_t(head) * 128, headPool, isa);
+        if (!std::isfinite(value)) invalidNumeric("indexer native score");
+        score += std::max(0.0f, value);
+    }
+    if (!std::isfinite(score)) invalidNumeric("indexer head-score sum");
+    return score * 0.08838834764831844055f;
+}
+
 [[gnu::noinline]] void scorePools(const float*query,const float*pools,float*scores,int blocks,ISALevel isa)noexcept
 {
     for(int block=0;block<blocks;++block)
+        scores[block]=scoreSinglePool(query,pools+std::size_t(block)*128,isa);
+}
+
+/**
+ * @brief Score a cache-line-aligned pool slice `[b0, b1)` across up to 8 live ranking rows.
+ * @details Loads each 512-byte prepared pool vector once into L1d and evaluates every visible
+ * row's exact 4-head native dot/ReLU/sum/scale (`scoreSinglePool`), preserving 0-ULP bit
+ * identity vs independent per-row `scorePools` while cutting pool bandwidth up to 8x and
+ * exposing full multi-core parallelism for grouped MTP decode (`M = 2..16`) and prefill.
+ */
+[[gnu::noinline]] void scorePoolsMultiRowSlice(
+    const QwenSparseIndexer &p, int prefix_tokens,
+    int r0, int r1, int b0, int b1, ISALevel isa) noexcept
+{
+    const std::size_t block_cap = static_cast<std::size_t>(p.block_capacity);
+    const int n_rows = r1 - r0;
+    const int n_blocks = b1 - b0;
+    // Stage scores into an L1d-contiguous local tile (<= 2 KiB) to eliminate 64 KiB
+    // set-associative / 4K-aliasing write conflicts when block_capacity is a power of two.
+    alignas(64) float local_scores[8][64];
+    const int min_row_blocks = (prefix_tokens + r0 + 1) / QwenSparsePool;
+    if (b1 <= min_row_blocks && n_rows <= 8 && n_blocks <= 64)
     {
-        float score=0.0f;const float*headPool=pools+std::size_t(block)*128;
-        for(int head=0;head<4;++head)
+        for (int bi = 0; bi < n_blocks; ++bi)
         {
-            headPool=followScoreHead(headPool,score);
-            const auto value=::llaminar2::cpu::qsa_native::dot<128>(query+std::size_t(head)*128,headPool,isa);
-            if(!std::isfinite(value))invalidNumeric("indexer native score");
-            score+=std::max(0.0f,value);
+            const float *pool = p.pooled_keys + static_cast<std::size_t>(b0 + bi) * 128u;
+#if defined(__AVX512F__) || defined(__AVX2__)
+            if (bi + 2 < n_blocks)
+            {
+                const char *pf = reinterpret_cast<const char *>(pool + 256);
+                _mm_prefetch(pf, _MM_HINT_T0);
+                _mm_prefetch(pf + 128, _MM_HINT_T0);
+                _mm_prefetch(pf + 256, _MM_HINT_T0);
+                _mm_prefetch(pf + 384, _MM_HINT_T0);
+            }
+#endif
+            for (int ri = 0; ri < n_rows; ++ri)
+            {
+                const float *q = p.prepared_query + static_cast<std::size_t>(r0 + ri) * 4u * 128u;
+                local_scores[ri][bi] = scoreSinglePool(q, pool, isa);
+            }
         }
-        if(!std::isfinite(score))invalidNumeric("indexer head-score sum");
-        scores[block]=score*0.08838834764831844055f;
+        for (int ri = 0; ri < n_rows; ++ri)
+        {
+            std::memcpy(
+                p.scores + static_cast<std::size_t>(r0 + ri) * block_cap + static_cast<std::size_t>(b0),
+                local_scores[ri],
+                static_cast<std::size_t>(n_blocks) * sizeof(float));
+        }
+        return;
+    }
+
+    for (int block = b0; block < b1; ++block)
+    {
+        const float *pool = p.pooled_keys + static_cast<std::size_t>(block) * 128u;
+#if defined(__AVX512F__) || defined(__AVX2__)
+        if (block + 2 < b1)
+        {
+            const char *pf = reinterpret_cast<const char *>(pool + 256);
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + 128, _MM_HINT_T0);
+            _mm_prefetch(pf + 256, _MM_HINT_T0);
+            _mm_prefetch(pf + 384, _MM_HINT_T0);
+        }
+#endif
+        for (int row = r0; row < r1; ++row)
+        {
+            const int row_blocks = (prefix_tokens + row + 1) / QwenSparsePool;
+            if (block >= row_blocks)
+                continue;
+            const float *q = p.prepared_query + static_cast<std::size_t>(row) * 4u * 128u;
+            p.scores[static_cast<std::size_t>(row) * block_cap + static_cast<std::size_t>(block)] =
+                scoreSinglePool(q, pool, isa);
+        }
     }
 }
+
+inline constexpr int kMaxPoolTopShards = 64;
+
+/** @brief Cache-line-isolated per-worker top-512 packed (score, ~id) keys for M=1 OpenMP pool sharding.
+ * @details Storing canonical 64-bit total-order keys (bounded_selection::key) eliminates every
+ * indirect p.scores[] pointer chase during heap sifts and cross-core merge, keeping each shard
+ * strictly 4 KiB L1d-resident with zero cross-core false sharing.
+ */
+struct alignas(64) PoolTopShard
+{
+    std::array<std::uint64_t, QwenSparseBlocks> keys{};
+    int count = 0;
+};
+
+/** @brief Build a worker-local top-512 packed-key frontier over a disjoint [b0, b1) score slice.
+ * @details Uses a 2048-entry L1d-resident buffer with threshold filtering and O(n) std::nth_element
+ * compaction (CPU DeepSelect), avoiding O(n log 512) heap branch mispredictions.
+ */
+void selectPoolShard(const float *scores, int b0, int b1, PoolTopShard &shard) noexcept
+{
+    const int n = b1 - b0;
+    if (n <= QwenSparseBlocks)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            const int block = b0 + i;
+            shard.keys[static_cast<std::size_t>(i)] = bounded_selection::key(
+                detail::floatBits(scores[block]), static_cast<std::uint32_t>(block));
+        }
+        shard.count = n;
+        return;
+    }
+    constexpr int kBufCap = 4 * QwenSparseBlocks; // 2048 entries = 16 KiB L1d-resident
+    std::uint64_t buf[kBufCap];
+    int len = 0;
+    std::uint64_t threshold = 0;
+    for (int block = b0; block < b1; ++block)
+    {
+        const std::uint64_t k = bounded_selection::key(
+            detail::floatBits(scores[block]), static_cast<std::uint32_t>(block));
+        if (k > threshold)
+        {
+            buf[len++] = k;
+            if (len == kBufCap)
+            {
+                std::nth_element(buf, buf + QwenSparseBlocks, buf + kBufCap, std::greater<std::uint64_t>{});
+                threshold = *std::min_element(buf, buf + QwenSparseBlocks);
+                len = QwenSparseBlocks;
+            }
+        }
+    }
+    if (len > QwenSparseBlocks)
+    {
+        std::nth_element(buf, buf + QwenSparseBlocks, buf + len, std::greater<std::uint64_t>{});
+        len = QwenSparseBlocks;
+    }
+    std::copy_n(buf, len, shard.keys.begin());
+    shard.count = len;
+}
+
 /** @brief Resolve a transaction-relative raw key without touching future rows.
  * @param p Original tail/current-projection roots and replay.
  * @param token Original logical token; @return Exact original raw128-coordinate row.
@@ -160,7 +300,7 @@ const float *rawKey(const QwenSparseIndexer &p, int token)
 }
 
 /**
- * @brief Select one actual row, preserving the installed heap and exact tail writes.
+ * @brief Select one actual row, preserving exact total-order selection and tail writes.
  * @param p Original persistent score/replay/output bindings.
  * @param row Original physical row, including inactive rows.
  * @return False only for a malformed explicit bounded-candidate score frontier.
@@ -182,25 +322,13 @@ bool selectRow(const QwenSparseIndexer &p, int row)
         for (int block = 0; block < blocks; ++block) heap[block] = block;
     else if (p.pool_selection == QwenSparsePoolSelection::Installed)
     {
-        const auto better = [&](int a, int b)
-        {
-            return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
-        };
-        int size = 0;
-        for (int block = 0; block < blocks; ++block)
-        {
-            if (size < keep)
-            {
-                heap[size++] = block;
-                std::push_heap(heap.begin(), heap.begin() + size, better);
-            }
-            else if (better(block, heap[0]))
-            {
-                std::pop_heap(heap.begin(), heap.begin() + size, better);
-                heap[size - 1] = block;
-                std::push_heap(heap.begin(), heap.begin() + size, better);
-            }
-        }
+        // O(blocks) L1d-resident DeepSelect using canonical 64-bit (score, ~id) keys:
+        // provably 0-ULP bit-identical to the min-heap across all finite nonnegative scores.
+        PoolTopShard shard{};
+        selectPoolShard(scores, 0, blocks, shard);
+        for (int i = 0; i < keep; ++i)
+            heap[static_cast<std::size_t>(i)] =
+                bounded_selection::originalId(shard.keys[static_cast<std::size_t>(i)]);
         std::sort(heap.begin(), heap.begin() + keep);
     }
     else
@@ -236,16 +364,53 @@ void validateQueryProgramReplay(const QwenSparseIndexer &p)
         static_cast<std::int64_t>(p.replay->prefix_tokens) + p.replay->live_rows > QwenSparseFirstRankingLogicalRow)
         throw std::invalid_argument("QSA ProvenNoRanking replay exceeds admitted query omission boundary");
 }
-} // namespace
 
-/** @brief Prepare original causal pools/queries and select sorted native cache rows.
- * @param p Existing host-owned replay and admitted projection/pool/selection bindings.
- * @throws std::invalid_argument Before worksharing for unsupported static policy,
- * ISA, replay geometry or a stale no-ranking query program.
- * @details Consumed numeric corruption is fatal inside its owner; it cannot be
- * masked by ReLU or reported through a worker-local flag after release.
- */
-void cpuQwenSparseIndexer(const QwenSparseIndexer &p)
+/** @brief Parallel O(log P) binary-tree merge of packed worker shards, then single-thread row-0 publish. */
+void mergePoolShardsParallelInTeam(
+    const QwenSparseIndexer &p, PoolTopShard *shards, int active_workers, int tid, int visible, int blocks) noexcept
+{
+    for (int stride = 1; stride < active_workers; stride *= 2)
+    {
+        if (tid < active_workers && (tid % (2 * stride)) == 0 && tid + stride < active_workers)
+        {
+            auto &dst = shards[tid];
+            const auto &src = shards[tid + stride];
+            if (src.count > 0)
+            {
+                std::uint64_t tmp[2 * QwenSparseBlocks];
+                std::copy_n(dst.keys.begin(), dst.count, tmp);
+                std::copy_n(src.keys.begin(), src.count, tmp + dst.count);
+                int total = dst.count + src.count;
+                if (total > QwenSparseBlocks)
+                {
+                    std::nth_element(tmp, tmp + QwenSparseBlocks, tmp + total, std::greater<std::uint64_t>{});
+                    total = QwenSparseBlocks;
+                }
+                std::copy_n(tmp, total, dst.keys.begin());
+                dst.count = total;
+            }
+        }
+#pragma omp barrier
+    }
+#pragma omp single
+    {
+        std::array<std::int32_t, QwenSparseBlocks> winners{};
+        for (int i = 0; i < QwenSparseBlocks; ++i)
+            winners[static_cast<std::size_t>(i)] = bounded_selection::originalId(shards[0].keys[static_cast<std::size_t>(i)]);
+        std::sort(winners.begin(), winners.end());
+        auto *selected = p.selected;
+        for (int i = 0; i < QwenSparseBlocks; ++i)
+            for (int member = 0; member < QwenSparsePool; ++member)
+                selected[i * QwenSparsePool + member] = winners[static_cast<std::size_t>(i)] * QwenSparsePool + member;
+        for (int tail = 0; tail < visible % QwenSparsePool; ++tail)
+            selected[QwenSparseBlocks * QwenSparsePool + tail] = blocks * QwenSparsePool + tail;
+        p.selected_count[0] = QwenSparseBlocks * QwenSparsePool + visible % QwenSparsePool;
+        for (int row = 1; row < p.row_capacity; ++row)
+            p.selected_count[row] = 0;
+    }
+}
+
+void cpuQwenSparseIndexerImpl(const QwenSparseIndexer &p, PoolTopShard *shards, int max_shards)
 {
     validateReplayRoot(p.replay);
     validateQwenSparseIndexer(p);
@@ -267,38 +432,211 @@ void cpuQwenSparseIndexer(const QwenSparseIndexer &p)
             : ProjectionRowSpan{0,replay.live_rows*4};
     const int first_block = replay.prefix_tokens / 4;
     const int complete_blocks = (replay.prefix_tokens + replay.live_rows) / 4;
-    auto preparation = [&]()
+    // Fast single-owner decode path when at most one 4-token pool completes, no
+    // ranking pass is required (<= 512 blocks), and row capacity is 1: collapses
+    // 3 full team barriers into ONE OMP_SINGLE barrier with identical writes.
+    const bool single_owner_fast =
+        replay.live_rows <= 1 &&
+        p.row_capacity <= 1 &&
+        (complete_blocks - first_block) <= 1 &&
+        (queryHeads.end - queryHeads.first) <= 4 &&
+        (noRanking || complete_blocks <= QwenSparseBlocks);
+    if (single_owner_fast)
     {
-#pragma omp for schedule(static)
-        for (int block = first_block; block < complete_blocks; ++block)
+        auto fast_indexer = [&]()
         {
-            const std::array<const float*,4>raw{rawKey(p,block*4),rawKey(p,block*4+1),rawKey(p,block*4+2),rawKey(p,block*4+3)};
-            preparePool(raw,p.key_norm,replay.position_origin+block*4,p,p.pooled_keys+std::size_t(block)*128);
-        }
-#pragma omp for schedule(static)
-        for (int row_head = queryHeads.first; row_head < queryHeads.end; ++row_head)
-            prepare(p.query + std::size_t(row_head) * 128, p.query_norm,
-                    replay.position_origin + replay.prefix_tokens + row_head / 4, p,
-                    p.prepared_query + std::size_t(row_head) * 128);
-    };
-    OMP_WORKSHARE_REGION(preparation);
+            for (int block = first_block; block < complete_blocks; ++block)
+            {
+                const std::array<const float *, 4> raw{
+                    rawKey(p, block * 4), rawKey(p, block * 4 + 1),
+                    rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
+                preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
+                            p.pooled_keys + std::size_t(block) * 128);
+            }
+            for (int row_head = queryHeads.first; row_head < queryHeads.end; ++row_head)
+            {
+                prepare(p.query + std::size_t(row_head) * 128, p.query_norm,
+                        replay.position_origin + replay.prefix_tokens + row_head / 4, p,
+                        p.prepared_query + std::size_t(row_head) * 128);
+            }
+            for (int row = 0; row < p.row_capacity; ++row)
+            {
+                if (!selectRow(p, row))
+                    invalidNumeric("indexer bounded selection");
+            }
+        };
+        OMP_SINGLE(fast_indexer);
+        return;
+    }
 
-    auto selection = [&]()
+    // M=1 long-context pool-sharded path: partitions complete_blocks (>512) across
+    // OpenMP workers in 64B cache-line-aligned (16-float) contiguous disjoint ranges.
+    // Every worker scores its exact slice with scorePools and builds an L1-hot local
+    // top-512 min-heap, followed by deterministic ascending-worker merge (0/0 diff bits).
+    if (replay.live_rows == 1 && !noRanking && complete_blocks > QwenSparseBlocks)
     {
+        const int visible = replay.prefix_tokens + 1;
+        const int blocks = complete_blocks;
+        const int num_new_pools = complete_blocks - first_block;
+        const int num_q_heads = queryHeads.end - queryHeads.first;
+        const int prep_tasks = num_new_pools + num_q_heads;
+        auto sharded_m1 = [&]()
+        {
+#pragma omp for schedule(static)
+            for (int task = 0; task < prep_tasks; ++task)
+            {
+                if (task < num_new_pools)
+                {
+                    const int block = first_block + task;
+                    const std::array<const float *, 4> raw{
+                        rawKey(p, block * 4), rawKey(p, block * 4 + 1),
+                        rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
+                    preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
+                                p.pooled_keys + std::size_t(block) * 128);
+                }
+                else
+                {
+                    const int row_head = queryHeads.first + (task - num_new_pools);
+                    prepare(p.query + std::size_t(row_head) * 128, p.query_norm,
+                            replay.position_origin + replay.prefix_tokens + row_head / 4, p,
+                            p.prepared_query + std::size_t(row_head) * 128);
+                }
+            }
+
+            const int team_size = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            const bool use_parallel_heap = (shards != nullptr && p.selection_observations == nullptr);
+            const int active_workers = use_parallel_heap ? std::min(team_size, max_shards) : team_size;
+            const int lines = (blocks + 15) / 16;
+            if (tid < active_workers)
+            {
+                const int b0 = std::min(blocks, ((tid * lines) / active_workers) * 16);
+                const int b1 = std::min(blocks, (((tid + 1) * lines) / active_workers) * 16);
+                if (b0 < b1)
+                {
+                    scorePools(p.prepared_query,
+                               p.pooled_keys + std::size_t(b0) * 128,
+                               p.scores + b0, b1 - b0, isa);
+                    if (use_parallel_heap)
+                        selectPoolShard(p.scores, b0, b1, shards[tid]);
+                }
+                else if (use_parallel_heap)
+                {
+                    shards[tid].count = 0;
+                }
+            }
+#pragma omp barrier
+            if (use_parallel_heap)
+            {
+                mergePoolShardsParallelInTeam(p, shards, active_workers, tid, visible, blocks);
+            }
+            else
+            {
+#pragma omp single
+                {
+                    for (int row = 0; row < p.row_capacity; ++row)
+                        if (!selectRow(p, row)) invalidNumeric("indexer bounded selection");
+                }
+            }
+        };
+        OMP_WORKSHARE_REGION(sharded_m1);
+        return;
+    }
+
+    // Find the first live row requiring pool ranking (> 512 complete pools).
+    int first_rank_row = replay.live_rows;
+    if (!noRanking)
+    {
+        for (int row = 0; row < replay.live_rows; ++row)
+        {
+            if ((replay.prefix_tokens + row + 1) / QwenSparsePool > QwenSparseBlocks)
+            {
+                first_rank_row = row;
+                break;
+            }
+        }
+    }
+    const int rank_rows = replay.live_rows - first_rank_row;
+    const int max_rank_blocks = rank_rows > 0 ? (replay.prefix_tokens + replay.live_rows) / QwenSparsePool : 0;
+
+    // Single OpenMP region covering pool/query prep, shared-pool multi-row scoring (Track K3:
+    // loads each 512 B pool vector once across up to 8 live rows in 64B-aligned strips across
+    // all workers with 0-ULP bit identity), and O(B) per-row selection.
+    const int num_new_pools = std::max(0, complete_blocks - first_block);
+    const int num_q_heads = std::max(0, queryHeads.end - queryHeads.first);
+    const int prep_tasks = num_new_pools + num_q_heads;
+    auto multi_row_indexer = [&]()
+    {
+#pragma omp for schedule(static)
+        for (int task = 0; task < prep_tasks; ++task)
+        {
+            if (task < num_new_pools)
+            {
+                const int block = first_block + task;
+                const std::array<const float *, 4> raw{
+                    rawKey(p, block * 4), rawKey(p, block * 4 + 1),
+                    rawKey(p, block * 4 + 2), rawKey(p, block * 4 + 3)};
+                preparePool(raw, p.key_norm, replay.position_origin + block * 4, p,
+                            p.pooled_keys + std::size_t(block) * 128);
+            }
+            else
+            {
+                const int row_head = queryHeads.first + (task - num_new_pools);
+                prepare(p.query + std::size_t(row_head) * 128, p.query_norm,
+                        replay.position_origin + replay.prefix_tokens + row_head / 4, p,
+                        p.prepared_query + std::size_t(row_head) * 128);
+            }
+        }
+
+        if (rank_rows > 0)
+        {
+            constexpr int kRowTile = 8; // 8 rows x 4 heads x 128 floats = 16 KiB L1d-hot query tile
+            const int b_chunk = (max_rank_blocks >= 1024) ? 64 : 16; // 64B-aligned disjoint score writes
+            const int num_row_tiles = (rank_rows + kRowTile - 1) / kRowTile;
+            const int num_block_chunks = (max_rank_blocks + b_chunk - 1) / b_chunk;
+            const int total_score_tasks = num_row_tiles * num_block_chunks;
+#pragma omp for schedule(static)
+            for (int task = 0; task < total_score_tasks; ++task)
+            {
+                const int rt = task / num_block_chunks;
+                const int bc = task % num_block_chunks;
+                const int r0 = first_rank_row + rt * kRowTile;
+                const int r1 = std::min(replay.live_rows, r0 + kRowTile);
+                const int b0 = bc * b_chunk;
+                const int b1 = std::min(max_rank_blocks, b0 + b_chunk);
+                scorePoolsMultiRowSlice(p, replay.prefix_tokens, r0, r1, b0, b1, isa);
+            }
+        }
+
 #pragma omp for schedule(static)
         for (int row = 0; row < p.row_capacity; ++row)
         {
-            if (row < replay.live_rows)
-            {
-                const int blocks = (replay.prefix_tokens + row + 1) / QwenSparsePool;
-                if (!noRanking && blocks > QwenSparseBlocks)
-                    scorePools(p.prepared_query+std::size_t(row)*4*128,p.pooled_keys,
-                        p.scores+std::size_t(row)*p.block_capacity,blocks,isa);
-            }
-            if(!selectRow(p,row))invalidNumeric("indexer bounded selection");
+            if (!selectRow(p, row))
+                invalidNumeric("indexer bounded selection");
         }
     };
-    OMP_WORKSHARE_REGION(selection);
+    OMP_WORKSHARE_REGION(multi_row_indexer);
+}
+} // namespace
+
+/** @brief Prepare original causal pools/queries and select sorted native cache rows.
+ * @param p Existing host-owned replay and admitted projection/pool/selection bindings.
+ * @throws std::invalid_argument Before worksharing for unsupported static policy,
+ * ISA, replay geometry or a stale no-ranking query program.
+ * @details Consumed numeric corruption is fatal inside its owner; it cannot be
+ * masked by ReLU or reported through a worker-local flag after release.
+ */
+void cpuQwenSparseIndexer(const QwenSparseIndexer &p)
+{
+    if (!::llaminar::v2::inLexicalWorkshare())
+    {
+        alignas(64) std::array<PoolTopShard, kMaxPoolTopShards> stack_shards{};
+        cpuQwenSparseIndexerImpl(p, stack_shards.data(), kMaxPoolTopShards);
+    }
+    else
+    {
+        cpuQwenSparseIndexerImpl(p, nullptr, 0);
+    }
 }
 
 /** @brief Select original CPU score frontiers without changing their arithmetic.
@@ -323,6 +661,42 @@ void cpuQwenSparseSelectPools(const QwenSparseIndexer &p)
             if (!bounded_selection::validScoreBits(detail::floatBits(p.scores[std::size_t(row) * p.block_capacity + block])))
                 throw std::invalid_argument("CPU QSA selection requires finite nonnegative live scores");
     }
+    if (!::llaminar::v2::inLexicalWorkshare() &&
+        p.replay->live_rows == 1 &&
+        p.selection_observations == nullptr)
+    {
+        const int visible = p.replay->prefix_tokens + 1;
+        const int blocks = visible / QwenSparsePool;
+        if (blocks > QwenSparseBlocks)
+        {
+            alignas(64) std::array<PoolTopShard, kMaxPoolTopShards> stack_shards{};
+            auto sharded_select = [&]()
+            {
+                const int team_size = omp_get_num_threads();
+                const int tid = omp_get_thread_num();
+                const int active_workers = std::min(team_size, kMaxPoolTopShards);
+                if (active_workers == 1)
+                {
+                    if (tid == 0)
+                        for (int row = 0; row < p.row_capacity; ++row)
+                            if (!selectRow(p, row)) invalidNumeric("selected frontier changed after admission");
+                    return;
+                }
+                const int lines = (blocks + 15) / 16;
+                if (tid < active_workers)
+                {
+                    const int b0 = std::min(blocks, ((tid * lines) / active_workers) * 16);
+                    const int b1 = std::min(blocks, (((tid + 1) * lines) / active_workers) * 16);
+                    if (b0 < b1) selectPoolShard(p.scores, b0, b1, stack_shards[static_cast<std::size_t>(tid)]);
+                    else stack_shards[static_cast<std::size_t>(tid)].count = 0;
+                }
+#pragma omp barrier
+                mergePoolShardsParallelInTeam(p, stack_shards.data(), active_workers, tid, visible, blocks);
+            };
+            OMP_WORKSHARE_REGION(sharded_select);
+            return;
+        }
+    }
     auto selection = [&]()
     {
 #pragma omp for schedule(static)
@@ -337,16 +711,134 @@ void cpuQwenSparseSelectPools(const QwenSparseIndexer &p)
  * @throws std::invalid_argument Before worksharing for invalid policy, ISA,
  * replay, selected mappings, byte geometry or publication exclusions.
  */
-void cpuQwenSparseAttention(const QwenSparseAttention &p)
+namespace
 {
-    const auto invocation=cpu_sparse::Invocation::bind(p);
+/** @brief Internal CPU QSA execution accepting an optional shared cooperative logits buffer. */
+void cpuQwenSparseAttentionWithInvocation(const cpu_sparse::Invocation &invocation, float *cooperative_logits, int max_fused_groups)
+{
+    const int live_rows=invocation.liveRows();
+    const int query_heads=invocation.queryHeads();
+    const int head_start=invocation.queryHeadStart();
+    const int threads=std::max(1,omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
+
+    // Cooperative single-row decode path: decode each KV row ONCE across the entire KV-head group
+    // (up to 12 query heads) while fusing up to max_fused_groups KV groups into ONE 3-barrier pass
+    // (24/48 softmax tasks and 32/64 V-strip tasks so all cores stay busy in exact original order).
+    if(cooperative_logits && live_rows==1 && query_heads>0 && threads>1 &&
+       !invocation.isRotated() && invocation.selectedCount(0)>=32)
+    {
+        using GroupSpan = cpu_sparse::Invocation::CooperativeGroupSpan;
+        std::array<GroupSpan,16> groups{};
+        int group_count=0;
+        for(int h=0;h<query_heads;)
+        {
+            const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+            if(group_count<static_cast<int>(groups.size()))
+                groups[static_cast<std::size_t>(group_count)]={h,kv_end-h};
+            ++group_count;
+            h=kv_end;
+        }
+        if(group_count<=static_cast<int>(groups.size()))
+        {
+            const int batch_cap = std::max(1, std::min(4, max_fused_groups));
+            const auto coop_attention=[&]()
+            {
+                for(int g=0;g<group_count;g+=batch_cap)
+                {
+                    const int batch=std::min(batch_cap,group_count-g);
+                    invocation.executeSingleRowGroupsCooperativeInTeam(0,groups.data()+g,batch,cooperative_logits);
+                }
+            };
+            OMP_WORKSHARE_REGION(coop_attention);
+            return;
+        }
+    }
+
+    // Choose the largest same-KV-head GQA tile (<=12 on AVX-512, <=6 on AVX2/NEON)
+    // that still exposes enough independent tasks to fill all OpenMP workers.
+    const int max_register_group=(invocation.isa()==ISALevel::AVX512)?12:6;
+    int max_group_heads=1;
+    if(live_rows>0&&query_heads>1)
+    {
+        for(int candidate:{12,6,4,3,2})
+        {
+            if(candidate>max_register_group)continue;
+            // Count groups per row respecting KV-head boundaries (12 Q heads per KV head).
+            int groups_per_row=0;
+            for(int h=0;h<query_heads;)
+            {
+                const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+                const int span=kv_end-h;
+                groups_per_row+=(span+candidate-1)/candidate;
+                h=kv_end;
+            }
+            if(live_rows*groups_per_row>=threads)
+            {
+                max_group_heads=candidate;
+                break;
+            }
+        }
+    }
+    // Build the bounded per-row GQA head spans once (O(query_heads), zero heap
+    // allocation for typical <=32 groups, general fallback if >32 groups).
+    struct HeadSpan { int begin; int count; };
+    std::array<HeadSpan,32> fixed_spans{};
+    int span_count=0;
+    for(int h=0;h<query_heads;)
+    {
+        const int kv_end=std::min(query_heads,(((head_start+h)/12)+1)*12-head_start);
+        for(int pos=h;pos<kv_end;pos+=max_group_heads)
+        {
+            if(span_count<static_cast<int>(fixed_spans.size()))
+                fixed_spans[static_cast<size_t>(span_count)]={pos,std::min(max_group_heads,kv_end-pos)};
+            ++span_count;
+        }
+        h=kv_end;
+    }
+    const bool use_grouped=(max_group_heads>1&&span_count<=static_cast<int>(fixed_spans.size()));
+    const int total_tasks=use_grouped?(live_rows*span_count):invocation.rowHeads();
     const auto attention=[&]()
     {
-#pragma omp for schedule(static)
-        for(int rowHead=0;rowHead<invocation.rowHeads();++rowHead)invocation.execute(rowHead);
+        // Cyclic static(1) distributes causal prefill rows (whose selected-token
+        // counts grow linearly from 1 to prefix+live_rows) evenly across every
+        // worker without dynamic scheduling contention.
+#pragma omp for schedule(static, 1)
+        for(int task=0;task<total_tasks;++task)
+        {
+            if(use_grouped)
+            {
+                const int row=task/span_count;
+                const auto &span=fixed_spans[static_cast<size_t>(task%span_count)];
+                invocation.executeHeadGroup(row,span.begin,span.count);
+            }
+            else
+            {
+                invocation.execute(task);
+            }
+        }
     };
     // The empty loop still participates in the retained team's completion edge.
     OMP_WORKSHARE_REGION(attention);
+}
+void cpuQwenSparseAttentionImpl(const QwenSparseAttention &p, float *cooperative_logits, int max_fused_groups)
+{
+    const auto invocation = cpu_sparse::Invocation::bind(p);
+    cpuQwenSparseAttentionWithInvocation(invocation, cooperative_logits, max_fused_groups);
+}
+} // namespace
+
+void cpuQwenSparseAttention(const QwenSparseAttention &p)
+{
+    if (!::llaminar::v2::inLexicalWorkshare())
+    {
+        constexpr std::size_t kPaddedSelected = (static_cast<std::size_t>(QwenSparseSelected) + 15u) & ~std::size_t{15u};
+        alignas(64) std::array<float, 2 * 12 * kPaddedSelected> stack_logits;
+        cpuQwenSparseAttentionImpl(p, stack_logits.data(), 1);
+    }
+    else
+    {
+        cpuQwenSparseAttentionImpl(p, nullptr, 1);
+    }
 }
 
 /** @brief Publish the exact original replay/raw-tail snapshot under one retained-team owner.
@@ -417,9 +909,25 @@ class CPUQwenSparseAttentionKernels final : public IQwenSparseAttentionKernels
 {
 public:
     /** @copydoc IQwenSparseAttentionKernels::indexer */
-    void indexer(const QwenSparseIndexer &p, void *) const override { cpuQwenSparseIndexer(p); }
+    void indexer(const QwenSparseIndexer &p, void *) const override
+    {
+        cpuQwenSparseIndexerImpl(p, pool_shards_.data(), kMaxPoolTopShards);
+    }
     /** @copydoc IQwenSparseAttentionKernels::attention */
-    void attention(const QwenSparseAttention &p, void *) const override { cpuQwenSparseAttention(p); }
+    void attention(const QwenSparseAttention &p, void *) const override
+    {
+        if (::llaminar::v2::inLexicalWorkshare())
+        {
+            // Validate & seal invocation ONCE on a single thread instead of redundantly
+            // validating 600..2048 selected indices across all 28 retained-team workers.
+            OMP_SINGLE([&]() {
+                team_invocation_.emplace(cpu_sparse::Invocation::bind(p));
+            });
+            cpuQwenSparseAttentionWithInvocation(*team_invocation_, cooperative_logits_.data(), 4);
+            return;
+        }
+        cpuQwenSparseAttentionImpl(p, cooperative_logits_.data(), 4);
+    }
     /** @copydoc IQwenSparseAttentionKernels::prepareReplay */
     void prepareReplay(const QwenSparsePrepareReplay &p,void *) const override { cpuQwenSparsePrepareReplay(p); }
     /** @copydoc IQwenSparseAttentionKernels::snapshotPrior */
@@ -431,6 +939,11 @@ public:
     {
         cpuQwenStateTransfer(qwenSparseCandidateTransfer(p));
     }
+private:
+    static constexpr std::size_t kPaddedSelected = (static_cast<std::size_t>(QwenSparseSelected) + 15u) & ~std::size_t{15u};
+    alignas(64) mutable std::array<float, 2 * 4 * 12 * kPaddedSelected> cooperative_logits_{};
+    alignas(64) mutable std::array<PoolTopShard, kMaxPoolTopShards> pool_shards_{};
+    mutable std::optional<cpu_sparse::Invocation> team_invocation_{};
 };
 }
 /** @brief Construct the existing allocation-free-invocation CPU primitive bundle during setup.

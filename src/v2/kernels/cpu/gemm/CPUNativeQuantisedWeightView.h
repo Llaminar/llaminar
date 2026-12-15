@@ -467,7 +467,7 @@ namespace llaminar2::cpu::native_quantised
         {
             static_assert(Physical != CPUNativeQuantisedEncoding::SignedInt8SingleScale || !WithMinimum);
             const int offset = Physical == CPUNativeQuantisedEncoding::SignedInt8SingleScale
-                ? interleaved_block_stride - 128 : preparedDataStride(Physical, 0);
+                ? interleaved_block_stride - 128 : preparedDataStride(Physical, codebook_id);
             return reinterpret_cast<const std::uint16_t *>(admittedUnit(chunk, block) + offset);
         }
 

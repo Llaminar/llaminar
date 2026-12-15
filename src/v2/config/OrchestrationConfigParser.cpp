@@ -609,6 +609,62 @@ namespace llaminar2
             {
                 config.moe_rebalance.release_raw_expert_weights = parseBoolValue(value);
             }
+            else if (normalized_key == "startup_seeding_mode" || normalized_key == "startup_seeding")
+            {
+                const auto parsed = parseMoERoutedExpertStartupSeedingMode(value);
+                if (!parsed)
+                {
+                    throw std::invalid_argument(
+                        "Invalid moe.startup_seeding_mode: '" + value +
+                        "' (valid: balanced-domain-union, pooled-weighted-mixture, off)");
+                }
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->mode = *parsed;
+            }
+            else if (normalized_key == "routing_prior_path" || normalized_key == "routing_prior")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->prior_path = value;
+            }
+            else if (normalized_key == "routing_prior_export_path" || normalized_key == "routing_prior_export")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_prior_path = value;
+            }
+            else if (normalized_key == "routing_prior_domain_name" || normalized_key == "routing_prior_domain")
+            {
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_domain_name = value;
+            }
+            else if (normalized_key == "routing_prior_domain_weight")
+            {
+                double parsed_weight = 0.0;
+                try
+                {
+                    size_t pos = 0;
+                    parsed_weight = std::stod(value, &pos);
+                    if (pos != value.size())
+                        throw std::invalid_argument("trailing characters");
+                }
+                catch (const std::exception &)
+                {
+                    throw std::invalid_argument(
+                        "Invalid moe.routing_prior_domain_weight: '" + value +
+                        "' (expected positive finite number)");
+                }
+                if (!std::isfinite(parsed_weight) || parsed_weight <= 0.0)
+                {
+                    throw std::invalid_argument(
+                        "moe.routing_prior_domain_weight must be positive and finite");
+                }
+                if (!config.moe_startup_seeding)
+                    config.moe_startup_seeding.emplace();
+                config.moe_startup_seeding->export_domain_weight = parsed_weight;
+            }
         }
 
         /** @brief Parse setup preference; automatic selection remains exclusively in PMA planning. */
@@ -803,6 +859,17 @@ namespace llaminar2
                     throw std::invalid_argument("Invalid mtp verify_mode: '" + value + "'");
                 config.mtp.verify_mode = *parsed;
             }
+            else if (key == "sidecar_dense_policy")
+            {
+                auto parsed = parseMTPSidecarDensePolicy(value);
+                if (!parsed)
+                {
+                    throw std::invalid_argument(
+                        "Invalid mtp sidecar_dense_policy: '" + value +
+                        "' (valid: auto, tensor-parallel, replicated-per-participant)");
+                }
+                config.mtp.sidecar_dense_policy = *parsed;
+            }
             else if (key == "terminal_head_policy")
             {
                 auto parsed = parseMTPTerminalHeadPolicy(value);
@@ -882,6 +949,67 @@ namespace llaminar2
             else if (key == "depth_demote_acceptance")
             {
                 config.mtp.depth_policy.demote_acceptance_rate = std::stod(value);
+            }
+            else if (key == "draft_diet")
+            {
+                const auto parsed = parseMTPDraftDietMode(value);
+                if (!parsed)
+                    throw std::invalid_argument("Invalid mtp.draft_diet: '" + value + "' (valid: full, auto, custom)");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                config.mtp_draft_diet->mode = *parsed;
+            }
+            else if (key == "draft_head")
+            {
+                int implied_shortlist = 0;
+                const auto parsed = parseMTPDraftHeadMode(value, &implied_shortlist);
+                if (!parsed)
+                    throw std::invalid_argument("Invalid mtp.draft_head: '" + value + "' (valid: native, unrefined-q4, shortlist32k, shortlist64k, shortlist16k)");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->head_mode = *parsed;
+                if (implied_shortlist > 0)
+                    config.mtp_draft_diet->shortlist_size = implied_shortlist;
+            }
+            else if (key == "draft_q4_predictor")
+            {
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->repack_predictor_q4_0 = parseBoolValue(value);
+            }
+            else if (key == "draft_top_k")
+            {
+                const int k = std::stoi(value);
+                if (k < 0 || k > kMaxMTPDraftPredictorTopK)
+                    throw std::invalid_argument("mtp.draft_top_k must be in [0, 16]");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->predictor_top_k = k;
+            }
+            else if (key == "draft_shortlist_size")
+            {
+                const int sz = std::stoi(value);
+                if (sz < kMinMTPDraftShortlistSize)
+                    throw std::invalid_argument("mtp.draft_shortlist_size must be >= 1024");
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->shortlist_size = sz;
+            }
+            else if (key == "draft_include_prompt_tokens")
+            {
+                if (!config.mtp_draft_diet)
+                    config.mtp_draft_diet.emplace();
+                if (config.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                    config.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                config.mtp_draft_diet->include_prompt_tokens = parseBoolValue(value);
             }
             else
             {
@@ -1996,7 +2124,12 @@ namespace llaminar2
             .long_name = "--moe-residency-maintenance-window",
             .category = "MoE Configuration",
             .value_label = "<tokens>",
-            .description = "Decode histogram window size for durable expert residency maintenance (default: 256)",
+            .description =
+                std::string(
+                    "Decode histogram window size for durable expert residency maintenance (default: ") +
+                std::to_string(
+                    moe_rebalance_policy::kDefaultMaintenanceWindowTokens) +
+                ")",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
@@ -2007,7 +2140,12 @@ namespace llaminar2
             .long_name = "--moe-residency-maintenance-max-window",
             .category = "MoE Configuration",
             .value_label = "<tokens>",
-            .description = "Maximum adaptive expert residency maintenance window (default: 4096; 0 disables growth)",
+            .description =
+                std::string(
+                    "Maximum adaptive expert residency maintenance window (default: ") +
+                std::to_string(
+                    moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens) +
+                "; 0 disables growth)",
             .setter = setters::custom<OrchestrationConfig>(
                 [](OrchestrationConfig &c, const std::string &v)
                 {
@@ -2411,6 +2549,104 @@ namespace llaminar2
                 [](OrchestrationConfig &c, const std::string &)
                 {
                     c.moe_rebalance.release_raw_expert_weights = true;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-startup-seeding",
+            .category = "MoE Configuration",
+            .value_label = "<policy>",
+            .description = "Multi-domain epoch-one startup seeding policy: balanced-domain-union (minimax 1/D floor, default when a routing prior exists), pooled-weighted-mixture, off",
+            .valid_values = {"balanced-domain-union", "pooled-weighted-mixture", "off"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto parsed = parseMoERoutedExpertStartupSeedingMode(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid --moe-startup-seeding value '" + v +
+                            "' (valid: balanced-domain-union, pooled-weighted-mixture, off)");
+                    }
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior",
+            .category = "MoE Configuration",
+            .value_label = "<file>",
+            .description = "Path to a validated multi-domain MoE routing prior JSON (llaminar.moe-routing-prior v1) for Track 72B epoch-one tier_0 seeding",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior requires a non-empty file path");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->prior_path = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-export",
+            .category = "MoE Configuration",
+            .value_label = "<file>",
+            .description = "Export observed host-owned per-layer routing counts at shutdown into a multi-domain routing prior JSON (requires --moe-residency-maintenance observe|dynamic and --moe-routing-prior-domain)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior-export requires a non-empty file path");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_prior_path = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-domain",
+            .category = "MoE Configuration",
+            .value_label = "<name>",
+            .description = "Domain label recorded when exporting observed routing counts with --moe-routing-prior-export",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    if (v.empty())
+                        throw std::invalid_argument("--moe-routing-prior-domain requires a non-empty domain name");
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_domain_name = v;
+                }),
+        });
+        spec.add({
+            .long_name = "--moe-routing-prior-domain-weight",
+            .category = "MoE Configuration",
+            .value_label = "<weight>",
+            .description = "Positive finite domain mixture weight recorded with --moe-routing-prior-export (default: 1.0)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    double parsed_weight = 0.0;
+                    try
+                    {
+                        size_t pos = 0;
+                        parsed_weight = std::stod(v, &pos);
+                        if (pos != v.size())
+                            throw std::invalid_argument("trailing characters");
+                    }
+                    catch (const std::exception &)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid --moe-routing-prior-domain-weight value '" + v +
+                            "' (expected positive finite number)");
+                    }
+                    if (!std::isfinite(parsed_weight) || parsed_weight <= 0.0)
+                    {
+                        throw std::invalid_argument(
+                            "--moe-routing-prior-domain-weight must be positive and finite");
+                    }
+                    if (!c.moe_startup_seeding)
+                        c.moe_startup_seeding.emplace();
+                    c.moe_startup_seeding->export_domain_weight = parsed_weight;
                 }),
         });
         spec.add({
@@ -3049,6 +3285,120 @@ namespace llaminar2
                 }),
         });
         spec.add({
+            .long_name = "--mtp-draft-diet",
+            .category = "MTP",
+            .value_label = "<mode>",
+            .description = "Track 77 zero-ULP-target draft diet preset (full|auto|custom)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const auto parsed = parseMTPDraftDietMode(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-draft-diet: '" + v + "' (valid: full, auto, custom)");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    c.mtp_draft_diet->mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-head",
+            .category = "MTP",
+            .value_label = "<mode>",
+            .description = "Track 77 draft M=1 LMHead mode (native|unrefined-q4|shortlist32k|shortlist64k|shortlist16k)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    int implied_shortlist = 0;
+                    const auto parsed = parseMTPDraftHeadMode(v, &implied_shortlist);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-draft-head: '" + v +
+                            "' (valid: native, unrefined-q4, shortlist32k, shortlist64k, shortlist16k)");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->head_mode = *parsed;
+                    if (implied_shortlist > 0)
+                        c.mtp_draft_diet->shortlist_size = implied_shortlist;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-q4-predictor",
+            .category = "MTP",
+            .description = "Track 77 Lever C: repack external MTP predictor Q8_0 matrices to Q4_0 once at load",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &)
+                {
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->repack_predictor_q4_0 = true;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-top-k",
+            .category = "MTP",
+            .value_label = "<k>",
+            .description = "Track 77 Lever C: draft-only MoE routed expert count (0=model default, or 1..16)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const int k = std::stoi(v);
+                    if (k < 0 || k > kMaxMTPDraftPredictorTopK)
+                    {
+                        throw std::invalid_argument(
+                            "--mtp-draft-top-k must be 0 or in [1, 16]");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->predictor_top_k = k;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-draft-shortlist-size",
+            .category = "MTP",
+            .value_label = "<n>",
+            .description = "Track 77 Lever B: offline frequent-token prefix width for shortlisted draft LMHead (>= 1024)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    const int sz = std::stoi(v);
+                    if (sz < kMinMTPDraftShortlistSize)
+                    {
+                        throw std::invalid_argument(
+                            "--mtp-draft-shortlist-size must be >= 1024");
+                    }
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->shortlist_size = sz;
+                }),
+        });
+        spec.add({
+            .long_name = "--no-mtp-draft-prompt-tokens",
+            .category = "MTP",
+            .description = "Disable prompt-active token augmentation in shortlisted draft LMHead (diagnostic)",
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &)
+                {
+                    if (!c.mtp_draft_diet)
+                        c.mtp_draft_diet.emplace();
+                    if (c.mtp_draft_diet->mode == MTPDraftDietMode::Full)
+                        c.mtp_draft_diet->mode = MTPDraftDietMode::Custom;
+                    c.mtp_draft_diet->include_prompt_tokens = false;
+                }),
+        });
+        spec.add({
             .long_name = "--mtp-max-request-batch",
             .category = "MTP",
             .value_label = "<n>",
@@ -3080,6 +3430,25 @@ namespace llaminar2
                             "' (valid: greedy, speculative-sampling)");
                     }
                     c.mtp.verify_mode = *parsed;
+                }),
+        });
+        spec.add({
+            .long_name = "--mtp-sidecar-dense-policy",
+            .category = "MTP",
+            .value_label = "<policy>",
+            .description = "MTP predictor dense/KV placement: auto (QFN multi-GPU tensor-parallel, otherwise replicated), tensor-parallel, or replicated-per-participant",
+            .valid_values = {"auto", "tensor-parallel", "replicated-per-participant"},
+            .setter = setters::custom<OrchestrationConfig>(
+                [](OrchestrationConfig &c, const std::string &v)
+                {
+                    auto parsed = parseMTPSidecarDensePolicy(v);
+                    if (!parsed)
+                    {
+                        throw std::invalid_argument(
+                            "Invalid value for --mtp-sidecar-dense-policy: '" + v +
+                            "' (valid: auto, tensor-parallel, replicated-per-participant)");
+                    }
+                    c.mtp.sidecar_dense_policy = *parsed;
                 }),
         });
         spec.add({

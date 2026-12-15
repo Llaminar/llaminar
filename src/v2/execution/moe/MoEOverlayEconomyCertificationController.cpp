@@ -11,6 +11,7 @@
  */
 
 #include "MoEOverlayEconomyCertificationController.h"
+#include "MoEOverlayAsyncContentionPolicy.h"
 
 #include "../../utils/FNV1a.h"
 #include "utils/Logger.h"
@@ -367,9 +368,13 @@ namespace llaminar2
                     throw std::logic_error(
                         "Completed ExpertOverlay calibration omitted its sealed evidence");
                 }
-                expanded_migration_measurements_ = config_.prepared_target_service_plan
-                    ? config_.layer_catalog->expand(*representatives,
-                        config_.prepared_target_service_plan->snapshot())
+                const auto expand_snapshot =
+                    config_.prepared_target_service_plan
+                        ? config_.prepared_target_service_plan->snapshot()
+                        : config_.authority->snapshot();
+                expanded_migration_measurements_ = expand_snapshot
+                    ? config_.layer_catalog->expand(
+                          *representatives, expand_snapshot)
                     : config_.layer_catalog->expand(*representatives);
                 next_service_readiness_attempt_ = {};
                 state_.store(
@@ -738,6 +743,12 @@ namespace llaminar2
                 "ExpertOverlay certification lost its expanded migration evidence");
         }
 
+        const auto snapshot = config_.authority->snapshot();
+        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
+        {
+            throw std::logic_error(
+                "ExpertOverlay authority lost its initial snapshot before economy installation");
+        }
         MoEOverlayEconomyMeasurements measurements;
         measurements.service_measurement_identity =
             serviceMeasurementIdentity(raw_service);
@@ -749,7 +760,8 @@ namespace llaminar2
                 normalizeEquivalentServiceTotals(
                     std::move(raw_service),
                     config_.production_topology,
-                    *config_.layer_catalog);
+                    *config_.layer_catalog,
+                    snapshot.get());
         // Service certification still requires complete whole-participant costs.
         // Typed cohort rows cannot be priced as one representative member.
         measurements.directed_migration =
@@ -757,12 +769,6 @@ namespace llaminar2
                 MoEOverlayEconomyProfileComposer::normalizeMigrationMeasurements(
                     expanded_migration_measurements_->rows));
 
-        const auto snapshot = config_.authority->snapshot();
-        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
-        {
-            throw std::logic_error(
-                "ExpertOverlay authority lost its initial snapshot before economy installation");
-        }
         auto profiles = MoEOverlayEconomyProfileComposer::compose(
             *snapshot->placement_plan,
             config_.model_metadata,
@@ -792,6 +798,40 @@ namespace llaminar2
         {
             throw std::logic_error(
                 "ExpertOverlay economy composer returned incomplete certified profiles");
+        }
+        // Track 100: when caller leaves token_period_ns == 0 on certified production
+        // profiles, derive a strictly conservative decode token period from calibrated
+        // per-layer decode service costs (floored at 1 ms) so async lag pricing activates
+        // symmetrically across both DetachedDeviceAuthority and ResidencyAuthority.
+        if (profiles.policy.token_period_ns == 0u && profiles.service)
+        {
+            std::map<int, std::uint64_t> min_decode_ns_by_layer;
+            for (const auto &row : profiles.service->costs)
+            {
+                const std::uint64_t c = row.nanoseconds_per_activation[
+                    static_cast<std::size_t>(ExpertHistogramSource::DecodeToken)];
+                if (c == 0u)
+                    continue;
+                auto [it, inserted] = min_decode_ns_by_layer.emplace(row.layer, c);
+                if (!inserted && c < it->second)
+                    it->second = c;
+            }
+            std::uint64_t sum_layer_ns = 0u;
+            for (const auto &[layer_idx, min_ns] : min_decode_ns_by_layer)
+            {
+                (void)layer_idx;
+                sum_layer_ns =
+                    (std::numeric_limits<std::uint64_t>::max() - sum_layer_ns < min_ns)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : sum_layer_ns + min_ns;
+            }
+            profiles.policy.token_period_ns =
+                std::max<std::uint64_t>(sum_layer_ns, 1'000'000u);
+            if (profiles.policy.publish_fence_ns == 0u)
+            {
+                profiles.policy.publish_fence_ns =
+                    moe_rebalance_policy::kDefaultCertifiedPublishFenceNs;
+            }
         }
         profiles_composed_.fetch_add(1, std::memory_order_relaxed);
         recordCertifiedServiceEconomy(
@@ -870,17 +910,33 @@ namespace llaminar2
                 "ExpertOverlay crossover diagnostics received incomplete service geometry");
         }
 
-        const std::size_t participant_count =
-            profile.target_costs.empty()
-                ? 0u
-                : profile.target_costs.size() / layer_count;
-        if (participant_count == 0u ||
-            profile.target_costs.size() !=
-                participant_count * layer_count)
+        if (profile.target_costs.empty())
         {
             throw std::invalid_argument(
                 "ExpertOverlay service diagnostics received incomplete participant geometry");
         }
+        const auto snapshot_for_diag = config_.authority->snapshot();
+        const auto target_active_on_layer =
+            [&](MoEOverlayRouteTarget target, int model_layer) -> bool
+        {
+            if (target.isCohort())
+            {
+                const int tier =
+                    static_cast<int>(-static_cast<std::int64_t>(target.word()) - 2);
+                return tier >= 0 &&
+                       plan.tierHasFrozenResidencyForLayer(
+                           static_cast<std::size_t>(tier), model_layer);
+            }
+            if (!snapshot_for_diag)
+                return true;
+            const auto *participant =
+                snapshot_for_diag->placementOwnerMap().participantForId(
+                    target.word());
+            if (!participant || participant->tier_idx < 0)
+                return true;
+            return plan.tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(participant->tier_idx), model_layer);
+        };
         for (const auto &row : profile.target_costs)
         {
             if (row.target.isAbsent() || row.layer < config_.model_metadata.first_model_layer ||
@@ -889,6 +945,8 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "ExpertOverlay service diagnostics received an invalid participant coordinate");
             }
+            if (!target_active_on_layer(row.target, row.layer))
+                continue;
             for (std::size_t phase = 0;
                  phase < kExpertHistogramProductionSourceCount;
                  ++phase)
@@ -968,6 +1026,16 @@ namespace llaminar2
                 {
                     const int preferred = priority_order[rank - 1];
                     const int candidate = priority_order[rank];
+                    const int model_layer =
+                        config_.model_metadata.first_model_layer +
+                        static_cast<int>(layer);
+                    if (!plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(preferred), model_layer) ||
+                        !plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(candidate), model_layer))
+                    {
+                        continue;
+                    }
                     const auto preferred_cost =
                         rows[static_cast<std::size_t>(preferred) *
                                  layer_count +
@@ -1060,7 +1128,7 @@ namespace llaminar2
         // The catalog owns coverage for preparation and certification alike.
         // Keep the first-gap diagnostic without a second set of coverage rules.
         const auto gaps = config_.layer_catalog->serviceEvidenceGaps(
-            rows, participant_ids, config_.production_topology);
+            rows, participant_ids, config_.production_topology, snapshot.get());
         if (gaps.empty())
             return {.complete = true};
         const auto &gap = gaps.front();
@@ -1216,16 +1284,22 @@ namespace llaminar2
             .phase = certificationStateName(observed_state),
         };
 
-        if (observed_state !=
+        const bool ready_for_inference =
+            observed_state !=
                 MoEOverlayEconomyCertificationState::CalibratingMovement &&
             observed_state != MoEOverlayEconomyCertificationState::Failed &&
-            observed_state != MoEOverlayEconomyCertificationState::Stopped)
+            observed_state != MoEOverlayEconomyCertificationState::Stopped &&
+            (!hasPreparedTargetService() ||
+             observed_state == MoEOverlayEconomyCertificationState::Complete);
+        if (ready_for_inference)
         {
             /*
-             * Physical topology profiling is the only setup gate. Prepared
-             * expert service telemetry is accumulated by ordinary requests;
-             * until it is complete the movement authority remains dormant,
-             * but inference is fully valid and must not be delayed.
+             * When startup prepared-target service evidence is present, all
+             * exchange and composition states complete autonomously without
+             * live requests, so readiness stays Calibrating until Complete.
+             * Otherwise movement profiling is the only setup gate and ordinary
+             * requests accumulate live service telemetry while movement
+             * remains dormant.
              */
             readiness.state = InferenceMeasurementReadinessState::Ready;
             return readiness;

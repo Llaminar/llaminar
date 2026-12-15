@@ -2125,6 +2125,14 @@ extern "C"
                 cuda_stream, prefill_ctx);
             break;
 
+        case llaminar2::kNativeQuantisedQ2_0Codebook:
+            ok = ownedLaunchGenericPrefillBK64<llaminar2::kNativeQuantisedQ2_0Codebook>(
+                d_A_int8, d_payload, prefillMetadataPlanes<llaminar2::kNativeQuantisedQ2_0Codebook>(d_meta),
+                d_C_fp32, d_scales_A_block,
+                nullptr, M, N, K, alpha, beta, d_C_existing, d_bias,
+                serial_m1_k_partitions, serial_m1_uses_ordered_reducer,
+                cuda_stream, prefill_ctx);
+            break;
         default:
             return false;
         }
@@ -2188,6 +2196,8 @@ extern "C"
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(16);
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(17);
             QUERY_LAST_DENSE_PREFILL_CODEBOOK(19);
+            QUERY_LAST_DENSE_PREFILL_CODEBOOK(
+                llaminar2::kNativeQuantisedQ2_0Codebook);
         default:
             return false;
         }
@@ -2261,6 +2271,8 @@ extern "C"
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(16);
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(17);
             QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(19);
+            QUERY_DENSE_PREFILL_CANDIDATE_CODEBOOK(
+                llaminar2::kNativeQuantisedQ2_0Codebook);
         default:
             return false;
         }

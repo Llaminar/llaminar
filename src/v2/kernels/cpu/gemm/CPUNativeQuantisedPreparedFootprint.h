@@ -311,9 +311,10 @@ namespace llaminar2::cpu::native_quantised
         switch (encoding)
         {
         case CPUNativeQuantisedEncoding::Q4KSuperblockCoded:
-        case CPUNativeQuantisedEncoding::NibbleLUT:
         case CPUNativeQuantisedEncoding::NibbleLUTSourceScale:
             return 1024;
+        case CPUNativeQuantisedEncoding::NibbleLUT:
+            return codebook_id == kNativeQuantisedQ2_0Codebook ? 512u : 1024u;
         case CPUNativeQuantisedEncoding::CompactMultiScale:
             return preparedCompactPayloadBytes(codebook_id) * 64u;
         case CPUNativeQuantisedEncoding::SignedInt8SingleScale:

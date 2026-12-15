@@ -506,6 +506,7 @@ namespace llaminar2
         QWEN4EXP_BRANCH_CONCAT, ///< Token-owned Dense0 four-branch concatenation.
         MTP_DIRECT_TOKEN_HISTORY_PUBLICATION, ///< Append-only diagnostic identity for direct history commit.
         QWEN4EXP_POOLED_DIRECTED_TRANSFER, ///< Exact participant-local endpoint of an explicit original pooled protocol edge.
+        SHARD_LOCAL_ARGMAX, ///< Participant-local vocabulary-shard argmax packing (val, global_id) pairs before compact gather.
     };
 
     /**
@@ -1256,6 +1257,37 @@ namespace llaminar2
         /** @return Shared capture-dependency rule for actual stages and existing named collective declarations. */
         bool requiresCollectiveRuntimeCapture(bool named_collective=false)const {
             return (isCollectiveStage() || named_collective) && !isParticipantLocalCapturedTransfer();
+        }
+
+        /**
+         * @brief Execution mode when a pure-CPU fast-decode loop holds a retained OpenMP team.
+         *
+         * - @c None: stage executes outside any executor-owned outer parallel region.
+         * - @c CollectiveTeam: stage's @c execute(ctx) is invoked collectively by every thread
+         *   of the active OpenMP team (reusing it with zero fork/join).
+         * - @c MasterSingle: stage's @c execute(ctx) runs inside @c OMP_SINGLE (one thread while
+         *   workers wait at the implicit team barrier, e.g. small CPU ShmemSpin allreduces).
+         */
+        enum class CPURetainedTeamMode : uint8_t
+        {
+            None = 0,
+            CollectiveTeam,
+            MasterSingle,
+        };
+
+        /** @return Opt-in retained-team execution mode for pure-CPU fast decode. */
+        virtual CPURetainedTeamMode cpuRetainedTeamMode() const noexcept
+        {
+            return CPURetainedTeamMode::None;
+        }
+
+        /**
+         * @brief Master-thread preparation executed once before entering a retained OpenMP team.
+         * @param ctx Active CPU device context.
+         */
+        virtual void prepareForRetainedTeam(IDeviceContext *ctx)
+        {
+            (void)ctx;
         }
 
         /**

@@ -784,7 +784,10 @@ void prove(DeviceId device, const test::QuantizedVerifierFormatCase &format,
           if (node.name.find("publish") != std::string::npos) {
             ++publishers;
             EXPECT_EQ(node.block_x, 256u);
-            EXPECT_EQ(node.grid_x, (std::uint64_t(m) * (k / 32) + 7) / 8);
+            const std::uint64_t blocks_per_cta =
+                node.name.find("Vec4") != std::string::npos ? 32u : 8u;
+            EXPECT_EQ(node.grid_x,
+                      (std::uint64_t(m) * (k / 32) + blocks_per_cta - 1u) / blocks_per_cta);
           }
           if (node.name.find("project") != std::string::npos) {
             ++projects;

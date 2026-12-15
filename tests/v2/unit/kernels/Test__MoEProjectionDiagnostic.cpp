@@ -271,7 +271,7 @@ TEST(MoEProjectionDiagnostic, CpuMigrationRepresentationPreservesDefaultAndOrigi
 TEST(MoEProjectionDiagnostic, CpuMigrationSourcesUseCanonicalMigrationContract)
 {
     using namespace llaminar2;
-    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
     for (const auto &source : native_quantised_formats::kAllSourceFormats)
     {
         SCOPED_TRACE(source.quant_type);

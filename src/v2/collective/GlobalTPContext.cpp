@@ -768,6 +768,23 @@ namespace llaminar2
         return success;
     }
 
+    bool GlobalTPContext::allreduceFloats(float *data, size_t count)
+    {
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloats - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!backend_ || (count > 0 && !data))
+        {
+            LOG_ERROR("GlobalTPContext::allreduceFloats - invalid backend or buffer for domain " << domain_id_);
+            return false;
+        }
+        if (count == 0)
+            return true;
+        return backend_->allreduce(data, count, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM);
+    }
+
     bool GlobalTPContext::broadcast(TensorBase *tensor, int source_index)
     {
         if (isAbortRequested())
@@ -870,6 +887,23 @@ namespace llaminar2
 
         // Delegate to UPI backend
         return backend_->allgather(send_data, recv_data, local_count, CollectiveDataType::FLOAT32);
+    }
+
+    bool GlobalTPContext::allgatherFloats(const float *send_data, float *recv_data, size_t send_count)
+    {
+        if (isAbortRequested())
+        {
+            LOG_ERROR("GlobalTPContext::allgatherFloats - abort already requested for domain " << domain_id_);
+            return false;
+        }
+        if (!backend_ || (send_count > 0 && (!send_data || !recv_data)))
+        {
+            LOG_ERROR("GlobalTPContext::allgatherFloats - invalid backend or buffer for domain " << domain_id_);
+            return false;
+        }
+        if (send_count == 0)
+            return true;
+        return backend_->allgather(send_data, recv_data, send_count, CollectiveDataType::FLOAT32);
     }
 
     void GlobalTPContext::requestAbort()
@@ -1067,6 +1101,60 @@ namespace llaminar2
                 declared_bytes,per_member_bytes);
         static_assert(CPURootedPublicationTransportPolicy::kReplicatedParallelGatherMinMemberBytes==
             ShmemSpinArena::CHUNK_CAPACITY*sizeof(float));
+        return gatherVariableFloatRecordsToRootImpl(local,packet.live_entry_count,root,capacity,width,
+            root_index,gathered,stage,ranges,selected);
+    }
+
+    bool GlobalTPContext::gatherReplicatedCPUExpertRoutesToRoot(
+        const ExpertShardSourceSelection& source,const MoEOverlaySparseRows& packet,
+        const std::shared_ptr<IGlobalTPContext>& owner,const float* local,float* root,
+        size_t capacity,int root_index,size_t& gathered,const std::string& stage,
+        std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected)
+    {
+        gathered=0;
+        selected=CPURootedPublicationTransport::MPIBandwidth;
+        const auto& cohort=source.cohort();
+        const size_t maximum=std::numeric_limits<size_t>::max();
+        const auto reject=[&](const char* reason) {
+            LOG_ERROR("GlobalTPContext replicated CPU route gather rejected: reason="<<reason
+                <<" domain="<<domain_id_<<" member="<<my_rank_in_domain_
+                <<" stage="<<stage<<" layer="<<source.layer()
+                <<" live_records="<<packet.live_entry_count);
+            return false;
+        };
+        const bool valid_phase =
+            packet.key.histogram_source == ExpertHistogramSource::PrefillChunk ||
+            packet.key.histogram_source == ExpertHistogramSource::DecodeToken ||
+            packet.key.histogram_source == ExpertHistogramSource::GroupedVerifier;
+        if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
+           scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
+           my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
+           (my_rank_in_domain_==root_index && local!=root) ||
+           source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||
+           cohort->participants().size()!=static_cast<size_t>(domain_size_) ||
+           world_ranks_.size()!=cohort->participants().size() ||
+           !valid_phase ||
+           !packet.key.isValid() || packet.key.layer_idx!=source.layer() ||
+           !packet.residency_epoch || packet.target_participant!=source.participant().participant_id ||
+           packet.d_model<=0 || packet.d_model!=source.ownership().geometry().model_columns ||
+           packet.top_k<=0 || packet.live_entry_count>packet.entry_capacity ||
+           packet.live_entry_count>capacity/static_cast<size_t>(domain_size_))
+            return reject("original_source_packet_authority");
+        for(size_t member=0;member<cohort->participants().size();++member)
+            if(world_ranks_[member]!=cohort->participants()[member].world_rank)
+                return reject("original_cohort_rank_order");
+        const size_t width=static_cast<size_t>(packet.d_model)+1u;
+        if(width>maximum/sizeof(float) || capacity>maximum/(width*sizeof(float)))
+            return reject("original_byte_geometry_overflow");
+        const size_t per_member_bytes=packet.live_entry_count*width*sizeof(float);
+        // Every cohort member observes the identical replicated live route set
+        // across PrefillChunk, DecodeToken, and GroupedVerifier even when the
+        // continuation root and remote follower allocate different bucket row
+        // capacities. Deriving transport strictly from per_member_bytes avoids
+        // capacity-induced rank divergence and keeps decode/verifier on 2-epoch ShmemSpin.
+        if(dynamic_cast<ShmemSpinBackend*>(backend_.get()))
+            selected=CPURootedPublicationTransportPolicy::selectReplicatedCohortGather(
+                per_member_bytes);
         return gatherVariableFloatRecordsToRootImpl(local,packet.live_entry_count,root,capacity,width,
             root_index,gathered,stage,ranges,selected);
     }

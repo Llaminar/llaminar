@@ -9,6 +9,8 @@
  * CPU root declarations remain stage-owned across child projection and reuse.
  */
 #include "execution/moe/MoEOverlayPipelineStageBinding.h"
+#include "execution/factory/InferenceRunnerFactory.h"
+#include "execution/moe/MoEExpertOverlayPreparationPlan.h"
 #include "memory/CPUSerialExpertStorageLayout.h"
 #include "execution/moe/MoEOverlayCapacityAdmission.h"
 #include "execution/moe/MoEOverlayResidencyAuthority.h"
@@ -16,8 +18,11 @@
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
 #include "execution/mpi_orchestration/RankExecutionPlan.h"
 #include "execution/moe/MoEOverlayRankBatchTransport.h"
+#include "loaders/ModelLoader.h"
+#include "tensors/TensorFactory.h"
 #include "../../../mocks/MockModelContext.h"
 #include "../../../mocks/MockRankOrchestrator.h"
+#include "../../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -313,6 +318,88 @@ namespace llaminar2::test
             const auto movable = MoEOverlayCapacityAdmission::selectMigrationStorage(plan, MoERebalanceRuntimeMode::Dynamic);
             EXPECT_EQ(movable, Storage::PhysicalResidencyFabric);
             EXPECT_TRUE((MoEOverlayCapacityAdmissionPolicy{.migration_storage = movable}).migrationEnabled());
+
+            // Stationary TensorSharded GPU PP stages seal cleanly under Dynamic mode
+            // without a histogram or migration controller, matching single-stage GPU TP.
+            const int first_layer = rocm ? 2 : 0;
+            const int stage_layers = 2;
+            const int width = rocm ? 4 : 2;
+            PlanningGGUFFixture gguf(true, false, GGUFTensorType::F32, 256, std::nullopt, 8,
+                PlanningGGUFFixture::Geometry::FullAttentionGraph, uint32_t(first_layer + stage_layers), 4u);
+            auto mpi_self = MPIContextFactory::self();
+            TensorFactory tensor_factory(*mpi_self);
+            ModelLoader loader(&tensor_factory);
+            ASSERT_TRUE(loader.loadModel(gguf.path()));
+            MoERoutedExpertPlacementPlan stage_plan;
+            stage_plan.enabled = true;
+            stage_plan.topology = RoutedExpertPlacementTopology::SingleDomain;
+            stage_plan.continuation_domain = stage_plan.base_model_domain = stage_plan.shared_expert_domain = "stage";
+            stage_plan.first_model_layer = first_layer;
+            stage_plan.residency_policy = defaultRoutedExpertResidencyPolicy(MoERebalanceRuntimeMode::Dynamic);
+            RoutedExpertDomain stage_domain;
+            stage_domain.name = "stage";
+            stage_domain.scope = ExecutionDomainScope::RANK_LOCAL;
+            stage_domain.backend = backend;
+            stage_domain.owner_rank = 0;
+            stage_domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+            stage_domain.routed_phase_policy = RoutedExpertPhasePolicy::Uniform;
+            stage_domain.routed_decode_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+            stage_domain.routed_prefill_assignment_policy = RoutedExpertAssignmentPolicy::StaticOwner;
+            for (int ordinal = 0; ordinal < width; ++ordinal)
+                stage_domain.participants.push_back(rocm ? GlobalDeviceAddress::rocm(ordinal, 0) : GlobalDeviceAddress::cuda(ordinal, 0));
+            stage_plan.domains.push_back(stage_domain);
+            stage_plan.routed_tiers.push_back({.name = "all", .domain = "stage", .priority = 0, .fallback = true});
+            stage_plan.continuation_domain_spec.domain = "stage";
+            stage_plan.continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+            stage_plan.continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Resolved;
+            stage_plan.authority_execution = resolveMoEOverlayAuthorityExecutionKind(stage_plan);
+            for (int l = first_layer; l < first_layer + stage_layers; ++l)
+                stage_plan.placements.push_back({.layer = l, .routed_expert_tier = {0, 0, 0, 0}});
+            const auto stage_runtime = resolveMoEExpertOverlayRuntimePlan(
+                std::make_shared<const MoERoutedExpertPlacementPlan>(stage_plan),
+                {.current_world_rank = 0, .validate_mvp_root_reachability = false});
+            const auto stage_prep = std::make_shared<const MoEExpertOverlayPreparationPlan>(
+                MoEExpertOverlayPreparationPlan::build(*stage_runtime, loader));
+            const MoERoutedExpertModelMetadata stage_meta{
+                .num_layers = stage_layers, .num_experts = 4, .d_model = 256,
+                .routed_intermediate_size = 256, .main_inference_layer_count = first_layer + stage_layers,
+                .first_model_layer = first_layer};
+            const FactoryPPStageConfig stage_scope{
+                .first_layer = first_layer, .last_layer = first_layer + stage_layers,
+                .has_embedding = first_layer == 0, .has_lm_head = rocm};
+            Binding::Owners stage_owners;
+            stage_owners.authority = std::make_shared<MoEOverlayResidencyAuthority>(
+                MoEOverlayResidencyAuthority::Config{
+                    .initial_plan = stage_plan, .model_metadata = stage_meta,
+                    .projection_preparation = stage_prep,
+                    .maintenance_mode = MoERebalanceRuntimeMode::Dynamic});
+            ASSERT_TRUE(stage_owners.authority->stationaryTensorShardResidency().has_value());
+            const auto stage_snap = stage_owners.authority->snapshot();
+            std::vector<int> local_ids(width);
+            std::iota(local_ids.begin(), local_ids.end(), 0);
+            stage_owners.residency = std::make_shared<MoEOverlayParticipantResidencyRegistry>(
+                MoEOverlayParticipantResidencyRegistry::Config{
+                    .owner_map = stage_snap->owner_map, .local_participant_ids = local_ids,
+                    .num_layers = stage_meta.num_layers, .num_experts = stage_meta.num_experts,
+                    .initial_epoch = stage_snap->epoch, .projection_preparation = stage_prep,
+                    .first_model_layer = first_layer, .original_model = ModelContextId{42}});
+            const auto bound = Binding::seal(stage_scope, stage_meta, stage_domain.participants, stage_owners);
+            ASSERT_TRUE(bound);
+            InferenceRunnerConfig dest;
+            dest.pp_stage_config = stage_scope;
+            dest.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+            EXPECT_NO_THROW(bound->installRuntime(dest, stage_domain.participants, {}, backend));
+            EXPECT_EQ(dest.routed_expert_compute_policy, RoutedExpertComputePolicy::TensorSharded);
+            EXPECT_EQ(dest.moe_expert_overlay_decode_histogram, nullptr);
+            EXPECT_NO_THROW(bound->requireDestination(
+                stage_scope, stage_domain.participants, {}, backend, MoERebalanceRuntimeMode::Dynamic));
+            // Passing a stray histogram to a stationary stage fails closed.
+            StageFixture foreign_movable(first_layer, rocm, 0,
+                rocm ? DeviceType::ROCm : DeviceType::CUDA, width, MoERebalanceRuntimeMode::Dynamic);
+            auto corrupted_owners = stage_owners;
+            corrupted_owners.histogram = foreign_movable.owners.histogram;
+            EXPECT_THROW((void)Binding::seal(stage_scope, stage_meta, stage_domain.participants, corrupted_owners),
+                std::invalid_argument);
         }
     }
 

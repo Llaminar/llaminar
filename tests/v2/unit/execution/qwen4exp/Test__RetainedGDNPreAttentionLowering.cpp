@@ -168,8 +168,10 @@ TEST(RetainedGDNPreAttentionLowering, SelectsOnlyTheMeasuredOrdinaryInvocation)
                         {
                             EXPECT_FALSE(usesRetainedGDNPreAttention(false, device, placement, phase, role, rows, requests));
                             EXPECT_EQ(usesRetainedGDNPreAttention(true, device, placement, phase, role, rows, requests),
-                                device.is_rocm() && placement == Placement::TensorSharded && phase == Phase::Decode &&
-                                role == Role::MainInference && rows == 1 && requests == 1);
+                                device.is_rocm() &&
+                                (placement == Placement::TensorSharded || placement == Placement::Apportioned) &&
+                                phase == Phase::Decode &&
+                                (role == Role::MainInference || role == Role::MTPCondition) && rows == 1 && requests == 1);
                         }
 }
 

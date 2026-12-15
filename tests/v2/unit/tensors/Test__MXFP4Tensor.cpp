@@ -27,6 +27,7 @@
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include "kernels/cpu/gemm/CPUNativeNEONMultiScaleOps.h"
 #elif defined(__AVX2__) || defined(__AVX512F__)
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include <immintrin.h>
 #endif
 

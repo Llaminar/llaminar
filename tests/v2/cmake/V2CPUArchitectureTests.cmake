@@ -959,6 +959,20 @@ v2_add_core_free_test(V2_Integration_QwenSparseNativeBankOriginalExclusions
         --gtest_filter=*EveryCodecRoleAndLayoutRetainsOriginalSlices:*CompleteOriginalCapacityAndMetadataExclusions:*PostAdmissionCoordinateCorruptionIsFatal
     LABELS V2 Integration ProductionTestPreflight CPU DeviceFree Attention QwenSparse Ownership Regression)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QwenSparseNativeBankOriginalExclusions)
+
+add_executable(v2_test_kv_hadamard_q81_contract
+    "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/kernels/cpu/attention/Test__KVHadamardQ81Contract.cpp")
+target_compile_features(v2_test_kv_hadamard_q81_contract PRIVATE cxx_std_23)
+target_include_directories(v2_test_kv_hadamard_q81_contract PRIVATE
+    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2" "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2")
+target_link_libraries(v2_test_kv_hadamard_q81_contract PRIVATE GTest::gtest_main)
+v2_add_core_free_test(V2_Unit_KVHadamardQ81Contract
+    COMMAND $<TARGET_FILE:v2_test_kv_hadamard_q81_contract>
+    LABELS V2 Unit CPU DeviceFree Attention KVCache Quantization Contract)
+v2_add_core_free_test(V2_Integration_KVHadamardQ81Contract
+    COMMAND $<TARGET_FILE:v2_test_kv_hadamard_q81_contract>
+    LABELS V2 Integration ProductionTestPreflight CPU DeviceFree Attention KVCache Quantization Contract Regression)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_KVHadamardQ81Contract)
 add_executable(v2_test_cpu_qwen_sparse_native_codec
     "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/kernels/cpu/attention/Test__CPUQwenSparseNativeCodec.cpp")
 target_compile_features(v2_test_cpu_qwen_sparse_native_codec PRIVATE cxx_std_23)
@@ -997,7 +1011,7 @@ add_executable(v2_test_cpu_qwen_sparse_attention
 target_compile_features(v2_test_cpu_qwen_sparse_attention PRIVATE cxx_std_23)
 target_include_directories(v2_test_cpu_qwen_sparse_attention PRIVATE
     "${V2_CPU_ARCHITECTURE_ROOT}/src/v2" "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2")
-target_link_libraries(v2_test_cpu_qwen_sparse_attention PRIVATE GTest::gtest_main OpenMP::OpenMP_CXX)
+target_link_libraries(v2_test_cpu_qwen_sparse_attention PRIVATE GTest::gtest_main MPI::MPI_CXX OpenMP::OpenMP_CXX)
 v2_add_core_free_test(V2_Unit_CPUQwenSparseNativeEntries
     COMMAND $<TARGET_FILE:v2_test_cpu_qwen_sparse_attention>
         --gtest_filter=QwenSparseAttention.ExplicitRepresentationAndStaticBindingValidation:QwenSparseAttention.OrdinaryTailNoOpAndExactAcceptedPrefix:QwenSparseAttention.NativeSelectedAttentionIsGroupedSerialByteEquivalent:CPUQwenSparseLifetime.CompleteOriginalExclusionsRejectBeforePublication:CPUQwenSparseLifetime.OriginalReplayIntervalRejectsBeforeAnyWordLoad:CPUQwenSparseLifetime.FullSameHeadQueryAliasMatchesOriginalNativeProgram:CPUQwenSparseLifetime.EmptyAndNonemptyCallsCompleteBeforeOuterJoin:CPUQwenSparseLifetime.CanonicalCounterOverflowIsFatalAtPublicPublication:CPUQwenSparseLifetime.ConsumedIndexerNumericCorruptionIsFatalNotClamped:CPUQwenSparseExactBasis.OriginalNonsymmetricBasisAndQueryAliasMatchOrderedFMABytes:CPUQwenSparseIndexerProgram.FP32MeanAndRopeCastEdgesCannotContractAfterInlining:QwenSparseAttention.ProvenNoRankingPreservesRequiredStateWithoutQueryBanks:CPUQwenSparseIndexerProgram.IndexerAnalyticElementariesCannotMerge:CPUQwenSparseIndexerProgram.NativeRankingScoresRetainOriginalHeadProgram
@@ -1227,7 +1241,8 @@ endif()
 
 add_executable(v2_test_cpu_rope_workshare
     "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/kernels/cpu/Test__CPURoPEWorkshare.cpp"
-    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp")
+    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp"
+    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitivesQ16.cpp")
 target_compile_features(v2_test_cpu_rope_workshare PRIVATE cxx_std_20)
 target_include_directories(v2_test_cpu_rope_workshare PRIVATE
     "${V2_CPU_ARCHITECTURE_ROOT}/src/v2" "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2")
@@ -1426,7 +1441,8 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CPUNativeQuantised
 if(LLAMINAR_CPU_TARGET_PROCESSOR MATCHES "^(arm64|aarch64|ARM64|AARCH64)$")
     add_executable(v2_test_neon_integer_rope
         "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/kernels/cpu/Test__NEONIntegerRoPE.cpp"
-        "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp")
+        "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp"
+    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitivesQ16.cpp")
     target_compile_features(v2_test_neon_integer_rope PRIVATE cxx_std_20)
     target_include_directories(v2_test_neon_integer_rope PRIVATE
         "${V2_CPU_ARCHITECTURE_ROOT}/src/v2" "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2")
@@ -1467,7 +1483,8 @@ if(LLAMINAR_CPU_TARGET_PROCESSOR MATCHES "^(arm64|aarch64|ARM64|AARCH64)$")
 
     add_executable(v2_test_neon_rope
         "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/kernels/cpu/Test__NEONRoPE.cpp"
-        "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp")
+        "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitives.cpp"
+    "${V2_CPU_ARCHITECTURE_ROOT}/src/v2/kernels/cpu/primitives/RoPEPrimitivesQ16.cpp")
     target_compile_features(v2_test_neon_rope PRIVATE cxx_std_20)
     target_include_directories(v2_test_neon_rope PRIVATE
         "${V2_CPU_ARCHITECTURE_ROOT}/src/v2" "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2")

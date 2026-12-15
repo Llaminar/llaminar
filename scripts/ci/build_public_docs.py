@@ -28,7 +28,7 @@ import publish_master_release as release
 from production_artifacts import digest, positive, write_json
 from published_benchmark_chart import topology_label
 import run_published_image_suite as suite
-from wait_for_develop_image_gate import github_json
+from wait_for_master_image_gate import github_json
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,7 +62,7 @@ def published_releases(repository: str) -> tuple[list[dict], str | None]:
         rows = github_json(f"repos/{repository}/releases", "per_page=100", f"page={page}")
         published.extend(row for row in rows
                          if not row["draft"] and not row["prerelease"]
-                         and release.DATE_TAG.fullmatch(row["tag_name"]))
+                         and release.RELEASE_TAG.fullmatch(row["tag_name"]))
         if len(rows) < 100:
             break
         page += 1
@@ -73,19 +73,29 @@ def published_releases(repository: str) -> tuple[list[dict], str | None]:
         return [], None
     latest = github_json(f"repos/{repository}/releases/latest")["tag_name"]
     if latest not in tags:
-        raise ValueError("latest release is not in the published dated archive")
-    # Compare numeric suffixes, so the tenth release sorts after the second.
-    published.sort(key=lambda row: (row["tag_name"].split(".")[0],
-                                    int(row["tag_name"].split(".")[1])), reverse=True)
+        raise ValueError("latest release is not in the published release archive")
+
+    def sort_key(row: dict) -> tuple:
+        match = release.DATE_TAG.fullmatch(row["tag_name"])
+        if match:
+            return (row.get("published_at") or "", match.group("day"), int(match.group("sequence")), row["tag_name"])
+        return (row.get("published_at") or "", "", 0, row["tag_name"])
+
+    published.sort(key=sort_key, reverse=True)
     return published, latest
 
 
 def download_assets(repository: str, metadata: dict, destination: Path) -> None:
     """Download the publisher's exact named public assets, without wildcards."""
     attached = [asset["name"] for asset in metadata["assets"]]
-    names = (release.release_candidate_asset_names() if "release-candidate.json" in attached else
-        release.release_asset_sources(Path("e2e"), Path("benchmarks"),
-            model_kld=any(name in {'kld-avx2.json', 'kld-avx512.json'} for name in attached)))
+    if "release-certificate.json" in attached:
+        names = release.release_asset_names(legacy_rc=False)
+    elif "release-candidate.json" in attached:
+        names = release.release_asset_names(legacy_rc=True)
+    else:
+        names = release.release_asset_sources(
+            Path("e2e"), Path("benchmarks"),
+            model_kld=any(name in {'kld-avx2.json', 'kld-avx512.json'} for name in attached))
     if any(attached.count(name) != 1 for name in names):
         raise ValueError(f"{metadata['tag_name']}: missing or duplicate certificate assets")
     destination.mkdir(parents=True)
@@ -113,18 +123,21 @@ def load_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvi
     not the current checkout's upward-only high-water file.
     """
     tag = metadata["tag_name"]
-    if (not release.DATE_TAG.fullmatch(tag) or metadata.get("draft") is not False
+    if (not release.RELEASE_TAG.fullmatch(tag) or metadata.get("draft") is not False
             or metadata.get("prerelease") is not False or not metadata.get("published_at")):
-        raise ValueError("documentation requires a published dated release")
+        raise ValueError("documentation requires a published vetted release")
     datetime.fromisoformat(metadata["published_at"].replace("Z", "+00:00"))
     pair = read_json(assets / "image-pair.json")
     suite.validate_pair(pair)
-    if pair["repository"].lower() != repository.lower() or pair["branch"] != "develop":
+    trunk_cert = any(asset['name'] == 'release-certificate.json' for asset in metadata['assets'])
+    legacy_rc = any(asset['name'] == 'release-candidate.json' for asset in metadata['assets'])
+    allowed_branches = {"master"} if trunk_cert else {"master", "develop"}
+    if pair["repository"].lower() != repository.lower() or pair["branch"] not in allowed_branches:
         raise ValueError("release image pair belongs to a different repository or branch")
     manifest = read_json(assets / "matrix.json")
     cells = suite.validate_manifest(manifest, pair["source"]["revision"])
     expected = {row["case"]: row for row in cells}
-    rc = any(asset['name']=='release-candidate.json' for asset in metadata['assets'])
+    rc = trunk_cert or legacy_rc
     receipt = read_json(assets / ("preflight-receipt.json" if rc else "e2e-receipt.json"))
     if (receipt.get("schema") != ("llaminar.release-prerequisites.v1" if rc else 1) or receipt.get("complete") is not True
             or receipt.get("images_digest") != digest(pair)
@@ -203,23 +216,31 @@ def load_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvi
 
 
 def validate_rc_archive(assets: Path, pair: dict, manifest: dict, receipt: dict, result: dict) -> tuple[dict,dict]:
-    """Check archived RC phase digests without applying today's numerical budgets."""
+    """Check archived release phase digests without applying today's numerical budgets."""
     from release_accuracy_panels import sha
-    certificate=read_json(assets/'release-candidate.json')
-    numerical=read_json(assets/'accuracy-receipt.json')
-    coding=read_json(assets/'opencode.json')
-    if (certificate.get('schema')!='llaminar.release-candidate.v1' or certificate.get('passed') is not True
-            or certificate.get('complete') is not True or certificate.get('images_digest')!=digest(pair)
-            or certificate.get('manifest_digest')!=digest(manifest)
-            or certificate.get('preflight_receipt_digest')!=digest(receipt)
-            or certificate.get('accuracy_receipt_digest')!=digest(numerical)
-            or certificate.get('opencode_digest')!=digest(coding)
-            or certificate.get('benchmark_result_digest')!=digest(result)
-            or certificate.get('rc_source')!=read_json(assets/'rc-source.json')):
-        raise ValueError('published RC phase certificate is incomplete or mixed')
-    run=read_json(assets/'test-run.json')
-    if run.get('source_sha')!=pair['source']['revision'] or run.get('rc_sha')!=certificate['rc_source']['rc_revision']:
-        raise ValueError('published test run differs from its RC source')
+    trunk = (assets / 'release-certificate.json').exists()
+    certificate = read_json(assets / ('release-certificate.json' if trunk else 'release-candidate.json'))
+    numerical = read_json(assets / 'accuracy-receipt.json')
+    coding = read_json(assets / 'opencode.json')
+    expected_schema = 'llaminar.release-certificate.v2' if trunk else 'llaminar.release-candidate.v1'
+    source_key = 'release_source' if trunk else 'rc_source'
+    source_file = 'release-source.json' if trunk else 'rc-source.json'
+    if (certificate.get('schema') != expected_schema or certificate.get('passed') is not True
+            or certificate.get('complete') is not True or certificate.get('images_digest') != digest(pair)
+            or certificate.get('manifest_digest') != digest(manifest)
+            or certificate.get('preflight_receipt_digest') != digest(receipt)
+            or certificate.get('accuracy_receipt_digest') != digest(numerical)
+            or certificate.get('opencode_digest') != digest(coding)
+            or certificate.get('benchmark_result_digest') != digest(result)
+            or certificate.get(source_key) != read_json(assets / source_file)):
+        raise ValueError('published release phase certificate is incomplete or mixed')
+    run = read_json(assets / 'test-run.json')
+    if trunk:
+        if run.get('source_sha') != pair['source']['revision'] or run.get('master_sha') != certificate['release_source']['source_revision']:
+            raise ValueError('published test run differs from its release source')
+    else:
+        if run.get('source_sha') != pair['source']['revision'] or run.get('rc_sha') != certificate['rc_source']['rc_revision']:
+            raise ValueError('published test run differs from its RC source')
     suite.validate_e2e_prerequisites(receipt['prerequisites'],pair)
     if (numerical.get('complete') is not True or numerical.get('images_digest')!=digest(pair)
             or numerical.get('manifest_digest')!=digest(manifest)

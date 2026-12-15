@@ -42,8 +42,8 @@ _UNATTRIBUTED_TRANSFER_AGGREGATES = frozenset({"d2h", "d2h_bytes"})
 # This is the single Python-side review point for the C++ wire ABI declared by
 # DeviceGenerationDispatchTicket. A unit architecture test compares these
 # values to SamplingMath.h so the two languages cannot drift silently again.
-DEVICE_GENERATION_DISPATCH_TICKET_ABI_VERSION = 2
-DEVICE_GENERATION_DISPATCH_TICKET_WORD_COUNT = 13
+DEVICE_GENERATION_DISPATCH_TICKET_ABI_VERSION = 3
+DEVICE_GENERATION_DISPATCH_TICKET_WORD_COUNT = 14
 DEVICE_GENERATION_DISPATCH_TICKET_BYTES = (
     DEVICE_GENERATION_DISPATCH_TICKET_WORD_COUNT * 4
 )

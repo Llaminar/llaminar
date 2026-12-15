@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 from run_qfn_source_admission import SOURCE_ADMISSION_REPORT_SCHEMA
 import run_published_image_suite as suite
-import wait_for_develop_image_gate as image_wait
+import wait_for_master_image_gate as image_wait
 import publish_master_release as master_release
 import apply_master_ruleset as master_ruleset
 import post_pr_benchmark_rag as benchmark_rag
@@ -45,14 +45,14 @@ def image_pair():
     images = {}
     for index, isa in enumerate(suite.ISAS, 1):
         images[isa] = {"id": "sha256:" + str(index) * 64, "layers": [f"layer-{isa}"],
-            "tag": suite.runtime_tag("ghcr.io/llaminar/llaminar:develop", isa),
+            "tag": suite.runtime_tag("ghcr.io/llaminar/llaminar:master", isa),
             "registry_ref": "ghcr.io/llaminar/llaminar@sha256:" + str(index) * 64,
             "labels": {"org.opencontainers.image.revision": source["revision"],
                 "org.llaminar.source_tree": source["tree"], "org.llaminar.build_type": "Release",
                 "org.llaminar.cpu_isa": isa, "org.llaminar.image_role": "runtime",
                 "org.llaminar.cuda": "ON", "org.llaminar.rocm": "ON"}}
     return {"schema": 1, "source": source, "images": images,
-            "repository": "Llaminar/llaminar", "branch": "develop", "workflow_revision": "c" * 40}
+            "repository": "Llaminar/llaminar", "branch": "master", "workflow_revision": "c" * 40}
 
 
 def inventory_image(source, isa="AVX2"):
@@ -133,13 +133,6 @@ def write_e2e_bundle(root, pair=None):
             "cells": [{**row, "outcome": "passed", "return_code": 0} for row in manifest["cells"]]}
         write_json(root / isa.lower() / "e2e.json", report)
         receipt["reports"][isa] = digest(report)
-    from test_model_kld_canary import canary_report
-    approval = json.loads((ROOT / 'scripts/ci/approved_model_kld_corpus.json').read_text())
-    receipt.update(model_kld_required=True, model_kld_reports={})
-    for isa in suite.ISAS:
-        numerical = canary_report(pair['source']['revision'], pair['images'][isa]['id'], isa, approval['manifest_digest'])
-        write_json(root / isa.lower() / 'kld/kld-canaries.json', numerical)
-        receipt['model_kld_reports'][isa] = digest(numerical)
     receipt.update(qfn_source_admission_required=True, qfn_source_admission_reports={})
     for isa in suite.ISAS:
         admission = {'schema': SOURCE_ADMISSION_REPORT_SCHEMA, 'complete': True, 'passed': True, 'all_resources_retired': True,
@@ -206,7 +199,7 @@ def public_release_bundle(root, tag="2026-09-24.1"):
     benchmark_root.mkdir()
     manifest = write_e2e_bundle(e2e_root, pair)
     result = {"source": pair["source"], "images": pair["images"],
-              "repository": pair["repository"], "branch": "develop", "passed": True,
+              "repository": pair["repository"], "branch": "master", "passed": True,
               "scope": "full-http-e2e-and-benchmarks", "full_image_certification": False,
               "recorded_at_utc": "2026-09-24T00:00:00+00:00", "variants": {}}
     for isa in suite.ISAS:
@@ -225,7 +218,7 @@ def public_release_bundle(root, tag="2026-09-24.1"):
     # uses the publisher's common asset inventory without minting new proof.
     assets = root / 'assets'
     assets.mkdir()
-    for name, source in master_release.release_asset_sources(e2e_root, benchmark_root, model_kld=True).items():
+    for name, source in master_release.release_asset_sources(e2e_root, benchmark_root).items():
         (assets / name).write_bytes(source.read_bytes())
     paths = list(assets.iterdir())
     metadata = {"id": int(tag.split(".")[1]), "tag_name": tag,
@@ -257,7 +250,7 @@ class PublicDocumentationTests(unittest.TestCase):
             coding={'complete':True,'passed':True,'expected_jobs':len(manifest['cells']),
                     'jobs':[{'case':row['case'],'cpu_isa':'AVX512'} for row in manifest['cells']]}
             write_json(root/'coding/opencode.json',coding)
-            source={'rc_revision':'c'*40,'source_revision':pair['source']['revision']}
+            source={'source_revision':pair['source']['revision'], 'source_tree': pair['source']['tree'], 'master_revision': pair['source']['revision']}
             write_json(root/'source/source.json',source)
             result={'source':pair['source'],'images':pair['images'],'repository':pair['repository'],'branch':pair['branch'],
                     'scope':'release-preflight-and-benchmarks','recorded_at_utc':'2026-11-13T00:00:00Z',
@@ -273,15 +266,15 @@ class PublicDocumentationTests(unittest.TestCase):
                 write_json(accuracy/isa.lower()/'outer-cleanup.json',{'synthetic_retirement_boundary':True})
             write_json(root/'benchmarks/results.json',result)
             (root/'benchmarks/benchmarks.svg').write_text(chart.render_chart(result))
-            proof={'rc_source':source,'pair':pair,'manifest':manifest,'prerequisites':prerequisites,
+            proof={'release_source':source,'pair':pair,'manifest':manifest,'prerequisites':prerequisites,
                    'preflight_receipt':receipt,'accuracy_receipt':numerical,'accuracy':reports,'coding':coding,'result':result}
-            write_json(root/'eligible/release-candidate.json',master_release.candidate_certificate(proof))
+            write_json(root/'eligible/release-certificate.json',master_release.release_certificate(proof))
             (root/'release').mkdir()
             paths=master_release.release_assets(preflight,root/'benchmarks',root/'coding',accuracy,
                 root/'source',root/'eligible',root/'release')
             assets=root/'release/assets'
-            write_json(assets/'test-run.json',{'source_sha':pair['source']['revision'],'rc_sha':'c'*40})
-            self.assertEqual({p.name for p in paths}|{'test-run.json'},set(master_release.release_candidate_asset_names()))
+            write_json(assets/'test-run.json',{'source_sha':pair['source']['revision'],'master_sha':pair['source']['revision']})
+            self.assertEqual({p.name for p in paths}|{'test-run.json'},set(master_release.release_asset_names()))
             metadata={'tag_name':'2026-11-13.1','draft':False,'prerelease':False,'published_at':'2026-11-13T00:00:00Z',
                       'assets':[{'name':p.name} for p in assets.iterdir()]}
             self.assertNotIn('Full HTTP E2E', (assets/'benchmarks.svg').read_text())
@@ -309,7 +302,7 @@ class PublicDocumentationTests(unittest.TestCase):
             self.assertIn('accuracy-rows-avx512.csv',text)
             self.assertNotIn('HTTP end-to-end suite',text)
             self.assertNotIn('e2e-avx512.json',text)
-            names=master_release.release_candidate_asset_names()
+            names=master_release.release_asset_names()
             self.assertEqual(len(names),len(set(names)))
             self.assertIn('preflight-receipt.json',names)
             self.assertIn('accuracy-rows-avx2.csv',names)
@@ -780,18 +773,18 @@ class PublishedImageSuiteTests(unittest.TestCase):
         build.assert_not_called()
 
     def test_canonical_tags(self):
-        base = suite.branch_image("Llaminar/llaminar", "develop")
-        self.assertEqual(base, "ghcr.io/llaminar/llaminar:develop")
+        base = suite.branch_image("Llaminar/llaminar", "master")
+        self.assertEqual(base, "ghcr.io/llaminar/llaminar:master")
         self.assertEqual(suite.runtime_tag(base, "AVX2"), base + "-avx2")
         with self.assertRaises(ValueError):
             suite.branch_image("Llaminar/llaminar", "feature/ambiguous")
 
     def test_pr_pair_rejects_a_different_published_source_revision(self):
         pair = image_pair()
-        base = "ghcr.io/llaminar/llaminar:develop-" + pair["source"]["revision"]
+        base = "ghcr.io/llaminar/llaminar:master-" + pair["source"]["revision"]
         identities = {suite.runtime_tag(base, isa): pair["images"][isa]
                       for isa in suite.ISAS}
-        args = SimpleNamespace(image=base, branch="develop",
+        args = SimpleNamespace(image=base, branch="master",
                                repository="Llaminar/llaminar",
                                expected_source_revision="f" * 40)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1241,28 +1234,20 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 suite.readme_with_results(text, benchmark_result())
 
     def test_workflows_are_manual_only_and_share_device_concurrency(self):
-        # BaseLoader preserves the YAML `on` key instead of treating it as a
-        # YAML-1.1 boolean. These are workflow policy tests, not source scans
-        # standing in for runtime provenance/phase tests above.
         import yaml
         for name in ("production-e2e.yml", "production-benchmarks.yml"):
             workflow = yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
             self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
-            self.assertEqual(workflow["concurrency"]["group"], "llaminar-develop-image-gate")
+            self.assertEqual(workflow["concurrency"]["group"], "llaminar-xeon-gpu-gate")
             self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
 
-    def test_master_pr_uses_exact_develop_ref_and_requires_e2e_before_benchmarks(self):
+    def test_release_certification_uses_exact_master_ref_and_requires_phases_in_order(self):
         import yaml
-        workflow = yaml.load((ROOT / ".github/workflows/master-pr-certification.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request"})
-        self.assertEqual(workflow["on"]["pull_request"]["branches"], ["master"])
-        self.assertIn("ready_for_review", workflow["on"]["pull_request"]["types"])
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         jobs = workflow["jobs"]
-        for name, job in jobs.items():
-            expected = ("${{ always() && !github.event.pull_request.draft }}" if name in ("coding", "eligible")
-                        else "${{ !github.event.pull_request.draft }}")
-            self.assertEqual(job["if"], expected, name)
+        self.assertEqual(jobs["source"]["if"], "github.ref == 'refs/heads/master'")
         self.assertEqual(jobs["preflight"]["needs"], ["source"])
         self.assertEqual(jobs["benchmarks"]["needs"], ["source", "coding"])
         for job, subcommand in (("preflight", "preflight"), ("benchmarks", "benchmarks")):
@@ -1272,23 +1257,22 @@ class PublishedImageSuiteTests(unittest.TestCase):
             tokens = shlex.split(commands[0].split("exec ", 1)[1].replace("\\\n", ""))
             self.assertEqual(tokens.count("--qfn-source-admission"), 0)
 
-        self.assertEqual(jobs["preflight"]["concurrency"]["group"], "llaminar-develop-image-gate")
-        self.assertEqual(jobs["benchmarks"]["concurrency"]["group"], "llaminar-develop-image-gate")
-        self.assertEqual(jobs["benchmarks"]["permissions"]["pull-requests"], "write")
-        text = (ROOT / ".github/workflows/master-pr-certification.yml").read_text()
+        self.assertEqual(jobs["preflight"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
+        self.assertEqual(jobs["benchmarks"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
+        text = (ROOT / ".github/workflows/release-certification.yml").read_text()
         self.assertIn("--expected-source-revision \"$HEAD_SHA\"", text)
-        self.assertIn(":develop-$HEAD_SHA", text)
+        self.assertIn(":master-$HEAD_SHA", text)
+        self.assertNotIn(":develop", text)
         self.assertIn("--preflight-bundle", text)
-        self.assertIn("scripts/ci/post_pr_benchmark_rag.py", text)
         self.assertNotIn("--publish", text)
 
-    def test_pr_wait_accepts_only_exact_successful_develop_push(self):
+    def test_wait_accepts_only_exact_successful_master_push(self):
         revision = "a" * 40
         branch = {"commit": {"sha": revision}}
         response = {"workflow_runs": [
-            {"id": 7, "head_sha": "b" * 40, "head_branch": "develop",
+            {"id": 7, "head_sha": "b" * 40, "head_branch": "master",
              "event": "push", "status": "completed", "conclusion": "success"},
-            {"id": 8, "head_sha": revision, "head_branch": "develop",
+            {"id": 8, "head_sha": revision, "head_branch": "master",
              "event": "push", "status": "completed", "conclusion": "success"},
         ]}
         with patch.object(image_wait, "github_json", side_effect=[branch, response]) as github:
@@ -1299,14 +1283,14 @@ class PublishedImageSuiteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "without publishing both ISAs"):
                 image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1)
         with patch.object(image_wait, "github_json", return_value={"commit": {"sha": "b" * 40}}):
-            with self.assertRaisesRegex(ValueError, "no longer the current develop"):
+            with self.assertRaisesRegex(ValueError, "no longer the current master"):
                 image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1)
 
-    def test_pr_wait_accepts_exact_manual_image_publication_after_skipped_ci(self):
-        """An explicit develop CI run must pass before its exact pair is admitted."""
+    def test_wait_accepts_exact_manual_image_publication_after_skipped_ci(self):
+        """An explicit master CI run must pass before its exact pair is admitted."""
         revision = "a" * 40
         branch = {"commit": {"sha": revision}}
-        complete = {"id": 9, "head_sha": revision, "head_branch": "develop",
+        complete = {"id": 9, "head_sha": revision, "head_branch": "master",
                     "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}
         response = {"workflow_runs": [complete]}
         self.assertEqual(image_wait.matching_ci_runs(response, revision), [complete])
@@ -1318,14 +1302,14 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertEqual(github.call_count, 3)
         self.assertNotIn("event=push", github.call_args.args)
 
-    def test_pr_wait_rejects_red_manual_image_publication_and_unrelated_events(self):
-        """Manual admission retains exact-source, develop-only and success requirements."""
+    def test_wait_rejects_red_manual_image_publication_and_unrelated_events(self):
+        """Manual admission retains exact-source, master-only and success requirements."""
         revision = "a" * 40
         branch = {"commit": {"sha": revision}}
-        candidate = {"id": 9, "head_sha": revision, "head_branch": "develop",
+        candidate = {"id": 9, "head_sha": revision, "head_branch": "master",
                      "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}
         unrelated = [{**candidate, "head_sha": "b" * 40},
-                     {**candidate, "head_branch": "master"},
+                     {**candidate, "head_branch": "feature/other"},
                      {**candidate, "event": "pull_request"},
                      {**candidate, "event": "workflow_run"}]
         self.assertEqual(image_wait.matching_ci_runs({"workflow_runs": unrelated}, revision), [])
@@ -1358,27 +1342,23 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertEqual(master_release.master_image_tags("Llaminar/llaminar", master,
                          day + ".2", "AVX2"), (
                          "ghcr.io/llaminar/llaminar:2026-09-23.2-avx2",
-                         "ghcr.io/llaminar/llaminar:master-avx2-" + master,
+                         "ghcr.io/llaminar/llaminar:master-" + master + "-avx2",
                          "ghcr.io/llaminar/llaminar:master-avx2"))
 
-    def test_master_release_finds_squash_pr_when_commit_index_is_empty(self):
-        """A squash merge may be visible on the PR before GitHub's commit index."""
+    def test_master_release_finds_exact_certification_run_for_master_sha(self):
+        """Release publication requires a completed green release-certification run."""
         master = "d" * 40
-        pr = {"number": 9, "merged_at": "2026-09-24T08:03:08Z",
-              "merge_commit_sha": master,
-              "head": {"ref": "rc/v1", "repo": {"full_name": "Llaminar/llaminar"}},
-              "base": {"ref": "master"}}
-        unrelated = {**pr, "merge_commit_sha": "e" * 40}
+        run = {"id": 99, "display_title": f"release certification — {master}",
+               "event": "workflow_dispatch", "head_branch": "master",
+               "status": "completed", "conclusion": "success"}
+        unrelated = {**run, "id": 98, "display_title": "release certification — " + "e" * 40}
         with patch.object(master_release, "github_json",
-                          side_effect=[[], [unrelated, pr]]) as github:
-            self.assertEqual(master_release.merged_rc_pr("Llaminar/llaminar", master), pr)
-        self.assertEqual(github.call_count, 2)
-        self.assertEqual(github.call_args_list[1].args[0],
-                         "repos/Llaminar/llaminar/pulls")
+                          return_value={"workflow_runs": [unrelated, run]}):
+            self.assertEqual(master_release.certified_release_run("Llaminar/llaminar", master), run)
         with patch.object(master_release, "github_json",
-                          side_effect=[[], [unrelated]]):
-            with self.assertRaisesRegex(ValueError, "not one merged"):
-                master_release.merged_rc_pr("Llaminar/llaminar", master)
+                          return_value={"workflow_runs": [unrelated]}):
+            with self.assertRaisesRegex(ValueError, "no successful release-certification"):
+                master_release.certified_release_run("Llaminar/llaminar", master)
 
     def test_master_release_never_rewrites_conflicting_immutable_image(self):
         image = {"id": "sha256:" + "a" * 64,
@@ -1397,7 +1377,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:4],
                              ["docker", "buildx", "imagetools", "create"])
 
-    def test_master_aliases_move_only_after_proof_assets_are_uploaded(self):
+    def test_release_tags_promote_immutably_before_upload_and_publish_last(self):
         pair = image_pair()
         events = []
 
@@ -1416,11 +1396,10 @@ class PublishedImageSuiteTests(unittest.TestCase):
         upload = next(index for index, event in enumerate(events)
                       if event[0] == "gh" and event[1][:3] == ["gh", "release", "upload"])
         self.assertTrue(all(event[1] for event in events[:upload] if event[0] == "tag"))
-        self.assertTrue(all(not event[1] for event in events[upload + 1:] if event[0] == "tag"))
         self.assertEqual(events[-1], ("gh", ["gh", "release", "edit"]))
 
     @patch.object(master_release, 'admit_accuracy', return_value={isa: {'synthetic_accuracy_boundary': isa} for isa in suite.ISAS})
-    @patch.object(master_release.release_candidate, 'validate', return_value='a' * 40)
+    @patch.object(master_release.release_source, 'validate', return_value='a' * 40)
     @patch.object(master_release, 'validate_coding_matrix', return_value={'expected_jobs': 2})
     @patch.object(suite, "validate_source_admission")
     def test_release_revalidates_every_attached_e2e_and_benchmark_report(self, source_admission, coding_validator, source_validator, accuracy_validator):
@@ -1440,7 +1419,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
             write_json(benchmark_root / "images.json", pair)
             write_json(benchmark_root / "manifest.json", manifest)
             result = {"source": pair["source"], "images": pair["images"],
-                      "repository": pair["repository"], "branch": "develop",
+                      "repository": pair["repository"], "branch": "master",
                       "passed": True,
                       "regression_threshold_pct": 10,
                       "scope": "release-preflight-and-benchmarks",
@@ -1457,14 +1436,14 @@ class PublishedImageSuiteTests(unittest.TestCase):
             write_json(benchmark_root / "results.json", result)
             admitted = master_release.validate_proof(
                 e2e_root, benchmark_root, pair["repository"],
-                pair["source"]["revision"], pair["source"]["tree"], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root, rc_branch='rc/v1')
+                pair["source"]["revision"], pair["source"]["tree"], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
             self.assertEqual(admitted["pair"], pair)
             coding_validator.assert_called_once_with({'scope': 'coding-boundary-fixture'},
                 pair, manifest, admitted['prerequisites'], admitted['accuracy'])
             self.assertEqual(admitted['coding'], {'expected_jobs': 2})
             initial = master_release.release_notes("2026-09-23.1", None, [], admitted,
                 pair["repository"], "https://github.com/example/actions/runs/1", "d" * 40)
-            self.assertIn("Initial dated release", initial)
+            self.assertIn("Initial vetted release", initial)
             self.assertIn("production-preflight-avx512.json", initial)
             self.assertIn("benchmark-results.json", initial)
             self.assertIn('opencode.json', initial)
@@ -1475,44 +1454,30 @@ class PublishedImageSuiteTests(unittest.TestCase):
             self.assertIn("123abc fix: restore prefix", later)
             with self.assertRaisesRegex(ValueError, "master tree"):
                 master_release.validate_proof(e2e_root, benchmark_root, pair["repository"],
-                                              pair["source"]["revision"], "f" * 40, coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root, rc_branch='rc/v1')
+                                              pair["source"]["revision"], "f" * 40, coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
             coding_validator.side_effect = ValueError('coding audit failed')
             with self.assertRaisesRegex(ValueError, 'coding audit failed'):
                 master_release.validate_proof(e2e_root, benchmark_root, pair['repository'],
-                    pair['source']['revision'], pair['source']['tree'], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root, rc_branch='rc/v1')
+                    pair['source']['revision'], pair['source']['tree'], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
             coding_validator.side_effect = None
             result["variants"]["AVX2"]["report_digest"] = "wrong"
             write_json(benchmark_root / "results.json", result)
             with self.assertRaisesRegex(ValueError, "compact benchmark numbers"):
                 master_release.validate_proof(e2e_root, benchmark_root, pair["repository"],
                                               pair["source"]["revision"], pair["source"]["tree"],
-                                              coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root, rc_branch='rc/v1')
+                                              coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
 
-    def test_master_ruleset_requires_source_and_both_phase_checks(self):
+    def test_master_guard_requires_pr_and_scoped_admin_and_release_key_bypasses(self):
         current = {"name": "master", "target": "branch", "enforcement": "disabled",
                    "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                   "bypass_actors": [], "rules": [{"type": "pull_request", "parameters": {
-                       "allowed_merge_methods": ["squash"]}},
-                       {"type": "required_status_checks", "parameters": {
-                           "required_status_checks": [{"context": "CI complete"}]}}]}
-        proposed = master_ruleset.proposed_ruleset(current)
-        self.assertEqual(proposed["enforcement"], "active")
-        self.assertEqual(proposed["rules"][0], current["rules"][0])
-        checks = proposed["rules"][1]["parameters"]["required_status_checks"]
-        self.assertEqual([check["context"] for check in checks], list(master_ruleset.REQUIRED_CHECKS))
-        self.assertTrue(all(check["integration_id"] == 15368 for check in checks))
-
-    def test_develop_guard_requires_pr_and_scoped_admin_and_release_key_bypasses(self):
-        current = {"name": "develop", "target": "branch", "enforcement": "disabled",
-                   "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
                    "bypass_actors": [], "rules": [{"type": "deletion"},
                                                   {"type": "non_fast_forward"},
                                                   {"type": "required_linear_history"}]}
-        proposed = master_ruleset.proposed_develop_ruleset(current)
+        proposed = master_ruleset.proposed_master_ruleset(current)
         self.assertEqual(proposed["enforcement"], "active")
         self.assertEqual({rule["type"] for rule in proposed["rules"]},
-                         {"deletion", "non_fast_forward", "pull_request",
-                          "required_status_checks"})
+                         {"deletion", "non_fast_forward", "required_linear_history",
+                          "pull_request", "required_status_checks"})
         self.assertEqual(proposed["bypass_actors"], [
             {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"},
             {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}])
@@ -1520,22 +1485,22 @@ class PublishedImageSuiteTests(unittest.TestCase):
                       if rule["type"] == "required_status_checks")["parameters"]
         self.assertTrue(checks["strict_required_status_checks_policy"])
         self.assertEqual(checks["required_status_checks"], [
-            {"context": "Develop PR / Unit + hardware preflight (AVX2)",
+            {"context": "PR / Unit + hardware preflight (AVX2)",
              "integration_id": 15368},
-            {"context": "Develop PR / Unit + host (AVX512)",
+            {"context": "PR / Unit + host (AVX512)",
              "integration_id": 15368},
             {"context": "ARM64 build and Unit + host",
              "integration_id": 15368}])
-        self.assertEqual(master_ruleset.proposed_develop_ruleset(proposed), proposed)
+        self.assertEqual(master_ruleset.proposed_master_ruleset(proposed), proposed)
         for previous in ([], master_ruleset.RELEASE_DEPLOY_KEY_BYPASS,
                          list(reversed(proposed["bypass_actors"]))):
             with self.subTest(previous=previous):
                 migrated = deepcopy(proposed)
                 migrated["bypass_actors"] = previous
-                self.assertEqual(master_ruleset.proposed_develop_ruleset(migrated), proposed)
+                self.assertEqual(master_ruleset.proposed_master_ruleset(migrated), proposed)
         current["rules"].append({"type": "creation"})
         with self.assertRaisesRegex(ValueError, "unknown or missing guard"):
-            master_ruleset.proposed_develop_ruleset(current)
+            master_ruleset.proposed_master_ruleset(current)
         for actor in (
                 {"actor_id": 15368, "actor_type": "Integration", "bypass_mode": "always"},
                 {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"},
@@ -1543,14 +1508,14 @@ class PublishedImageSuiteTests(unittest.TestCase):
             with self.subTest(actor=actor):
                 proposed["bypass_actors"] = [actor]
                 with self.assertRaisesRegex(ValueError, "unrelated bypass actor"):
-                    master_ruleset.proposed_develop_ruleset(proposed)
+                    master_ruleset.proposed_master_ruleset(proposed)
 
-    def test_develop_only_install_checks_the_live_required_contexts(self):
-        """Verify the actual ruleset readback and avoid release-policy writes."""
-        endpoint = f"repos/Llaminar/llaminar/rulesets/{master_ruleset.DEVELOP_RULESET_ID}"
-        proposed = master_ruleset.proposed_develop_ruleset({
-            "name": "develop", "target": "branch", "enforcement": "active",
-            "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
+    def test_master_only_install_checks_the_live_required_contexts(self):
+        """Verify the actual ruleset readback on trunk master."""
+        endpoint = f"repos/Llaminar/llaminar/rulesets/{master_ruleset.MASTER_RULESET_ID}"
+        proposed = master_ruleset.proposed_master_ruleset({
+            "name": "master", "target": "branch", "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
             "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
         })
         without_arm = deepcopy(proposed)
@@ -1565,10 +1530,10 @@ class PublishedImageSuiteTests(unittest.TestCase):
                  patch.object(master_ruleset, "require_dedicated_release_key"), \
                  patch.object(master_ruleset.subprocess, "run") as put:
                 if installed is proposed:
-                    self.assertEqual(master_ruleset.main(["--develop-only", "--apply"]), 0)
+                    self.assertEqual(master_ruleset.main(["--master-only", "--apply"]), 0)
                 else:
-                    with self.assertRaisesRegex(ValueError, "installed policy differs from develop"):
-                        master_ruleset.main(["--develop-only", "--apply"])
+                    with self.assertRaisesRegex(ValueError, "installed policy differs from master"):
+                        master_ruleset.main(["--master-only", "--apply"])
                 self.assertEqual([call.args for call in request.call_args_list],
                                  [(endpoint,), (endpoint,)])
                 put.assert_called_once()
@@ -1599,22 +1564,20 @@ class PublishedImageSuiteTests(unittest.TestCase):
         for name in ("apply-rulesets.sh", "apply-branch-protection.sh"):
             self.assertFalse((ROOT / ".github/scripts" / name).exists())
 
-    def test_master_release_workflow_promotes_only_after_pr_artifact_validation(self):
+    def test_master_release_workflow_promotes_only_after_certification_validation(self):
         import yaml
         workflow = yaml.load((ROOT / ".github/workflows/release.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request_target", "workflow_dispatch"})
-        self.assertEqual(workflow["on"]["pull_request_target"]["branches"], ["master"])
-        self.assertEqual(workflow["on"]["pull_request_target"]["types"], ["closed"])
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertIn("v*", workflow["on"]["push"]["tags"])
         self.assertEqual(set(workflow["jobs"]), {"promote", "high_water", "documentation"})
         self.assertEqual(workflow["jobs"]["documentation"]["needs"], "promote")
         self.assertEqual(workflow["jobs"]["documentation"]["uses"], "./.github/workflows/docs.yml")
         self.assertEqual(workflow["jobs"]["promote"]["concurrency"]["group"],
-                         "llaminar-develop-image-gate")
+                         "llaminar-xeon-gpu-gate")
         self.assertEqual(workflow["jobs"]["high_water"]["needs"], "promote")
         text = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("github.event.pull_request.merged == true", text)
-        self.assertIn("github.event.pull_request.merge_commit_sha", text)
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", text)
         self.assertIn("github.ref == 'refs/heads/master'", text)
         self.assertIn("scripts/ci/publish_master_release.py", text)
         self.assertIn("scripts/ci/publish_pr_high_water.py", text)
@@ -1622,16 +1585,17 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertIn("gh api meta --jq '.ssh_keys[]'", text)
         self.assertIn('--push-url "git@github.com:${REPOSITORY}.git"', text)
         self.assertNotIn("release-please", text)
+        self.assertNotIn(":develop", text)
+        self.assertNotIn("rc/", text)
 
-    def test_pr_workflow_run_title_pins_number_and_exact_source(self):
+    def test_certification_workflow_run_title_pins_exact_master_source(self):
         import yaml
-        workflow = yaml.load((ROOT / ".github/workflows/master-pr-certification.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(workflow["run-name"],
-                         "master PR #${{ github.event.pull_request.number }} — "
-                         "${{ github.event.pull_request.head.sha }}")
+                         "release certification — ${{ inputs.revision || github.sha }}")
 
-    def test_post_merge_high_water_combines_both_isas_and_uses_skip_ci(self):
+    def test_post_release_high_water_combines_both_isas_and_uses_skip_ci(self):
         pair = image_pair()
         baseline = {"schema": 1, "regression_threshold_pct": 10, "entries": {}}
         with tempfile.TemporaryDirectory() as temporary:
@@ -1654,43 +1618,30 @@ class PublishedImageSuiteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different source high-water"):
                 high_water.proposed_payloads(evidence, baseline, "a" * 40, baseline)
 
-    def test_high_water_commit_joins_identical_master_tree_without_other_changes(self):
+    def test_high_water_commit_fast_forwards_master_from_certified_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "master", str(root)], check=True)
             (root / "high_water.json").write_text("old\n")
             subprocess.run(["git", "add", "high_water.json"], cwd=root, check=True)
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                             "commit", "-qm", "base"], cwd=root, check=True)
             parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
                                              text=True).strip()
-            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                            "commit", "-qm", "squashed master", "--allow-empty"], cwd=root,
-                           check=True)
-            master = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
-                                             text=True).strip()
             with patch.object(high_water, "ROOT", root):
-                committed = high_water.commit_payloads(parent, master,
-                                                       {"high_water.json": b"new\n"}, 7, parent)
+                committed = high_water.commit_payloads(parent, {"high_water.json": b"new\n"}, parent)
                 self.assertEqual(high_water.git("rev-parse", f"{committed}^1"), parent)
-                self.assertEqual(high_water.git("rev-parse", f"{committed}^2"), master)
                 self.assertIn("[skip ci]", high_water.git("log", "-1", "--format=%s", committed))
                 self.assertEqual(high_water.git_file(committed, "high_water.json"), b"new\n")
-                unchanged = high_water.commit_payloads(parent, master,
-                                                       {"high_water.json": b"old\n"}, 7, parent)
-                self.assertNotEqual(unchanged, parent)
-                self.assertEqual(high_water.git("rev-parse", f"{unchanged}^2"), master)
-                (root / "high_water.json").write_text("unrelated master tree\n")
-                subprocess.run(["git", "add", "high_water.json"], cwd=root, check=True)
+                # Unrelated orphan commit cannot be accepted as ancestor.
+                subprocess.run(["git", "checkout", "-q", "--orphan", "other"], cwd=root, check=True)
                 subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                                "commit", "-qm", "different master tree"], cwd=root,
-                               check=True)
-                different = high_water.git("rev-parse", "HEAD")
-                with self.assertRaisesRegex(ValueError, "trees differ"):
-                    high_water.commit_payloads(parent, different,
-                                               {"high_water.json": b"new\n"}, 7, parent)
+                                "commit", "-qm", "orphan"], cwd=root, check=True)
+                orphan = high_water.git("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "does not descend"):
+                    high_water.commit_payloads(parent, {"high_water.json": b"new\n"}, orphan)
 
-    def test_post_merge_publication_fast_forwards_develop_and_retries_idempotently(self):
+    def test_post_release_publication_fast_forwards_master_and_retries_idempotently(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             remote, checkout = root / "remote.git", root / "checkout"
@@ -1701,7 +1652,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 return subprocess.check_output(["git", *args], cwd=checkout,
                                                text=True).strip()
 
-            command("switch", "-q", "-c", "develop")
+            command("switch", "-q", "-c", "master")
             (checkout / "benchmarks/production").mkdir(parents=True)
             baseline = {"schema": 1, "regression_threshold_pct": 10, "entries": {}}
             write_json(checkout / high_water.HIGH_WATER, baseline)
@@ -1709,16 +1660,11 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 "intro\n" + suite.README_BEGIN + "\nold\n" + suite.README_END + "\n")
             command("add", ".")
             command("-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "-qm", "develop source")
-            source = command("rev-parse", "HEAD")
-            tree = command("rev-parse", "HEAD^{tree}")
-            command("push", "-q", "origin", "develop")
-            command("switch", "-q", "-c", "master")
-            command("-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "-qm", "master squash", "--allow-empty")
+                    "commit", "-qm", "master source")
             master = command("rev-parse", "HEAD")
-            self.assertEqual(command("rev-parse", "HEAD^{tree}"), tree)
-            source_identity = {"revision": source, "tree": tree, "dirty": False}
+            tree = command("rev-parse", "HEAD^{tree}")
+            command("push", "-q", "origin", "master")
+            source_identity = {"revision": master, "tree": tree, "dirty": False}
             result = benchmark_result()
             result["source"] = source_identity
             rows = {isa: [{"case": "Suite/Tiny.ProductionParity/ROCm",
@@ -1731,15 +1677,12 @@ class PublishedImageSuiteTests(unittest.TestCase):
             benchmark_directory = root / "benchmarks"
             benchmark_directory.mkdir()
             (benchmark_directory / "benchmarks.svg").write_text("<svg/>")
-            write_json(root/'eligible/release-candidate.json', {'synthetic_certificate_boundary': True})
-            with patch.object(master_release, 'candidate_certificate', return_value={'synthetic_certificate_boundary': True}), \
-                 patch.object(master_release, 'fetch_rc_head'), \
+            write_json(root/'eligible/release-certificate.json', {'synthetic_certificate_boundary': True})
+            with patch.object(master_release, 'release_certificate', return_value={'synthetic_certificate_boundary': True}), \
                  patch.object(high_water, "ROOT", checkout), \
-                 patch.object(master_release, "merged_rc_pr",
-                              return_value={"head": {"sha": source, "ref": "rc/v1"}, "number": 7}), \
-                 patch.object(master_release, "certified_pr_run", return_value={"id": 99}), \
+                 patch.object(master_release, "certified_release_run", return_value={"id": 99}), \
                  patch.object(master_release, "download_proof",
-                              return_value={'preflight': root/'preflight', 'benchmarks':benchmark_directory, 'opencode':root/'opencode', 'accuracy':root/'accuracy', 'rc-source':root/'source', 'release-eligibility':root/'eligible'}), \
+                              return_value={'preflight': root/'preflight', 'benchmarks': benchmark_directory, 'opencode': root/'opencode', 'accuracy': root/'accuracy', 'source': root/'source', 'release-eligibility': root/'eligible'}), \
                  patch.object(master_release, "validate_proof", return_value=evidence):
                 first = high_water.publish("Llaminar/llaminar", master, root / "proof",
                                            str(remote))
@@ -1747,13 +1690,11 @@ class PublishedImageSuiteTests(unittest.TestCase):
                                             str(remote))
             self.assertFalse(first["reused"])
             self.assertTrue(second["reused"])
-            self.assertEqual(first["develop_sha"], second["develop_sha"])
-            self.assertEqual(command("rev-parse", "FETCH_HEAD"), first["develop_sha"])
-            self.assertIn("[skip ci]", command("log", "-1", "--format=%s", first["develop_sha"]))
-            self.assertEqual(command("rev-parse", f"{first['develop_sha']}^1"), source)
-            self.assertEqual(command("rev-parse", f"{first['develop_sha']}^2"), master)
-            self.assertEqual(command("merge-base", master, first["develop_sha"]), master)
-            marks = json.loads(command("show", f"{first['develop_sha']}:{high_water.HIGH_WATER}"))
+            self.assertEqual(first["head_sha"], second["head_sha"])
+            self.assertEqual(command("rev-parse", "FETCH_HEAD"), first["head_sha"])
+            self.assertIn("[skip ci]", command("log", "-1", "--format=%s", first["head_sha"]))
+            self.assertEqual(command("rev-parse", f"{first['head_sha']}^1"), master)
+            marks = json.loads(command("show", f"{first['head_sha']}:{high_water.HIGH_WATER}"))
             self.assertEqual(len(marks["entries"]), 2)
 
     def test_workflows_keep_generated_evidence_out_of_the_checkout(self):
@@ -1770,8 +1711,8 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 self.assertLess(text.index("Retire legacy checkout evidence"),
                                 text.index("actions/checkout@v6"))
                 self.assertIn("exec python3 scripts/ci/run_published_image_suite.py", text)
-        pr = (ROOT / ".github/workflows/master-pr-certification.yml").read_text()
-        self.assertEqual(pr.count("exec python3 scripts/ci/run_published_image_suite.py"), 4)
+        cert = (ROOT / ".github/workflows/release-certification.yml").read_text()
+        self.assertEqual(cert.count("exec python3 scripts/ci/run_published_image_suite.py"), 4)
 
     def test_metadata_companion_does_not_build_a_replacement_runtime(self):
         from types import SimpleNamespace

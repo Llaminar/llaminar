@@ -202,6 +202,41 @@ namespace llaminar2
          */
         bool requiresAllreduce() const override { return true; }
 
+        /** @brief Small CPU ShmemSpin allreduces run on master inside a retained decode team. */
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override
+        {
+            const size_t effective_count =
+                (params_.count > 0) ? params_.count : (params_.tensor ? params_.tensor->numel() : 0u);
+            if (!params_.device_id.is_gpu() && params_.tp_ctx && !params_.tp_ctx->isLocal() &&
+                effective_count > 0 && effective_count < 64u * 1024u &&
+                params_.sidebands.empty() && params_.sideband_workspace_bindings.empty() &&
+                !params_.request_rows && !params_.live_rows &&
+                params_.arithmetic_policy == TPAllreduceArithmeticPolicy::NativeCollective)
+            {
+                return CPURetainedTeamMode::MasterSingle;
+            }
+            return CPURetainedTeamMode::None;
+        }
+
+        /** @brief Cache raw host FP32 pointer once on master before entering a retained CPU team. */
+        void prepareForRetainedTeam(IDeviceContext *ctx) override
+        {
+            (void)ctx;
+            cached_cpu_allreduce_data_ = nullptr;
+            cached_cpu_allreduce_count_ = 0;
+            if (cpuRetainedTeamMode() == CPURetainedTeamMode::MasterSingle &&
+                params_.tensor && params_.tensor->native_type() == TensorType::FP32 &&
+                params_.tp_ctx && params_.tp_ctx->degree() > 1)
+            {
+                const size_t cnt = (params_.count > 0) ? params_.count : params_.tensor->numel();
+                if (cnt > 0 && cnt <= params_.tensor->numel())
+                {
+                    cached_cpu_allreduce_data_ = params_.tensor->mutable_data();
+                    cached_cpu_allreduce_count_ = cnt;
+                }
+            }
+        }
+
         /**
          * @brief TP allreduce sidebands reuse buffers declared by producer stages.
          */
@@ -350,6 +385,8 @@ namespace llaminar2
 
         Params params_;
         DeviceWorkspaceManager *bound_workspace_ = nullptr;
+        float *cached_cpu_allreduce_data_ = nullptr;
+        size_t cached_cpu_allreduce_count_ = 0;
     };
 
     /**
@@ -383,6 +420,15 @@ namespace llaminar2
             int root_device_index = 0;
             int participant_device_index = -1;
             std::string stage_name;
+            /**
+             * @brief Optional transport precision override for GPU FP32 rooted broadcasts.
+             *
+             * Empty string resolves Llaminar's canonical global collective precision policy
+             * (`AllreducePrecisionPolicy.h`, defaulting to `"fp16"`). Explicit `"fp32"`
+             * selects lossless 0-ULP FP32 transport. Ignored for non-FP32 (e.g. INT32)
+             * and ReduceSum operations.
+             */
+            std::string precision;
             std::optional<BufferId> tensor_buffer_id;
             /**
              * @brief Explicit no-P2P dense publication authority.
@@ -394,6 +440,17 @@ namespace llaminar2
              */
             std::shared_ptr<MoEOverlayNodeLocalRouteExchange>
                 mapped_dense_publication_exchange;
+            /**
+             * @brief Explicit direct-P2P overlapped broadcast authority.
+             *
+             * When non-null on a CUDA `Broadcast` stage, this stage MUST be
+             * lowered symmetrically across root (`CUDAMappedOverlayReturnFoldGateStage`
+             * Phase-3 overlapped P2P TX) and non-root peers
+             * (`CUDAMappedOverlayPeerReceiveCombinedStage`). Leaving an un-lowered
+             * stage with this field set is a fatal capture/execution error.
+             */
+            std::shared_ptr<MoEOverlayNodeLocalRouteExchange>
+                direct_p2p_overlapped_exchange;
             /**
              * @brief Persistent-workspace metadata collectives ordered after
              *        the rooted activation collective on the same stream.
@@ -422,6 +479,14 @@ namespace llaminar2
             return "tp_local_rooted_collective";
         }
         bool requiresAllreduce() const override { return true; }
+        CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
+        {
+            return ((params_.direct_p2p_overlapped_exchange != nullptr ||
+                     params_.mapped_dense_publication_exchange != nullptr) &&
+                    device().is_gpu())
+                       ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
+                       : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override;
         StageBufferRequirements getBufferRequirements() const override;
@@ -454,8 +519,14 @@ namespace llaminar2
             noexcept;
         /** @return Immutable operation parameters for graph regressions. */
         [[nodiscard]] const Params &params() const { return params_; }
+        /** @return Whether GPU FP32 rooted broadcast narrows to RN FP16 per AllreducePrecisionPolicy.h. */
+        [[nodiscard]] bool usesFP16BroadcastTransport() const noexcept
+        {
+            return broadcastUsesFP16Transport();
+        }
 
     private:
+        [[nodiscard]] bool broadcastUsesFP16Transport() const noexcept;
         void recordBillOfMaterials() const;
 
         Params params_;

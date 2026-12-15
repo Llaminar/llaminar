@@ -15,6 +15,7 @@
  * execution, activation transport and model-context reuse are not impersonated.
  */
 #include "planning/MoEPipelineMemoryAdmission.h"
+#include "planning/LMHeadShadowAdmission.h"
 #include "planning/OriginalRankCapacityExchange.h"
 #include "execution/runner/RankInitializationLifecycle.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
@@ -70,6 +71,9 @@ namespace llaminar2
         runtime.attention_participants = rank_plan_.runtime.attention_participants;
         runtime.cpu_serial_expert_storage = rank_plan_.runtime.cpu_serial_expert_storage;
         runtime.retained_host_services = rank_plan_.runtime.retained_host_services;
+        runtime.lm_head_shadow_screen_policy = rank_plan_.runtime.lm_head_shadow_screen_policy;
+        if (!rank_plan_.runtime.rank_ordered_resources.empty())
+            runtime.rank_ordered_resources = rank_plan_.runtime.rank_ordered_resources;
     }
 
     AdmittedMoEPipelineMemory AdmittedMoEPipelineMemory::admit(
@@ -104,6 +108,8 @@ namespace llaminar2
         // the actual already-created owner through runtime copies before the
         // existing shared fixed-BOM planner deduplicates it across all stages.
         bindOriginalPipelineSource(parent,policy.native_context_preparation);
+        if (!policy.rank_ordered_resources.empty())
+            parent.runtime.rank_ordered_resources = policy.rank_ordered_resources;
         AdmittedMoEPipelineMemory result(parent);
         result.global_pipeline_ = topology.globalPipeline();
         result.stages_.reserve(topology.pipelineStages().size());
@@ -117,7 +123,24 @@ namespace llaminar2
             throw std::invalid_argument("MoE pipeline descriptor differs from the model's main-layer manifest");
         const auto declaration=[&](const ResolvedMoEPipelineStage& child,bool own_source) {
             AdmittedMoEPipelineStage stage(child);
-            if(own_source)bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+            if(own_source)
+            {
+                bindOriginalPipelineSource(stage.rank_plan_,policy.native_context_preparation);
+                if (!policy.rank_ordered_resources.empty() && stage.rank_plan_.usesLocalTP())
+                {
+                    stage.rank_plan_.runtime.rank_ordered_resources.clear();
+                    for (const auto &resource : policy.rank_ordered_resources)
+                    {
+                        const bool in_stage = std::any_of(
+                            stage.rank_plan_.local_tp_devices.begin(),
+                            stage.rank_plan_.local_tp_devices.end(),
+                            [&](const GlobalDeviceAddress &addr)
+                            { return addr.toLocalDeviceId() == resource.device; });
+                        if (in_stage)
+                            stage.rank_plan_.runtime.rank_ordered_resources.push_back(resource);
+                    }
+                }
+            }
             const auto &scope = child.scope();
             const int routed_count = scope.has_lm_head
                 ? family.routedLayerCapacity() - scope.first_layer : scope.layerCount();
@@ -162,10 +185,16 @@ namespace llaminar2
             policy.candidate_rank_budgets.size() != inventory.ranks.size()))
             throw std::invalid_argument("Source-free pipeline planning requires all exact original rank budgets and no live source");
         const bool cross_rank = global && (planning_candidate || !cpu_programs.empty()) && inventory.world_size > 1;
-        if(cross_rank && original && (original->rank()!=parent.rank || original->world_size()!=inventory.world_size ||
+        // Multi-rank GPU-only global pipelines keep rank-local PMA certificates
+        // (matching each rank's NativeContextPreparation observations), yet every
+        // rank must still agree on one common resident_graph_rows envelope so
+        // cross-stage activation_transport_staging BOMs and runtime transfer
+        // channels size to the exact same boundary row capacity.
+        const bool sync_rows = global && original && inventory.world_size > 1;
+        if((cross_rank || sync_rows) && original && (original->rank()!=parent.rank || original->world_size()!=inventory.world_size ||
             original->communicator()==MPI_COMM_NULL))
             throw std::invalid_argument("Pipeline capacity requires its same original parent rank/context");
-        if(cross_rank && !original && policy.native_context_preparation)
+        if(global && inventory.world_size > 1 && !original && policy.native_context_preparation)
             throw std::invalid_argument("Serving pipeline capacity cannot replace original-rank evidence with source-free planning");
         const auto capacity_phase=[&](std::uint32_t ordinal,std::string_view name,auto&& work) {
             auto phase=RankInitializationLifecycle::execute({ordinal,name},std::forward<decltype(work)>(work),
@@ -212,7 +241,7 @@ namespace llaminar2
             }
             return true;
         };
-        if(cross_rank && original) {
+        if((cross_rank || sync_rows) && original) {
             const auto ready=capacity_phase(0,"pipeline-capacity.original-declarations",declare_original);
             if(!ready.succeeded())throw std::invalid_argument(ready.diagnostic("Original pipeline capacity declarations"));
             requireIdenticalOverlayGraphRowCandidates(candidates,original);
@@ -319,6 +348,14 @@ namespace llaminar2
                     selected.reset();
                     continue;
                 }
+            } else if(sync_rows) {
+                if (auto rejected = runOriginalPipelineCapacityTrial(*original, rows,
+                        "pipeline-capacity.local-complete", "Original pipeline common row capacity",
+                        [&] { (void)local_work(); (void)complete_work(); })) {
+                    last_capacity_error = std::move(*rejected);
+                    selected.reset();
+                    continue;
+                }
             } else {
                 try {(void)local_work();(void)complete_work();}
                 catch(const PhysicalMemoryCapacityExhausted& error){selected.reset();last_capacity_error=error.what();continue;}
@@ -358,7 +395,71 @@ namespace llaminar2
             if(!ready.succeeded())throw std::invalid_argument(ready.diagnostic("Original pipeline final table metadata"));
             requests=gatherOverlayImmutableTableRequests(*table_frame,original,profile);
         } else build_table_requests();
-        auto capacities=selected->admit(requests);
+        // Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screening: evaluate
+        // post-mandatory headroom symmetrically across every terminal GPU
+        // continuation participant owned by this PMA certificate (local PP,
+        // rank-local live GPU PP, source-free multi-rank planning, and live
+        // cross-rank CPU+GPU PP where all ranks share one aggregate plan).
+        std::vector<DevicePlanConfig> shadow_devices;
+        for (const auto &stage : selected_fixed)
+            shadow_devices.insert(shadow_devices.end(), stage.device_inputs.begin(), stage.device_inputs.end());
+        for (const auto &[rank, rank_inputs] : selected_source_free)
+            for (const auto &stage : rank_inputs.first)
+                shadow_devices.insert(shadow_devices.end(), stage.device_inputs.begin(), stage.device_inputs.end());
+        if (cross_rank && original)
+        {
+            for (const auto &stage : canonical)
+            {
+                if (!stage.topology_.scope().has_lm_head)
+                    continue;
+                const auto &exec = stage.topology_.overlayExecution();
+                if (!exec.ownsContinuationGraph())
+                    continue;
+                const auto cont = std::find_if(
+                    exec.domains.begin(), exec.domains.end(),
+                    [&](const auto &domain) { return domain.name == exec.base_model_domain; });
+                if (cont == exec.domains.end())
+                    continue;
+                const int shards = std::max(1, static_cast<int>(cont->participants.size()));
+                for (const auto &member : cont->participants)
+                {
+                    const DeviceId dev = member.address.toLocalDeviceId();
+                    if (!member.world_rank_known || member.world_rank == parent.rank || !dev.is_gpu())
+                        continue;
+                    const auto *bom = selected->physicalPlan().find({member.world_rank, dev});
+                    if (!bom)
+                        continue;
+                    DevicePlanConfig cfg;
+                    cfg.device = dev;
+                    cfg.world_rank = member.world_rank;
+                    cfg.adoptDeviceResource(bom->resource());
+                    cfg.execution_role = DeviceExecutionMemoryRole::ContinuationGraph;
+                    cfg.first_layer = stage.topology_.scope().first_layer;
+                    cfg.last_layer = stage.topology_.scope().last_layer - 1;
+                    cfg.total_shards = shards;
+                    shadow_devices.push_back(std::move(cfg));
+                }
+            }
+        }
+        // On ROCm wide TP (>= 4 shards, vocab_local < 96K, e.g. 4xMI50 N_local=62080),
+        // the 1-launch wide-slab Q6_K Standard1Pass kernel (~223 us) already beats
+        // 2-AllGather Q4_0 shadow screening (~203 us + SeedAllGather + Pass2 = ~250 us),
+        // whereas Q8_0 (~268 -> ~202 us raw, -42 us/hop net) and narrower Q6_K shards
+        // (TP <= 2 or vocab_local >= 96K) win decisively. Keep Standard1Pass on ROCm
+        // wide-TP small-shard Q6_K to avoid regressing Q6_K PP models and save 85 MiB/GPU.
+        auto shadow_req = buildLMHeadShadowAdmissionRequest(profile, shadow_devices);
+        const bool rocm_wide_tp_small_q6k =
+            shadow_req.eligible() && shadow_req.participants.size() >= 4u &&
+            std::all_of(shadow_req.participants.begin(), shadow_req.participants.end(), [](const auto &p) {
+                return p.native_codebook_id == kLMHeadShadowCodebookQ6_K &&
+                       p.resource.device.type == DeviceType::ROCm &&
+                       p.vocab_local < 96000;
+            });
+        if (rocm_wide_tp_small_q6k)
+            shadow_req.participants.clear();
+        auto capacities = selected->admit(
+            requests,
+            shadow_req.eligible() ? std::optional<LMHeadShadowAdmissionRequest>(shadow_req) : std::nullopt);
         const auto &declarations = cross_rank ? canonical : result.stages_;
         if (capacities.size() != declarations.size() || capacities.empty())
             throw std::logic_error("MoE pipeline finalization lost its exact stage count");
@@ -373,10 +474,12 @@ namespace llaminar2
             if (stages.empty() || stages.size() != fixed.size() || stages.size() != segments.size())
                 throw std::logic_error("MoE pipeline admission omitted an original rank stage");
             const auto &placements = capacities.front().ngram_table_placements;
+            const auto shadow_policy = capacities.front().lm_head_shadow_screen_policy;
             const auto table = std::find_if(placements.begin(), placements.end(),
                 [&](const auto &placement) { return placement->worldRank() == rank.rank; });
             if (table != placements.end())
                 rank.runtime.ngram_table_placement = *table;
+            bool rank_owns_terminal_head = false;
             for (std::size_t index = 0; index < stages.size(); ++index)
             {
                 auto &stage = stages[index];
@@ -396,6 +499,10 @@ namespace llaminar2
                         if (device.world_rank == rank.rank)
                             device.ngram_table_placement = *table;
                 }
+                const bool stage_has_head = stage.topology_.scope().has_lm_head;
+                rank_owns_terminal_head |= stage_has_head;
+                stage.rank_plan_.runtime.lm_head_shadow_screen_policy =
+                    stage_has_head ? shadow_policy : LMHeadShadowScreenPolicy::Standard1Pass;
                 capacity.host_demand_memory = local.host_demand_memory;
                 capacity.activation_batch_inventory = local.activation_batch_inventory;
                 capacity.physical_gpu_lane_demand = local.physical_gpu_lane_demand;
@@ -407,6 +514,8 @@ namespace llaminar2
                 stage.rank_plan_.runtime.resident_graph_rows = local.resident_graph_rows;
                 stage.rank_plan_.runtime.moe_routed_prefill.overlay_segment_rows = segments[index];
             }
+            rank.runtime.lm_head_shadow_screen_policy =
+                rank_owns_terminal_head ? shadow_policy : LMHeadShadowScreenPolicy::Standard1Pass;
             rank.runtime.retained_host_services = stages.front().rank_plan_.runtime.retained_host_services;
             rank.runtime.resident_graph_rows = fixed.front().resident_graph_rows;
             rank.runtime.moe_routed_prefill.overlay_segment_rows = segments.front();

@@ -1417,6 +1417,14 @@ TEST(Test__MoEOverlayPhysicalResidencyFabric,
             }),
         },
         FormatCase{
+            "Q2_0",
+            ExpertWeightFormat::nativeQuantised({
+                .codebook_id = native_quantised_formats::Q2_0.codebook_id,
+                .is_superblock = native_quantised_formats::Q2_0.is_superblock,
+                .present = true,
+            }),
+        },
+        FormatCase{
             "FP16", ExpertWeightFormat::floating(TensorType::FP16)},
         FormatCase{
             "BF16", ExpertWeightFormat::floating(TensorType::BF16)},

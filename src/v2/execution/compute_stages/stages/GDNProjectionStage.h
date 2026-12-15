@@ -105,6 +105,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets.
+            std::optional<DeviceRowRange> prefill_live_rows;
 
             /**
              * @brief Independent arithmetic for original prepared QKV only.

@@ -46,11 +46,36 @@ namespace llaminar2
         std::vector<std::string> consumers; ///< Exact existing outside readers on this participant.
     };
 
+    /** @brief Capture lifecycle under which a cold local region may be contracted. */
+    enum class LocalRegionCapturePolicy : uint8_t
+    {
+        Unannotated, ///< Original region and exports own no capture metadata.
+        HeterogeneousTicketLocal, ///< Ticket units own segmentation; retire active wave labels and preserve a retained sink's cutpoint.
+        WaveAnnotatedLocal, ///< Single native timeline transaction; retire active wave labels and allow wave-annotated outside readers.
+    };
+
     /** @brief Select the complete DAG or only nodes executed by its main native units. */
     enum class GraphLeafScope : uint8_t
     {
         All,           ///< Include the separately retained finite auxiliary body.
         MainExecution, ///< Exclude auxiliary nodes and their outgoing dependency edges.
+    };
+
+    /**
+     * @brief Typed Layer-2 compute-node budget policy for a recorded model graph.
+     *
+     * Every CUDA/HIP graph unconditionally obeys the Layer-1 hard ceiling
+     * (`kGPUGraphComputeNodeHardLimit = 1024`). Models migrated to persistent
+     * per-layer megakernels (default) additionally enforce the Layer-2 per-layer
+     * formula `min(1024, 32 + 8 * L)`. Legacy un-migrated models (such as
+     * non-`flash_next` Qwen35MoE) opt into `LegacyFragmentedModelCeiling1024`,
+     * which still enforces Layer-1 `<= 1024` without applying the megakernel
+     * per-layer formula.
+     */
+    enum class GraphComputeNodeBudgetMode : uint8_t
+    {
+        PersistentMegakernelPerLayer = 0,  ///< Default: enforce Layer-1 (<= 1024) and Layer-2 (min(1024, 32 + 8*L)).
+        LegacyFragmentedModelCeiling1024,  ///< Legacy non-megakernel model: enforce Layer-1 (<= 1024) only.
     };
 
     /**
@@ -218,6 +243,31 @@ namespace llaminar2
     };
 
     /**
+     * @brief Explicit semantic role of one directed graph dependency edge.
+     *
+     * Separating data flow from scratch ordering, manual host submission order,
+     * and cross-participant collective ordering lets declarative builders
+     * reject miswired edges (such as coupling CPU ticket wake-up behind a
+     * GPU-overlap branch) at graph construction time instead of discovering
+     * deadlocks or latency regressions at runtime.
+     */
+    enum class GraphDependencyKind : uint8_t
+    {
+        DataFlow = 0,        ///< Consumer reads tensor or device state published by producer.
+        ScratchOrder,        ///< Same-device scratch/alias ordering without logical data transfer.
+        HostSubmissionOrder, ///< Orders a manual host stage after a captured GPU cutpoint (no GPU wait).
+        CollectiveOrder,     ///< Symmetric cross-participant collective entry ordering.
+    };
+
+    /** @brief Immutable producer edge with its explicit semantic role. */
+    struct GraphDependencyEdge
+    {
+        std::string producer;                                    ///< Upstream node name.
+        GraphDependencyKind kind = GraphDependencyKind::DataFlow; ///< Semantic edge role.
+        bool operator==(const GraphDependencyEdge &) const = default;
+    };
+
+    /**
      * @brief Represents a node in the compute graph
      */
     struct ComputeNode
@@ -225,6 +275,7 @@ namespace llaminar2
         std::string name;                      ///< Node identifier
         std::unique_ptr<IComputeStage> stage;  ///< The compute stage
         std::vector<std::string> dependencies; ///< Names of nodes this depends on
+        std::vector<GraphDependencyKind> dependency_kinds; ///< Semantic kind parallel to @ref dependencies.
         DeviceId device;                       ///< Target device for execution
         bool completed;                        ///< Execution complete flag
         std::optional<GraphCaptureWaveContract> graph_capture_wave; ///< Optional cross-participant capture schedule contract.
@@ -410,6 +461,27 @@ namespace llaminar2
         /** @brief Reject unsealed/mismatched recording before native event emission. */
         void requireReadAheadRecordingSealed(void* actual)const
         {if(read_ahead_branch_)read_ahead_recording_binding_.requireSealed(actual);}
+        /** @brief Declarative two-lane concurrent side branch (fork -> side producer -> join) inside one native graph. */
+        struct GraphConcurrentSideBranch
+        {
+            std::string fork_node;     ///< Primary-lane node whose completion forks the side producer.
+            std::string producer_node; ///< Side-lane node recorded concurrently with primary-lane siblings.
+            std::string join_node;     ///< Primary-lane node that waits for @ref producer_node before executing.
+        };
+
+        /** @brief Declare one memory-disjoint side-lane branch to overlap within a single native graph. */
+        void addConcurrentSideBranch(GraphConcurrentSideBranch branch);
+        /** @return All declared concurrent side-lane branches in registration order. */
+        const std::vector<GraphConcurrentSideBranch>& concurrentSideBranches() const noexcept
+        {return concurrent_side_branches_;}
+        /** @brief Bind the cache-owned primary and side streams before capture preparation. */
+        void bindConcurrentSideLaneStream(void* primary, void* side_stream);
+        /** @brief Clear any bound concurrent side-lane stream (e.g., when a graph is segmented). */
+        void clearConcurrentSideLaneStream() noexcept
+        {concurrent_side_primary_stream_ = nullptr; concurrent_side_stream_ = nullptr;}
+        /** @return True when @p name executes on a declared side lane (read-ahead or concurrent branch). */
+        bool isSideLaneProducer(const std::string& name) const noexcept;
+
         /** @brief Resolve the executor-owned exact lane, rejecting parent-stream drift.
          * @param name Existing stage name.
          * @param primary Exact current native recording stream; parent submission is a separate authority.
@@ -468,6 +540,7 @@ namespace llaminar2
          * @param terminal Retained completion node for every output of the replacement.
          * @param replacement Complete local stage retaining the original public buffers and leases.
          * @param exports Exact original interior-producer/outside-consumer edges to redirect.
+         * @param capture_policy Original ownership of capture segmentation; ticket boundaries remain external.
          * @return This graph after one atomic topology mutation.
          * @throws std::invalid_argument Before mutation for incomplete exports, foreign readers,
          * disconnected work, forbidden metadata or any cycle introduced by region contraction.
@@ -476,6 +549,12 @@ namespace llaminar2
          * inventing an original dependency. The complete proposed DAG is validated before
          * mutation, so a path leaving and re-entering the region cannot deadlock capture.
          * Empty exports retain the strict single-output contract of the other overload.
+         */
+        ComputeGraph &replaceClosedLocalRegion(const std::vector<std::string> &region,
+            const std::string &terminal,std::unique_ptr<IComputeStage> replacement,
+            std::span<const LocalRegionExport> exports,LocalRegionCapturePolicy capture_policy);
+        /** @copydoc replaceClosedLocalRegion
+         * @details The original strict policy requires unannotated member and reader nodes.
          */
         ComputeGraph &replaceClosedLocalRegion(const std::vector<std::string> &region,
             const std::string &terminal,std::unique_ptr<IComputeStage> replacement,
@@ -489,6 +568,118 @@ namespace llaminar2
          */
         ComputeGraph &addDependency(const std::string &node_name,
                                     const std::string &depends_on);
+
+        /**
+         * @brief Add a strictly validated typed dependency edge between existing nodes.
+         * @param consumer Existing dependent node name.
+         * @param producer Existing upstream node name.
+         * @param kind Explicit semantic dependency role.
+         * @return Reference to this graph for chaining.
+         * @throws std::out_of_range If @p consumer or @p producer does not exist.
+         * @throws std::invalid_argument On self-loop, cycle creation, conflicting duplicate role,
+         *         or invalid @ref GraphDependencyKind::HostSubmissionOrder endpoints.
+         * @details Validates completely before mutation so a rejected edge leaves the graph intact.
+         */
+        ComputeGraph &addTypedDependency(
+            const std::string &consumer,
+            const std::string &producer,
+            GraphDependencyKind kind = GraphDependencyKind::DataFlow);
+
+        /**
+         * @brief Replace a cold unsealed node's stage in place while preserving its identity and edges.
+         * @throws std::invalid_argument If graph is live/sealed, node is missing, or replacement device mismatches.
+         */
+        ComputeGraph &replaceNodeStage(
+            const std::string &node_name,
+            std::unique_ptr<IComputeStage> replacement);
+
+        /**
+         * @brief Redirect one direct incoming dependency of a cold node from @p old_producer to @p new_producer.
+         * @throws std::invalid_argument If graph is live/sealed, endpoints are invalid, or redirection introduces a cycle.
+         */
+        ComputeGraph &redirectDependency(
+            const std::string &consumer,
+            const std::string &old_producer,
+            const std::string &new_producer);
+
+        /**
+         * @brief Remove one cold unannotated interior node and forward its consumers to its direct predecessors.
+         * @throws std::invalid_argument If graph is live/sealed or node owns protected/terminal/capture metadata.
+         */
+        ComputeGraph &removeNodeAndBypass(const std::string &node_name);
+
+        /**
+         * @brief Return all incoming dependency edges and their semantic kinds for @p node_name.
+         * @param node_name Existing node name.
+         * @return Ordered list of typed upstream edges.
+         * @throws std::out_of_range If @p node_name does not exist.
+         */
+        [[nodiscard]] std::vector<GraphDependencyEdge> dependencyEdges(
+            const std::string &node_name) const;
+
+        /**
+         * @brief Return direct consumers of @p producer in topological execution order.
+         * @param producer Existing upstream node name.
+         * @return Names of nodes with a direct dependency on @p producer.
+         * @throws std::out_of_range If @p producer does not exist.
+         */
+        [[nodiscard]] std::vector<std::string> directConsumersOf(
+            const std::string &producer) const;
+
+        /**
+         * @brief Check whether @p consumer directly depends on @p producer.
+         * @param consumer Dependent node name.
+         * @param producer Upstream node name.
+         * @return True iff both exist and @p producer is in @p consumer's dependency list.
+         */
+        [[nodiscard]] bool hasDependency(
+            const std::string &consumer,
+            const std::string &producer) const noexcept;
+
+        /**
+         * @brief Check whether a directed producer-to-consumer path exists from @p from to @p to.
+         * @param from Upstream source node name.
+         * @param to Downstream target node name.
+         * @return True iff @p from reaches @p to through one or more dependency edges.
+         */
+        [[nodiscard]] bool hasPath(
+            const std::string &from,
+            const std::string &to) const;
+
+        /**
+         * @brief Discover all exact outside consumers of non-terminal interior nodes in @p region.
+         * @param region Distinct existing nodes belonging to the region, including @p terminal.
+         * @param terminal Retained region sink whose own outside consumers need no export entry.
+         * @return Exact non-empty @ref LocalRegionExport list in topological order.
+         * @throws std::invalid_argument If @p region is empty, has duplicates, lacks @p terminal,
+         *         or names a missing node.
+         */
+        [[nodiscard]] std::vector<LocalRegionExport> discoverLocalRegionExports(
+            std::span<const std::string> region,
+            const std::string &terminal) const;
+
+        /**
+         * @brief Return the capture policy appropriate for local region contraction under this graph's envelope.
+         * @return @ref LocalRegionCapturePolicy::HeterogeneousTicketLocal when the graph uses a
+         *         heterogeneous ticket envelope, @ref LocalRegionCapturePolicy::WaveAnnotatedLocal when
+         *         it uses a single device-owned timeline transaction, otherwise @ref LocalRegionCapturePolicy::Unannotated.
+         */
+        [[nodiscard]] LocalRegionCapturePolicy defaultLocalRegionCapturePolicy() const noexcept
+        {
+            if (requiresHeterogeneousTicketSegmentation(native_capture_envelope_))
+                return LocalRegionCapturePolicy::HeterogeneousTicketLocal;
+            if (requiresSingleNativeExecutable(native_capture_envelope_))
+                return LocalRegionCapturePolicy::WaveAnnotatedLocal;
+            return LocalRegionCapturePolicy::Unannotated;
+        }
+
+        /**
+         * @brief Validate structural DAG and typed-dependency invariants across the entire graph.
+         * @throws std::logic_error On missing dependency targets, self-loops, cycles, misaligned
+         *         dependency metadata, invalid host-submission edges, or ticket-unit contracts
+         *         outside a heterogeneous ticket envelope.
+         */
+        void validateDeclarativeInvariants() const;
 
         /**
          * @brief Name the whole native transaction without enabling internal segmentation.
@@ -750,6 +941,18 @@ namespace llaminar2
             return executable_memory_class_;
         }
 
+        /** @brief Declare the Layer-2 compute-node budget policy for this model graph. */
+        void setComputeNodeBudgetMode(GraphComputeNodeBudgetMode mode) noexcept
+        {
+            compute_node_budget_mode_ = mode;
+        }
+
+        /** @return Typed Layer-2 compute-node budget policy for this graph. */
+        [[nodiscard]] GraphComputeNodeBudgetMode computeNodeBudgetMode() const noexcept
+        {
+            return compute_node_budget_mode_;
+        }
+
         /**
          * @brief Get the terminal node name
          *
@@ -810,6 +1013,8 @@ namespace llaminar2
         uint64_t topology_generation_ = 1;               ///< Monotonic captured-topology identity; zero is never published.
         GPUGraphExecutableClass executable_memory_class_ =
             GPUGraphExecutableClass::General; ///< Admission/capture shape, preserved across request reset.
+        GraphComputeNodeBudgetMode compute_node_budget_mode_ =
+            GraphComputeNodeBudgetMode::PersistentMegakernelPerLayer; ///< Default fail-closed Layer-2 budget policy.
         ExecutionPurpose purpose_=ExecutionPurpose::Executable; ///< Monotone non-executable purpose; moves/merges preserve it.
         std::shared_ptr<const IRetainedGraphParticipantSourcePlan> participant_source_plan_;
         std::shared_ptr<IRetainedGraphStorageBoundary> storage_boundary_;
@@ -817,6 +1022,10 @@ namespace llaminar2
         std::uint64_t read_ahead_phase_identity_=0; ///< Typed phase and selected implementation, independent of M.
         std::optional<RetainedGraphParticipantAuxiliaryRange> participant_auxiliary_range_; ///< Immutable same-parent finite body, never live cache state.
         std::optional<GraphReadAheadBranch> read_ahead_branch_; ///< Immutable native stream/event topology. ///< Explicit retained native I/O lane.
+        std::vector<GraphConcurrentSideBranch> concurrent_side_branches_; ///< Declarative two-lane overlap branches.
+        std::unordered_set<std::string> concurrent_side_producers_;       ///< Fast lookup of side-lane producer nodes.
+        void* concurrent_side_primary_stream_ = nullptr;                  ///< Bound primary capture stream when active.
+        void* concurrent_side_stream_ = nullptr;                          ///< Bound side stream owned by GraphSegmentCache.
         std::optional<RetainedGraphParticipantDefinitionDomain> participant_definition_domain_;
         std::vector<std::shared_ptr<const RetainedGraphParticipantPreparationStream>> participant_source_variants_;
     };

@@ -18,10 +18,13 @@
 #include "config/OrchestrationConfigDocument.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <omp.h>
 #include <exception>
 
@@ -244,11 +247,95 @@ namespace llaminar2
         }
     }
 
+    std::optional<std::size_t> planningSelectRelativeFrontier(
+        std::span<const PlanningFrontierRecord> rows, PlanningFrontierBandPolicy band)
+    {
+        if (band.den == 0u || band.num > std::numeric_limits<std::uint64_t>::max() - band.den)
+            throw std::invalid_argument("Relative frontier band requires positive denominator without overflow");
+        if (rows.empty()) return std::nullopt;
+        using Wide = long double;
+        using Limits = std::numeric_limits<Wide>;
+        static_assert(std::numeric_limits<double>::is_iec559 &&
+                      std::numeric_limits<double>::digits == 53 &&
+                      Limits::radix == 2 && Limits::digits >= 61 &&
+                      Limits::max_exponent >= 1032 && Limits::min_exponent <= -1021);
+        Wide cutoff = Limits::max();
+        for (const auto &r : rows)
+        {
+            if (!std::isfinite(r.estimate) || r.estimate <= 0.0)
+                throw std::invalid_argument("Frontier record requires finite positive estimate");
+            const Wide hi = static_cast<Wide>(band.den + band.num) * static_cast<Wide>(r.estimate);
+            cutoff = std::min(cutoff, hi);
+        }
+        const PlanningFrontierRecord *best = nullptr;
+        for (const auto &r : rows)
+        {
+            const Wide lo = static_cast<Wide>(band.den) * static_cast<Wide>(r.estimate);
+            if (lo > cutoff) continue;
+            if (!best ||
+                r.quality_key > best->quality_key ||
+                (r.quality_key == best->quality_key && r.estimate < best->estimate) ||
+                (r.quality_key == best->quality_key && r.estimate == best->estimate && r.canonical_id < best->canonical_id))
+            {
+                best = &r;
+            }
+        }
+        return best ? std::optional<std::size_t>{best->canonical_id} : std::nullopt;
+    }
+
+    std::optional<std::size_t> planningSelectIntervalFrontier(
+        std::span<const PlanningFrontierRecord> rows)
+    {
+        if (rows.empty()) return std::nullopt;
+        double min_upper = std::numeric_limits<double>::infinity();
+        for (const auto &r : rows)
+        {
+            if (!std::isfinite(r.lower_bound) || !std::isfinite(r.upper_bound) ||
+                !std::isfinite(r.estimate) || r.lower_bound > r.upper_bound)
+                throw std::invalid_argument("Interval frontier record requires finite bounds with lower <= upper");
+            min_upper = std::min(min_upper, r.upper_bound);
+        }
+        const PlanningFrontierRecord *best = nullptr;
+        for (const auto &r : rows)
+        {
+            if (r.lower_bound > min_upper) continue;
+            if (!best ||
+                r.quality_key > best->quality_key ||
+                (r.quality_key == best->quality_key && r.estimate < best->estimate) ||
+                (r.quality_key == best->quality_key && r.estimate == best->estimate && r.canonical_id < best->canonical_id))
+            {
+                best = &r;
+            }
+        }
+        return best ? std::optional<std::size_t>{best->canonical_id} : std::nullopt;
+    }
+
     SelectedAutomaticOrchestration AutomaticOrchestrationPlanner::select(const OrchestrationConfig &request,
         const PlanningModelSource &source, const ClusterInventory &inventory,
         const OrchestrationCandidateMemoryPolicy &memory, const OrchestrationPlanningWorkload &workload,
         const Evaluate &evaluate, const CapacityRejected &rejected)
     {
+        return select(request, source, inventory, memory, workload, evaluate,
+            PlanningFrontierBandPolicy{2u, 199u}, rejected);
+    }
+
+    SelectedAutomaticOrchestration AutomaticOrchestrationPlanner::selectWithFrontierTolerance(
+        const OrchestrationConfig &request,
+        const PlanningModelSource &source, const ClusterInventory &inventory,
+        const OrchestrationCandidateMemoryPolicy &memory, const OrchestrationPlanningWorkload &workload,
+        const Evaluate &evaluate, PlanningFrontierBandPolicy band, const CapacityRejected &rejected)
+    {
+        return select(request, source, inventory, memory, workload, evaluate, band, rejected);
+    }
+
+    SelectedAutomaticOrchestration AutomaticOrchestrationPlanner::select(
+        const OrchestrationConfig &request,
+        const PlanningModelSource &source, const ClusterInventory &inventory,
+        const OrchestrationCandidateMemoryPolicy &memory, const OrchestrationPlanningWorkload &workload,
+        const Evaluate &evaluate, PlanningFrontierBandPolicy band, const CapacityRejected &rejected)
+    {
+        if (band.den == 0u || band.num > std::numeric_limits<std::uint64_t>::max() - band.den)
+            throw std::invalid_argument("Automatic selection requires a valid rational frontier tolerance");
         const auto intent = resolveOrchestrationIntent(request);
         const auto *automatic = std::get_if<AutomaticOrchestrationRequest>(&intent);
         if (!automatic || !evaluate)
@@ -258,6 +345,24 @@ namespace llaminar2
         workload.requireFitsContext(request.max_seq_len);
         if (automatic->options().workload && *automatic->options().workload != workload)
             throw std::invalid_argument("Automatic planning objective conflicts with the configured workload hint");
+
+        using Wide = long double;
+        using Limits = std::numeric_limits<Wide>;
+        static_assert(std::numeric_limits<double>::is_iec559 &&
+                      std::numeric_limits<double>::digits == 53 &&
+                      Limits::radix == 2 && Limits::digits >= 61 &&
+                      Limits::max_exponent >= 1032 && Limits::min_exponent <= -1021);
+        struct FrontierRow
+        {
+            PricedCandidate priced;
+            Wide test;
+        };
+        std::vector<FrontierRow> rows;
+        Wide cutoff = Limits::max();
+        const auto band_bounds = [band](const PricedCandidate &x) {
+            const Wide t = static_cast<Wide>(x.cost.requestSeconds());
+            return std::pair{static_cast<Wide>(band.den) * t, static_cast<Wide>(band.den + band.num) * t};
+        };
 
         std::optional<PricedCandidate> best;
         OrchestrationSelectionCounts counts;
@@ -292,39 +397,15 @@ namespace llaminar2
                 throw std::invalid_argument("Automatic candidate cost describes a different workload");
             ++counts.evaluated;
             LOG_DEBUG(candidateCostDiagnostic(*candidate, cost, counts.evaluated));
-            bool prefer = !best || cost.requestSeconds() < best->cost.requestSeconds();
-            if (best && cost.requestSeconds() == best->cost.requestSeconds())
-            {
-                const int hints = hintMatches(*candidate, automatic->options());
-                const int best_hints = hintMatches(best->candidate, automatic->options());
-                // Explicit user preferences still break equal-cost ties first.
-                // Otherwise choose the narrower execution footprint. In
-                // particular, zero-link single-device execution wins an exact
-                // tie against local TP, even though both use one MPI process.
-                const auto endpoints = computeEndpoints(*candidate);
-                const auto best_endpoints = computeEndpoints(best->candidate);
-                // Containing-group communication proxies can tie across very
-                // different physical partitions. Prefer observed mutual cliques
-                // and shorter original PCI paths only after admitted measured
-                // cost, explicit hints and footprint tie. Never discard a
-                // valid no-P2P native candidate or override a better cost.
-                if (hints != best_hints) prefer = hints > best_hints;
-                else if (endpoints != best_endpoints) prefer = endpoints < best_endpoints;
-                else {
-                    const auto peers=peerQuality(*candidate);
-                    const auto best_peers=peerQuality(best->candidate);
-                    const auto identities=peerIdentities(*candidate);
-                    const auto best_identities=peerIdentities(best->candidate);
-                    if (peers != best_peers) prefer = peers > best_peers;
-                    else if (identities != best_identities) prefer = identities < best_identities;
-                    else prefer = serializeOrchestrationConfig(candidate->config()) <
-                        serializeOrchestrationConfig(best->candidate.config());
-                }
-            }
-            if (prefer)
-            {
-                best = PricedCandidate{std::move(*candidate), std::move(cost)};
-            }
+            // Pass 1 (Track 87): freeze running minimum upper cutoff across all batches;
+            // candidates already outside the frozen cutoff cannot re-enter later.
+            PricedCandidate priced{std::move(*candidate), std::move(cost)};
+            const auto [lo, hi] = band_bounds(priced);
+            if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+                throw std::invalid_argument("Invalid planner frontier bounds");
+            cutoff = std::min(cutoff, hi);
+            if (lo <= cutoff)
+                rows.push_back({std::move(priced), lo});
         };
         const auto flush=[&] {
             if(batch.empty())return;
@@ -396,6 +477,35 @@ namespace llaminar2
         if(failure)std::rethrow_exception(failure);
         if (counts.proposed == 0)
             throw std::invalid_argument("No observed topology satisfies the automatic planning constraints");
+        // Pass 2 (Track 87): maximize strict-total-order key over the frozen relative frontier F_delta.
+        // Topology/preference quality (hints, narrower endpoints, observed peer clique/PCIe locality)
+        // takes precedence inside the noise band; equal-quality finalists pick the lower cost first,
+        // then canonical physical identity / serialized config / strategy / discovery ranks.
+        const auto better = [&](const PricedCandidate &x, const PricedCandidate &y) {
+            const auto &a = x.candidate;
+            const auto &b = y.candidate;
+            const auto &options = automatic->options();
+            const int ha = hintMatches(a, options), hb = hintMatches(b, options);
+            if (ha != hb) return ha > hb;
+            const auto na = computeEndpoints(a), nb = computeEndpoints(b);
+            if (na != nb) return na < nb;
+            const auto qa = peerQuality(a), qb = peerQuality(b);
+            if (qa != qb) return qa > qb;
+            const double ta = x.cost.requestSeconds(), tb = y.cost.requestSeconds();
+            if (ta != tb) return ta < tb;
+            const auto ia = peerIdentities(a), ib = peerIdentities(b);
+            if (ia != ib) return ia < ib;
+            const auto ca = serializeOrchestrationConfig(a.config());
+            const auto cb = serializeOrchestrationConfig(b.config());
+            if (ca != cb) return ca < cb;
+            if (a.strategy() != b.strategy()) return a.strategy() < b.strategy();
+            return a.membership().discoveryRanks() < b.membership().discoveryRanks();
+        };
+        for (auto &row : rows)
+        {
+            if (row.test <= cutoff && (!best || better(row.priced, *best)))
+                best.emplace(std::move(row.priced));
+        }
         if (!best)
             throw PhysicalMemoryCapacityExhausted("No automatic candidate fits the complete physical admission: " + last_capacity_error);
         reportPeerGroups(best->candidate);

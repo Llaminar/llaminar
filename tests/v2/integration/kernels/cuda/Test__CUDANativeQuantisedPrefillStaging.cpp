@@ -19,7 +19,9 @@
  * including padded tiles, odd K halves, and every staging schedule.
  */
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedGemvDispatchHeuristic.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedPrefillDiagnostics.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedPrefillHostPolicy.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 #include <cuda_runtime.h>
@@ -678,4 +680,146 @@ TEST(CUDANativeQuantisedPrefillStaging, StagingControlRejectsInvalidAndIsThreadL
     for (auto &worker : workers) worker.join();
     for (bool outcome : outcomes) EXPECT_TRUE(outcome);
     EXPECT_EQ(cudaNativeQuantisedPrefill_getStagingSchedule(), original);
+}
+
+/**
+ * @test Track 37 Bug #1: Q2_0 (CB=26) dense prefill must ignore Q4_0-exclusive BK256
+ *       overlay records (e.g. M=512, N=12288, K=5120) instead of failing with Invalid,
+ *       and produce exact analytic results inside a captured CUDA graph.
+ */
+TEST(CUDANativeQuantisedPrefillStaging, Q2_0DensePrefillSkipsQ4_0BK256OverlayAndComputesExactResult)
+{
+    llaminar2::initializeCUDAHardwareMetadata();
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    constexpr uint8_t kQ2_0 = llaminar2::kNativeQuantisedQ2_0Codebook;
+    const uint8_t kQ4_0 = llaminar2::nativeQuantisedPolicyCodebook(kQ2_0);
+    constexpr int N = 12288, K = 5120;
+
+    // Host policy sweep across all production M buckets at N=12288, K=5120:
+    // Q2_0 (8B payload) must never return Invalid and must never inherit
+    // Q4_0-only BK256 or 16B/20B-only async staging schedules.
+    constexpr int kTestMs[] = {
+        64, 128, 256, 384, 448, 512, 544, 576, 600, 608, 640, 672,
+        704, 736, 768, 1024, 1280, 1536, 2048, 2560, 3072, 4096};
+    for (int testM : kTestMs)
+    {
+        llaminar2::cuda::generated::CUDADensePrefillOverlayConfig q4Cfg{}, q2Cfg{};
+        const auto q4Status = llaminar2::cuda::prefill_host::selectDensePrefillOverlay(kQ4_0, testM, N, K, q4Cfg);
+        const auto q2Status = llaminar2::cuda::prefill_host::selectDensePrefillOverlay(kQ2_0, testM, N, K, q2Cfg);
+        EXPECT_NE(q2Status, llaminar2::cuda::prefill_host::DensePrefillOverlayStatus::Invalid)
+            << "M=" << testM;
+        if (q2Status == llaminar2::cuda::prefill_host::DensePrefillOverlayStatus::Selected)
+        {
+            EXPECT_FALSE(q2Cfg.bk256) << "M=" << testM;
+            EXPECT_EQ(q2Cfg.staging, llaminar2::cuda::prefill::PrefillStagingSchedule::RegisterDecode)
+                << "M=" << testM;
+        }
+        if (q4Status == llaminar2::cuda::prefill_host::DensePrefillOverlayStatus::Selected &&
+            (q4Cfg.bk256 || q4Cfg.staging != llaminar2::cuda::prefill::PrefillStagingSchedule::RegisterDecode))
+        {
+            EXPECT_EQ(q2Status, llaminar2::cuda::prefill_host::DensePrefillOverlayStatus::NotSelected)
+                << "M=" << testM;
+        }
+    }
+
+    // End-to-end captured GPU launches on BOTH Q4_0-incompatible witness buckets:
+    //   - M=512 (Q4_0 AsyncAllOperands cell)
+    //   - M=544 (Q4_0 BK256 cell)
+    // Q2_0 packs 32 weights per 8 payload bytes (q - 1 in {-1, 0, +1, +2}); byte 0xAA has every
+    // 2-bit code q=2 -> decoded weight = +1. With FP16 scale 1.0, INT8 act 1, and act_scale 1.0,
+    // every element of C[M, N] is exactly K = 5120.0f.
+    constexpr int kMaxM = 544;
+    const std::size_t blocks = std::size_t(N) * std::size_t(K / 32);
+    const std::size_t max_elements = std::size_t(kMaxM) * std::size_t(K);
+    const std::size_t max_outputs = std::size_t(kMaxM) * std::size_t(N);
+    Buffer<uint8_t> payload(blocks * 8u);
+    Buffer<uint16_t> scales(blocks);
+    Buffer<int8_t> activation(max_elements);
+    Buffer<float> activation_scales(max_elements / 32u);
+    Buffer<float> output(max_outputs + 8u);
+    std::unique_ptr<CUDAPrefillContext, decltype(&cudaPrefillContext_destroy)>
+        context(cudaPrefillContext_create(0), cudaPrefillContext_destroy);
+    ASSERT_NE(context, nullptr);
+
+    Session session;
+    check(cudaMemsetAsync(payload.data, 0xAA, payload.count, session.stream));
+    const std::vector<uint16_t> host_scales(scales.count, 0x3c00u);
+    scales.upload(host_scales, session.stream);
+    check(cudaMemsetAsync(activation.data, 1, activation.count, session.stream));
+    const std::vector<float> host_act_scales(activation_scales.count, 1.0f);
+    activation_scales.upload(host_act_scales, session.stream);
+    check(cudaStreamSynchronize(session.stream));
+
+    constexpr int kWitnessMs[2] = {512, 544};
+    for (int wi = 0; wi < 2; ++wi)
+    {
+        const int M = kWitnessMs[wi];
+        const std::size_t outputs = std::size_t(M) * std::size_t(N);
+        check(cudaStreamBeginCapture(session.stream, cudaStreamCaptureModeThreadLocal));
+        const bool launched = cudaNativeQuantisedPrefill_fp32_withPolicy(
+            activation.data, payload.data,
+            ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{scales.data, nullptr, nullptr, 0},
+            output.data, activation_scales.data, nullptr, M, N, K,
+            1.0f, 0.0f, nullptr, nullptr, kQ2_0, kQ4_0,
+            0, session.stream, context.get());
+        const auto ended = cudaStreamEndCapture(session.stream, &session.graphs[wi]);
+        ASSERT_TRUE(launched) << "M=" << M;
+        check(ended);
+        check(cudaGraphInstantiate(&session.execs[wi], session.graphs[wi], nullptr, nullptr, 0));
+
+        check(cudaMemsetAsync(output.data, 0x7e, output.count * sizeof(float), session.stream));
+        check(cudaGraphLaunch(session.execs[wi], session.stream));
+        std::vector<float> host_out(outputs);
+        check(cudaMemcpyAsync(host_out.data(), output.data, outputs * sizeof(float), cudaMemcpyDeviceToHost, session.stream));
+        check(cudaStreamSynchronize(session.stream));
+        for (std::size_t i = 0; i < outputs; i += 997u)
+            ASSERT_FLOAT_EQ(host_out[i], float(K)) << "M=" << M << " idx=" << i;
+        ASSERT_FLOAT_EQ(host_out[0], float(K)) << "M=" << M;
+        ASSERT_FLOAT_EQ(host_out[outputs - 1u], float(K)) << "M=" << M;
+    }
+}
+
+/**
+ * @test Track 37 Bug #2: Captured and eager grouped verifier dispatch must be monotonic
+ *       across M=15 -> M=16 (never flipping back from TensorCoreMma16 to Dp4aRows at M=16).
+ */
+TEST(CUDANativeQuantisedPrefillStaging, GroupedVerifierDispatchMonotonicM15ToM16)
+{
+    using namespace llaminar2::cuda::native_quantised_dispatch;
+    struct Shape { uint8_t cb; bool captured; int n; int k; };
+    const Shape witnesses[] = {
+        {19, true,  3584, 18944},
+        {19, true,  4096, 12288},
+        {19, true,  5120,  5120},
+        {19, true,  5120, 13824},
+        {19, true, 10240,  5120},
+        {19, true, 12288,  4096},
+        {19, true, 13824,  5120},
+        {19, true, 27648,  5120},
+        {19, false, 3072,  8192},
+        {19, false, 5120,  5120},
+        {0,  false, 1024,  3072},
+        {6,  false, 1024,  5120},
+        {9,  false, 2560,  2048},
+        {11, false, 1024,  5120},
+        {12, true,    48,  5120},
+        {14, true,    32,  4096},
+        {15, false, 1024,  3072},
+        {17, false, 1024,  3072},
+    };
+    for (const auto &w : witnesses)
+    {
+        GeneratedGroupedTuning t15{}, t16{};
+        ASSERT_TRUE(selectGeneratedGroupedTuningByCodebook(w.cb, w.captured, 15, w.n, w.k, t15))
+            << "cb=" << int(w.cb) << " cap=" << w.captured << " " << w.n << "x" << w.k;
+        ASSERT_TRUE(selectGeneratedGroupedTuningByCodebook(w.cb, w.captured, 16, w.n, w.k, t16))
+            << "cb=" << int(w.cb) << " cap=" << w.captured << " " << w.n << "x" << w.k;
+        if (t15.kernel == GeneratedGroupedKernel::TensorCoreMma16)
+        {
+            EXPECT_EQ(t16.kernel, GeneratedGroupedKernel::TensorCoreMma16)
+                << "Non-monotonic M15->M16 flip on cb=" << int(w.cb) << " cap=" << w.captured
+                << " " << w.n << "x" << w.k;
+            EXPECT_EQ(t16.grouped_rows, 16);
+        }
+    }
 }

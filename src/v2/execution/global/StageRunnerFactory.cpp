@@ -208,10 +208,23 @@ namespace llaminar2
 
         // Ownership moves into RankOrchestrator. Stage diagnostics query that
         // live owner instead of allocating another collective for bookkeeping.
-        auto runner_ctx = TPContextFactory::createLocal(
-            action.devices,
-            action.tp_weights,
-            action.backend);
+        std::unique_ptr<ILocalTPContext> runner_ctx;
+        if (ctx.precreated_local_tp_contexts)
+        {
+            if (auto it = ctx.precreated_local_tp_contexts->find(action.stage_id);
+                it != ctx.precreated_local_tp_contexts->end())
+            {
+                runner_ctx = std::move(it->second);
+                ctx.precreated_local_tp_contexts->erase(it);
+            }
+        }
+        if (!runner_ctx)
+        {
+            runner_ctx = TPContextFactory::createLocal(
+                action.devices,
+                action.tp_weights,
+                action.backend);
+        }
 
         if (!runner_ctx)
         {

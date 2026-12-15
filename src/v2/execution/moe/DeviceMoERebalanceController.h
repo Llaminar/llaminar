@@ -1540,6 +1540,9 @@ namespace llaminar2
         case kNativeQuantisedMXFP4Codebook:
             payload_bytes_per_block = 16;
             return true;
+        case kNativeQuantisedQ2_0Codebook:
+            payload_bytes_per_block = 8;
+            return true;
         case kNativeQuantisedIQ4XSSourceScaleCodebook:
             // Physical secondary presence: raw source coefficient, not a minimum.
             payload_bytes_per_block = 16;

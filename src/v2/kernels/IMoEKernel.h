@@ -1530,7 +1530,9 @@ namespace llaminar2
          * sequence. When @p canonical_route_contributions is supplied, it is
          * the sole publication target; @p output belongs to the later
          * canonical reducer and may be absent. A declared dual-publication
-         * policy requires both destinations. The
+         * policy requires both destinations. When an intermediate-shard
+         * cohort owns the router multiply, each participant publishes raw
+         * expert rows and the cohort applies the original factors once. The
          * default returns false so existing backends keep the established
          * gate/up plus down path.
          */
@@ -1545,7 +1547,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr)
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection)
         {
             (void)runtime_layer;
             (void)input;
@@ -1557,6 +1560,7 @@ namespace llaminar2
             (void)intermediate;
             (void)descriptor_source;
             (void)canonical_route_contributions;
+            (void)weighting;
             return false;
         }
 
@@ -1916,6 +1920,23 @@ namespace llaminar2
          * heterogeneous return stages later in the captured graph.
          */
         virtual bool foldNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption)
+        {
+            (void)launch;
+            (void)consumption;
+            return false;
+        }
+
+        /**
+         * @brief Acquire, validate, directly fold, and acknowledge single-row
+         *        node-local canonical peer routes in one graph node.
+         *
+         * Preserves exact protocol validation, deterministic route order, and
+         * system-release acknowledgement while avoiding intermediate staging
+         * VRAM traffic and multi-kernel PCIe control round trips.
+         */
+        virtual bool consumeSingleRowNodeLocalCanonicalRoutes(
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption)
         {
@@ -3136,6 +3157,53 @@ namespace llaminar2
         {
             (void)launch;
             (void)runtime_layer;
+            (void)accepted_state_counts_device;
+            (void)publication_ok_flags_device;
+            (void)request_count;
+            (void)rows_per_request;
+            (void)total_rows;
+            (void)num_experts;
+            (void)top_k;
+            return false;
+        }
+
+        /**
+         * @brief Commit accepted grouped-verifier rows across a contiguous layer range in one launch.
+         *
+         * All @p layer_count entries starting at @p runtime_layers with byte stride
+         * @p layer_stride_bytes execute concurrently in a single 2D launch so
+         * accepted-state publication avoids per-layer launch serialization.
+         *
+         * @param launch Explicit producer stream and persistent workspace.
+         * @param runtime_layers First contiguous device-resident per-layer runtime.
+         * @param layer_count Number of contiguous layers to commit (>= 1).
+         * @param layer_stride_bytes Byte stride between consecutive layer runtimes.
+         * @param accepted_state_counts_device Per-request committed row counts.
+         * @param publication_ok_flags_device Per-request metadata validity flags.
+         * @param request_count Number of active request rows.
+         * @param rows_per_request Physical padded verifier rows per request.
+         * @param total_rows Total physical rows represented by routing scratch.
+         * @param num_experts Number of routed experts per layer.
+         * @param top_k Number of route slots per physical row.
+         * @return true when the batched commit kernel was enqueued successfully.
+         */
+        virtual bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k)
+        {
+            (void)launch;
+            (void)runtime_layers;
+            (void)layer_count;
+            (void)layer_stride_bytes;
             (void)accepted_state_counts_device;
             (void)publication_ok_flags_device;
             (void)request_count;

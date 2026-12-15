@@ -1876,13 +1876,6 @@ class BenchmarkPolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload,allow_focused_diagnostic=True)
         bad=copy.deepcopy(panel);bad.update(mode='local_paired_canonical_accuracy',passed=True)
         with self.assertRaises(ValueError):benchmark.declared_panel_eligibility(bad,'Exact',record,workload)
-        import model_kld_canary
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(panel,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
-        spoofed=copy.deepcopy(panel);spoofed.update(schema=1,passed=True,source_revision='fixture',image={},
-            corpus_manifest_digest='fixture',cpu_isa='AVX512',diagnostic_only=False,full_preflight=True)
-        with self.assertRaises(ValueError):model_kld_canary.validate_report(spoofed,source_revision='fixture',image={},
-            cpu_isa='AVX512',corpus_manifest_digest='fixture')
 
     def _assert_declared_focused_scope_reuses_complete_row_and_original_pilot_evaluator(self):
         """Actual tiny scored rows exercise original evaluator negatives, not a replacement scorer."""
@@ -4822,7 +4815,7 @@ class ImageIdentityTests(unittest.TestCase):
 
     def test_cloud_cache_is_isa_scoped_and_has_one_export_owner(self):
         """Cloud cache exports never collide with another ISA or an ARC cache."""
-        registry = "ghcr.io/llaminar/llaminar:build-cache-develop"
+        registry = "ghcr.io/llaminar/llaminar:build-cache-master"
         with patch.dict(pipeline.os.environ, {pipeline.DOCKER_BUILD_CACHE_IMAGE_ENV: registry}, clear=True):
             for isa in pipeline.SHIPPING_ISAS:
                 for role in pipeline.ImageRole:
@@ -4839,7 +4832,7 @@ class ImageIdentityTests(unittest.TestCase):
 
     def test_cloud_pr_cache_import_cannot_export(self):
         """Every PR image role can reuse layers without writing publication caches."""
-        registry = "ghcr.io/llaminar/llaminar:build-cache-develop"
+        registry = "ghcr.io/llaminar/llaminar:build-cache-master"
         environment = {pipeline.DOCKER_BUILD_CACHE_IMAGE_ENV: registry,
                        pipeline.DOCKER_BUILD_CACHE_ACCESS_ENV: "import-only"}
         with patch.dict(pipeline.os.environ, environment, clear=True):
@@ -5791,7 +5784,7 @@ class InfrastructureTests(unittest.TestCase):
     def test_arm64_runtime_wrapper_preserves_admitted_context_and_registry_cache(self):
         """Follow the actual build wrapper's ARM64 publication command planning."""
         context = "toolchain=oci-layout:///tmp/neon@sha256:" + "a" * 64
-        registry = "type=registry,ref=ghcr.io/llaminar/llaminar:build-cache-develop-neon"
+        registry = "type=registry,ref=ghcr.io/llaminar/llaminar:build-cache-master-neon"
         export = registry + ",mode=max,image-manifest=true,oci-mediatypes=true"
         # The installed x86 test runner exports its own build flags. The ARM64
         # publication command runs on a separate host with wrapper defaults.
@@ -5822,7 +5815,7 @@ class InfrastructureTests(unittest.TestCase):
             def git(*args, input=None):
                 return subprocess.check_output(["git", *args], cwd=root, text=True,
                                                input=input, stderr=subprocess.DEVNULL).strip()
-            git("init", "-b", "develop")
+            git("init", "-b", "master")
             git("init", "--bare", str(remote))
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
@@ -5833,7 +5826,7 @@ class InfrastructureTests(unittest.TestCase):
             git("commit", "-m", "source")
             revision = git("rev-parse", "HEAD")
             git("remote", "add", "origin", str(remote))
-            git("push", "origin", "develop")
+            git("push", "origin", "master")
             result = root / "reports"
             result.mkdir()
             source = {"revision": revision, "tree": git("rev-parse", "HEAD^{tree}"), "dirty": False}
@@ -5845,7 +5838,7 @@ class InfrastructureTests(unittest.TestCase):
                     subprocess.run(argv, check=True, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, **kwargs)
             env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
-                   "GITHUB_REF": "refs/heads/develop", "GITHUB_SHA": revision}
+                   "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": revision}
             with patch.object(pipeline, "ROOT", root), patch.dict(pipeline.os.environ, env), \
                  patch.object(pipeline, "run", side_effect=command), \
                  patch.object(pipeline, "image_identity", side_effect=lambda tag: next(
@@ -5855,7 +5848,7 @@ class InfrastructureTests(unittest.TestCase):
             commit = publication["result_commit"]
             self.assertEqual(git("rev-parse", "HEAD"), revision)
             self.assertEqual(git("rev-parse", commit + "^"), revision)
-            self.assertEqual(git("ls-remote", "origin", "refs/heads/develop").split()[0], commit)
+            self.assertEqual(git("ls-remote", "origin", "refs/heads/master").split()[0], commit)
             changed = git("diff-tree", "--no-commit-id", "--name-only", "-r", commit).splitlines()
             self.assertTrue(changed)
             self.assertEqual(len(changed), 3)
@@ -5871,9 +5864,9 @@ class InfrastructureTests(unittest.TestCase):
             source = {"revision": "revision", "tree": "tree", "dirty": False}
             finals = certified_variants(root, source, base)
             env = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push",
-                   "GITHUB_REF": "refs/heads/develop", "GITHUB_SHA": "revision"}
+                   "GITHUB_REF": "refs/heads/master", "GITHUB_SHA": "revision"}
             with patch.object(pipeline, "ROOT", root), patch.dict(pipeline.os.environ, env), \
-                 patch.object(pipeline.subprocess, "check_output", return_value="revision\trefs/heads/develop\n"), \
+                 patch.object(pipeline.subprocess, "check_output", return_value="revision\trefs/heads/master\n"), \
                  patch.object(pipeline.subprocess, "run"), \
                  patch.object(pipeline, "image_identity", side_effect=lambda tag: next(
                      final for final in finals.values() if final["tag"] == tag)), \
@@ -6435,26 +6428,26 @@ class InfrastructureTests(unittest.TestCase):
         self.assertNotIn('--cuda-driver-required', harness)
         self.assertIn('if docker_args_need_cuda "${args_ref[@]}"; then', harness)
 
-    def test_develop_workflow_has_only_the_isa_build_axis_and_no_certification_drivers(self):
+    def test_master_workflow_has_only_the_isa_build_axis_and_no_certification_drivers(self):
         workflow_dir = ROOT / ".github/workflows"
-        workflow = "\n".join((workflow_dir / name).read_text() for name in ("ci.yml", "develop-image-isa.yml"))
-        self.assertIn("scripts/ci/run_develop_image_gate.py", workflow)
+        workflow = "\n".join((workflow_dir / name).read_text() for name in ("ci.yml", "master-image-isa.yml"))
+        self.assertIn("scripts/ci/run_image_gate.py", workflow)
         self.assertNotIn("scripts/ci/run_production_pipeline.py", workflow)
         self.assertNotIn("run_benchmark_check.sh", workflow)
         self.assertNotIn("run_model_parity", workflow)
         self.assertNotIn("azure", workflow.lower())
         self.assertIn("cpu_isa: [AVX512, AVX2]", workflow)
-        self.assertIn("branches: [develop]", workflow)
+        self.assertIn("branches: [master]", workflow)
         self.assertIn("--publish-staged", workflow)
         self.assertIn("submodules: false", workflow)
         self.assertIn("lfs: false", workflow)
         self.assertIn("actions/upload-artifact@v4", workflow)
-        self.assertIn("parity-results/develop-image-gate/develop-image-gate.json", workflow)
-        self.assertIn("parity-results/develop-image-gate/**/build-timeline.jsonl", workflow)
+        self.assertIn("parity-results/image-gate/image-gate.json", workflow)
+        self.assertIn("parity-results/image-gate/**/build-timeline.jsonl", workflow)
         self.assertIn("--build-only", workflow)
-        self.assertIn("parity-results/develop-image-gate/publish.log", workflow)
-        self.assertNotIn("parity-results/develop-image-gate/**/prerequisites/**", workflow)
-        self.assertNotIn("path: parity-results/develop-image-gate\n", workflow)
+        self.assertIn("parity-results/image-gate/publish.log", workflow)
+        self.assertNotIn("parity-results/image-gate/**/prerequisites/**", workflow)
+        self.assertNotIn("path: parity-results/image-gate\n", workflow)
 
 
 if __name__ == "__main__":

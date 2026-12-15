@@ -745,7 +745,7 @@ TEST(Test__PackedWeightsSerialization, V9PublishesAllCanonicalCPUSources)
     using KernelFactory = llaminar::v2::kernels::KernelFactory;
     const auto &catalog = native_quantised_formats::kAllSourceFormats;
     const auto &fixtures = llaminar2::test::quantizedVerifierFormats();
-    ASSERT_EQ(catalog.size(), 22u);
+    ASSERT_EQ(catalog.size(), 23u);
     for (const auto &[name, format] : catalog)
     {
         SCOPED_TRACE(std::string(name));
@@ -999,7 +999,7 @@ TEST(Test__PackedWeightsSerialization, CPUPreparedBankAllocationAndArchiveReplay
         expectCanonicalCPUProjectionAllocation(*imported, *format);
 
         std::shared_ptr<ITensorGemm> legacy_imported;
-        if (packed->usesNibbleLUT())
+        if (packed->usesNibbleLUT() && format->payload_bytes == 16)
         {
             // The source's native packer is independent of CPU interleaving.
             constexpr int n = 64, k_blocks = 8, bytes = 16;

@@ -100,6 +100,11 @@ namespace
             EXPECT_TRUE(binding.valid());
             ++complete_operations;
             native_bindings.push_back(binding);
+            if (binding.skip_if_device_word_nonzero && *binding.skip_if_device_word_nonzero != 0)
+            {
+                calls.push_back({"skipped", stream, 0});
+                return true;
+            }
             calls.push_back({"acquire", stream, static_cast<size_t>(binding.message.bytes)});
             if (fail_boundary) return false;
             const bool counted = binding.extent_source != CapturedTransferExtentSource::FixedMessage;
@@ -157,6 +162,29 @@ namespace
                 const auto &entry = packet.entries[i];
                 if (!enqueueCapturedTransferChannel(entry.binding, entry.destination, entry.source, device, stream)) return false;
             }
+            return true;
+        }
+        /** @brief Observe one fused packed multi-field transfer (1 acquire/copy/publish RTT). */
+        bool enqueueCapturedTransferChannelPacked(const CapturedTransferPackedMessage &packet,
+            int, void *stream) override
+        {
+            EXPECT_TRUE(packet.valid());
+            ++complete_operations;
+            native_bindings.push_back(packet.binding);
+            calls.push_back({"acquire", stream, static_cast<size_t>(packet.binding.message.bytes)});
+            if (fail_boundary) return false;
+            calls.push_back({"packed_copy", stream, static_cast<size_t>(packet.binding.message.bytes)});
+            const bool producer = packet.binding.role == CapturedTransferEndpoint::Producer;
+            auto *mapped = static_cast<std::byte *>(packet.mapped_payload);
+            for (unsigned i = 0; i < packet.field_count; ++i)
+            {
+                const auto &f = packet.fields[i];
+                if (producer)
+                    std::memcpy(mapped + f.payload_offset, f.device_bytes, f.bytes);
+                else
+                    std::memcpy(f.device_bytes, mapped + f.payload_offset, f.bytes);
+            }
+            calls.push_back({"publish", stream, static_cast<size_t>(packet.binding.message.bytes)});
             return true;
         }
         /** @brief Fail a queued cold cursor initialization without manufacturing an event. */
@@ -1166,8 +1194,10 @@ namespace
             EXPECT_EQ(capturedTransferKernelPlan(bytes), CapturedTransferKernelPlan::SingleBlock);
         for (const auto bytes : {kCapturedTransferSingleBlockBytes + 1, std::numeric_limits<std::uint64_t>::max()})
             EXPECT_EQ(capturedTransferKernelPlan(bytes), CapturedTransferKernelPlan::ParallelCopy);
-        EXPECT_EQ(sizeof(CapturedTransferCursor), 40u);
-        EXPECT_EQ(CapturedTransferChannel::memoryFor(1024).cursor_bytes_per_device, 40u);
+        EXPECT_EQ(sizeof(CapturedTransferCursor), 296u);
+        EXPECT_EQ(CapturedTransferChannel::memoryFor(1024).cursor_bytes_per_device, 296u);
+        EXPECT_FALSE(capturedTransferUsesStripedPipeline(kCapturedTransferStripedMinBytes - 1u));
+        EXPECT_TRUE(capturedTransferUsesStripedPipeline(kCapturedTransferStripedMinBytes));
     }
 
     /** @test Batch capacity owns dispatch at both boundaries; individual controls stay unchanged. */
@@ -1183,8 +1213,8 @@ namespace
         EXPECT_EQ(capturedTransferKernelPlan(8193), CapturedTransferKernelPlan::ParallelCopy);
         EXPECT_EQ(capturedTransferKernelPlan(10240), CapturedTransferKernelPlan::ParallelCopy);
         EXPECT_EQ(capturedTransferKernelPlan(16384), CapturedTransferKernelPlan::ParallelCopy);
-        EXPECT_EQ(sizeof(CapturedTransferCursor), 40u);
-        EXPECT_EQ(CapturedTransferChannel::memoryFor(16384).cursor_bytes_per_device, 40u);
+        EXPECT_EQ(sizeof(CapturedTransferCursor), 296u);
+        EXPECT_EQ(CapturedTransferChannel::memoryFor(16384).cursor_bytes_per_device, 296u);
     }
 
     /** @test Actual cold readiness polling retains all original resources through repeated Pending. */
@@ -1852,6 +1882,8 @@ namespace
                     EXPECT_EQ(layout.message(field).bytes,
                         sizeof(int32_t) * (kind == Kind::Verifier && field < 2 ? size_t(rows) : 1u));
                 }
+                EXPECT_TRUE(keys.insert(layout.packedMessage().key).second);
+                EXPECT_EQ(layout.packedMessage().bytes, layout.totalElements() * sizeof(int32_t));
                 EXPECT_THROW(layout.message(count), std::out_of_range);
             }
         }
@@ -1875,9 +1907,9 @@ namespace
         {
             const auto producer = reverse ? DeviceId::rocm(1) : DeviceId::cuda(1);
             const auto consumer = reverse ? DeviceId::cuda(5) : DeviceId::rocm(5);
-            auto authority = admission(producer, consumer, 64);
+            auto authority = admission(producer, consumer, 256);
             auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), producer,
-                producer_stream, consumer, consumer_stream, 64);
+                producer_stream, consumer, consumer_stream, 256);
             MetadataCollective group;
             constexpr std::array ordinals{5, 1, 7, 2, 6, 3, 4, 0};
             std::vector<GlobalDeviceAddress> members;
@@ -1907,17 +1939,20 @@ namespace
                 backend.calls.clear(); backend.native_bindings.clear();
                 ASSERT_TRUE(receive.execute(&context));
                 const auto count = layout.fieldCount();
-                ASSERT_EQ(backend.calls.size(), (member == 0 ? 3 * count : 0) + (width > 1 ? count : 0));
-                for (size_t field = 0; member == 0 && field < count; ++field)
+                const bool packed = count > 1u;
+                // Multi-field schemas execute 1 packed transfer (1 RTT) instead of count serialized transfers!
+                ASSERT_EQ(backend.calls.size(), (member == 0 ? 3u : 0u) + (width > 1 ? count : 0u));
+                if (member == 0)
                 {
-                    EXPECT_EQ(backend.calls[3 * field].operation, "acquire");
-                    EXPECT_EQ(backend.calls[3 * field + 1].operation, "copy");
-                    EXPECT_EQ(backend.calls[3 * field + 2].operation, "publish");
-                    EXPECT_EQ(backend.calls[3 * field + 1].bytes, layout.message(field).bytes);
-                    EXPECT_EQ(backend.native_bindings[field].message.key, layout.message(field).key);
+                    const auto expected_msg = packed ? layout.packedMessage() : layout.message(0);
+                    EXPECT_EQ(backend.calls[0].operation, "acquire");
+                    EXPECT_EQ(backend.calls[1].operation, packed ? "packed_copy" : "copy");
+                    EXPECT_EQ(backend.calls[2].operation, "publish");
+                    EXPECT_EQ(backend.calls[1].bytes, expected_msg.bytes);
+                    EXPECT_EQ(backend.native_bindings[0].message.key, expected_msg.key);
                 }
                 for (size_t field = 0; width > 1 && field < count; ++field)
-                    EXPECT_EQ(backend.calls[(member == 0 ? 3 * count : 0) + field].operation, "metadata_broadcast");
+                    EXPECT_EQ(backend.calls[(member == 0 ? 3u : 0u) + field].operation, "metadata_broadcast");
                 for (const auto &call : backend.calls) EXPECT_EQ(call.stream, consumer_stream);
                 EXPECT_EQ(backend.getSyncCount(), 0u);
                 EXPECT_EQ(backend.getStreamSyncCount(), 0u);
@@ -1931,9 +1966,9 @@ namespace
     {
         using Layout = PipelineMetadataLayout;
         const Layout layout(Layout::Kind::Verifier, 16);
-        auto authority = admission(DeviceId::cuda(0), DeviceId::rocm(0), 64);
+        auto authority = admission(DeviceId::cuda(0), DeviceId::rocm(0), 256);
         auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), DeviceId::cuda(0),
-            producer_stream, DeviceId::rocm(0), consumer_stream, 64);
+            producer_stream, DeviceId::rocm(0), consumer_stream, 256);
         auto owner = std::make_shared<INT32Tensor>(std::vector<size_t>{128});
         owner->setBackendForTesting(&rocm);
         TransferEngine::prepareDeviceInput(owner.get(), DeviceId::rocm(0), consumer_stream);
@@ -2684,4 +2719,87 @@ TEST(PipelineActivationFanoutContract, OriginalBankBOMIncludesNoPayloadOrCapacit
     EXPECT_EQ(PipelineTransferMemory::fanoutHostBytes(), PipelineActivationFanout::hostBytes());
     EXPECT_EQ(PipelineActivationFanout::hostBytes(),
         TransferEngine::mappedHostRegionAllocationBytes(sizeof(PipelineActivationFanoutOperand)));
+}
+
+/** @test Conditional small producer skips acquire/publish when complete word != 0, leaving zero dangling epochs. */
+TEST_F(CapturedTransferChannelBindingTest, ConditionalSmallProducerSkipsWhenCompleteWordNonZero)
+{
+    cuda.record_allocation_owners = true;
+    rocm.record_allocation_owners = true;
+    const auto producer = DeviceId::cuda(0);
+    const auto consumer = DeviceId::rocm(0);
+    auto authority = admission(producer, consumer, 256);
+    auto channel = transfer.createCapturedTransferChannel(*authority, DeviceId::cpu(), producer,
+        producer_stream, consumer, consumer_stream, 256);
+
+    auto token_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{4});
+    token_tensor->setBackendForTesting(&cuda);
+    TransferEngine::prepareDeviceInput(token_tensor.get(), producer, producer_stream);
+    auto control_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{8});
+    control_tensor->setBackendForTesting(&cuda);
+    TransferEngine::prepareDeviceInput(control_tensor.get(), producer, producer_stream);
+    auto recv_tensor = std::make_shared<INT32Tensor>(std::vector<size_t>{4});
+    recv_tensor->setBackendForTesting(&rocm);
+    TransferEngine::prepareDeviceInput(recv_tensor.get(), consumer, consumer_stream);
+
+    const auto msg = PipelineMetadataLayout(PipelineMetadataLayout::Kind::NextToken, 1).message(0);
+    auto base_prod = transfer.bindCapturedTransfer(channel, CapturedTransferEndpoint::Producer, msg, token_tensor, 0);
+    auto cond_prod = transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, sizeof(std::int32_t) * 2);
+    auto cond_prod_alt = transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, sizeof(std::int32_t) * 3);
+    auto cons = transfer.bindCapturedTransfer(channel, CapturedTransferEndpoint::Consumer, msg, recv_tensor, 0);
+
+    EXPECT_TRUE(cond_prod.hasSkipPredicate());
+    EXPECT_FALSE(base_prod.hasSkipPredicate());
+    EXPECT_NE(cond_prod.captureIdentity(), base_prod.captureIdentity());
+    EXPECT_NE(cond_prod.captureIdentity(), cond_prod_alt.captureIdentity());
+
+    // Reject consumer role, double-binding, overlap with payload, out-of-bounds, and batch/packed.
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(cons, control_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(cond_prod, control_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, token_tensor, 0), std::invalid_argument);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, control_tensor, 1024), std::out_of_range);
+    EXPECT_THROW((void)transfer.bindConditionalCapturedTransfer(base_prod, recv_tensor, 0), std::invalid_argument);
+    const std::array<CapturedTransferBinding, 1> single{cond_prod};
+    EXPECT_THROW(transfer.enqueueCapturedTransferBatch(single, producer_stream), std::invalid_argument);
+    EXPECT_THROW(transfer.enqueueCapturedTransferPacked(single, msg, producer_stream), std::invalid_argument);
+
+    auto *tok = static_cast<std::int32_t *>(token_tensor->gpu_data_ptr());
+    auto *ctrl = static_cast<std::int32_t *>(control_tensor->gpu_data_ptr());
+    auto *dst = static_cast<std::int32_t *>(recv_tensor->gpu_data_ptr());
+
+    // When complete == 0: producer sends and consumer receives exact token.
+    tok[0] = 4242;
+    ctrl[2] = 0;
+    dst[0] = -1;
+    cuda.calls.clear();
+    rocm.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 3u);
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 3].operation, "acquire");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 2].operation, "copy");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 1].operation, "publish");
+    transfer.enqueueCapturedTransfer(cons, consumer_stream);
+    EXPECT_EQ(dst[0], 4242);
+
+    // When complete == 1 (terminal token / max_tokens == 1): producer skips cleanly with zero acquire/publish.
+    tok[0] = 9999;
+    ctrl[2] = 1;
+    cuda.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 1u);
+    EXPECT_EQ(cuda.calls.back().operation, "skipped");
+    for (const auto &c : cuda.calls)
+        EXPECT_TRUE(c.operation == "event" || c.operation == "skipped");
+
+    // Next request (complete == 0) immediately reuses the clean channel with no dangling epoch.
+    tok[0] = 7777;
+    ctrl[2] = 0;
+    cuda.calls.clear();
+    transfer.enqueueCapturedTransfer(cond_prod, producer_stream);
+    ASSERT_GE(cuda.calls.size(), 3u);
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 3].operation, "acquire");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 2].operation, "copy");
+    EXPECT_EQ(cuda.calls[cuda.calls.size() - 1].operation, "publish");
+    transfer.enqueueCapturedTransfer(cons, consumer_stream);
+    EXPECT_EQ(dst[0], 7777);
 }

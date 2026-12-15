@@ -247,6 +247,7 @@ namespace llaminar2
         config.ngram_lookup_schedule = runtime.ngram_lookup_schedule;
         config.ngram_table_placement = runtime.ngram_table_placement;
         config.retained_host_services = runtime.retained_host_services;
+        config.lm_head_shadow_screen_policy = runtime.lm_head_shadow_screen_policy;
         config.mtp = runtime.mtp;
         config.routed_expert_compute_policy = runtime.routed_expert_compute_policy;
         config.routed_expert_owner_order =

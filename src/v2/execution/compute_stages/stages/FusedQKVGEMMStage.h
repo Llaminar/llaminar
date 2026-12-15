@@ -109,6 +109,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets.
+            std::optional<DeviceRowRange> prefill_live_rows;
 
             // =================================================================
             // Phase 7: PreparedWeightRef for direct kernel resolution
@@ -124,6 +126,8 @@ namespace llaminar2
         };
 
         explicit FusedQKVGEMMStage(Params params);
+
+        const Params &getParams() const noexcept { return params_; }
 
         bool execute(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;

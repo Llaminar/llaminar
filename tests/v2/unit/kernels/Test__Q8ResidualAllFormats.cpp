@@ -186,7 +186,9 @@ TEST(Q8ResidualAllFormats, OriginalBlock32ActualPreparedStage) {
   for (const auto &format : test::quantizedVerifierFormats()) {
     if (format.source_is_superblock)
       continue;
-    test::q8_all_formats::proveCPU(format, 3, 5, 32, 1);
+    const int min_k =
+        format.source_codebook_id == kNativeQuantisedQ2_0Codebook ? 64 : 32;
+    test::q8_all_formats::proveCPU(format, 3, 5, min_k, 1);
     ASSERT_FALSE(::testing::Test::HasFailure());
   }
 }

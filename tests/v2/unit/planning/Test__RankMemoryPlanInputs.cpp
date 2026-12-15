@@ -750,10 +750,12 @@ TEST(RankMemoryPlanInputs, CapturedPipelineChannelsFollowDomainsNotDeviceOrdinal
             const auto &cfg = configs[i];
             EXPECT_FALSE(cfg.local_pipeline_backend);
             if (!leader) EXPECT_TRUE(cfg.captured_pipeline_boundaries.empty());
-            else EXPECT_EQ(cfg.captured_pipeline_boundaries, std::vector{source
-                ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain});
+            else EXPECT_EQ(cfg.captured_pipeline_boundaries, (std::vector{CapturedPipelineBoundary{
+                source ? PipelineBoundarySide::EarlierDomain : PipelineBoundarySide::LaterDomain,
+                source ? second : first}}));
             EXPECT_EQ(cfg.pipeline_native_activation_fanout, !source && width > 1);
-            EXPECT_EQ(cfg.associated_host_memory.has_value(), (source && leader) || (!source && width > 1));
+            const bool owns_channel_host = leader && cfg.device.is_cuda();
+            EXPECT_EQ(cfg.associated_host_memory.has_value(), owns_channel_host || (!source && width > 1));
         }
         // Remove only the new typed bank contribution to authenticate its exact
         // incremental physical quote. Channel/payload/graph geometry stays fixed.
@@ -1021,7 +1023,7 @@ TEST(RankMemoryPlanInputs, AdmittedAttentionDefaultsKeepMixedParticipantsAndCold
         EXPECT_EQ(copied.arithmetic, input.attention_arithmetic);
         EXPECT_EQ(copied.schedule, input.attention_phase_schedule);
         EXPECT_EQ(copied.arithmetic,
-                  input.device.is_rocm() ? A::TileFP16WithFP32Totals : A::FixedFP32);
+                  (input.device.is_rocm() || input.device.is_cuda()) ? A::TileFP16WithFP32Totals : A::FixedFP32);
     }
     auto duplicate = inputs;
     duplicate.push_back(inputs.back());

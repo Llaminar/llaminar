@@ -12,15 +12,19 @@
  */
 
 #include "CUDAMoEOverlayActivationPacketKernels.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 
 #include <cuda_runtime.h>
 
 #include "../../common/MoEOverlayActivationPacketDevice.inl"
 #include "../../common/MoEOverlayNativeInvocationDevice.inl"
 #include "../../common/MoEOverlayNodeLocalRouteExchangeDevice.inl"
+#include "backends/cuda/CUDAGraphCapture.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <stdexcept>
+#include <vector>
 
 namespace
 {
@@ -93,6 +97,203 @@ namespace
     }
 } // namespace
 
+namespace llaminar2::cuda_moe_packet
+{
+    namespace
+    {
+    using namespace moe_activation_packet_device;
+    constexpr unsigned kDispatchMetadataThreads = 32;
+    /**
+     * @brief Authenticate the original lane and publish its exact active payload predicate.
+     * @param launch Original grant, placement and packet operands.
+     * @param handle Native condition for the exact live mapped row transfer.
+     */
+    __global__ __launch_bounds__(32) void prepareResidentDmaMetadata(
+        const __grid_constant__ MoEOverlayActivationDispatchPackLaunch launch,
+        cudaGraphConditionalHandle handle)
+    {
+        // Lane zero authenticates the acquired grant and placement. The warp
+        // then compacts one original router slot per lane in canonical order.
+        constexpr unsigned warp = 0xffffffffu;
+        const unsigned slot = threadIdx.x;
+        DispatchMetadataPreparation preparation{};
+        if (slot == 0)
+            preparation = prepareDispatchMetadata(launch);
+        const auto placement_ptr = __shfl_sync(warp,
+            reinterpret_cast<unsigned long long>(preparation.route_participants), 0);
+        const auto* placement = reinterpret_cast<const int*>(placement_ptr);
+        const auto rows = __shfl_sync(warp, preparation.active_rows, 0);
+        if (!placement)
+        {
+            if (slot == 0)
+                cudaGraphSetConditional(handle, 0);
+            return;
+        }
+
+        int expert = -1;
+        int participant = -1;
+        float weight = 0.f;
+        const bool real = rows == 1 && slot < static_cast<unsigned>(launch.packet.top_k);
+        const bool valid = !real || decodeDispatchRoute(launch, placement, slot, &expert, &weight, &participant);
+        if (__ballot_sync(warp, !valid))
+        {
+            if (slot == 0)
+            {
+                publishFailure(launch.control, launch.grant,
+                    MoEOverlayActivationEndpoint::Continuation, MoEOverlayActivationOperation::PublishDispatch,
+                    MoEOverlayActivationStatusCode::PayloadMismatch, launch.stage_ordinal, launch.model_layer_index, 0);
+                cudaGraphSetConditional(handle, 0);
+            }
+            return;
+        }
+
+        const bool selected = real && participant == launch.target_participant_id;
+        const auto mask = __ballot_sync(warp, selected);
+        const unsigned entries = __popc(mask);
+        if (entries > launch.packet.entry_capacity)
+        {
+            if (slot == 0)
+            {
+                publishFailure(launch.control, launch.grant,
+                    MoEOverlayActivationEndpoint::Continuation, MoEOverlayActivationOperation::PublishDispatch,
+                    MoEOverlayActivationStatusCode::PayloadMismatch, launch.stage_ordinal, launch.model_layer_index, 0);
+                cudaGraphSetConditional(handle, 0);
+            }
+            return;
+        }
+
+        if (selected)
+        {
+            const auto index = __popc(mask & ((1u << slot) - 1u));
+            launch.packet.expert_ids[index] = expert;
+            launch.packet.route_weights[index] = weight;
+            launch.packet.original_route_slots[index] = static_cast<int>(slot);
+            launch.packet.compact_route_slots[index] = static_cast<int>(index);
+        }
+        __syncwarp(warp);
+        if (slot == 0)
+        {
+            launch.packet.entry_offsets[0] = 0;
+            if (entries)
+            {
+                launch.packet.entry_offsets[1] = static_cast<int>(entries);
+                launch.packet.row_ids[0] = 0;
+            }
+            finishDispatchMetadata(launch, entries != 0, entries, entries != 0 ? 0 : -1);
+            const auto& grant = *launch.grant;
+            cudaGraphSetConditional(handle, grant.code == raw(MoEOverlayActivationStatusCode::Success) && entries != 0);
+        }
+    }
+
+    /** @brief Publish the original lease once the validated exact transfer has retired. */
+    __global__ void publishResidentDmaPacket(MoEOverlayActivationTimelinePublishDeviceBinding publication)
+    {
+        storeSystemRelease64(publication);
+    }
+
+    /**
+     * @brief Record one lane's metadata, live DMA, and ordered lease release.
+     * @param lane Original lane and TransferEngine-bound storage.
+     * @param stream Exact captured stream with the early router dependency.
+     * @return Whether CUDA accepted the complete publication.
+     */
+    bool recordResidentDispatchLane(const ResidentMappedDispatch& lane, cudaStream_t stream)
+    {
+        const auto& launch = lane.launch;
+        CUDAActiveCaptureConditional branch(stream, CUDAActiveCaptureConditionalKind::IfOnly);
+        if (!branch.publishPredicate([&](cudaGraphConditionalHandle condition) {
+                prepareResidentDmaMetadata<<<1, kDispatchMetadataThreads, 0, stream>>>(
+                    launch.packet, condition);
+                return launchAccepted();
+            }) || !branch.beginBranches() ||
+            !branch.appendMappedHostCopy(CUDAActiveCaptureConditionalBranch::IfNonZero, lane.copy) ||
+            !branch.commit())
+            throw std::runtime_error(branch.error());
+
+        // Empty packets still publish their authenticated timeline so the CPU
+        // endpoint can retire the lease without waiting for an absent copy.
+        publishResidentDmaPacket<<<1, 1, 0, stream>>>(launch.publication);
+        return launchAccepted();
+    }
+    } // namespace
+
+    /** @copydoc prepareResidentDispatchPacket */
+    bool prepareResidentDispatchPacket(int device_ordinal)
+    {
+        const auto& hardware = cudaHardwareMetadata().at(device_ordinal);
+        int current = -1;
+        if (hardware.sm_major != 8 || hardware.sm_minor != 6 ||
+            cudaGetDevice(&current) != cudaSuccess || current != device_ordinal)
+            return false;
+
+        cudaFuncAttributes attributes{};
+        return cudaFuncGetAttributes(&attributes, prepareResidentDmaMetadata) == cudaSuccess &&
+            attributes.maxThreadsPerBlock >= int(kDispatchMetadataThreads);
+    }
+
+    /** @copydoc recordResidentDispatchPackets */
+    bool recordResidentDispatchPackets(std::span<const ResidentMappedDispatch> lanes,
+        int device_ordinal, void* stream)
+    {
+        if (lanes.empty() || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
+            !selectLaunchContext(device_ordinal, stream))
+            return false;
+        for (const auto& lane : lanes)
+        {
+            const auto& launch = lane.launch;
+            if (!launch.valid() || launch.packet.packet.top_k > int(kDispatchMetadataThreads) ||
+                launch.packet.hidden_payload_layout != MoEOverlayActivationHiddenPayloadLayout::CompactRows ||
+                lane.copy.device() != DeviceId::cuda(device_ordinal) ||
+                lane.copy.source() != launch.packet.hidden_rows_fp32 ||
+                lane.copy.mappedAlias() != launch.packet.packet.hidden_rows_fp32 ||
+                lane.copy.bytes() != std::size_t(launch.packet.packet.d_model) * sizeof(float))
+                return false;
+        }
+
+        const auto native = static_cast<cudaStream_t>(stream);
+        if (lanes.size() == 1)
+            return recordResidentDispatchLane(lanes.front(), native);
+
+        // All admitted lanes borrow the same router frontier. Preserve each
+        // native edge and join their individual releases without serializing
+        // the independent host packets behind one another.
+        cudaStreamCaptureStatus state{};
+        unsigned long long capture_id = 0;
+        cudaGraph_t graph = nullptr;
+        const cudaGraphNode_t* incoming = nullptr;
+        const cudaGraphEdgeData* incoming_edges = nullptr;
+        std::size_t count = 0;
+        if (cudaStreamGetCaptureInfo(native, &state, &capture_id, &graph,
+                &incoming, &incoming_edges, &count) != cudaSuccess ||
+            state != cudaStreamCaptureStatusActive || !capture_id || !graph ||
+            count == 0 || !incoming || !incoming_edges)
+            return false;
+        std::vector<cudaGraphNode_t> fork(incoming, incoming + count);
+        const std::vector<cudaGraphEdgeData> edges(incoming_edges, incoming_edges + count);
+        std::vector<cudaGraphNode_t> completions;
+        completions.reserve(lanes.size());
+        for (const auto& lane : lanes)
+        {
+            if (cudaStreamUpdateCaptureDependencies(native, fork.data(), edges.data(), fork.size(),
+                    cudaStreamSetCaptureDependencies) != cudaSuccess ||
+                !recordResidentDispatchLane(lane, native))
+                return false;
+
+            cudaGraph_t current_graph = nullptr;
+            unsigned long long current_capture = 0;
+            const cudaGraphNode_t* tail = nullptr;
+            std::size_t tail_size = 0;
+            if (cudaStreamGetCaptureInfo(native, &state, &current_capture, &current_graph,
+                    &tail, nullptr, &tail_size) != cudaSuccess || state != cudaStreamCaptureStatusActive ||
+                current_capture != capture_id || current_graph != graph || tail_size != 1 || !tail)
+                return false;
+            completions.push_back(*tail);
+        }
+        return cudaStreamUpdateCaptureDependencies(native, completions.data(), nullptr, completions.size(),
+            cudaStreamSetCaptureDependencies) == cudaSuccess;
+    }
+}
+
 extern "C" bool cudaMoEOverlayActivationPackDispatch(
     const llaminar2::MoEOverlayActivationDispatchPackLaunch *launch,
     int device_ordinal,
@@ -113,11 +314,8 @@ extern "C" bool cudaMoEOverlayActivationPackDispatch(
     if (launch->hidden_payload_layout ==
         llaminar2::MoEOverlayActivationHiddenPayloadLayout::CompactRows)
     {
-        const std::size_t hidden_elements =
-            static_cast<std::size_t>(launch->physical_rows) *
-            static_cast<std::size_t>(launch->packet.d_model);
         llaminar2::moe_activation_packet_device::packDispatchHiddenKernel
-            <<<blocksFor(hidden_elements), kThreads, 0u, cuda_stream>>>(*launch);
+            <<<static_cast<unsigned int>(launch->physical_rows), kThreads, 0u, cuda_stream>>>(*launch);
     }
     if (launch->shared_row_writer)
         llaminar2::moe_activation_packet_device::packSharedDispatchUnionKernel
@@ -138,15 +336,14 @@ extern "C" bool cudaMoEOverlayActivationConsumeDispatch(
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     llaminar2::moe_activation_packet_device::validateDispatchKernel
         <<<1u, kThreads, 0u, cuda_stream>>>(*launch);
-    const std::size_t hidden_elements =
-        static_cast<std::size_t>(launch->physical_rows) *
-        static_cast<std::size_t>(launch->packet.d_model);
     const std::size_t route_elements =
         static_cast<std::size_t>(launch->physical_rows) *
         static_cast<std::size_t>(launch->packet.top_k);
-    const std::size_t elements = std::max(hidden_elements, route_elements);
+    const unsigned int dispatch_blocks = std::max(
+        static_cast<unsigned int>(launch->physical_rows),
+        blocksFor(route_elements));
     llaminar2::moe_activation_packet_device::materializeMappedDispatchKernel
-        <<<blocksFor(elements), kThreads, 0u, cuda_stream>>>(*launch);
+        <<<dispatch_blocks, kThreads, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -208,17 +405,24 @@ extern "C" bool cudaMoEOverlayConsumeCanonicalRouteTicket(
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     llaminar2::moe_activation_packet_device::awaitCanonicalRouteTicketKernel
         <<<1u, 1u, 0u, cuda_stream>>>(*launch);
+    if (!launch->metadataOnly() && launch->route_capacity <= 32u)
+    {
+        llaminar2::moe_activation_packet_device::
+            materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel
+            <<<1u, 1024u, 0u, cuda_stream>>>(*launch);
+        return launchAccepted();
+    }
     if (!launch->metadataOnly())
     {
         llaminar2::moe_activation_packet_device::
             materializeCanonicalRouteTicketKernel
             <<<blocks, kThreads, 0u, cuda_stream>>>(*launch);
     }
-    /* A separate one-thread node cannot race the materialization blocks. Its
-     * exact-stream release is the sole authority permitting host payload reuse. */
+    /* A separate warp-coalesced node cannot race multi-row materialization blocks.
+     * Its exact-stream release is the sole authority permitting host payload reuse. */
     llaminar2::moe_activation_packet_device::
         acknowledgeCanonicalRouteTicketKernel
-        <<<1u, 1u, 0u, cuda_stream>>>(*launch);
+        <<<1u, 32u, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -309,8 +513,13 @@ extern "C" bool cudaMoEOverlayActivationPackSingleRowDispatchBatch(
         llaminar2::moe_activation_packet_device::packSingleRowDispatchBatchKernel);
     if (threads == 0u)
         return false;
+    const unsigned int blocks =
+        (launch->shared_hidden_rows_fp32 != nullptr &&
+         launch->lane_count > 1u && launch->lane_count <= 32u)
+            ? 1u
+            : launch->lane_count;
     llaminar2::moe_activation_packet_device::packSingleRowDispatchBatchKernel
-        <<<launch->lane_count, threads, 0u, cuda_stream>>>(*launch);
+        <<<blocks, threads, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -325,11 +534,10 @@ extern "C" bool cudaMoEOverlayActivationConsumeSingleRowReturnBatch(
         return false;
     }
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    // Single-row canonical materialization is fused into each lane's wait/validate
+    // block so fast followers copy over PCIe while slower followers still run.
     llaminar2::moe_activation_packet_device::validateSingleRowReturnBatchKernel
         <<<launch->lane_count, kSingleRowThreads, 0u, cuda_stream>>>(*launch);
-    llaminar2::moe_activation_packet_device::materializeSingleRowCanonicalReturnBatchKernel
-        <<<dim3(static_cast<unsigned int>(launch->top_k), launch->lane_count, 1u),
-           kThreads, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -373,15 +581,21 @@ extern "C" bool cudaMoEOverlayPublishNodeLocalCanonicalRoutes(
         return false;
     }
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    if (launch->live_route_slots <= 32u)
+    {
+        llaminar2::moe_node_local_route_device::publishSingleRowSparseRouteKernel
+            <<<1u, 512u, 0u, cuda_stream>>>(*launch);
+        return launchAccepted();
+    }
     llaminar2::moe_node_local_route_device::beginRoutePublishKernel
-        <<<1u, 1u, 0u, cuda_stream>>>(*launch);
+        <<<1u, 32u, 0u, cuda_stream>>>(*launch);
     const unsigned int payload_blocks = std::min(
         kSparseRoutePayloadBlocks,
         static_cast<unsigned int>(launch->live_route_slots));
     llaminar2::moe_node_local_route_device::publishSparseRoutePayloadKernel
         <<<payload_blocks, kThreads, 0u, cuda_stream>>>(*launch);
     llaminar2::moe_node_local_route_device::finishRoutePublishKernel
-        <<<1u, 1u, 0u, cuda_stream>>>(*launch);
+        <<<1u, 32u, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -397,7 +611,7 @@ extern "C" bool cudaMoEOverlayAcquireNodeLocalCanonicalRoutes(
     }
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
     llaminar2::moe_node_local_route_device::beginRouteConsumeKernel
-        <<<1u, 1u, 0u, cuda_stream>>>(*launch);
+        <<<1u, 32u, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 
@@ -438,13 +652,38 @@ extern "C" bool cudaMoEOverlayFoldNodeLocalCanonicalRoutes(
         static_cast<std::size_t>(launch->physical_rows) * launch->top_k;
     llaminar2::moe_node_local_route_device::validateSparseRouteSlotsKernel
         <<<blocksFor(route_slots), kThreads, 0u, cuda_stream>>>(*launch);
+    const bool use_vec4_fixed =
+        launch->payload_precision ==
+            llaminar2::MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+        launch->ownership != llaminar2::MoENodeLocalRouteOwnership::ContinuationCohort &&
+        launch->top_k <= 32u && ((launch->d_model & 3u) == 0u);
     const dim3 fold_grid(
-        blocksFor(static_cast<std::size_t>(launch->d_model)),
+        blocksFor(static_cast<std::size_t>(use_vec4_fixed ? (launch->d_model >> 2u) : launch->d_model)),
         launch->physical_rows);
     llaminar2::moe_node_local_route_device::foldSparseCanonicalRoutesKernel
         <<<fold_grid, kThreads, 0u, cuda_stream>>>(*launch);
     llaminar2::moe_node_local_route_device::finishRouteConsumeKernel
         <<<launch->peer_count, 1u, 0u, cuda_stream>>>(*launch);
+    return launchAccepted();
+}
+
+extern "C" bool cudaMoEOverlayConsumeSingleRowNodeLocalCanonicalRoutes(
+    const llaminar2::MoENodeLocalRouteConsumeLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() || launch->physical_rows != 1u ||
+        launch->top_k > 32u || launch->peer_count > 8u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+    const unsigned vecs = (launch->d_model + 3u) / 4u;
+    const unsigned rounded = ((vecs + 63u) / 64u) * 64u;
+    const unsigned threads = rounded < 256u ? 256u : (rounded > 1024u ? 1024u : rounded);
+    llaminar2::moe_node_local_route_device::consumeSingleRowSparseRoutesKernel
+        <<<1u, threads, 0u, cuda_stream>>>(*launch);
     return launchAccepted();
 }
 

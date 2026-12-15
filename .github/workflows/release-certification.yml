@@ -1,0 +1,543 @@
+# Release certification jobs share the Xeon host queue, including metadata checkouts.
+# Every model phase uses its authenticated source-pinned master image pair.
+name: Release certification (master commit)
+run-name: 'release certification — ${{ inputs.revision || github.sha }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full 40-hex master commit SHA to certify (blank certifies HEAD of master)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+  actions: read
+
+concurrency:
+  group: llaminar-release-cert-${{ inputs.revision || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.ref == 'refs/heads/master'
+    name: Admit master release source
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 300
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      source_revision: ${{ steps.admit.outputs.source_revision }}
+    steps:
+      - name: Retire legacy checkout evidence before Actions cleans the worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy="$GITHUB_WORKSPACE/parity-results"
+          if [[ -d "$legacy" ]]; then
+            docker run --rm --user 0:0 --entrypoint /bin/rm \
+              --mount "type=bind,src=$legacy,dst=/legacy" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
+              -rf /legacy/published-preflight /legacy/published-benchmarks
+          fi
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+          persist-credentials: false
+      - uses: ./.github/actions/ensure-github-cli
+      - name: Admit the exact master commit on protected history
+        id: admit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ inputs.revision || github.sha }}
+        run: |
+          python3 scripts/ci/release_source.py \
+            --repository "$REPOSITORY" \
+            --revision "$TARGET_SHA" \
+            --output "$RUNNER_TEMP/release-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/source.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Wait for the admitted source-pinned master image pair
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ steps.admit.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/ci/wait_for_master_image_gate.py \
+            --repository "$REPOSITORY" \
+            --revision "$SOURCE_SHA" \
+            --allow-ancestor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-source-${{ steps.admit.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-source-${{ github.run_id }}-${{ github.run_attempt }}/source.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  preflight:
+    name: Full production preflight (AVX512 and AVX2)
+    needs:
+      - source
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 720
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retire legacy checkout evidence before Actions cleans the worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy="$GITHUB_WORKSPACE/parity-results"
+          if [[ -d "$legacy" ]]; then
+            docker run --rm --user 0:0 --entrypoint /bin/rm \
+              --mount "type=bind,src=$legacy,dst=/legacy" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
+              -rf /legacy/published-preflight /legacy/published-benchmarks
+          fi
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          name: llaminar-ci
+          driver-opts: network=host
+          cleanup: false
+          keep-state: true
+          cache-binary: false
+      - name: Run complete Unit, production preflight on both ISAs
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_published_image_suite.py preflight \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
+            --expected-source-revision "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/llaminar-release-preflight-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Retain compact authenticated preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: |-
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/images.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/all-cells.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/preflight-receipt.json
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/*.log
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/build-timeline.jsonl
+            ${{ runner.temp }}/llaminar-release-preflight-${{ github.run_id }}-${{ github.run_attempt }}/prerequisites/*/prerequisites/**
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+  accuracy:
+    name: PyTorch accuracy panels (AVX512 and AVX2)
+    needs:
+      - source
+      - preflight
+    runs-on:
+      - llaminar-xeon-host
+    # Platform ceiling only; native cell watchdogs and numerical work stay unchanged.
+    timeout-minutes: 7200
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/accuracy-preflight
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          name: llaminar-ci
+          driver-opts: network=host
+          cleanup: false
+          keep-state: true
+          cache-binary: false
+      - name: Run dense Qwen3.8 and QFN panels on the six blessed controls
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_published_image_suite.py accuracy \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
+            --expected-source-revision "$HEAD_SHA" \
+            --preflight-bundle "$RUNNER_TEMP/accuracy-preflight" \
+            --output "$RUNNER_TEMP/llaminar-release-accuracy-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Retain panel CSVs and original production fixture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: |-
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/accuracy-receipt.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/outer-cleanup.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.csv
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.log
+            !${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/native/**/run.json
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/*.log
+            ${{ runner.temp }}/llaminar-release-accuracy-${{ github.run_id }}-${{ github.run_attempt }}/*/panel/**/*.txt
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  coding_matrix:
+    name: Admit post-accuracy coding matrix
+    needs:
+      - source
+      - accuracy
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 30
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          submodules: false
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-preflight
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-accuracy
+      - name: Derive every blessed cell on both shipping ISAs
+        id: matrix
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+        run: |
+          python3 scripts/ci/run_opencode_matrix.py prepare \
+            --preflight-bundle "$RUNNER_TEMP/coding-preflight" \
+            --accuracy-bundle "$RUNNER_TEMP/coding-accuracy" \
+            --expected-source-revision "$HEAD_SHA" \
+            --output "$RUNNER_TEMP/coding-matrix.json" --github-output "$GITHUB_OUTPUT"
+
+  coding_cells:
+    name: OpenCode ${{ matrix.cpu_isa }} — ${{ matrix.case }}
+    needs:
+      - source
+      - coding_matrix
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 7200
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.coding_matrix.outputs.matrix) }}
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-preflight
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-accuracy
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          name: llaminar-ci
+          driver-opts: network=host
+          cleanup: false
+          keep-state: true
+          cache-binary: false
+      - name: Run one complete stress session on the accuracy-qualified image
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+          CODING_CASE: ${{ matrix.case }}
+          CODING_ISA: ${{ matrix.cpu_isa }}
+          CODING_ARTIFACT: ${{ matrix.artifact_id }}
+        run: |
+          exec python3 scripts/ci/run_published_image_suite.py opencode \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
+            --expected-source-revision "$HEAD_SHA" \
+            --preflight-bundle "$RUNNER_TEMP/coding-preflight" \
+            --accuracy-bundle "$RUNNER_TEMP/coding-accuracy" \
+            --cpu-isa "$CODING_ISA" --cell "$CODING_CASE" \
+            --output "$RUNNER_TEMP/coding-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CODING_ARTIFACT"
+      - name: Retain independently replayable coding evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-coding-cell-${{ matrix.artifact_id }}
+          path: ${{ runner.temp }}/coding-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.artifact_id }}/cell-result.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  coding:
+    name: OpenCode stress (six five-phase sessions)
+    needs:
+      - source
+      - coding_matrix
+      - coding_cells
+    if: always() && needs.source.result == 'success'
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 30
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          submodules: false
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-preflight
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-accuracy
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-coding-cell-*
+          path: ${{ runner.temp }}/coding-jobs
+      - name: Revalidate complete canonical coverage and every independent audit
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+          MATRIX_RESULT: ${{ needs.coding_cells.result }}
+        run: |
+          python3 scripts/ci/run_opencode_matrix.py aggregate \
+            --preflight-bundle "$RUNNER_TEMP/coding-preflight" \
+            --accuracy-bundle "$RUNNER_TEMP/coding-accuracy" \
+            --expected-source-revision "$HEAD_SHA" --jobs "$RUNNER_TEMP/coding-jobs" \
+            --jobs-result "$MATRIX_RESULT" \
+            --output "$RUNNER_TEMP/coding-proof/opencode.json"
+      - name: Retain complete coding matrix proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/coding-proof/opencode.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
+
+  benchmarks:
+    name: Published benchmarks (AVX512 and AVX2)
+    needs:
+      - source
+      - coding
+    runs-on:
+      - llaminar-xeon-host
+    timeout-minutes: 720
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Retire legacy checkout evidence before Actions cleans the worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy="$GITHUB_WORKSPACE/parity-results"
+          if [[ -d "$legacy" ]]; then
+            docker run --rm --user 0:0 --entrypoint /bin/rm \
+              --mount "type=bind,src=$legacy,dst=/legacy" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
+              -rf /legacy/published-preflight /legacy/published-benchmarks
+          fi
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/llaminar-release-preflight-evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/benchmark-accuracy
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/benchmark-coding
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver: docker-container
+          name: llaminar-ci
+          driver-opts: network=host
+          cleanup: false
+          keep-state: true
+          cache-binary: false
+      - name: Benchmark only the exact pair proven by preflight
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.source_revision }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_published_image_suite.py benchmarks \
+            --repository "$REPOSITORY" --branch master \
+            --image "ghcr.io/${REPOSITORY,,}:master-$HEAD_SHA" \
+            --expected-source-revision "$HEAD_SHA" \
+            --preflight-bundle "$RUNNER_TEMP/llaminar-release-preflight-evidence" \
+            --accuracy-bundle "$RUNNER_TEMP/benchmark-accuracy" \
+            --opencode-bundle "$RUNNER_TEMP/benchmark-coding" \
+            --output "$RUNNER_TEMP/llaminar-release-benchmarks-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --run-url "$GITHUB_SERVER_URL/$REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Retain complete compact benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-benchmarks-${{ needs.source.outputs.source_revision }}
+          path: |
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/images.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/manifest.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/results.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/benchmarks.svg
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx512/benchmarks.json
+            ${{ runner.temp }}/llaminar-release-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}/avx2/benchmarks.json
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+
+  eligible:
+    name: Master release eligibility
+    needs:
+      - source
+      - preflight
+      - accuracy
+      - coding
+      - benchmarks
+    if: always() && needs.source.result == 'success'
+    runs-on:
+      - llaminar-xeon-host
+    concurrency:
+      group: llaminar-xeon-gpu-gate
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - name: Require every phase to succeed
+        env:
+          PHASES: ${{ toJSON(needs) }}
+        run: |-
+          python3 - <<'CHECK'
+          import json, os
+          phases = json.loads(os.environ['PHASES'])
+          assert phases and all(p['result'] == 'success' for p in phases.values()), phases
+          CHECK
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.source.outputs.source_revision }}
+          fetch-depth: 0
+          submodules: false
+          lfs: false
+      - uses: ./.github/actions/ensure-github-cli
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-source-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/source
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-preflight-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/preflight
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-accuracy-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/accuracy
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-opencode-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/opencode
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-benchmarks-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-proof/benchmarks
+      - name: Independently replay the complete release proof
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          MASTER_SHA: ${{ needs.source.outputs.source_revision }}
+        run: |
+          python3 scripts/ci/certify_release.py \
+            --repository "$REPOSITORY" \
+            --revision "$MASTER_SHA" \
+            --proof "$RUNNER_TEMP/release-proof" \
+            --output "$RUNNER_TEMP/release-certificate.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-eligibility-${{ needs.source.outputs.source_revision }}
+          path: ${{ runner.temp }}/release-certificate.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

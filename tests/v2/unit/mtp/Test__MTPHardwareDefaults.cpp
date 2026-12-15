@@ -240,7 +240,13 @@ namespace
         {
             EXPECT_EQ(plan.runtime.mtp.terminal_head_policy, expected);
             if (expected == MTPTerminalHeadPolicy::VocabularySharded)
-                EXPECT_EQ(plan.local_tp_backend, CollectiveBackendType::RCCL);
+            {
+                const auto expected_backend =
+                    plan.primary_device.device_type == DeviceType::CUDA
+                        ? CollectiveBackendType::NCCL
+                        : CollectiveBackendType::RCCL;
+                EXPECT_EQ(plan.local_tp_backend, expected_backend);
+            }
         }
         EXPECT_EQ(config.mtp.terminal_head_policy, MTPTerminalHeadPolicy::Automatic);
     }
@@ -297,12 +303,21 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherGeometryAndSource)
     model = ordinaryQFN();
     model.terminal_head_source.present = false;
     expectOrdinaryQFNPolicy(config, model, cluster, expected);
-    model = ordinaryQFN();
-    model.terminal_head_source.is_superblock = true;
-    expectOrdinaryQFNPolicy(config, model, cluster, expected);
-    model = ordinaryQFN();
-    model.terminal_head_source.codebook_id = native_quantised_formats::Q6_K.codebook_id;
-    expectOrdinaryQFNPolicy(config, model, cluster, expected);
+    // All authenticated native quantised terminal-head codebooks (Q8_0, Q6_K,
+    // superblock-coded or per-block) use VocabularySharded on measured MI50/RTX 3090 domains.
+    for (const auto &source : {
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q6_K.codebook_id, true, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q6_K.codebook_id, false, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q4_K.codebook_id, true, true},
+             NativeQuantisedSourceIdentity{native_quantised_formats::Q8_0.codebook_id, false, true}})
+    {
+        model = ordinaryQFN();
+        model.terminal_head_source = source;
+        expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+        auto mtp_config = config;
+        mtp_config.mtp.enabled = true;
+        expectOrdinaryQFNPolicy(mtp_config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    }
 }
 
 /** @test Batch demand and true retained capacity stay outside the ordinary M1 default. */
@@ -313,8 +328,14 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectBatchAndRetainedMTP)
     auto config = original;
     config.batch_size = 2;
     expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
+    // Single-request MTP on homogeneous rank-local MI50 domains shares the
+    // VocabularySharded LM_HEAD + NativeVocabularyAllGather policy.
     config = original;
     config.mtp.enabled = true;
+    expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
+    config = original;
+    config.mtp.enabled = true;
+    config.mtp.max_request_batch = 2;
     expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::MirroredFullVocabulary);
     config = original;
     config.mtp.graph_capacity_draft_tokens = 1;
@@ -330,10 +351,14 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherTopologyAndOwnership
 {
     const auto model = ordinaryQFN();
     const auto expected = MTPTerminalHeadPolicy::MirroredFullVocabulary;
-    for (const int count : {1, 2, 3, 8})
+    {
+        const auto [config, cluster] = ordinaryQFNLocalTP(1);
+        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+    }
+    for (const int count : {2, 3, 8})
     {
         const auto [config, cluster] = ordinaryQFNLocalTP(count);
-        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+        expectOrdinaryQFNPolicy(config, model, cluster, MTPTerminalHeadPolicy::VocabularySharded);
     }
     const auto [original, observed] = ordinaryQFNLocalTP();
     auto cluster = observed;
@@ -413,7 +438,70 @@ TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsRejectOtherTopologyAndOwnership
             config.tp_devices[ordinal] = address(DeviceType::CUDA, ordinal);
             cluster.ranks.front().gpus[ordinal] = card(DeviceType::CUDA, ordinal);
         }
-        expectOrdinaryQFNPolicy(config, model, cluster, expected);
+        // Homogeneous RTX 3090 domains share VocabularySharded; mixed CUDA+ROCm stays Mirrored.
+        const auto domain_expected =
+            mixed ? expected : MTPTerminalHeadPolicy::VocabularySharded;
+        expectOrdinaryQFNPolicy(config, model, cluster, domain_expected);
+        auto q6_model = model;
+        q6_model.terminal_head_source = {
+            .codebook_id = native_quantised_formats::Q6_K.codebook_id,
+            .is_superblock = true,
+            .present = true};
+        auto mtp_config = config;
+        mtp_config.mtp.enabled = true;
+        expectOrdinaryQFNPolicy(mtp_config, q6_model, cluster, domain_expected);
+    }
+}
+
+/** @test Multi-rank cross-domain full-model QFN PP enables VocabularySharded on homogeneous GPU tails. */
+TEST(MTPHardwareDefaults, QFNOrdinaryHeadDefaultsAllowMultiRankCrossDomainPipelineTail)
+{
+    const auto model = ordinaryQFN();
+    const auto cluster = inventory({
+        {card(DeviceType::ROCm, 0), card(DeviceType::ROCm, 1),
+         card(DeviceType::ROCm, 2), card(DeviceType::ROCm, 3)},
+        {card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)},
+    });
+    for (const bool rocm_first : {true, false})
+    {
+        OrchestrationConfig config;
+        config.domain_definitions = {
+            domain("rocm4",
+                {address(DeviceType::ROCm, 0), address(DeviceType::ROCm, 1),
+                 address(DeviceType::ROCm, 2), address(DeviceType::ROCm, 3)},
+                {0, 0, 0, 0}),
+            domain("cuda2",
+                {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)},
+                {1, 1}),
+        };
+        config.pp_stage_definitions = rocm_first
+            ? std::vector<PPStageDefinition>{
+                  {.stage_id = 0, .domain_name = "rocm4", .first_layer = 0, .last_layer = 31},
+                  {.stage_id = 1, .domain_name = "cuda2", .first_layer = 32, .last_layer = 47},
+              }
+            : std::vector<PPStageDefinition>{
+                  {.stage_id = 0, .domain_name = "cuda2", .first_layer = 0, .last_layer = 15},
+                  {.stage_id = 1, .domain_name = "rocm4", .first_layer = 16, .last_layer = 47},
+              };
+        const auto result = ExecutionPlanBuilder{}.buildAllPlans(config, model, cluster);
+        ASSERT_EQ(result.size(), 2u);
+        for (const auto &plan : result)
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::VocabularySharded);
+
+        // Unequal terminal weights or batch > 1 stay conservative (MirroredFullVocabulary).
+        auto unequal = config;
+        unequal.domain_definitions[rocm_first ? 1 : 0].weights =
+            rocm_first ? std::vector<float>{0.3f, 0.7f} : std::vector<float>{0.1f, 0.2f, 0.3f, 0.4f};
+        for (const auto &plan : ExecutionPlanBuilder{}.buildAllPlans(unequal, model, cluster))
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::MirroredFullVocabulary);
+
+        auto batched = config;
+        batched.batch_size = 2;
+        for (const auto &plan : ExecutionPlanBuilder{}.buildAllPlans(batched, model, cluster))
+            EXPECT_EQ(plan.runtime.mtp.terminal_head_policy,
+                      MTPTerminalHeadPolicy::MirroredFullVocabulary);
     }
 }
 
@@ -687,6 +775,141 @@ TEST(MTPHardwareDefaults, TerminalHeadConsumersRejectUnresolvedAutomaticIntent)
     for (const bool sharded : {false, true})
         EXPECT_THROW(resolveMTPTerminalLogitsLayout(sharded, pending.terminal_head_policy), std::logic_error);
     EXPECT_THROW(resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 2, pending), std::logic_error);
+}
+
+/** @test CLI/YAML and saved plans preserve automatic versus explicit sidecar-dense intent. */
+TEST(MTPHardwareDefaults, SidecarDensePolicyRoundTripsWithoutErasingExplicitIntent)
+{
+    OrchestrationConfigParser parser;
+    for (const auto policy : {MTPSidecarDensePolicy::Automatic,
+             MTPSidecarDensePolicy::TensorParallel, MTPSidecarDensePolicy::ReplicatedPerParticipant})
+    {
+        const char *spelling = mtpSidecarDensePolicyToString(policy);
+        const char *argv[] = {"llaminar2", "--mtp-sidecar-dense-policy", spelling};
+        const auto config = parser.parseArgs(3, const_cast<char **>(argv));
+        EXPECT_EQ(config.mtp.sidecar_dense_policy, policy);
+        EXPECT_NE(config.toString().find(std::string("sidecar_dense_policy: ") + spelling), std::string::npos);
+        EXPECT_EQ(parser.parseYamlString(std::string("mtp:\n  sidecar_dense_policy: ") + spelling + "\n")
+                      .mtp.sidecar_dense_policy, policy);
+        EXPECT_EQ(deserializeOrchestrationConfig(serializeOrchestrationConfig(config))
+                      .mtp.sidecar_dense_policy, policy);
+    }
+    EXPECT_FALSE(parseMTPSidecarDensePolicy("invalid-policy").has_value());
+    const char *bad_argv[] = {"llaminar2", "--mtp-sidecar-dense-policy", "invalid-policy"};
+    EXPECT_THROW((void)parser.parseArgs(3, const_cast<char **>(bad_argv)), std::invalid_argument);
+}
+
+/** @test Uncompiled sidecar-dense intent cannot silently choose KV layout or weight charges. */
+TEST(MTPHardwareDefaults, SidecarDenseConsumersRejectUnresolvedAutomaticIntent)
+{
+    auto pending = OrchestrationConfig{}.mtp;
+    EXPECT_EQ(pending.sidecar_dense_policy, MTPSidecarDensePolicy::Automatic);
+    EXPECT_THROW((void)mtpSidecarDenseIsReplicated(pending.sidecar_dense_policy), std::logic_error);
+    EXPECT_THROW((void)resolveMTPShiftedKVHeadLayout(pending, true, 2), std::logic_error);
+    // Seal terminal_head_policy so the throw specifically proves sidecar_dense_policy enforcement.
+    pending.terminal_head_policy = MTPTerminalHeadPolicy::VocabularySharded;
+    EXPECT_THROW((void)resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 2, pending),
+        std::logic_error);
+    EXPECT_THROW((void)resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, 1, pending),
+        std::logic_error);
+}
+
+/** @test Multi-GPU QFN selects TensorParallel sidecar by default; non-QFN/CPU/single-GPU remain replicated. */
+TEST(MTPHardwareDefaults, QFNSidecarDenseDefaultsSelectTensorParallelForMultiGPUAndReplicatedOtherwise)
+{
+    const auto qfn = ordinaryQFN();
+    ExecutionPlanBuilder builder;
+
+    for (const auto type : {DeviceType::ROCm, DeviceType::CUDA})
+    {
+        for (const int count : {2, 3, 4})
+        {
+            SCOPED_TRACE(::testing::Message() << deviceTypeToString(type) << " count=" << count);
+            OrchestrationConfig config;
+            config.mtp.enabled = true;
+            std::vector<DeviceInfo> devices;
+            for (int ordinal = 0; ordinal < count; ++ordinal)
+            {
+                devices.push_back(card(type, ordinal));
+                config.tp_devices.push_back(address(type, ordinal));
+            }
+            const auto cluster = inventory({devices});
+            const auto result = builder.buildAllPlans(config, qfn, cluster);
+            ASSERT_EQ(result.size(), 1u);
+            const auto &mtp = result.front().runtime.mtp;
+            EXPECT_EQ(mtp.sidecar_dense_policy, MTPSidecarDensePolicy::TensorParallel);
+            EXPECT_EQ(config.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::Automatic);
+            const auto sets = resolveAdditionalPersistentWeightSets(DenseParallelPolicy::TensorParallel, count, mtp);
+            EXPECT_EQ(std::count(sets.begin(), sets.end(), AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense), 0);
+            EXPECT_EQ(resolveMTPShiftedKVHeadLayout(mtp, true, count),
+                MTPShiftedKVHeadLayout::PrimaryTensorParallelShard);
+
+            // Explicit replicated override must be honored verbatim.
+            auto replicated_cfg = config;
+            replicated_cfg.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::ReplicatedPerParticipant;
+            const auto rep_result = builder.buildAllPlans(replicated_cfg, qfn, cluster);
+            ASSERT_EQ(rep_result.size(), 1u);
+            EXPECT_EQ(rep_result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+            const auto rep_sets = resolveAdditionalPersistentWeightSets(
+                DenseParallelPolicy::TensorParallel, count, rep_result.front().runtime.mtp);
+            EXPECT_EQ(std::count(rep_sets.begin(), rep_sets.end(),
+                AdditionalPersistentWeightSet::ReplicatedMTPSidecarDense), 1);
+
+            // Non-QFN models keep ReplicatedPerParticipant under Automatic.
+            auto qwen35 = qfn;
+            qwen35.name = "qwen35moe";
+            const auto other_result = builder.buildAllPlans(config, qwen35, cluster);
+            ASSERT_EQ(other_result.size(), 1u);
+            EXPECT_EQ(other_result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+        }
+
+        // Named-domain multi-GPU QFN (including PP terminal domain) also selects TensorParallel.
+        {
+            OrchestrationConfig named_cfg;
+            named_cfg.mtp.enabled = true;
+            named_cfg.domain_definitions = {
+                domain("stage0", {address(DeviceType::CUDA, 0), address(DeviceType::CUDA, 1)}, {0, 0}),
+                domain("terminal", {address(type, 0), address(type, 1)}, {1, 1}),
+            };
+            named_cfg.pp_stage_definitions = {
+                {.stage_id = 0, .domain_name = "stage0", .first_layer = 0, .last_layer = 23},
+                {.stage_id = 1, .domain_name = "terminal", .first_layer = 24, .last_layer = 47},
+            };
+            const auto cluster = inventory({
+                {card(DeviceType::CUDA, 0), card(DeviceType::CUDA, 1)},
+                {card(type, 0), card(type, 1)},
+            });
+            const auto result = builder.buildAllPlans(named_cfg, qfn, cluster);
+            ASSERT_EQ(result.size(), 2u);
+            for (const auto &plan : result)
+                EXPECT_EQ(plan.runtime.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::TensorParallel);
+        }
+
+        // Single-GPU QFN resolves to ReplicatedPerParticipant.
+        {
+            OrchestrationConfig single_cfg;
+            single_cfg.mtp.enabled = true;
+            single_cfg.tp_devices = {address(type, 0)};
+            const auto result = builder.buildAllPlans(single_cfg, qfn, inventory({{card(type, 0)}}));
+            ASSERT_EQ(result.size(), 1u);
+            EXPECT_EQ(result.front().runtime.mtp.sidecar_dense_policy,
+                MTPSidecarDensePolicy::ReplicatedPerParticipant);
+        }
+    }
+
+    // Multi-rank CPU QFN resolves to ReplicatedPerParticipant.
+    {
+        OrchestrationConfig cpu_cfg;
+        cpu_cfg.mtp.enabled = true;
+        cpu_cfg.domain_definitions = {domain("cpu-tp",
+            {GlobalDeviceAddress::cpu(0, "node"), GlobalDeviceAddress::cpu(1, "node")}, {0, 1})};
+        const auto result = builder.buildAllPlans(cpu_cfg, qfn, inventory({{}, {}}));
+        ASSERT_EQ(result.size(), 2u);
+        for (const auto &plan : result)
+            EXPECT_EQ(plan.runtime.mtp.sidecar_dense_policy, MTPSidecarDensePolicy::ReplicatedPerParticipant);
+    }
 }
 
 TEST(MTPHardwareDefaults, RequestsRetainTopologyWhileExplicitThresholdsTakePrecedence)

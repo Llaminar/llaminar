@@ -10,6 +10,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../SourceShardReader.h"
 #include "../execution/local_execution/orchestrators/PrefixArchiveSourceContract.h"
 
 #include "execution/moe/MoEWorkspaceRequirements.h"
@@ -54,11 +55,9 @@ namespace
 
     std::string readFile(const std::filesystem::path &path)
     {
-        std::ifstream input(path);
-        EXPECT_TRUE(input.good()) << "Could not open " << path;
-        std::ostringstream buffer;
-        buffer << input.rdbuf();
-        return buffer.str();
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(path);
+        EXPECT_FALSE(text.empty()) << "Could not open " << path;
+        return text;
     }
 
     std::string sliceBetween(const std::string &source,
@@ -378,8 +377,10 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RawGpuMallocCallsStayInSanctionedSource
     const std::unordered_set<std::string> sanctioned = {
         "src/v2/backends/ComputeBackend.cpp",
         "src/v2/backends/cuda/CUDABackend.cu",
+        "src/v2/backends/cuda/CUDABackendSampling.cu",
         "src/v2/backends/cuda/CUDATensorValidation.cu",
         "src/v2/backends/rocm/ROCmBackend.cpp",
+        "src/v2/backends/rocm/ROCmBackendSampling.cpp",
         "src/v2/backends/rocm/ROCmTensorValidation.cpp",
         "src/v2/collective/backends/NCCLBackendCUDA.cu",
         "src/v2/collective/backends/RCCLBackendHIP.cpp",
@@ -405,6 +406,23 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RawGpuMallocCallsStayInSanctionedSource
                      "hipExtMallocWithFlags(&owner->slab_,owner->slab_lease_.bytes(),hipDeviceMallocUncached)",
                      "hipMalloc(&owner->table_,owner->table_lease_.bytes())",
                      "hipFree(table_)", "hipFree(slab_)"})
+            {
+                const auto position = remaining.find(call);
+                ASSERT_NE(position, std::string::npos) << call;
+                remaining.erase(position, call.size());
+            }
+            EXPECT_FALSE(hasRawGpuAllocationCall(remaining));
+            continue;
+        }
+        if (relative == "src/v2/collective/backends/CUDAPeerPushResources.cpp")
+        {
+            // The original collective owns both admitted allocations until
+            // its captured consumers retire. Reject any other raw operation.
+            auto remaining = removeAsciiWhitespace(stripCommentsAndStringLiterals(source));
+            for (const std::string call : {
+                     "cudaMalloc(&owner->slab_,owner->slab_lease_.bytes())",
+                     "cudaMalloc(&owner->table_,owner->table_lease_.bytes())",
+                     "cudaFree(table_)", "cudaFree(slab_)"})
             {
                 const auto position = remaining.find(call);
                 ASSERT_NE(position, std::string::npos) << call;
@@ -6789,7 +6807,9 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPDepthTraceTerminalReadbackHasSingleO
     EXPECT_NE(body.find("mtpDepthTransactionTraceBytes(records)"), std::string::npos);
     EXPECT_NE(body.find("mtp_depth_transaction_trace_dev_,bytes,state_.device_id.gpu_ordinal(),result_stream)"),
         std::string::npos);
-    EXPECT_EQ(countOccurrences(body, "deviceToHostOnStream("), 1u);
+    EXPECT_NE(body.find("sizeof(sampling_math::MTP2CalibrationTail),state_.device_id.gpu_ordinal(),result_stream)"),
+        std::string::npos);
+    EXPECT_EQ(countOccurrences(body, "deviceToHostOnStream("), 2u);
     EXPECT_EQ(countOccurrences(body, "recordEvent("), 1u);
     EXPECT_EQ(countOccurrences(body, "waitForEvent("), 1u);
     for (const auto *forbidden : {"hostToDevice", "createStream(", "synchronizeStream(", "backend->allocate("})
@@ -9073,10 +9093,16 @@ TEST(Test__GpuWorkspaceAllocationPolicy, DGODeviceLogicalStateMailboxOwnsArenaRo
         "bool OrchestrationRunner::supportsPrefillBatch(int request_batch) const");
     const auto compact_prefill =
         removeAsciiWhitespace(stripCommentsAndStringLiterals(prefill_body));
-    const auto decode_mtp_body = sliceBetween(
-        orchestration_source,
-        "GenerationResult OrchestrationRunner::decodeStepMTP()",
-        "GenerationResult OrchestrationRunner::decodeStep()");
+    const auto decode_mtp_body =
+        sliceBetween(
+            orchestration_source,
+            "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay(",
+            "GenerationResult OrchestrationRunner::decodeOrdinaryDeviceResidentGeneration()") +
+        "\n" +
+        sliceBetween(
+            orchestration_source,
+            "GenerationResult OrchestrationRunner::decodeStepMTP()",
+            "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel()");
     const auto compact_decode_mtp =
         removeAsciiWhitespace(stripCommentsAndStringLiterals(decode_mtp_body));
     const auto decode_step_body = sliceBetween(
@@ -11010,7 +11036,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
             stripCommentsAndStringLiterals(sliceBetween(
                 runner_source,
                 "GenerationResult OrchestrationRunner::decodeStepMTP(",
-                "GenerationResult OrchestrationRunner::decodeStep(")));
+                "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel(")));
 
     EXPECT_NE(
         compact_snapshot.find(
@@ -11631,10 +11657,16 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPBudgetLimitedDirectEmitUsesCheckpoin
 {
     const auto orchestration_source =
         readFile(repoRoot() / "src/v2/execution/runner/OrchestrationRunner.cpp");
-    const auto decode_mtp_body = sliceBetween(
-        orchestration_source,
-        "GenerationResult OrchestrationRunner::decodeStepMTP()",
-        "GenerationResult OrchestrationRunner::decodeStep()");
+    const auto decode_mtp_body =
+        sliceBetween(
+            orchestration_source,
+            "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay(",
+            "GenerationResult OrchestrationRunner::decodeOrdinaryDeviceResidentGeneration()") +
+        "\n" +
+        sliceBetween(
+            orchestration_source,
+            "GenerationResult OrchestrationRunner::decodeStepMTP()",
+            "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel()");
     const auto direct_emit_body = sliceBetween(
         decode_mtp_body,
         "if (speculative_draft_count == 0)",
@@ -11674,10 +11706,16 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPConditionForwardPublishesShiftedSide
 {
     const auto orchestration_source =
         readFile(repoRoot() / "src/v2/execution/runner/OrchestrationRunner.cpp");
-    const auto decode_mtp_body = sliceBetween(
-        orchestration_source,
-        "GenerationResult OrchestrationRunner::decodeStepMTP()",
-        "GenerationResult OrchestrationRunner::decodeStep()");
+    const auto decode_mtp_body =
+        sliceBetween(
+            orchestration_source,
+            "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay(",
+            "GenerationResult OrchestrationRunner::decodeOrdinaryDeviceResidentGeneration()") +
+        "\n" +
+        sliceBetween(
+            orchestration_source,
+            "GenerationResult OrchestrationRunner::decodeStepMTP()",
+            "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel()");
     const auto condition_forward_body = sliceBetween(
         decode_mtp_body,
         "else if (!use_ready_logits)",
@@ -12752,7 +12790,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MoEVerifierRoutingTensorDecodeDoesNotRe
     const auto verifier_replay_body = sliceBetween(
         stage_source,
         "struct ScopedSingleVerifierRow",
-        "return executeSingleToken(ctx);");
+        "return executeSingleToken(ctx, MoEOverlayServicePhaseHint::GroupedVerifier);");
     const auto routing_tensor_predicate = sliceBetween(
         stage_source,
         "const bool require_device_routing_tensor_decode =",
@@ -14013,7 +14051,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPVerifierGraphWaitsOnSidecarStreamWit
     const auto decode_body = sliceBetween(
         runner_source,
         "GenerationResult OrchestrationRunner::decodeStepMTP()",
-        "GenerationResult OrchestrationRunner::decodeStep()");
+        "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel()");
     const auto wait_helper = sliceBetween(
         source,
         "bool DeviceGraphOrchestrator::waitForPendingLogitsStream(",
@@ -15035,7 +15073,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
 
     const auto single_token = sliceBetween(
         source,
-        "bool MoEExpertComputeStage::executeSingleToken(IDeviceContext *ctx)",
+        "bool MoEExpertComputeStage::executeSingleToken(",
         "bool MoEExpertComputeStage::executeCPUGroupedDecodeEquivalentRows(");
     const auto runtime_route = sliceBetween(
         single_token,
@@ -15071,7 +15109,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MoERuntimeDecodeUsesFusedWorkspaceBefor
         readFile(repoRoot() / "src/v2/execution/compute_stages/stages/MoEExpertComputeStage.cpp");
     const auto single_token = sliceBetween(
         source,
-        "bool MoEExpertComputeStage::executeSingleToken(IDeviceContext *ctx)",
+        "bool MoEExpertComputeStage::executeSingleToken(",
         "bool MoEExpertComputeStage::executeCPUGroupedDecodeEquivalentRows(");
 
     expectNeedleBefore(
@@ -15323,11 +15361,12 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEMultiRowVerifierKeepsStrictPub
            "branch-local storage and must remain parallel with routed expert "
            "execution until their explicit publication join.";
     EXPECT_NE(compact_shared_dependency.find(
-                  "if(main_verifier_rows&&!shared_verifier_owns_branch_local_math&&"
+                  "if(main_verifier_rows&&!mapped_cuda_retained_m1&&"
+                  "!shared_verifier_owns_branch_local_math&&"
                   "!ffn_terminal.empty())"),
               std::string::npos)
-        << "Do not restore a blanket routed->shared verifier dependency. Only "
-           "routes without branch-local shared verifier ownership should serialize.";
+        << "The retained CUDA program already owns its shared-math edge. Other "
+           "routes should serialize only when they lack branch-local ownership.";
 
     const auto canonical_rank_bank_section = sliceBetween(
         graph_source,
@@ -17243,15 +17282,13 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
     const auto resident_generation_runner_source = sliceBetween(
         runner_source,
         "GenerationResult OrchestrationRunner::completeDeviceResidentGeneration(",
-        "GenerationResult OrchestrationRunner::decodeStepMTP()");
+        "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay(");
     const auto resident_generation_runner = removeAsciiWhitespace(
         stripCommentsAndStringLiterals(resident_generation_runner_source));
     const auto resident_generation_runner_text = removeAsciiWhitespace(
         resident_generation_runner_source);
-    const auto decode_step_source = sliceBetween(
-        runner_source,
-        "GenerationResult OrchestrationRunner::decodeStepMTP()",
-        "GenerationResult OrchestrationRunner::decodeStep()");
+    const auto decode_step_source = readFile(
+        root / "src/v2/execution/runner/OrchestrationRunnerMTP.cpp");
     const auto decode_step_text = removeAsciiWhitespace(decode_step_source);
     const auto dynamic_parent_admission = removeAsciiWhitespace(
         stripCommentsAndStringLiterals(sliceBetween(
@@ -17840,7 +17877,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
         stripCommentsAndStringLiterals(sliceBetween(
             runner_source,
             "GenerationResult OrchestrationRunner::decodeStepMTP()",
-            "GenerationResult OrchestrationRunner::decodeStep()")));
+            "bool OrchestrationRunner::freezeMoEExpertOverlayPlanForLoadedModel()")));
 
     EXPECT_NE(stage_execute.find("requireGPUStream()"), std::string::npos);
     EXPECT_EQ(

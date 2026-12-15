@@ -616,6 +616,8 @@ namespace llaminar2
             return "IQ1_M";
         case TensorType::MXFP4:
             return "MXFP4";
+        case TensorType::Q2_0:
+            return "Q2_0";
         default:
             return "Unknown";
         }

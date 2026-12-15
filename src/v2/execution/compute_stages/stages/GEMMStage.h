@@ -188,6 +188,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets (never switches to verifier arithmetic).
+            std::optional<DeviceRowRange> prefill_live_rows;
             /// Independent floating request prefixes; requires explicit decode-equivalent arithmetic and excludes verifier_row_range.
             std::optional<DeviceRequestRowRanges> request_rows;
             /// Explicit decode-only causal work; plain projections keep their original arithmetic.
@@ -214,8 +216,11 @@ namespace llaminar2
         };
 
         explicit GEMMStage(Params params);
+        ~GEMMStage() override;
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::GEMM; }
         size_t estimatedFlops() const override;
@@ -388,6 +393,9 @@ namespace llaminar2
             ITensorGemm *gemm,
             int effective_n);
         void clearCachedGemmStream();
+
+        struct RetainedCPUSingleRowState;
+        std::unique_ptr<RetainedCPUSingleRowState> retained_cpu_state_;
 
     };
 

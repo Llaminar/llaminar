@@ -248,16 +248,17 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
     const size_t receive_capacity=slots*p.original_source->cohort()->participants().size();
     std::optional<CPURootedPublicationTransport> selected_transport;
     bool gathered_ok=false;
-    if(sparse && source_phase==ExpertHistogramSource::PrefillChunk)
+    if(sparse)
     {
         auto* native=dynamic_cast<GlobalTPContext*>(p.tp);
         if(!native || !native->authenticatesOriginalCPUExpertBorrow(p.original_tp_owner))
-            return reject("original_replicated_prefill_context");
+            return reject("original_replicated_cohort_context");
         CPURootedPublicationTransport selected;
         // Prepared bank, packet epoch, exact member and packed count were
-        // authenticated above. Only this private native API may derive a common
-        // live-size choice from the producer's replicated cohort route set.
-        gathered_ok=native->gatherReplicatedCPUExpertPrefillRoutesToRoot(
+        // authenticated above. All cohort members hold the exact same live
+        // route set across prefill, decode, and grouped verifier regardless of
+        // local root/follower buffer capacity, so select strictly from live bytes.
+        gathered_ok=native->gatherReplicatedCPUExpertRoutesToRoot(
             *p.original_source,*sparse,p.original_tp_owner,records,records,receive_capacity,
             p.root_participant,gathered,p.stage_name,p.source_ranges,selected);
         selected_transport=selected;
@@ -291,19 +292,120 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
         publish();return finish();
     }
     std::optional<cpu::moe::CanonicalShardSparseRouteView> sparse_view;
-    if(sparse)sparse_view=cpu::moe::CanonicalShardSparseRouteView{
-        {sparse->original_route_slots_host,sparse->live_entry_count},
-        {sparse->expert_ids_host,sparse->live_entry_count},
-        {sparse->route_weights_host,sparse->live_entry_count}};
+    int active_rows = p.rows;
+    if(sparse) {
+        sparse_view=cpu::moe::CanonicalShardSparseRouteView{
+            {sparse->original_route_slots_host,sparse->live_entry_count},
+            {sparse->expert_ids_host,sparse->live_entry_count},
+            {sparse->route_weights_host,sparse->live_entry_count}};
+        // Bound route-map/combine work to the actual live row prefix instead of
+        // the full prefill arena capacity (e.g. 512 rows during M=1 decode).
+        if (sparse->live_entry_count == 0u) {
+            active_rows = 0;
+        } else {
+            int32_t max_slot = 0;
+            for (size_t e = 0; e < sparse->live_entry_count; ++e) {
+                if (sparse->original_route_slots_host[e] > max_slot)
+                    max_slot = sparse->original_route_slots_host[e];
+            }
+            const int needed_rows = static_cast<int>(max_slot / p.top_k) + 1;
+            if (needed_rows > 0 && needed_rows < active_rows)
+                active_rows = needed_rows;
+        }
+    }
+    const size_t active_slots = static_cast<size_t>(active_rows) * static_cast<size_t>(p.top_k);
     const auto combine_begin=timing_observation_?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+    std::optional<cpu::moe::CanonicalRoutePreweightedOutput> fused_remote_preweight;
+    bool fused_host_canonical = false;
+    if (!publication && sparse && p.return_publication == OriginalReturnPublication::CanonicalHostRows &&
+        p.original_return_rows)
+    {
+        auto &out = *p.original_return_rows;
+        const size_t count = sparse->live_entry_count;
+        const size_t width = static_cast<size_t>(p.columns);
+        const bool header_ok =
+            sparse->live_row_count <= sparse->row_capacity &&
+            count <= sparse->entry_capacity &&
+            (count == 0u || sparse->live_row_count > 0u) &&
+            out.layout == MoEOverlayReturnLayout::CanonicalExpertRoutes &&
+            out.d_model == p.columns &&
+            count <= out.row_capacity &&
+            (count == 0u || (sparse->original_route_slots_host && sparse->compact_route_slots_host &&
+                             sparse->route_weights_host && out.output_rows_fp32 && out.row_ids_host));
+        bool entries_ok = header_ok;
+        if (entries_ok && count > 0u)
+        {
+            int32_t prev_orig = -1, prev_comp = -1;
+            for (size_t e = 0; e < count; ++e)
+            {
+                const int32_t orig = sparse->original_route_slots_host[e];
+                const int32_t comp = sparse->compact_route_slots_host[e];
+                if (orig <= prev_orig || comp <= prev_comp ||
+                    static_cast<size_t>(orig) >= active_slots ||
+                    !std::isfinite(sparse->route_weights_host[e]))
+                {
+                    entries_ok = false;
+                    break;
+                }
+                prev_orig = orig;
+                prev_comp = comp;
+            }
+        }
+        if (entries_ok)
+        {
+            if (count > 0u)
+            {
+                const size_t payload_bytes = count * width * sizeof(float);
+                fused_remote_preweight = cpu::moe::CanonicalRoutePreweightedOutput{
+                    {out.output_rows_fp32, out.row_capacity * width},
+                    {sparse->original_route_slots_host, count},
+                    {}, // Identity compact [0, count) destination slots
+                    {sparse->route_weights_host, count},
+                    payload_bytes >= (2u * 1024u * 1024u)
+                        ? cpu::moe::PreweightedStoreLocality::CrossSocketStreaming
+                        : cpu::moe::PreweightedStoreLocality::SameSocketDDIO,
+                    /*skip_combined_store=*/true,
+                    /*unweighted_exact_sum=*/true,
+                };
+            }
+            fused_host_canonical = true;
+        }
+    }
+    else if (!publication && sparse && p.original_preweighted_routes &&
+        p.return_publication != OriginalReturnPublication::CanonicalHostRows)
+    {
+        const auto width = static_cast<size_t>(p.columns);
+        bool slots_valid = true;
+        for (size_t entry = 0; entry < sparse->live_entry_count; ++entry)
+        {
+            if (static_cast<size_t>(sparse->original_route_slots_host[entry]) >=
+                p.original_return_route_capacity)
+            {
+                slots_valid = false;
+                break;
+            }
+        }
+        if (slots_valid)
+        {
+            fused_remote_preweight = cpu::moe::CanonicalRoutePreweightedOutput{
+                {p.original_preweighted_routes, p.original_return_route_capacity * width},
+                {sparse->original_route_slots_host, sparse->live_entry_count},
+                {sparse->original_route_slots_host, sparse->live_entry_count},
+                {sparse->route_weights_host, sparse->live_entry_count},
+                cpu::moe::PreweightedStoreLocality::CrossSocketStreaming,
+                /*skip_combined_store=*/true,
+            };
+        }
+    }
     const cpu::moe::CanonicalShardRouteRecordArgs combine_args{
         {records,gathered*canonical_moe_route_record::recordWidth(p.columns)},p.source_ranges,
-        {p.route_indices?p.route_indices->data():nullptr,p.route_indices?slots:0},
-        {p.route_weights?p.route_weights->data():nullptr,p.route_weights?slots:0},
+        {p.route_indices?p.route_indices->data():nullptr,p.route_indices?active_slots:0},
+        {p.route_weights?p.route_weights->data():nullptr,p.route_weights?active_slots:0},
         invocation_bank?std::span<const int>(invocation_bank->layerForModelLayer(p.original_source->layer()).fragment_expert_ids):p.original_source->expertIds(),
         p.participant_route_maps,p.required_route_weights,
-        {p.combined_routes->mutable_data(),slots*static_cast<size_t>(p.columns)},
-        p.original_source->ownership().geometry().experts,p.rows,p.top_k,p.columns,sparse_view};
+        {p.combined_routes->mutable_data(),active_slots*static_cast<size_t>(p.columns)},
+        p.original_source->ownership().geometry().experts,active_rows,p.top_k,p.columns,sparse_view,
+        fused_remote_preweight};
     if(publication) {
         if(!combineAndPublishMoEOverlayCanonicalShardRouteRows(*p.original_canonical_ticket,
             *publication,*sparse,combine_args))return reject("canonical_fused_combine_ticket_publication");
@@ -315,7 +417,17 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
     } else {
         if(!cpu::moe::combineCanonicalShardRouteRecords(combine_args))return reject("canonical_fixed_order_combine");
         if(timing_observation_)timing_observation_->sample_.combine_ns=rootTimingElapsed(combine_begin);
-        if(p.return_publication==OriginalReturnPublication::CanonicalHostRows &&
+        if(fused_host_canonical) {
+            auto &out = *p.original_return_rows;
+            const size_t count = sparse->live_entry_count;
+            for (size_t e = 0; e < count; ++e)
+                out.row_ids_host[e] = sparse->original_route_slots_host[e];
+            out.key = sparse->key;
+            out.residency_epoch = sparse->residency_epoch;
+            out.source_participant = sparse->target_participant;
+            out.target_participant = sparse->source_participant;
+            out.live_row_count = count;
+        } else if(p.return_publication==OriginalReturnPublication::CanonicalHostRows &&
             !copyMoEOverlayCanonicalRouteRowsToHostReturn(*sparse,
                 {p.combined_routes->data(),slots*static_cast<size_t>(p.columns)},*p.original_return_rows))
             return reject("original_unweighted_host_return");
@@ -416,19 +528,24 @@ std::optional<CPUExpertShardRouteCompletion> MoECPUExpertShardRouteStage::execut
         if (expected == MoEOverlayActivationReturnRole::JointRoot)
         {
             const auto publication_begin=timing_observation_?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
-            const auto width=static_cast<size_t>(params_.columns);
             for(size_t entry=0;entry<input.live_entry_count;++entry) {
                 const auto slot=static_cast<size_t>(input.original_route_slots_host[entry]);
                 if(slot>=params_.original_return_route_capacity) {
                     return reject_original("original_return_slot_capacity");
                 }
             }
-            if(!preweightMoEOverlayCanonicalRouteRows(input,
-                {params_.combined_routes->data(),params_.combined_routes->numel()},
-                MoEOverlayCanonicalRouteSourceLayout::originalSlots(),
-                {params_.original_preweighted_routes,params_.original_return_route_capacity*width},
-                MoEOverlayCanonicalRouteSourceIndex::OriginalRouteSlot)) {
-                return reject_original("original_return_preweight");
+            // executeWithBank already fused combine + preweight directly into
+            // original_preweighted_routes when original_preweighted_routes is bound.
+            if (!params_.original_preweighted_routes)
+            {
+                const auto width=static_cast<size_t>(params_.columns);
+                if(!preweightMoEOverlayCanonicalRouteRows(input,
+                    {params_.combined_routes->data(),params_.combined_routes->numel()},
+                    MoEOverlayCanonicalRouteSourceLayout::originalSlots(),
+                    {params_.original_preweighted_routes,params_.original_return_route_capacity*width},
+                    MoEOverlayCanonicalRouteSourceIndex::OriginalRouteSlot)) {
+                    return reject_original("original_return_preweight");
+                }
             }
             for(size_t row=0;row<input.live_row_count;++row)output.row_ids_host[row]=input.row_ids_host[row];
             output.live_row_count=input.live_row_count;

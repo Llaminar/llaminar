@@ -39,7 +39,7 @@
 namespace llaminar2::accuracy
 {
 /** @brief Existing supported public-runner execution surfaces; no serving selector. */
-enum class QFNObservationSurface { CPU, GPUCPUOverlay, CPUTailPipeline, HomogeneousLocalTP, GPUCPULocalTP, CPUExpertFollower, FixedNativePipeline };
+enum class QFNObservationSurface { CPU, GPUCPUOverlay, CPUTailPipeline, HomogeneousLocalTP, GPUCPULocalTP, CPUExpertFollower, FixedNativePipeline, AutoGPUPipeline };
 
 /** @brief Reject invalid diagnostic input without device work or partial output. */
 inline void requireQFN(bool condition, const char *message)
@@ -75,6 +75,51 @@ bool qfnCompleteDiscoveryObservation(bool local_complete,Consensus&& consensus)
 {
     return RankInitializationLifecycle::execute({1,"qfn_original_observer_retirement"},
         [&]{return local_complete;},std::forward<Consensus>(consensus)).succeeded();
+}
+
+/**
+ * @brief Authenticate automatic GPU-only multi-rank pipeline intent from the original CLI request.
+ *
+ * Accepts automatic pipeline planning restricted strictly to GPU backends
+ * (CUDA and/or ROCm) and `OrchestrationStrategy::PipelineParallel`, with
+ * optional positive GPU device-count ceilings matching those backends and no
+ * conflicting manual placement overrides. Ordinary unconstrained automatic
+ * requests or CPU-inclusive automatic requests return false and remain rejected.
+ */
+inline bool qfnAutoGPUPipelineIntent(const OrchestrationConfig &config)
+{
+    if (config.planning_mode != OrchestrationPlanningMode::Automatic &&
+        config.planning_mode != OrchestrationPlanningMode::InferFromPlacement)
+        return false;
+    const auto &opts = config.automatic_planning;
+    if (!opts.only_strategies || opts.only_strategies->size() != 1 ||
+        opts.only_strategies->front() != OrchestrationStrategy::PipelineParallel)
+        return false;
+    if (!opts.only_backends || opts.only_backends->empty())
+        return false;
+    std::set<DeviceType> allowed_backends;
+    for (const auto backend : *opts.only_backends)
+    {
+        if (backend != DeviceType::CUDA && backend != DeviceType::ROCm)
+            return false;
+        allowed_backends.insert(backend);
+    }
+    if (opts.device_counts)
+    {
+        std::set<DeviceType> seen_counts;
+        for (const auto &entry : *opts.device_counts)
+        {
+            if ((entry.backend != DeviceType::CUDA && entry.backend != DeviceType::ROCm) ||
+                entry.count <= 0 || !allowed_backends.contains(entry.backend) ||
+                !seen_counts.insert(entry.backend).second)
+                return false;
+        }
+    }
+    if (config.moe_routed_expert_plan || !config.pp_stage_definitions.empty() ||
+        !config.domain_definitions.empty() || !config.hostfile.empty() ||
+        config.execution_rank_selection || config.device_for_this_rank)
+        return false;
+    return true;
 }
 
 /**
@@ -377,6 +422,36 @@ inline void requireQFNSourceGeometry(const QFNSourceGeometry& actual,
 inline QFNObservationSurface qfnObservationSurface(const RankExecutionPlan &plan,
     const OrchestrationConfig* original_config=nullptr)
 {
+    if (original_config && qfnAutoGPUPipelineIntent(*original_config))
+    {
+        requireQFN(plan.usesPipelineParallel() && !plan.usesGlobalTP() && !plan.usesLocalPP() &&
+                   (!plan.prev_rank || *plan.prev_rank >= 0) &&
+                   (!plan.next_rank || *plan.next_rank >= 0),
+                   "QFN auto GPU pipeline requires an admitted cross-rank GPU pipeline plan");
+        if (plan.usesLocalTP())
+        {
+            const auto backend = plan.local_tp_devices.front().device_type;
+            requireQFN(backend == DeviceType::CUDA || backend == DeviceType::ROCm,
+                       "QFN auto GPU pipeline stage requires actual GPU compute participants");
+            std::set<DeviceId> devices;
+            for (const auto &address : plan.local_tp_devices)
+                requireQFN(qfnAddressOwnedByRank(plan, address) && address.device_type == backend &&
+                           devices.insert(address.toLocalDeviceId()).second,
+                           "QFN auto GPU pipeline stage has foreign, mixed or duplicate physical devices");
+            requireQFN(qfnAddressOwnedByRank(plan, plan.primary_device) &&
+                       std::find(plan.local_tp_devices.begin(), plan.local_tp_devices.end(),
+                                 plan.primary_device) != plan.local_tp_devices.end(),
+                       "QFN auto GPU pipeline stage primary is outside its original physical cohort");
+        }
+        else
+        {
+            requireQFN(qfnAddressOwnedByRank(plan, plan.primary_device) &&
+                       (plan.primary_device.device_type == DeviceType::CUDA ||
+                        plan.primary_device.device_type == DeviceType::ROCm),
+                       "QFN auto GPU pipeline singleton stage requires local GPU ownership");
+        }
+        return QFNObservationSurface::AutoGPUPipeline;
+    }
     requireQFN(!plan.usesPipelineParallel() && !plan.usesGlobalTP(), "QFN observer requires exactly one rank-local execution authority");
     if (plan.usesLocalPP())
     {
@@ -604,7 +679,8 @@ inline void qfnRequireGraphPathRecords(const std::vector<PerfStatRecord> &record
                    "QFN observer lacks successful nonempty CPU runtime graph completion for prefill/decode");
     }
     const bool homogeneous_gpu=surface == QFNObservationSurface::HomogeneousLocalTP ||
-        surface == QFNObservationSurface::FixedNativePipeline;
+        surface == QFNObservationSurface::FixedNativePipeline ||
+        surface == QFNObservationSurface::AutoGPUPipeline;
     const auto topology = surface == QFNObservationSurface::CPU
         ? ProductionParityExecutionTopology::CPUOnly
         : homogeneous_gpu ? ProductionParityExecutionTopology::HomogeneousGPU
@@ -762,7 +838,9 @@ public:
                    selected.at("runtime_config_digest") == qfnMetadataDigest(selected.at("expected_config")),
                    "QFN observer CLI differs from its source-owned production configuration");
         const bool distributed_joint=qfnDistributedCPUJointIntent(config);
-        requireQFN(config.planning_mode != OrchestrationPlanningMode::Automatic && (config.tp_scope == TPScope::AUTO || config.tp_scope == TPScope::RANK_LOCAL),
+        const bool auto_gpu_pp=qfnAutoGPUPipelineIntent(config);
+        requireQFN((config.planning_mode != OrchestrationPlanningMode::Automatic || auto_gpu_pp) &&
+                   (config.tp_scope == TPScope::AUTO || config.tp_scope == TPScope::RANK_LOCAL),
                    "QFN observer requires source-owned explicit rank-local placement");
         std::set<std::string> observed_domains;
         for (const auto &domain : config.domain_definitions)
@@ -805,7 +883,9 @@ public:
                    config.kv_cache_precision == "fp16" &&
                    qfnCanonicalConfigurationIntent(config).at("prefill_max_bucket_size") == 512 && config.max_seq_len > 0,
                    "QFN observer requires MTP/prefix off, FP32 activation, FP16 KV and M512");
-        requireQFN(source.at("shards").is_array() && source.at("shards").size() == 4,
+        requireQFN(source.at("shards").is_array() &&
+                   (auto_gpu_pp ? (!source.at("shards").empty() && source.at("shards").size() <= 16)
+                                : source.at("shards").size() == 4),
                    "QFN observer needs all four original source descriptors");
         std::set<std::string> source_names;
         const auto validate_descriptor = [&](const nlohmann::json &descriptor) {

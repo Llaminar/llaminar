@@ -78,7 +78,7 @@ inline std::size_t fullNativeHCFFNPrefixDynamicBytes(
  const unsigned owners=grid>4?grid-4:grid;
  const std::size_t owned=(r+owners-1)/owners,channels=(h+grid-1)/grid;
  const auto norm=fullHCMin(cap,256+2*h);
- const auto down=fullHCMin(cap,part_batch*(window+1)*owned);
+ const auto down=fullHCMin(cap,blocks*9+owned*(blocks+p));
  const auto up=fullHCMin(cap,2*(r/32)*4*channels);
  const auto words=fullHCMax(norm,fullHCMax(down,fullHCMax(up,256)));
  return ((words*4+15)/16)*16;

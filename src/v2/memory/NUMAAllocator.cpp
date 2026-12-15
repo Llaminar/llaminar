@@ -28,6 +28,7 @@
 #include <cstring>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <limits>
 #include <optional>
 #include <thread>
@@ -519,69 +520,112 @@ namespace llaminar2
             return false;
         }
 
-        auto placement = ScopedThreadNodePlacement::acquire(numa_node);
-        if (!placement)
-            return false;
-
-        volatile auto *pages = static_cast<volatile uint8_t *>(ptr);
-        for (size_t offset = 0; offset < page_bytes; offset += hostPageBytes())
+        const size_t page_size = hostPageBytes();
+        const size_t page_count = page_bytes / page_size;
+        const auto touchAndCertifyRange = [&](size_t first_range_page, size_t end_range_page) -> bool
         {
-            // One store per revoked page establishes the physical owner; the
-            // subsequent transport overwrites the complete logical range.
-            pages[offset] = 0;
-        }
-        placement->restore();
-
-        constexpr size_t kCertificationBatchPages = 1024;
-        std::array<void *, kCertificationBatchPages> page_addresses{};
-        std::array<int, kCertificationBatchPages> page_status{};
-        const size_t page_count = page_bytes / hostPageBytes();
-        for (size_t first_page = 0;
-             first_page < page_count;
-             first_page += kCertificationBatchPages)
-        {
-            const size_t batch_pages = std::min(
-                kCertificationBatchPages, page_count - first_page);
-            for (size_t index = 0; index < batch_pages; ++index)
-            {
-                page_addresses[index] = static_cast<uint8_t *>(ptr) +
-                    ((first_page + index) * hostPageBytes());
-                page_status[index] = -1;
-            }
-            if (move_pages(
-                    0,
-                    static_cast<unsigned long>(batch_pages),
-                    page_addresses.data(),
-                    nullptr,
-                    page_status.data(),
-                    0) != 0)
-            {
-                LOG_ERROR("NUMAAllocator: Batched first-touch certification failed on node "
-                          << numa_node << ": " << std::strerror(errno));
+            if (first_range_page >= end_range_page)
+                return true;
+            auto placement = ScopedThreadNodePlacement::acquire(numa_node);
+            if (!placement)
                 return false;
-            }
-            for (size_t index = 0; index < batch_pages; ++index)
+
+            volatile auto *pages = static_cast<volatile uint8_t *>(ptr);
+            for (size_t page = first_range_page; page < end_range_page; ++page)
             {
-                // Linux's batched query ignores migration entries. Resolve only
-                // that incomplete observation through get_user_pages-backed
-                // MPOL_F_ADDR|MPOL_F_NODE: it joins kernel page migration rather
-                // than assuming placement, re-touching bytes, or polling/retrying.
-                const int observed_node = resolveObservedNUMANode(
-                    page_status[index], page_addresses[index],
-                    [this](const void *address) { return getNUMANodeForAddress(address); });
-                if (observed_node != numa_node)
+                // One store per revoked page establishes the physical owner; the
+                // subsequent transport overwrites the complete logical range.
+                pages[page * page_size] = 0;
+            }
+            placement->restore();
+
+            constexpr size_t kCertificationBatchPages = 1024;
+            std::array<void *, kCertificationBatchPages> page_addresses{};
+            std::array<int, kCertificationBatchPages> page_status{};
+            for (size_t first_page = first_range_page;
+                 first_page < end_range_page;
+                 first_page += kCertificationBatchPages)
+            {
+                const size_t batch_pages = std::min(
+                    kCertificationBatchPages, end_range_page - first_page);
+                for (size_t index = 0; index < batch_pages; ++index)
                 {
-                    const size_t offset =
-                        (first_page + index) * hostPageBytes();
-                    LOG_ERROR("NUMAAllocator: First-touch certification observed node "
-                              << observed_node << " (batch status " << page_status[index]
-                              << ") instead of "
-                              << numa_node << " at page offset " << offset);
+                    page_addresses[index] = static_cast<uint8_t *>(ptr) +
+                        ((first_page + index) * page_size);
+                    page_status[index] = -1;
+                }
+                if (move_pages(
+                        0,
+                        static_cast<unsigned long>(batch_pages),
+                        page_addresses.data(),
+                        nullptr,
+                        page_status.data(),
+                        0) != 0)
+                {
+                    LOG_ERROR("NUMAAllocator: Batched first-touch certification failed on node "
+                              << numa_node << ": " << std::strerror(errno));
                     return false;
                 }
+                for (size_t index = 0; index < batch_pages; ++index)
+                {
+                    // Linux's batched query ignores migration entries. Resolve only
+                    // that incomplete observation through get_user_pages-backed
+                    // MPOL_F_ADDR|MPOL_F_NODE: it joins kernel page migration rather
+                    // than assuming placement, re-touching bytes, or polling/retrying.
+                    const int observed_node = resolveObservedNUMANode(
+                        page_status[index], page_addresses[index],
+                        [this](const void *address) { return getNUMANodeForAddress(address); });
+                    if (observed_node != numa_node)
+                    {
+                        const size_t offset =
+                            (first_page + index) * page_size;
+                        LOG_ERROR("NUMAAllocator: First-touch certification observed node "
+                                  << observed_node << " (batch status " << page_status[index]
+                                  << ") instead of "
+                                  << numa_node << " at page offset " << offset);
+                        return false;
+                    }
+                }
             }
+            return true;
+        };
+
+        constexpr size_t kParallelFirstTouchThresholdBytes = 32u * 1024u * 1024u;
+        constexpr size_t kParallelFirstTouchChunkBytes = 16u * 1024u * 1024u;
+        if (page_bytes < kParallelFirstTouchThresholdBytes)
+            return touchAndCertifyRange(0, page_count);
+
+        const size_t max_workers = std::min<size_t>(
+            16u, std::max<size_t>(1u, std::thread::hardware_concurrency()));
+        const size_t worker_count = std::min(
+            max_workers, std::max<size_t>(1u, page_bytes / kParallelFirstTouchChunkBytes));
+        if (worker_count <= 1u)
+            return touchAndCertifyRange(0, page_count);
+
+        // Align partition boundaries to 2 MiB so workers never contend on a shared THP.
+        const size_t pages_per_thp = std::max<size_t>(1u, (2u * 1024u * 1024u) / page_size);
+        const size_t thp_blocks = (page_count + pages_per_thp - 1u) / pages_per_thp;
+        const size_t thp_per_worker = (thp_blocks + worker_count - 1u) / worker_count;
+
+        std::atomic<bool> all_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count - 1u);
+        for (size_t w = 1u; w < worker_count; ++w)
+        {
+            const size_t begin_page = std::min(page_count, w * thp_per_worker * pages_per_thp);
+            const size_t end_page = std::min(page_count, (w + 1u) * thp_per_worker * pages_per_thp);
+            workers.emplace_back([&, begin_page, end_page]()
+            {
+                if (!touchAndCertifyRange(begin_page, end_page))
+                    all_ok.store(false, std::memory_order_relaxed);
+            });
         }
-        return true;
+        const size_t main_end = std::min(page_count, thp_per_worker * pages_per_thp);
+        if (!touchAndCertifyRange(0, main_end))
+            all_ok.store(false, std::memory_order_relaxed);
+        for (auto &worker : workers)
+            worker.join();
+        return all_ok.load(std::memory_order_relaxed);
     }
 
     void NUMAAllocator::free(void *ptr, size_t bytes)

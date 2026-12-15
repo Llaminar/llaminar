@@ -214,28 +214,44 @@ namespace llaminar2
             if (host.device != DeviceId::cpu() || host.world_rank != execution.world_rank ||
                 (execution.device.is_cpu() && execution.device != host.device))
                 throw std::invalid_argument("Projection sample requires same-rank staging");
-            auto workspace = workspaceRequirements(plan, execution.device, 1, cpu);
-            workspace.merge(workspaceRequirements(plan, execution.device, prefill_rows, cpu));
-            builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
-                CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.k));
-            builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
-                CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.n));
-            builder.add(execution, PhysicalMemoryOwner::ExecutionWorkspace, workspace.total_bytes_with_alignment());
+            const auto decode_workspace = workspaceRequirements(plan, execution.device, 1, cpu);
+            const auto prefill_workspace = workspaceRequirements(plan, execution.device, prefill_rows, cpu);
             if (execution.device.is_cpu())
             {
+                auto workspace = decode_workspace;
+                workspace.merge(prefill_workspace);
+                builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
+                    CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.k));
+                builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
+                    CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.n));
+                builder.add(execution, PhysicalMemoryOwner::ExecutionWorkspace, workspace.total_bytes_with_alignment());
                 const auto packing = cpuPreparation(plan);
                 builder.add(execution, kWeightOwner, packing.persistent_bytes);
                 builder.add(host, PhysicalMemoryOwner::WeightLoadStaging, packing.temporary_bytes);
                 return;
             }
+            // GPU retains phase-0's full-grid prefill body (and its tensors/workspace) across
+            // phase-1 so single-row decode observation warms GPU DPM clocks at full wave
+            // occupancy with zero idle gap between boost and timed M=1 execution.
+            const size_t decode_tensors = tensorBytes(plan, 1);
+            builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
+                CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.k) +
+                CPUStoragePlacement::local().physicalBytes<float>(plan.k));
+            builder.add(host, PhysicalMemoryOwner::ExecutionWorkspace,
+                CPUStoragePlacement::local().physicalBytes<float>(size_t(prefill_rows) * plan.n) +
+                CPUStoragePlacement::local().physicalBytes<float>(plan.n));
+            builder.add(execution, PhysicalMemoryOwner::ExecutionWorkspace,
+                prefill_workspace.total_bytes_with_alignment() + decode_workspace.total_bytes_with_alignment());
             LoadOrchestrator pool;
             planGPUWeight(pool, plan, execution.device);
             const auto staging = resolveGPUWeightLoadMemoryGeometry(plan.payload_bytes, {.staging_stream_count = 3});
             builder.add(execution, kWeightOwner, pool.plannedPersistentBytes(execution.device.gpu_ordinal(), kWeightOwner));
             builder.add(host, PhysicalMemoryOwner::WeightLoadStaging, staging.host_staging_bytes);
             builder.add(execution, PhysicalMemoryOwner::WeightLoadStaging, staging.staging_bytes);
-            builder.add(execution, PhysicalMemoryOwner::ExecutionWorkspace, tensors);
+            builder.add(execution, PhysicalMemoryOwner::ExecutionWorkspace, tensors + decode_tensors);
             PlanningExecutionMeasurement::contributeGPUObservationMemory(host,execution,builder);
+            builder.add(execution, PhysicalMemoryOwner::NativeGraphExecutable,
+                GPUGraphMemoryContract::reservationBytesPerExecutable(execution.device));
         }
 
         /** @brief CPU-only preparation result; all GPU owners use the single staged producer. */
@@ -320,6 +336,12 @@ namespace llaminar2
             size_t graph_nodes=0;
             explicit Phase(PhysicalMemoryAllocationLease claim):gpu_claim(std::move(claim)){}
         };
+        struct RetainedWarmupBody {
+            PhysicalMemoryAllocationLease gpu_claim;
+            std::unique_ptr<FP32Tensor> input, output;
+            std::unique_ptr<DeviceWorkspaceManager> workspace;
+            std::unique_ptr<IGPUGraphCapture> body;
+        };
         DeviceId device; std::shared_ptr<PhysicalMemoryAuthority> memory;
         GPUContextProvenance original;
         std::optional<PlanningLoadedMatrixSample> model_source;
@@ -331,6 +353,7 @@ namespace llaminar2
         std::shared_ptr<LoadOrchestrator> pool;
         std::unique_ptr<ITensorGemm> engine;
         PhysicalMemoryOwnerReservation graph_claim;
+        std::unique_ptr<RetainedWarmupBody> clock_warmup;
         std::unique_ptr<Phase> phase;
         std::vector<PlanningProjectionPhaseObservation> observations;
         GPUGraphMemoryGrowth graph_growth; int next=0;
@@ -345,7 +368,7 @@ namespace llaminar2
             :device(d),memory(m),original(GPUDeviceContextPool::instance().retainExistingContextProvenance(d)),
              model_source(std::move(source)),shape(model_source?ProjectionGeometry::model(model_source->plan()):ProjectionGeometry::arithmetic()),
              prefill_rows(rows),graph_claim(m->reserveNewAllocations(d,PhysicalMemoryOwner::NativeGraphExecutable,
-                PlanningExecutionMeasurement::kPreparedGraphCount*GPUGraphMemoryContract::reservationBytesPerExecutable(d)))
+                (PlanningExecutionMeasurement::kPreparedGraphCount + 1)*GPUGraphMemoryContract::reservationBytesPerExecutable(d)))
         {
             requireOwner();(void)tensorBytes(shape,prefill_rows);
             const auto source_begin=std::chrono::steady_clock::now();
@@ -415,7 +438,9 @@ namespace llaminar2
     {
         auto &owner=*impl_;owner.requireOwner();
         if(owner.phase || owner.next>=2)throw std::logic_error("Prepared projection phase is active or complete");
-        const int rows=owner.next==0?1:owner.prefill_rows;
+        // Measure prefill_rows first so full-grid compute saturates GPU DPM clocks
+        // before the tiny single-row (M=1) latency observation runs immediately after.
+        const int rows=owner.next==0?owner.prefill_rows:1;
         const auto begin=std::chrono::steady_clock::now();
         const auto allocate=[&](size_t count){return CPUStorageRoot<float>(count,PhysicalMemoryOwner::ExecutionWorkspace,
             DeviceId::cpu(),CPUStoragePlacement::local(),CPUStorageInitialization::Uninitialized).allocate(owner.memory);};
@@ -455,7 +480,7 @@ namespace llaminar2
         if(!owner.phase || owner.phase->state!=Impl::PhaseState::StorageReady)
             throw std::logic_error("Prepared projection capture requires completed storage preparation");
         auto &phase=*owner.phase;phase.state=Impl::PhaseState::Failed;
-        const int rows=owner.next==0?1:owner.prefill_rows;
+        const int rows=owner.next==0?owner.prefill_rows:1;
         const auto begin=std::chrono::steady_clock::now();
         auto &worker=*owner.original.worker();const ExplicitGPUStream stream(worker.defaultStream());
         auto *consumer=dynamic_cast<IWorkspaceConsumer*>(owner.engine.get());require(consumer,"Prepared projection workspace consumer missing");
@@ -478,7 +503,7 @@ namespace llaminar2
         if(!owner.phase || owner.phase->state!=Impl::PhaseState::Captured)
             throw std::logic_error("Prepared projection completion requires ended capture");
         auto &phase=*owner.phase;phase.state=Impl::PhaseState::Failed;
-        const int rows=owner.next==0?1:owner.prefill_rows;
+        const int rows=owner.next==0?owner.prefill_rows:1;
         const auto begin=std::chrono::steady_clock::now();
         phase.timing->prepare(owner.memory);
         owner.graph_growth.add(phase.timing->residentMemoryBytes(),
@@ -495,11 +520,42 @@ namespace llaminar2
         if(!owner.phase || owner.phase->state!=Impl::PhaseState::Prepared)
             throw std::logic_error("Prepared projection observation requires its sealed executable family");
         owner.phase->state=Impl::PhaseState::Failed;
+        const int rows=owner.next==0?owner.prefill_rows:1;
         const auto begin=std::chrono::steady_clock::now();
+        // Prefill phase (next==0) saturates full GPU waves to lift idle DPM clocks, then
+        // retains only its standalone body executable so single-row decode (next==1) can
+        // immediately re-lift DPM clocks at full wave occupancy with zero idle gap even
+        // after waiting for sibling devices in a multi-GPU cohort.
+        if (owner.next == 0)
+        {
+            owner.phase->timing->stabilizeDeviceClock(0.025, 4096, 0.100);
+        }
+        else
+        {
+            if (owner.clock_warmup && owner.clock_warmup->body)
+                owner.phase->timing->stabilizeDeviceClock(0.025, 4096, 0.100, owner.clock_warmup->body.get());
+            owner.phase->timing->stabilizeDeviceClock(0.002, 16, 0.005);
+        }
         auto service=owner.phase->timing->observe();
         const double native_seconds=service.elapsedSeconds();
-        owner.observations.push_back({owner.next==0?1:owner.prefill_rows,owner.phase->graph_nodes,std::move(service)});
-        owner.phase.reset();++owner.next;
+        owner.observations.push_back({rows,owner.phase->graph_nodes,std::move(service)});
+        if (owner.next == 0)
+        {
+            owner.clock_warmup = std::make_unique<Impl::RetainedWarmupBody>(Impl::RetainedWarmupBody{
+                .gpu_claim = std::move(owner.phase->gpu_claim),
+                .input = std::move(owner.phase->input),
+                .output = std::move(owner.phase->output),
+                .workspace = std::move(owner.phase->workspace),
+                .body = owner.phase->timing->releaseBodyAfterObserve(),
+            });
+            owner.phase.reset();
+        }
+        else
+        {
+            owner.phase.reset();
+            owner.clock_warmup.reset();
+        }
+        ++owner.next;
         LOG_INFO("[PlanningProjectionWall] device=" << owner.device.toString() << " source=" << owner.shape.name
             << " format=" << owner.shape.format << " phase=isolated_measure_retire seconds="
             << std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count() << " native_timed_seconds=" << native_seconds);
@@ -507,12 +563,14 @@ namespace llaminar2
     PlanningPreparedGPUProjectionObservations PlanningPreparedGPUProjection::result() const
     {
         const auto &owner=*impl_;owner.requireOwner();
-        if(owner.next!=2 || owner.phase)throw std::logic_error("Prepared projection observations are incomplete");
+        if(owner.next!=2 || owner.phase || owner.clock_warmup)throw std::logic_error("Prepared projection observations are incomplete");
         require(GPUGraphMemoryContract::acceptsFamilyObservation(owner.device,owner.graph_growth,
             2*PlanningExecutionMeasurement::kPreparedGraphCount*GPUGraphMemoryContract::reservationBytesPerExecutable(owner.device)),"Prepared projection graph family exceeded admission");
         const auto bytes=owner.pool->plannedPersistentBytes(owner.device.ordinal,kWeightOwner);
-        if(owner.model_source)return PlanningProjectionObservations{owner.model_source->plan(),owner.device,bytes,{},owner.observations};
-        return PlanningFP32ArithmeticObservations{owner.device,bytes,{},owner.observations};
+        auto ordered=owner.observations;
+        std::sort(ordered.begin(),ordered.end(),[](const auto &a,const auto &b){return a.rows<b.rows;});
+        if(owner.model_source)return PlanningProjectionObservations{owner.model_source->plan(),owner.device,bytes,{},std::move(ordered)};
+        return PlanningFP32ArithmeticObservations{owner.device,bytes,{},std::move(ordered)};
     }
 
     void PlanningProjectionMeasurement::contributeSourceMemory(const PlanningMatrixSamplePlan &plan,

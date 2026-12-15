@@ -1151,6 +1151,22 @@ namespace llaminar2
          */
         std::unordered_map<int, std::shared_ptr<TensorBase>>
             participant_canonical_route_buffers_;
+        /**
+         * @brief One ~30 KB serialized resident-follower scratch bank per ROCm GPU follower.
+         *
+         * Holds the 64-byte self-resetting grid barrier, broadcast dispatch header,
+         * single-read L2 Q8 hidden vector, and compact SwiGLU gate partials shared
+         * sequentially across all layers of the single-row follower graph.
+         */
+        std::unordered_map<int, std::shared_ptr<TensorBase>>
+            participant_mapped_follower_scratch_buffers_;
+        /**
+         * @brief Runner-owned persistent `peer_coherent` in-switch P2P slabs keyed by mapped channel.
+         *
+         * Precedes `main_graph_` and `mtp_sidecar_graphs_` so reverse-order destruction retires all
+         * captured follower graphs before releasing their uncached P2P slabs.
+         */
+        std::shared_ptr<void> rocm_follower_p2p_exchange_;
         // This sole protocol/domain precedes ALL native caches, so reverse
         // destruction drains their original tokens before authority withdrawal.
         std::unique_ptr<RankLocalPublicationState> rank_local_publication_state_;

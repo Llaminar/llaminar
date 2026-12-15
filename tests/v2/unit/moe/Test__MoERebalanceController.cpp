@@ -2623,7 +2623,12 @@ TEST(DeviceMoETransferFormats, IQ4XSSourceTupleRetainsSecondaryCapacityAndIdenti
     source.source_codebook_id = kNativeQuantisedMXFP4Codebook;
     ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
     EXPECT_EQ(width, 16); EXPECT_EQ(auxiliary, 0); EXPECT_EQ(emins, 0);
-    source.codebook_id = 26; // Outside the ABI.
+    // Q2_0 (26): 8 code bytes, one FP16 scale.
+    source.codebook_id = kNativeQuantisedQ2_0Codebook;
+    source.source_codebook_id = kNativeQuantisedQ2_0Codebook;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 8); EXPECT_EQ(auxiliary, 0); EXPECT_EQ(emins, 0);
+    source.codebook_id = 27; // Outside the ABI.
     EXPECT_FALSE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
 }
 

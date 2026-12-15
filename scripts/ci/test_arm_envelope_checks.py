@@ -12,7 +12,7 @@ class EnvelopeChecks(unittest.TestCase):
     def test_workflow_exports_cached_proofs_without_loading_an_image(self):
         """Keep all proof cells in one source/toolchain-bound BuildKit export."""
         workflow = (Path(__file__).resolve().parents[2] /
-                    '.github/workflows/develop-pr-arm64.yml').read_text()
+                    '.github/workflows/pr-arm64.yml').read_text()
         step = workflow.split('      - name: Compile and verify required ARM optional ISA envelopes\n', 1)[1]
         step = step.split('      - name: Retain ARM64 build and test evidence\n', 1)[0]
         self.assertEqual(step.count('docker buildx build'), 1)

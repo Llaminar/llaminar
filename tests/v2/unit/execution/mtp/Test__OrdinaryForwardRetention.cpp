@@ -58,7 +58,22 @@ TEST(OrdinaryForwardRetention, HostedCacheIdentityRejectsEveryReplacedOwnerCoord
     reject([](auto &v) { v.segmented = false; });
     reject([](auto &v) { v.composed_parent = true; });
     reject([](auto &v) { v.signature.seq_len = 2; });
+    reject([](auto &v) { v.signature.skip_pipeline_next_token_producer = true; });
     reject([](auto &v) { v.device = DeviceId::rocm(0); });
     EXPECT_EQ(baseline, baseline);
+}
+
+TEST(OrdinaryForwardRetention, ForwardGraphSignatureDistinguishesEarlyNextTokenProducerFlag)
+{
+    ForwardGraphSignature base;
+    base.seq_len = 1;
+    base.batch_size = 1;
+    base.device = DeviceId::cuda(0);
+    base.decode = true;
+    auto early = base;
+    early.skip_pipeline_next_token_producer = true;
+    EXPECT_NE(base, early);
+    ForwardGraphSignatureHash hasher;
+    EXPECT_NE(hasher(base), hasher(early));
 }
 }

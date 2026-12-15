@@ -64,8 +64,9 @@ namespace llaminar2
     }
 
     PlanningExpertExecutionShare::PlanningExpertExecutionShare(
-        PlanningExpertExecution execution, int experts, int assignment_participants)
-        : execution_(execution), experts_(experts), assignment_participants_(assignment_participants)
+        PlanningExpertExecution execution, int experts, int assignment_participants, int tier_index)
+        : execution_(execution), experts_(experts),
+          assignment_participants_(assignment_participants), tier_index_(tier_index)
     {
         if (experts < 0 || assignment_participants <= 0)
             throw std::invalid_argument("Expert work requires nonnegative population and positive assignment degree");
@@ -165,12 +166,12 @@ namespace llaminar2
             {
                 const auto policy = candidate.rankPlans().at(device.world_rank).runtime.routed_expert_compute_policy;
                 if (policy == RoutedExpertComputePolicy::Replicated)
-                    return {{PlanningExpertExecution::ReplicatedExperts, model_experts}};
+                    return {{PlanningExpertExecution::ReplicatedExperts, model_experts, 1, 0}};
                 if ((policy != RoutedExpertComputePolicy::Apportioned &&
                      policy != RoutedExpertComputePolicy::GateUpOwnedDownColumns) ||
                     ordinary_experts > static_cast<size_t>(model_experts))
                     throw std::logic_error("Whole-expert planning work requires replicated or apportioned execution");
-                return {{PlanningExpertExecution::OwnedExperts, static_cast<int>(ordinary_experts)}};
+                return {{PlanningExpertExecution::OwnedExperts, static_cast<int>(ordinary_experts), 1, 0}};
             }
             const auto &plan = overlay->placement;
             const auto &capacity = overlay->capacity;
@@ -192,7 +193,7 @@ namespace llaminar2
                 const int copies = quota->participant_live_copies.at(participant.domain_participant_index).at(layer_index);
                 if (domain->routed_compute_policy == RoutedExpertComputePolicy::Apportioned ||
                     domain->routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
-                    result.emplace_back(PlanningExpertExecution::OwnedExperts, copies);
+                    result.emplace_back(PlanningExpertExecution::OwnedExperts, copies, 1, participant.tier_index);
                 else if (domain->routed_compute_policy == RoutedExpertComputePolicy::TensorSharded)
                 {
                     const auto coordinate = participant.domain_participant_index;
@@ -205,7 +206,7 @@ namespace llaminar2
                         // Capacity admits CPU TP1 as an ordinary complete owner.
                         if (!quota->shard_cohorts.empty())
                             throw std::logic_error("CPU TP1 unexpectedly owns a fragmented source");
-                        result.emplace_back(PlanningExpertExecution::OwnedExperts, copies);
+                        result.emplace_back(PlanningExpertExecution::OwnedExperts, copies, 1, participant.tier_index);
                         continue;
                     }
                     // The fixed DevicePlanConfig only names a projection policy
@@ -232,7 +233,7 @@ namespace llaminar2
                     // Each fragment executes every routed expert selected on
                     // this row. Within-expert N/K, rather than row count, is
                     // the partition represented by its physical admission.
-                    result.emplace_back(PlanningExpertExecution::ReplicatedExperts, copies);
+                    result.emplace_back(PlanningExpertExecution::ReplicatedExperts, copies, 1, participant.tier_index);
                 }
                 else if (domain->routed_compute_policy == RoutedExpertComputePolicy::Replicated)
                 {
@@ -244,7 +245,7 @@ namespace llaminar2
                     const bool assigned = phase == PlanningMainForwardPhase::Prefill && domain->usesParticipantAssignedPrefill();
                     result.emplace_back(assigned ? PlanningExpertExecution::BalancedReplicaAssignment :
                         PlanningExpertExecution::ReplicatedExperts, copies,
-                        assigned ? static_cast<int>(domain->participants.size()) : 1);
+                        assigned ? static_cast<int>(domain->participants.size()) : 1, participant.tier_index);
                 }
                 else throw std::logic_error("Overlay whole-expert work has an unsupported compute policy");
             }
@@ -476,6 +477,205 @@ namespace llaminar2
             result.push_back(std::move(work));
         }
         if (result.empty()) throw std::logic_error("Main-forward work has no admitted participants");
+        return result;
+    }
+
+    std::vector<PlanningParticipantWeightWork> compilePlanningMTPDraftHopWork(
+        const PlanningModelMetadata &model, const AdmittedOrchestrationCandidate &candidate)
+    {
+        const auto &profile = model.memoryProfile();
+        const int main_layers = model.mainLayerCount();
+        const int total_layers = profile.totalLayerCount();
+        const auto &ranks = candidate.rankPlans();
+        const auto &membership = candidate.membership().discoveryRanks();
+        const bool explicit_head = model.firstTensorWithRole(WeightRole::LMHead).has_value();
+        const auto embedding = model.firstTensorWithRole(WeightRole::Embedding);
+        const auto &mtp = candidate.config().mtp;
+        const bool sidecar_replicated =
+            mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
+
+        std::vector<PlanningParticipantWeightWork> result;
+        result.reserve(candidate.devicePlans().size());
+        if (total_layers <= main_layers)
+        {
+            for (const auto &device : candidate.devicePlans())
+                result.push_back({device.world_rank, membership.at(device.world_rank), device.device,
+                    main_layers, main_layers - 1, 1, {}, {}});
+            return result;
+        }
+        const int predictor_first = main_layers;
+        const int predictor_last = total_layers - 1;
+        const auto layerHasRoutedExperts = [&](int layer) {
+            if (profile.expert_count <= 0) return false;
+            for (const size_t tensor_index : model.layerTensorIndices(layer))
+                if (isRoutedExpertRole(model.classifiedTensor(tensor_index).role()))
+                    return true;
+            return false;
+        };
+        const auto predictor_overlay = layerHasRoutedExperts(predictor_first)
+            ? candidate.expertLayer(predictor_first) : std::optional<AdmittedMoELayerView>{};
+        const auto predictor_participants = predictor_overlay
+            ? MoEOverlayCapacityAdmission::boundParticipants(predictor_overlay->placement)
+            : std::vector<MoEOverlayBoundTierParticipant>{};
+
+        for (const auto &device : candidate.devicePlans())
+        {
+            if (device.world_rank < 0 || static_cast<size_t>(device.world_rank) >= ranks.size() ||
+                ranks[device.world_rank].rank != device.world_rank || device.activation_seq_len <= 0)
+                throw std::logic_error("MTP draft-hop work requires exact admitted rank and row geometry");
+            const auto &rank = ranks[device.world_rank];
+            const int main_last = std::min(main_layers - 1,
+                device.last_layer < 0 ? main_layers - 1 : device.last_layer);
+            const bool continuation = device.execution_role == DeviceExecutionMemoryRole::ContinuationGraph;
+            const bool head = continuation && rank.has_lm_head && main_last == main_layers - 1;
+            const bool bound_predictor_routed = predictor_overlay
+                ? std::any_of(predictor_participants.begin(), predictor_participants.end(), [&](const auto &entry) {
+                      return entry.world_rank == device.world_rank && entry.device == device.device;
+                  })
+                : head;
+            const bool routed = bound_predictor_routed &&
+                (!predictor_overlay || device.serial_routed_expert_participant_count > 0);
+
+            PlanningParticipantWeightWork work{device.world_rank, membership.at(device.world_rank), device.device,
+                (head || routed) ? predictor_first : main_layers,
+                (head || routed) ? predictor_last : main_layers - 1,
+                1, {}, {}};
+            if (!head && !routed)
+            {
+                result.push_back(std::move(work));
+                continue;
+            }
+
+            const bool full_decode = hasSet(device, AdditionalPersistentWeightSet::ReplicatedDenseDecode);
+            const bool full_dense = full_decode || sidecar_replicated;
+            const bool full_head = full_decode || device.mtp_terminal_logits_layout ==
+                MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
+            WeightShardGeometryResolver sharded(profile, device.device, device.shard_index, device.total_shards,
+                device.tensor_parallel_assignment);
+            WeightShardGeometryResolver replicated(profile, device.device);
+            std::map<int, std::array<std::optional<PlanningWeightOperand>, 3>> experts;
+            std::map<int, size_t> ordinary_expert_counts;
+
+            const auto operand = [&](const PlanningClassifiedTensor &view, WeightRole role, bool complete,
+                                     std::optional<size_t> expert_instances = {}) {
+                const auto &tensor = view.tensor();
+                const auto &resolver = complete ? replicated : sharded;
+                auto geometry = [&] {
+                    if (role == WeightRole::LMHead && view.role() == WeightRole::Embedding)
+                    {
+                        auto semantic = tensor;
+                        semantic.name = "output.weight";
+                        return resolver.resolve(semantic, expert_instances);
+                    }
+                    return resolver.resolve(view, expert_instances);
+                }();
+                return PlanningWeightOperand{tensor.name, role, tensor.layer_index, tensor.quant_type,
+                    PreparedWeightRepresentationContract::resolve(role, tensor.quant_type, tensor.name, profile.architecture,
+                        debugEnv().gemm.gdn_projection_arithmetic, debugEnv().gemm.moe_router_arithmetic),
+                    std::move(geometry), PreparedWeightRepresentationContract::operandPrecision(
+                        role, tensor.quant_type, tensor.name, profile.architecture,
+                        debugEnv().gemm.gdn_projection_arithmetic, debugEnv().gemm.moe_router_arithmetic)};
+            };
+
+            for (int layer = predictor_first; layer <= predictor_last; ++layer)
+            {
+                for (const size_t tensor_index : model.layerTensorIndices(layer))
+                {
+                    const auto view = model.classifiedTensor(tensor_index);
+                    const auto &tensor = view.tensor();
+                    const auto role = view.role();
+                    if (planningOrdinaryWeightKind(role) == PlanningOrdinaryWeightKind::ExternalLookup) continue;
+                    if (isRoutedExpertRole(role))
+                    {
+                        if (!routed) continue;
+                        if (profile.expert_count <= 0 || profile.expert_used_count <= 0 ||
+                            profile.expert_used_count > profile.expert_count)
+                            throw std::invalid_argument("MTP routed work has invalid top-k geometry");
+                        const size_t slot = role == WeightRole::MoEExpertGate ? 0 :
+                            role == WeightRole::MoEExpertUp ? 1 : 2;
+                        auto &entry = experts[layer][slot];
+                        if (entry) throw std::invalid_argument("Duplicate MTP routed projection: " + tensor.name);
+                        entry = operand(view, role, true, 1);
+                        requireMatrix(*entry);
+                        if (!predictor_overlay)
+                        {
+                            const auto local = sharded.resolve(view).matrix();
+                            if (!local) throw std::invalid_argument("MTP routed source has no participant geometry");
+                            ordinary_expert_counts.emplace(layer, local->instances);
+                        }
+                        continue;
+                    }
+                    if (!head) continue;
+                    const bool shared_fragment = !sidecar_replicated &&
+                        device.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+                        (role == WeightRole::SharedExpertGate || role == WeightRole::SharedExpertUp ||
+                         role == WeightRole::SharedExpertDown);
+                    const bool complete = full_dense && !shared_fragment;
+                    work.ordinary.push_back(classify(operand(view, role, complete)));
+                }
+            }
+            if (head)
+            {
+                for (const size_t tensor_index : model.globalTensorIndices())
+                {
+                    const auto view = model.classifiedTensor(tensor_index);
+                    const auto role = view.role();
+                    if (role == WeightRole::OutputNorm || role == WeightRole::LMHead)
+                        work.ordinary.push_back(classify(operand(view, role, role == WeightRole::LMHead ? full_head : full_dense)));
+                }
+                if (!explicit_head)
+                {
+                    if (!embedding)
+                        throw std::invalid_argument("MTP draft output has neither explicit nor tied source weights");
+                    work.ordinary.push_back(classify(operand(model.classifiedTensor(*embedding), WeightRole::LMHead, full_head)));
+                }
+            }
+            for (auto &[layer, triplet] : experts)
+            {
+                if (!triplet[0] || !triplet[1] || !triplet[2])
+                    throw std::invalid_argument("Incomplete MTP routed FFN at layer " + std::to_string(layer));
+                const auto &gate = *triplet[0]->geometry.matrix();
+                const auto &up = *triplet[1]->geometry.matrix();
+                const auto &down = *triplet[2]->geometry.matrix();
+                if (gate != up || gate.rows != down.columns || gate.columns != down.rows)
+                    throw std::invalid_argument("Incompatible MTP routed FFN projection geometry at layer " + std::to_string(layer));
+                auto &routed_work = work.routed.emplace_back(layer, profile.expert_count, profile.expert_used_count,
+                    std::array{std::move(*triplet[0]), std::move(*triplet[1]), std::move(*triplet[2])});
+                const auto layer_overlay = candidate.expertLayer(layer);
+                const auto layer_participants = layer_overlay
+                    ? MoEOverlayCapacityAdmission::boundParticipants(layer_overlay->placement)
+                    : std::vector<MoEOverlayBoundTierParticipant>{};
+                routed_work.execution_shares = executionShares(candidate, device, layer_overlay, layer_participants, layer,
+                    profile.expert_count, layer_overlay ? 0 : ordinary_expert_counts.at(layer),
+                    PlanningMainForwardPhase::Decode, routed_work.projection_ownership, routed_work.shard_work);
+                const auto *ownership = device.weight_residency.projectionOwnership();
+                if (device.routed_compute_policy == RoutedExpertComputePolicy::GateUpOwnedDownColumns)
+                {
+                    const auto endpoint = std::find_if(layer_participants.begin(), layer_participants.end(), [&](const auto &entry) {
+                        return entry.world_rank == device.world_rank && entry.device == device.device;
+                    });
+                    if (endpoint != layer_participants.end() && layer_overlay)
+                    {
+                        const auto &plan = layer_overlay->placement;
+                        const auto &tier = plan.routed_tiers.at(endpoint->tier_index);
+                        const auto domain = std::find_if(plan.domains.begin(), plan.domains.end(),
+                            [&](const auto &entry) { return entry.name == tier.domain; });
+                        if (domain != plan.domains.end())
+                            routed_work.projection_ownership = MoEExpertProjectionOwnership::gateUpOwnedDownColumns(
+                                {profile.expert_count, static_cast<int>(gate.columns), static_cast<int>(gate.rows)},
+                                endpoint->domain_participant_index, static_cast<int>(domain->participants.size()));
+                    }
+                }
+                if (routed_work.projection_ownership)
+                {
+                    if (ownership && *ownership != *routed_work.projection_ownership)
+                        throw std::logic_error("MTP projection work and explicit prepared residency disagree");
+                    for (auto role : {WeightRole::MoEExpertGate, WeightRole::MoEExpertUp, WeightRole::MoEExpertDown})
+                        (void)routed_work.projectionMatrix(role);
+                }
+            }
+            result.push_back(std::move(work));
+        }
         return result;
     }
 }

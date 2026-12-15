@@ -31,10 +31,8 @@ import gpu_driver_diagnostics as driver
 import resource_usage_observer as resources
 from resource_owned_process_tree import OwnedProcessTree
 import docker_paths
-from model_kld_canary import DEFAULT_GDN_POLICY, definition
-from model_kld_corpus import (CATALOG,identity,load_corpus,physical_workers,require,
-                               score_observation,unchanged)
-from production_artifacts import image_identity,image_cpu_isa,write_json
+from model_kld_corpus import identity, physical_workers, require, unchanged
+from production_artifacts import write_json
 
 FILTER='kernel,forward_graph,gpu_graph_inventory,weight_loading,gemm,cuda_moe,rocm_moe,moe,ngram_lookup,immutable_lookup'
 
@@ -50,50 +48,6 @@ def observe_native_resources(manifest,local_owner):
     if local_owner is not None:
         sample['local_process_tree']=local_owner.snapshot()
     return sample
-
-
-def engine_arguments(model,backend,threads):
-    """One explicit production geometry; no test-only arithmetic or eager mode."""
-    require(backend in ['cuda','rocm'],'Unsupported canary backend')
-    return ['-m',str(model),'--mpi-procs','1','--device',backend+':0','-c','32768',
-        '--no-mtp','--no-prefix-cache','--kv-cache-precision','fp16','--activation-precision','fp32',
-        '--threads',str(threads),'--prefill-max-bucket-size','512','-n','256',
-        '--temperature','0','--top-k','40','--top-p','.9','--seed','42']
-
-
-def production_path(perf,report,backend,entry,*,model):
-    """Require both captured phases and the model's declared default precision."""
-    half_controls=definition(model,backend).half_alpha_beta
-    expected=dict(topology='single_device',device=backend+':0',physical_devices=1,local_tp_devices=0,
-        prefill_max_bucket=512,activation_precision='fp32',kv_precision='fp16',mtp=False,prefix_cache=False,
-        event_ordered_host_logits=True,gdn_arithmetic=DEFAULT_GDN_POLICY,router_arithmetic='native')
-    require(report.get('contract')==expected and all(type(report['contract'].get(k)) is type(v) for k,v in expected.items()),'Native observer changed the default execution contract')
-    rows=perf.get('records');require(type(rows) is list and rows,'Missing native path counters')
-    rows=[r for r in rows if r.get('value',0)>0 or r.get('count',0)>0]
-    graphs=[r for r in rows if r.get('domain')=='forward_graph']
-    require(not any(r['name'].startswith(('eager_','segmented_')) for r in graphs),'Incomplete homogeneous capture')
-    require(all(not r.get('device') or r['device'].lower()==backend+':0' for r in graphs),'Unexpected graph device')
-    require(any(r['name']=='full_graph_replay_calls' for r in graphs),'No complete captured replay')
-    require(any(r['name']=='prefill_graph_phase' and r.get('tags',{}).get('capture_phase') in ['capture','replay'] for r in graphs),'No captured prefill')
-    require(any(r['name']=='decode_graph_phase' and r.get('tags',{}).get('phase')=='replay' for r in graphs),'No captured decode')
-    weights=[r for r in rows if r['name']=='gdn_projection_arithmetic_prepared_weight']
-    expected_sources=entry['alpha_beta_sources'] if half_controls else {}
-    require(bool(expected_sources)==half_controls,'Incorrect default alpha/beta inventory')
-    found=set()
-    for row in weights:
-        tags=row['tags'];name=tags.get('canonical_name');require(name in expected_sources,'Unexpected projection precision conversion')
-        source=expected_sources[name];require(row.get('device','').lower()==backend+':0','Prepared weight belongs to another device')
-        require(tags.get('policy')==DEFAULT_GDN_POLICY and tags.get('source_format')==source['source_format'] and
-                tags.get('prepared_format')=='FP16' and tags.get('source_path')=='source_decoded_half_rne' and
-                tags.get('source_bytes')==str(source['rows']*source['columns']*4) and
-                tags.get('prepared_bytes')==str(source['rows']*source['columns']*2),'Incorrect half operand preparation')
-        found.add(name)
-    require(found==set(expected_sources),'Incomplete alpha/beta preparation')
-    require(not any(r['name']=='moe_router_arithmetic_prepared_weight' or 'hadamard32' in r['name'] for r in rows),'Router policy changed')
-    groups=[r['tags'] for r in rows if r['name']=='gdn_projection_route']
-    require(groups and {x.get('names') for x in groups}=={'qkv+z','alpha+beta'},'Unexpected GDN grouping')
-    require(all(x.get('codebooks')=='none+none' if x['names']=='alpha+beta' else x.get('route')=='native_subgroup' for x in groups),'Wrong GDN arithmetic scope')
-    return dict(complete_graph_replay=True,prefill=True,decode=True,half_alpha_beta_weights=len(found),native_router=True,native_wide_projections=True)
 
 
 def retire(process,container):
@@ -184,79 +138,52 @@ def preserve_original_rank_reports(adapter, payload, output):
 
 def execute_cell(args,corpus,model,backend,model_path,output,image,*,adapter=None):
     """Bracket admission, inference, teardown and scoring with owned evidence."""
+    require(adapter is not None,'Legacy v1 KLD canary is retired; use a schema-2 accuracy panel adapter')
+    require(image is None,'Corpus-v2 currently requires an explicit local diagnostic binary')
     output.mkdir();payload=output/'logits'
-    if adapter is None:
-        payload.mkdir()
-        entry=corpus['models'][model];model_pin=identity(model_path)
-        require(Path(model_path).name==entry['entry']['model_file'] and model_pin[3]==entry['entry']['model_bytes'],'GGUF differs from the frozen reference model')
-    else:
-        # The v2 native owner creates its original output root exactly once.
-        # Never precreate it or substitute a previously published result.
-        require(image is None,'Corpus-v2 currently requires an explicit local diagnostic binary')
-    cell=dict(complete=False,passed=False,model=model,backend=backend,phase='admission',container_id=None,devices=[backend+':0'])
-    if adapter is not None:cell.update(topology_id=adapter.topology['id'],devices=adapter.devices)
+    cell=dict(complete=False,passed=False,model=model,backend=backend,phase='admission',container_id=None,
+              topology_id=adapter.topology['id'],devices=adapter.devices)
     controller=output/'controller.json';write_json(controller,cell)
     process=None;container=None;armed=False;retired=False;code=None;launch_pins={}
     try:
         env=dict(PATH=os.environ['PATH'],OMP_NUM_THREADS=str(physical_workers()),OMP_PLACES='cores',OMP_PROC_BIND='false',
                  OPENBLAS_NUM_THREADS='1',LLAMINAR_LOG_LEVEL='INFO',LLAMINAR_PERF_STATS_FILTER=FILTER)
-        if image is None:
-            # Local logical ordinals belong to the caller's explicit visibility
-            # selection. HOME also owns public runtime path defaults. Preserve
-            # empty selections too; never infer host devices
-            # or inherit loader/preload/ISA-spoofing settings from the parent.
-            for key in ('ROCR_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES',
-                        'GPU_DEVICE_ORDINAL','HWLOC_COMPONENTS','HOME'):
-                if key in os.environ:
-                    env[key]=os.environ[key]
-        if adapter is not None:
-            env.update(adapter.environment)
-            env['LD_LIBRARY_PATH']=str(args.binary.parent)
-            env['LLAMINAR_PERF_STATS_FILTER']=FILTER+',sampling.rank_resident_condition_host_logits_publications'
-            if adapter.topology['expected_config'].get('configuration', {}).get('mpi_procs', 1) > 1:
-                # Passive original fragment/transport evidence; no extra device clocks or probes.
-                env['LLAMINAR_PERF_STATS_FILTER'] += ',moe_overlay,moe_canonical_publication'
-            if adapter.paired is not None and 'observed_pipeline_binding' in adapter.paired.record:
-                env['LLAMINAR_PERF_STATS_FILTER'] += ',immutable_lookup'
-            workload_path,engine_argv=adapter.prepare(sys.modules[__name__],args,output,env)
-            cell.update(environment=env,workload=str(workload_path),engine_argv=engine_argv)
-        require(image is None or getattr(args,'mpi_rankfile',None) is None, 'MPI rankfiles are local diagnostics only')
-        if image:
-            candidate='llaminar-kld-'+uuid.uuid4().hex
-            command=['docker','create','--name',candidate,'--init',*docker_paths.coding_owner_arguments(),
-                *docker_paths.device_args(image['id'],'CUDA' if backend=='cuda' else 'ROCm',user=f'{os.getuid()}:{os.getgid()}'),
-                *docker_paths.mounts([(model_path.parent,str(model_path.parent),True),(args.corpus_root,str(args.corpus_root),True),(output,str(output),False)]),
-                '--entrypoint','/usr/local/bin/llaminar_model_kld_canary']
-            env['LLAMINAR_PERF_STATS_JSON']=str(output/'perf-stats.json')
-            for key,value in env.items():
-                if key!='PATH':command+=['--env',key+'='+value]
-            command += [image['id'],'--workload',str(entry['workload_path']),'--output',str(payload),'--',*engine_arguments(model_path,backend,physical_workers())]
-            subprocess.run(command,check=True,stdout=subprocess.DEVNULL)
-            container=candidate
-            cell['container_id']=subprocess.check_output(['docker','inspect','--format','{{.Id}}',container],text=True).strip()
-            command=['docker','start','--attach',container]
-        else:
-            env['LD_LIBRARY_PATH']=str(args.binary.parent)
-            env['LLAMINAR_PERF_STATS_JSON']=str(output/'perf-stats.json')
-            command=[str(args.binary),'--workload',str(entry['workload_path']) if adapter is None else str(workload_path),
-                     '--output',str(payload),'--',*(engine_arguments(model_path,backend,physical_workers()) if adapter is None else engine_argv)]
-        if not image:
-            command,launch_pins,launch_proof=original_local_launch(args,adapter,image,output,command,env)
-            if launch_proof is not None:cell['native_launch']=launch_proof
+        # Local logical ordinals belong to the caller's explicit visibility
+        # selection. HOME also owns public runtime path defaults. Preserve
+        # empty selections too; never infer host devices
+        # or inherit loader/preload/ISA-spoofing settings from the parent.
+        for key in ('ROCR_VISIBLE_DEVICES','HIP_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES',
+                    'GPU_DEVICE_ORDINAL','HWLOC_COMPONENTS','HOME'):
+            if key in os.environ:
+                env[key]=os.environ[key]
+        env.update(adapter.environment)
+        env['LD_LIBRARY_PATH']=str(args.binary.parent)
+        env['LLAMINAR_PERF_STATS_FILTER']=FILTER+',sampling.rank_resident_condition_host_logits_publications'
+        if adapter.topology['expected_config'].get('configuration', {}).get('mpi_procs', 1) > 1:
+            # Passive original fragment/transport evidence; no extra device clocks or probes.
+            env['LLAMINAR_PERF_STATS_FILTER'] += ',moe_overlay,moe_canonical_publication'
+        if adapter.paired is not None and 'observed_pipeline_binding' in adapter.paired.record:
+            env['LLAMINAR_PERF_STATS_FILTER'] += ',immutable_lookup'
+        workload_path,engine_argv=adapter.prepare(sys.modules[__name__],args,output,env)
+        cell.update(environment=env,workload=str(workload_path),engine_argv=engine_argv)
+        env['LLAMINAR_PERF_STATS_JSON']=str(output/'perf-stats.json')
+        command=[str(args.binary),'--workload',str(workload_path),'--output',str(payload),'--',*engine_argv]
+        command,launch_pins,launch_proof=original_local_launch(args,adapter,image,output,command,env)
+        if launch_proof is not None:cell['native_launch']=launch_proof
         cell.update(phase='native',command=command);write_json(controller,cell)
         driver.begin(output/'driver-state.json');armed=True
-        manifest=dict(backends=[backend] if adapter is None else adapter.backends,cells={'canary':{'controller':str(controller)}},filesystems={'output':str(output)})
+        manifest=dict(backends=adapter.backends,cells={'canary':{'controller':str(controller)}},filesystems={'output':str(output)})
         with (output/'native.log').open('x') as log,(output/'resources.jsonl').open('x') as observations:
             unchanged(launch_pins)
-            process=subprocess.Popen(command,env=env if not image else None,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
-            local_owner=OwnedProcessTree(process.pid) if image is None else None
+            process=subprocess.Popen(command,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+            local_owner=OwnedProcessTree(process.pid)
             started=time.monotonic()
             while True:
                 sample=observe_native_resources(manifest,local_owner)
                 observations.write(json.dumps(sample)+'\n');observations.flush()
                 require(not sample['errors'] and not any(v['errors'] for v in sample['cells'].values()),'Resource observation failed')
-                require(sample['filesystems']['output']['available_bytes']>256*1024*1024,'Canary artifact filesystem exhausted')
-                require(time.monotonic()-started<900,'Canary exceeded the canonical 15-minute cell budget')
+                require(sample['filesystems']['output']['available_bytes']>256*1024*1024,'Panel artifact filesystem exhausted')
+                require(time.monotonic()-started<900,'Panel cell exceeded the canonical 15-minute budget')
                 try:code=process.wait(timeout=5);break
                 except subprocess.TimeoutExpired:pass
         retire(process,container);container=None;retired=True
@@ -264,21 +191,12 @@ def execute_cell(args,corpus,model,backend,model_path,output,image,*,adapter=Non
         require(driver_ok,'GPU driver window failed')
         driver.validate_evidence(output)
         unchanged(launch_pins)
-        require(code==0,'Native canary observer failed')
+        require(code==0,'Native panel observer failed')
         unchanged(corpus['inputs'])
-        if adapter is None:
-            require(identity(model_path)==model_pin,'GGUF changed during native run')
-            report=json.loads((payload/'logits.json').read_text())
-            proof=production_path(json.loads((output/'perf-stats.json').read_text()),report,backend,entry['entry'],model=model)
-            metrics=score_observation(corpus,payload/'logits.json',model=model,backend=backend)
-            write_json(output/'metrics.json',metrics)
-            cell.update(passed=metrics['passed'],verdict=metrics['verdict'],phases=metrics['phases'],mean_kl_nats=metrics['mean_kl_nats'],
-                        production_path=proof,reset_byte_equal=True,driver_window_clean=True,metrics=metrics)
-        else:
-            # Retain the original native metadata even when local raw logits are
-            # removed after scoring. It remains distinct from numeric verdicts.
-            write_json(output/'native-observation.json',json.loads((payload/'logits.json').read_text()))
-            cell.update(adapter.score(sys.modules[__name__],payload,output))
+        # Retain the original native metadata even when local raw logits are
+        # removed after scoring. It remains distinct from numeric verdicts.
+        write_json(output/'native-observation.json',json.loads((payload/'logits.json').read_text()))
+        cell.update(adapter.score(sys.modules[__name__],payload,output))
     except BaseException as error:
         cell['error']=repr(error);raise
     finally:
@@ -288,12 +206,11 @@ def execute_cell(args,corpus,model,backend,model_path,output,image,*,adapter=Non
             if armed:
                 if not driver.finish(output/'driver-state.json',output/'canary.driver-diagnostics.json'):cell['passed']=False
             cell.update(complete=True,native_retired=retired,returncode=code,phase='retired' if retired else 'failed_retirement')
-            if adapter is not None and retired and (payload/'logits.json').is_file():
+            if retired and (payload/'logits.json').is_file():
                 shutil.copyfile(payload/'logits.json',output/'native-observation.json')
             if retired:preserve_original_rank_reports(adapter,payload,output)
             if not args.keep_logits and retired:
-                if adapter is None:shutil.rmtree(payload)
-                elif payload.is_dir():shutil.rmtree(payload)
+                if payload.is_dir():shutil.rmtree(payload)
                 cell['raw_logits_removed']=True
             write_json(controller,cell)
     return cell
@@ -516,33 +433,8 @@ def main(argv=None):
             'Observed pipeline pairing requires the original discovery MPI rankfile')
     if args.paired_cell is not None:
         select_paired_corpus(args)
-    if args.corpus_catalog:
-        return run_corpus_v2(args)
-    require(not any((args.topology_id,args.baseline_report,args.baseline_approval,args.calibration,args.prerequisites_report,args.absolute_pilot)),
-            'Corpus-v2 options require --corpus-catalog')
-    pin=json.loads(CATALOG.read_text());args.corpus_root=(args.corpus_root or ROOT/'corpora'/pin['path']).resolve(strict=True)
-    corpus=load_corpus(args.corpus_root);args.models=args.models.resolve(strict=True)
-    args.report=args.report.resolve();args.report.parent.mkdir(parents=True,exist_ok=True)
-    if args.binary:
-        args.binary=args.binary.resolve(strict=True)
-        require('CMAKE_BUILD_TYPE:STRING=Release' in (args.binary.parent/'CMakeCache.txt').read_text(),'Local KL gate requires Release')
-    image=image_identity(args.container_image) if args.container_image else None
-    if image:require(image['labels'].get('org.opencontainers.image.revision')==args.source_revision,'Canary image/source mismatch')
-    state=dict(schema=1,complete=False,passed=False,source_revision=args.source_revision,
-               image=image['id'] if image else None,cpu_isa=image_cpu_isa(image).value if image else 'local',
-               corpus_manifest_digest=corpus['manifest_digest'],diagnostic_only=image is None,cells=[])
-    write_json(args.report,state)
-    try:
-        for model in ['dense','moe']:
-            for backend in ['cuda','rocm']:
-                name=model+'-'+backend;print('[model-kld] '+name,flush=True)
-                result=execute_cell(args,corpus,model,backend,args.models/definition(model,backend).model_file,args.report.parent/name,image)
-                state['cells'].append(result);write_json(args.report,state)
-                print(json.dumps({k:result[k] for k in ['model','backend','passed','phases']}),flush=True)
-        state['complete']=True;state['passed']=all(c['passed'] for c in state['cells'])
-        return 0 if state['passed'] else 1
-    except BaseException as error:state['error']=repr(error);raise
-    finally:write_json(args.report,state)
+    require(bool(args.corpus_catalog),'Legacy v1 KLD canary is retired; pass --corpus-catalog or --paired-cell for schema-2 panels')
+    return run_corpus_v2(args)
 
 if __name__=='__main__':
     for sig in [signal.SIGTERM,signal.SIGINT]:

@@ -184,7 +184,8 @@ namespace llaminar2
          * @return Planning metadata with unchanged main count and typed predictor policy.
          */
         static ModelMemoryProfile fromGGUF(const GGUFModel &main, const GGUFModel &predictor,
-            SharedPredictorMaterialization materialization);
+            SharedPredictorMaterialization materialization,
+            bool predictor_repack_q4_0 = false);
 
         /**
          * @brief Project one sealed loader source set into graph-consumed native BOM inventory.

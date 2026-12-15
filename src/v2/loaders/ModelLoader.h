@@ -32,6 +32,7 @@
 #include "../backends/DeviceId.h"
 #include "../execution/config/RuntimeConfig.h" // for WeightPrecision
 #include "../tensors/TensorFactory.h"          // for owned_factory_
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <map>
@@ -39,6 +40,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llaminar2
@@ -113,7 +115,8 @@ namespace llaminar2
         IQ2_S = 22,
         IQ4_XS = 23,
         IQ1_M = 29,
-        MXFP4 = 39 ///< OCP MXFP4: E8M0 exponent + 32 FP4 E2M1 codes (17 bytes / 32 values).
+        MXFP4 = 39, ///< OCP MXFP4: E8M0 exponent + 32 FP4 E2M1 codes (17 bytes / 32 values).
+        Q2_0 = 42
     };
 
     /**
@@ -196,6 +199,7 @@ namespace llaminar2
 
         std::map<std::string, GGUFValue> metadata;
         std::vector<GGUFTensorInfo> tensors;
+        std::unordered_map<std::string, size_t> tensor_index;
 
         uint64_t data_offset = 0; // Byte offset to tensor data region
 
@@ -206,6 +210,7 @@ namespace llaminar2
         std::vector<uint64_t> split_data_offsets; // Data offset for each split
 
         // Helper methods
+        void rebuildTensorIndex();
         bool hasMetadata(const std::string &key) const;
         GGUFTensorInfo *findTensor(const std::string &name);
         const GGUFTensorInfo *findTensor(const std::string &name) const;
@@ -348,7 +353,9 @@ namespace llaminar2
          * @throws std::logic_error If already bound, unloaded, or payload loading has begun.
          * @throws std::invalid_argument If exact source metadata/roles are incompatible.
          */
-        void bindSharedPredictor(const SharedPredictorGGUFSource &source, SharedPredictorMaterialization materialization);
+        void bindSharedPredictor(const SharedPredictorGGUFSource &source,
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false);
 
         /** @brief Permanently seal metadata-time source selection before weight admission/preparation. */
         void sealTensorSources() override;
@@ -361,16 +368,20 @@ namespace llaminar2
 
         /** @return Sealed active/inactive preparation policy for the admitted source. */
         SharedPredictorMaterialization predictorMaterialization() const noexcept { return predictor_materialization_; }
+        /** @return True iff external shared predictor Q8_0 matrices are repacked to Q4_0 at load (Track 77 Lever C). */
+        bool predictorRepackQ4_0() const noexcept { return predictor_repack_q4_0_; }
         /**
          * @brief Authenticate the retained original predictor before a runner borrows the model.
          * @param requested Exact authored source, or absence for a main-only model.
          * @param materialization Active/inactive preparation required by the original MTP capacity.
+         * @param repack_q4_0 Required Track 77 Lever C Q8_0->Q4_0 repack policy.
          * @throws std::invalid_argument For changed source presence/path or preparation policy.
          * @note Uses the child loader's original file path; split directories describe shards,
          *       and are legitimately empty for an unsplit predictor. No file is reopened.
          */
         void requireSharedPredictorSource(const std::optional<SharedPredictorGGUFSource>& requested,
-            SharedPredictorMaterialization materialization) const;
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false) const;
 
 
         /** @return Authenticated predictor policies/native source manifest, or nullptr. */
@@ -676,18 +687,30 @@ namespace llaminar2
 
         // Source binding is a metadata-only startup transaction. Both loaders share factory_.
         mutable std::mutex source_mutex_;
-        bool tensor_sources_sealed_ = false;
+        std::atomic<bool> tensor_sources_sealed_{false};
         SharedPredictorMaterialization predictor_materialization_ = SharedPredictorMaterialization::Inactive;
+        bool predictor_repack_q4_0_ = false;
+        std::unordered_map<std::string, GGUFTensorInfo> repacked_q4_0_tensor_infos_;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
+
+        /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */
+        std::shared_ptr<TensorBase> maybeRepackQ8ToQ4_0(
+            const std::string &tensor_name,
+            std::shared_ptr<TensorBase> loaded,
+            WeightPrecision requested_precision);
 
         // State
         bool loaded_ = false;
         std::string file_path_;
         std::ifstream file_stream_;
         std::vector<std::ifstream> split_streams_; // Additional file streams for multi-part GGUF
+        std::vector<int> read_fds_;                // Lock-free POSIX pread() descriptors per split (0 = main file)
         GGUFModel model_;
         mutable std::mutex file_mutex_; // Protects file_stream_ and split_streams_ for thread-safety
+
+        /** @brief Close all owned POSIX read descriptors without throwing. */
+        void closeReadFds() noexcept;
 
         // mmap state (when use_mmap_ is true)
         bool use_mmap_ = true;

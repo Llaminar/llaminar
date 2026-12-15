@@ -41,33 +41,31 @@ namespace llaminar2::cpu::native_quantised
      * @param N Live output columns, excluding padded allocation capacity.
      * @param K_blocks Number of live 32-element reduction blocks.
      */
-    inline void gemv_native_quantised_scalar(
+    /**
+     * @brief Scalar NativeQuantised GEMV over one 64-column chunk and `[kb_start, kb_end)` K range.
+     */
+    inline void gemv_native_quantised_scalar_chunk(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8,
-        float *C,
-        int N,
-        int K_blocks)
+        float *C_chunk,
+        int chunk,
+        int kb_start,
+        int kb_end,
+        int columns = 64)
     {
-        const int N_chunks = (N + 63) / 64;
-
-        for (int chunk = 0; chunk < N_chunks; ++chunk)
+        for (int n_local = 0; n_local < columns; ++n_local)
         {
-            const int n_start = chunk * 64;
-            const int n_end = std::min(n_start + 64, N);
+            float acc = 0.0f;
 
-            for (int n_local = 0; n_local < (n_end - n_start); ++n_local)
-            {
-                const int n = n_start + n_local;
-                float acc = 0.0f;
-
-                for (int kb = 0; kb < K_blocks; ++kb)
+            for (int kb = kb_start; kb < kb_end; ++kb)
                 {
                     const Q8_1Block &a_blk = A_q8[kb];
                     float a_scale = nativeQuantisedFP16ScaleToFP32(a_blk.d);
 
                     if (packed.usesCompactMultiScale())
                     {
-                        acc += multi_scale::scalarReferenceBlock(packed, a_blk, chunk, kb, n_local);
+                        acc = device_fp32_contract::add(
+                            acc, multi_scale::scalarReferenceBlock(packed, a_blk, chunk, kb, n_local));
                         continue;
                     }
                     if (packed.usesQ6KNativeDualScale())
@@ -173,14 +171,12 @@ namespace llaminar2::cpu::native_quantised
                     }
                     else if (packed.usesNibbleLUT())
                     {
-                        // Four groups contain the original sixteen native
-                        // bytes for this column. Reconstruct only this bounded
-                        // diagnostic block; retaining another matrix solely for
-                        // the scalar oracle would violate prepared-memory BOM.
-                        uint8_t payload[16];
+                        // Reconstruct the column's original packed payload (8B for Q2_0, 16B for 4-bit).
+                        uint8_t payload[16]{};
                         const int z = n_local / 16;
                         const int lane = n_local % 16;
-                        for (int group = 0; group < 4; ++group)
+                        const int groups = packed.data_stride / 256;
+                        for (int group = 0; group < groups; ++group)
                         {
                             const auto *source = packed.interleavedB(chunk, kb, group, z);
                             std::memcpy(payload + group * 4, source + lane * 4, 4);
@@ -211,13 +207,30 @@ namespace llaminar2::cpu::native_quantised
                     }
 
                     int32_t corrected = dot - 128 * b_comp;
+                    if (packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+                    {
+                        const float scaled_weight = device_fp32_contract::multiply(a_scale, b_scale);
+                        const float dot_contribution = device_fp32_contract::multiply(
+                            scaled_weight, static_cast<float>(corrected));
+                        if (packed.is_asymmetric)
+                        {
+                            const float scaled_min = device_fp32_contract::multiply(a_scale, b_min);
+                            const float correction = device_fp32_contract::multiply(
+                                scaled_min, static_cast<float>(a_blk.sum_qs));
+                            const float completed_block = device_fp32_contract::add(
+                                dot_contribution, correction);
+                            acc = device_fp32_contract::add(acc, completed_block);
+                        }
+                        else
+                        {
+                            acc = device_fp32_contract::add(acc, dot_contribution);
+                        }
+                        continue;
+                    }
                     if (packed.usesNibbleLUTSourceScale())
                     {
                         const float combined = device_fp32_contract::multiply(a_scale, b_scale);
-                        const float dot_fp32 = static_cast<float>(corrected);
-                        acc = packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert
-                            ? device_fp32_contract::add(acc, device_fp32_contract::multiply(combined, dot_fp32))
-                            : std::fma(combined, dot_fp32, acc);
+                        acc = std::fma(combined, static_cast<float>(corrected), acc);
                         continue;
                     }
                     acc += static_cast<float>(corrected) * a_scale * b_scale;
@@ -228,7 +241,62 @@ namespace llaminar2::cpu::native_quantised
                     }
                 }
 
-                C[n] = acc;
+                C_chunk[n_local] = acc;
+            }
+    }
+
+    /**
+     * @brief Scalar NativeQuantised GEMV for correctness reference across all chunks.
+     */
+    inline void gemv_native_quantised_scalar(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *A_q8,
+        float *C,
+        int N,
+        int K_blocks)
+    {
+        const int N_chunks = (N + 63) / 64;
+        for (int chunk = 0; chunk < N_chunks; ++chunk)
+        {
+            const int n_start = chunk * 64;
+            const int columns = std::min(64, N - n_start);
+            gemv_native_quantised_scalar_chunk(packed, A_q8, C + n_start, chunk, 0, K_blocks, columns);
+        }
+    }
+
+    /**
+     * @brief Exact scalar ordered-K-partition GEMV for one 64-column chunk.
+     *
+     * Computes each partition `[kb_start, kb_end)` starting from positive zero
+     * and folds left-to-right with `device_fp32_contract::add`, matching the
+     * AVX2, AVX-512, CUDA, and ROCm ordered-partition contract bitwise.
+     */
+    inline void gemvScalarOrderedPartitions(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *row,
+        float *output,
+        int chunk,
+        int K_blocks,
+        int k_tiles,
+        int k_blocks_per_tile,
+        int columns = 64) noexcept
+    {
+        if (k_tiles <= 1)
+        {
+            gemv_native_quantised_scalar_chunk(packed, row, output, chunk, 0, K_blocks, columns);
+            return;
+        }
+        alignas(64) float partial[64];
+        for (int k_tile = 0; k_tile < k_tiles; ++k_tile)
+        {
+            const int kb_start = k_tile * k_blocks_per_tile;
+            const int kb_end = std::min(kb_start + k_blocks_per_tile, K_blocks);
+            gemv_native_quantised_scalar_chunk(
+                packed, row, k_tile == 0 ? output : partial, chunk, kb_start, kb_end, columns);
+            if (k_tile > 0)
+            {
+                for (int c = 0; c < columns; ++c)
+                    output[c] = device_fp32_contract::add(output[c], partial[c]);
             }
         }
     }

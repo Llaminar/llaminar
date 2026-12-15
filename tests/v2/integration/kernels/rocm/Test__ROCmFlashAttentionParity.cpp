@@ -70,6 +70,8 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
 #include "backends/rocm/HIPGraphCapture.h"
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionKernelT.h"
@@ -165,6 +167,61 @@ extern "C"
         hipFlashAttn_prefill_fa2_q8_1_context_parallel);
 
 #undef DECLARE_ROCM_FA2_CONTEXT_WRAPPER
+
+    int hipFlashAttn_decode_fp32(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp32_fused(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16_grouped_verifier_rows(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int verifier_rows, int max_kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16_grouped_verifier_rows(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int verifier_rows, int max_kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
 }
 #endif
 
@@ -3980,8 +4037,50 @@ void Test__ROCmFlashAttentionParity::runCapturedAppendThenAttentionFP16CacheQwen
             }), 1);
         }
         else if (kv_len >= 256 && n_heads <= 24)
-            test::expectParallelDecodeProducer(
-                graph, "flash_decoding_mi50_kernel", n_heads, seq_len);
+        {
+            const int gqa_split_cap =
+                rocm::fa2_policy::rocmGQADecodeSplitCapacity(
+                    n_heads, n_kv_heads, config.max_seq_len, effective_gqa_n_rep);
+            const bool gqa_hd = (head_dim == 64 || head_dim == 128 || head_dim == 256);
+            const int max_sub_for_type =
+                (cache_precision == ActivationPrecision::FP16) ? 6 : 8;
+            const int gqa_sub =
+                gqa_hd
+                    ? rocm::fa2_policy::selectROCmGQADecodeSubgroupWidth(
+                          n_heads, n_kv_heads, head_start, effective_gqa_n_rep, max_sub_for_type)
+                    : 1;
+            // PreRotaryDeviceTransform materializes native FP16 K/V for all
+            // packed/quantized formats (Q8_1, TQ4, TQ8) too, so all 6 formats take
+            // the CU-wave GQA producer whenever config.max_seq_len > 4096.
+            const bool expect_gqa_decode =
+                gqa_split_cap > attention_workspace::kMaximumDecodeSplits &&
+                gqa_sub >= 4;
+            if (expect_gqa_decode)
+            {
+                std::vector<GPUGraphKernelNodeInfo> nodes;
+                std::string error;
+                ASSERT_TRUE(graph.inspectKernelNodes(nodes, &error)) << error;
+                size_t producers = 0;
+                for (const auto &node : nodes)
+                {
+                    if (node.name.find("flash_decoding_gqa_rocm_kernel") == std::string::npos)
+                        continue;
+                    ++producers;
+                    EXPECT_EQ(node.grid_x, static_cast<uint32_t>(seq_len));
+                    EXPECT_GE(node.grid_y, 1u);
+                    EXPECT_LT(node.grid_y, static_cast<uint32_t>(n_heads));
+                    EXPECT_EQ(static_cast<uint32_t>(n_heads) % node.grid_y, 0u);
+                    EXPECT_GT(node.grid_z, static_cast<uint32_t>(attention_workspace::kMaximumDecodeSplits))
+                        << "Long-context GQA decode must retain CU-wave >32 KV-split parallelism: " << node.name;
+                }
+                EXPECT_EQ(producers, 1u) << "Missing or duplicated GQA decode producer";
+            }
+            else
+            {
+                test::expectParallelDecodeProducer(
+                    graph, "flash_decoding_mi50_kernel", n_heads, seq_len);
+            }
+        }
         ASSERT_TRUE(graph.instantiate());
         for (int replay = 0; replay < (native_verifier ? 3 : 1); ++replay)
         {
@@ -7044,14 +7143,15 @@ TEST_F(Test__ROCmFlashAttentionParity,
         ASSERT_TRUE(graph.inspectKernelNodes(nodes, &error)) << error;
         const auto producer = std::find_if(nodes.begin(), nodes.end(), [](const auto &node)
         {
-            return node.name.find("flash_decoding_mi50_kernel") != std::string::npos;
+            return node.name.find("flash_decoding_mi50_kernel") != std::string::npos ||
+                   node.name.find("flash_decoding_gqa_rocm_kernel") != std::string::npos;
         });
         ASSERT_NE(producer, nodes.end());
         if (width == 256)
         {
             // HIP exposes the native Itanium symbol. Its second template
             // argument must encode the compiled 256-element head width.
-            EXPECT_NE(producer->name.find("ELi256EE"), std::string::npos) << producer->name;
+            EXPECT_NE(producer->name.find("ELi256E"), std::string::npos) << producer->name;
         }
         ASSERT_TRUE(graph.instantiate());
 
@@ -8200,5 +8300,226 @@ TEST(ROCmFlashAttentionWmmaQK, ForcedEngineRejectsUnsupportedGeometry)
             ASSERT_EQ(nodes,0u) << "Unsupported forced work must fail before recording a producer";
         });
     }
+}
+
+/**
+ * @test ROCm CU-wave GQA-grouped Flash-Decode & Multi-Row SharedKVVerifier are
+ *       strictly 0-ULP bit-exact across 120-split Fused LBR, 2-kernel reduce,
+ *       serial M=1 vs grouped M=2..16 (including split-stride step boundaries,
+ *       partial row tiles, ring wraps, and replicated TP=4 head_start={0,6,12,18}).
+ */
+TEST(ROCmFlashAttentionGQADecode, Fused120SplitAndGroupedVerifierMultiRowAreSerialByteExact)
+{
+    initializeROCmHardwareMetadata();
+    const auto &hardware = rocmHardwareMetadata();
+    if (hardware.size() == 0) GTEST_SKIP() << "No native ROCm device is visible";
+    auto &worker = GPUDeviceContextPool::instance().getContext(DeviceId::rocm(0));
+    worker.submitAndWait([&]
+    {
+        hipStream_t stream = static_cast<hipStream_t>(worker.defaultStream());
+        ASSERT_NE(stream, nullptr);
+
+        constexpr int kMaxKV = 5200;
+        constexpr int kMaxH = 24;
+        constexpr int kMaxKVH = 2;
+        constexpr int kMaxHD = 256;
+        constexpr int kMaxM = 16;
+        constexpr int kMaxSplits = 128;
+
+        std::mt19937 rng(20261211);
+        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+        std::vector<float> h_Q(kMaxM * kMaxH * kMaxHD);
+        for (float &x : h_Q) x = dist(rng);
+        std::vector<float> h_Kf32(size_t(kMaxKV) * kMaxKVH * kMaxHD);
+        std::vector<float> h_Vf32(size_t(kMaxKV) * kMaxKVH * kMaxHD);
+        std::vector<uint16_t> h_K16(h_Kf32.size()), h_V16(h_Vf32.size());
+        std::vector<uint16_t> h_Kbf(h_Kf32.size()), h_Vbf(h_Vf32.size());
+        auto floatToBF16 = [](float x) -> uint16_t {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &x, 4);
+            return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        };
+        for (size_t i = 0; i < h_Kf32.size(); ++i)
+        {
+            h_Kf32[i] = dist(rng);
+            h_Vf32[i] = dist(rng);
+            const __half hk = __float2half(h_Kf32[i]);
+            const __half hv = __float2half(h_Vf32[i]);
+            std::memcpy(&h_K16[i], &hk, 2);
+            std::memcpy(&h_V16[i], &hv, 2);
+            h_Kbf[i] = floatToBF16(h_Kf32[i]);
+            h_Vbf[i] = floatToBF16(h_Vf32[i]);
+        }
+
+        ScopedHIPAllocation d_Q, d_Kf32, d_Vf32, d_K16, d_V16, d_Kbf, d_Vbf;
+        ScopedHIPAllocation d_O_serial, d_O_fused, d_O_grouped, d_Op, d_mp, d_lp, d_params, d_cnt;
+        ASSERT_TRUE(d_Q.allocate(h_Q.size() * sizeof(float)));
+        ASSERT_TRUE(d_Kf32.allocate(h_Kf32.size() * sizeof(float)));
+        ASSERT_TRUE(d_Vf32.allocate(h_Vf32.size() * sizeof(float)));
+        ASSERT_TRUE(d_K16.allocate(h_K16.size() * 2));
+        ASSERT_TRUE(d_V16.allocate(h_V16.size() * 2));
+        ASSERT_TRUE(d_Kbf.allocate(h_Kbf.size() * 2));
+        ASSERT_TRUE(d_Vbf.allocate(h_Vbf.size() * 2));
+        ASSERT_TRUE(d_O_serial.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_O_fused.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_O_grouped.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_Op.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_mp.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * sizeof(float)));
+        ASSERT_TRUE(d_lp.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * sizeof(float)));
+        ASSERT_TRUE(d_params.allocate(kMaxM * sizeof(attention::AttentionDeviceParams)));
+        ASSERT_TRUE(d_cnt.allocate(kMaxM * kMaxH * sizeof(unsigned)));
+
+        ASSERT_EQ(hipMemcpyAsync(d_Q.get(), h_Q.data(), h_Q.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Kf32.get(), h_Kf32.data(), h_Kf32.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Vf32.get(), h_Vf32.data(), h_Vf32.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_K16.get(), h_K16.data(), h_K16.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_V16.get(), h_V16.data(), h_V16.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Kbf.get(), h_Kbf.data(), h_Kbf.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Vbf.get(), h_Vbf.data(), h_Vbf.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(d_cnt.get(), 0, kMaxM * kMaxH * sizeof(unsigned), stream), hipSuccess);
+
+        // 1) Fused 120-split & 32-split LBR == 2-kernel Reduce across FP16/BF16/FP32 & HD64/128/256.
+        struct FusedCase { int n_h, n_kvh, hd, kv, splits, hs, rep; };
+        const std::vector<FusedCase> fused_cases = {
+            {6, 1, 256, 5121, 120, 0, 0},
+            {12, 1, 256, 5121, 120, 0, 0},
+            {6, 2, 256, 5121, 120, 6, 12},
+            {6, 2, 256, 5121, 120, 18, 12},
+            {6, 1, 128, 5121, 120, 0, 0},
+            {6, 1, 64, 5121, 120, 0, 0},
+            {8, 1, 256, 5121, 120, 0, 0},
+            {6, 1, 256, 595, 32, 0, 0},
+            {12, 1, 256, 595, 32, 0, 0},
+        };
+        for (const auto &fc : fused_cases)
+        {
+            attention::AttentionDeviceParams hp{};
+            hp.kv_len = fc.kv;
+            hp.kv_stride = kMaxKV;
+            hp.position_offset = fc.kv - 1;
+            hp.ring_row_origin = 0;
+            hp.ring_row_capacity = 0;
+            ASSERT_EQ(hipMemcpyAsync(d_params.get(), &hp, sizeof(hp), hipMemcpyHostToDevice, stream), hipSuccess);
+
+            const size_t out_n = size_t(fc.n_h) * fc.hd;
+            std::vector<float> ref(out_n), got(out_n);
+            for (int fmt = 0; fmt < 3; ++fmt)
+            {
+                int rc0 = -1, rc1 = -1;
+                if (fmt == 0)
+                {
+                    rc0 = hipFlashAttn_decode_fp16(d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_fp16_fused(d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                else if (fmt == 1)
+                {
+                    rc0 = hipFlashAttn_decode_bf16(d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_bf16_fused(d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                else
+                {
+                    rc0 = hipFlashAttn_decode_fp32(d_Q.as<float>(), d_Kf32.as<float>(), d_Vf32.as<float>(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_fp32_fused(d_Q.as<float>(), d_Kf32.as<float>(), d_Vf32.as<float>(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                ASSERT_EQ(rc0, 0);
+                ASSERT_EQ(rc1, 0);
+                ASSERT_EQ(hipMemcpyAsync(ref.data(), d_O_serial.get(), out_n * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(got.data(), d_O_fused.get(), out_n * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+                ASSERT_EQ(std::memcmp(ref.data(), got.data(), out_n * sizeof(float)), 0)
+                    << "Fused LBR mismatch fmt=" << fmt << " h=" << fc.n_h << " hd=" << fc.hd
+                    << " kv=" << fc.kv << " splits=" << fc.splits << " hs=" << fc.hs;
+            }
+        }
+
+        // 2) Multi-row SharedKVVerifier (M in {2,3,4,5,7,8,15,16}) == Serial M=1 (memcmp==0!),
+        //    covering aligned prefix+tail, split-size step boundary (4804 = 40*120+4), ring wrap, and replicated TP4.
+        struct VerifierCase { int M, n_h, n_kvh, hd, max_kv, splits, hs, rep, ring_orig, ring_cap; bool bf16; };
+        const std::vector<VerifierCase> v_cases = {
+            {16,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 8,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 7,  6, 1, 256, 4804, 120,  0,  0,    0,    0, false}, // crosses 4800=40*120 split-stride boundary!
+            { 5, 12, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 3,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 2,  6, 1, 128, 5121, 120,  0,  0,    0,    0, false},
+            {16,  6, 2, 256, 5121, 120, 12, 12,    0,    0, false}, // replicated TP4 rank 2
+            {15,  6, 1, 256, 3950,  32,  0,  0, 3800, 4096, false}, // ring-wrapped + partial tile
+            { 8,  6, 1, 256,  595,  32,  0,  0,    0,    0, false},
+            { 8,  6, 1, 256, 5121, 120,  0,  0,    0,    0, true }, // BF16 grouped verifier
+        };
+        for (const auto &vc : v_cases)
+        {
+            std::vector<attention::AttentionDeviceParams> hp(vc.M);
+            for (int r = 0; r < vc.M; ++r)
+            {
+                hp[r].kv_len = vc.max_kv - (vc.M - 1 - r);
+                hp[r].kv_stride = kMaxKV;
+                hp[r].position_offset = hp[r].kv_len - 1;
+                hp[r].ring_row_origin = vc.ring_orig;
+                hp[r].ring_row_capacity = vc.ring_cap;
+            }
+            const size_t row_elems = size_t(vc.n_h) * vc.hd;
+            std::vector<float> serial_out(vc.M * row_elems), grouped_out(vc.M * row_elems);
+            for (int r = 0; r < vc.M; ++r)
+            {
+                ASSERT_EQ(hipMemcpyAsync(d_params.get(), &hp[r], sizeof(hp[r]), hipMemcpyHostToDevice, stream), hipSuccess);
+                const float *q_r = d_Q.as<float>() + size_t(r) * row_elems;
+                float *o_r = d_O_serial.as<float>() + size_t(r) * row_elems;
+                const int rc = vc.bf16
+                    ? hipFlashAttn_decode_bf16_fused(q_r, d_Kbf.get(), d_Vbf.get(), o_r,
+                          d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                          1, hp[r].kv_len, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                          d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                          d_cnt.as<unsigned>(), stream, vc.hs, vc.rep)
+                    : hipFlashAttn_decode_fp16_fused(q_r, d_K16.get(), d_V16.get(), o_r,
+                          d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                          1, hp[r].kv_len, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                          d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                          d_cnt.as<unsigned>(), stream, vc.hs, vc.rep);
+                ASSERT_EQ(rc, 0);
+            }
+            ASSERT_EQ(hipMemcpyAsync(d_params.get(), hp.data(), vc.M * sizeof(hp[0]), hipMemcpyHostToDevice, stream), hipSuccess);
+            const int rc_g = vc.bf16
+                ? hipFlashAttn_decode_bf16_grouped_verifier_rows(
+                      d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_grouped.as<float>(),
+                      d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                      vc.M, vc.max_kv, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                      d_params.as<attention::AttentionDeviceParams>(), stream, vc.hs, vc.rep)
+                : hipFlashAttn_decode_fp16_grouped_verifier_rows(
+                      d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_grouped.as<float>(),
+                      d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                      vc.M, vc.max_kv, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                      d_params.as<attention::AttentionDeviceParams>(), stream, vc.hs, vc.rep);
+            ASSERT_EQ(rc_g, 0);
+            ASSERT_EQ(hipMemcpyAsync(serial_out.data(), d_O_serial.get(), serial_out.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(grouped_out.data(), d_O_grouped.get(), grouped_out.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+            ASSERT_EQ(std::memcmp(serial_out.data(), grouped_out.data(), serial_out.size() * sizeof(float)), 0)
+                << "Grouped verifier != serial M=1: M=" << vc.M << " h=" << vc.n_h
+                << " hd=" << vc.hd << " max_kv=" << vc.max_kv << " splits=" << vc.splits
+                << " ring=" << vc.ring_cap << " bf16=" << vc.bf16;
+        }
+    });
 }
 #endif

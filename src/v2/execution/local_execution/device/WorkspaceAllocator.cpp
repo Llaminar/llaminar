@@ -632,7 +632,20 @@ namespace llaminar2
                     binding.m = std::max(1, hints.max_seq_len);
                     binding.n = 0;
                     binding.k = 0;
-                    (void)applyDeclaredStageShape(*node->stage, binding);
+                    const bool has_declared_shape =
+                        applyDeclaredStageShape(*node->stage, binding);
+                    // A prefill graph stage that explicitly declares fewer rows
+                    // than the bucket (e.g. a Track 31B trimmed terminal layer
+                    // or single-row hc_head projection) is fixed-row and must
+                    // match exact serial-family preflight instead of inflating
+                    // back up to serial_family_max_rows.
+                    if (primary_role == WorkspaceGraphParticipantRole::Prefill &&
+                        has_declared_shape &&
+                        hints.max_seq_len > std::max(1, hints.batch_size) &&
+                        binding.m < hints.max_seq_len)
+                    {
+                        binding.scales_with_serial_family_rows = false;
+                    }
                 }
 
                 destination[device].push_back(std::move(binding));

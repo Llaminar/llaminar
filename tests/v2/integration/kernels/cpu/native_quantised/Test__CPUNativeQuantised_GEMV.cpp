@@ -1466,6 +1466,98 @@ namespace
         }
     }
 
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    /** @test The ordered grouped producer publishes bitwise serial values into strided live rows. */
+    TEST_F(CPUNativeQuantisedGemvTest, OrderedGroupedTailPublishesOnlyLiveColumnsAllFormats)
+    {
+        constexpr auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+        constexpr float guard = -991.25f;
+        // AVX-512 WideRows owns one four-row tile followed by a three-row tile.
+        // Pairwise owns three pairs followed by one serial lane.
+        constexpr int rows = 7;
+        const bool use_avx512 = activeISALevel() >= ISALevel::AVX512;
+        const ScopedOMPThreadCount workers(1);
+        for (int inner : {512, 768, 2048})
+        {
+            const int blocks = inner / Q8_1Block::BLOCK_SIZE;
+            const auto input = TestTensorFactory::createFP32Random({rows, static_cast<size_t>(inner)},
+                -0.875f, 0.875f, 91811);
+            std::vector<Q8_1Block> activation(static_cast<size_t>(rows) * blocks);
+            quantize_activations_to_q8_1(input->data(), activation.data(), rows, inner, blocks, policy);
+            for (const auto &format : quantizedMoEVerifierFormats())
+            for (int columns : {1, 9, 17, 63, 65, 81, 127})
+            {
+                SCOPED_TRACE(format.label);
+                SCOPED_TRACE(inner);
+                SCOPED_TRACE(columns);
+                auto weights = format.create({static_cast<size_t>(columns), static_cast<size_t>(inner)}, 91813);
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, policy);
+                ASSERT_TRUE(kernel.isValid());
+                const auto &packed = kernel.packedWeights();
+                std::vector<float> reference(static_cast<size_t>(rows) * columns);
+                llaminar2::test::NativeQuantisedTestPartialStorage serial_workspace(packed, 1);
+                for (int row = 0; row < rows; ++row)
+                    gemv_native_quantised_preq(packed, activation.data() + static_cast<size_t>(row) * blocks,
+                        reference.data() + static_cast<size_t>(row) * columns, serial_workspace.span(), ISAPath::AUTO);
+                const int stride = columns + 9;
+                std::vector<float> output(static_cast<size_t>(rows) * stride + 1, guard);
+                for (auto schedule : {VerifierRowsPolicy::Pairwise, VerifierRowsPolicy::WideRows})
+                {
+                    if (schedule == VerifierRowsPolicy::WideRows && !use_avx512)
+                        continue;
+                    SCOPED_TRACE(verifierRowsPolicyName(schedule));
+                    std::fill(output.begin(), output.end(), guard);
+                    const CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc descriptor{
+                        .kernel = &kernel, .input_q8 = activation.data(), .output = output.data() + 1,
+                        .rows = rows, .n = columns, .ldc = stride, .verifier_schedule = schedule};
+                    ASSERT_TRUE(CPUNativeQuantisedGemmKernel::multiply_batched_preq_decode_equivalent(
+                        &descriptor, 1, inner,
+                        llaminar2::test::NativeQuantisedTestPartialStorage(&descriptor, 1, rows).span()));
+                    EXPECT_EQ(output.front(), guard);
+                    for (int row = 0; row < rows; ++row)
+                    {
+                        const auto offset = 1 + static_cast<size_t>(row) * stride;
+                        EXPECT_EQ(std::memcmp(output.data() + offset,
+                            reference.data() + static_cast<size_t>(row) * columns, columns * sizeof(float)), 0);
+                        EXPECT_TRUE(std::all_of(output.begin() + offset + columns,
+                            output.begin() + offset + stride, [](float value) { return value == guard; }));
+                    }
+                }
+            }
+        }
+    }
+
+    /** @test Live tail stores preserve the ordered fold and every adjacent destination byte. */
+    TEST_F(CPUNativeQuantisedGemvTest, OrderedKTilePublicationWritesOnlyLiveColumns)
+    {
+        constexpr int width = 64;
+        constexpr float guard = -991.25f;
+        std::array<float, 3 * width> partials{};
+        for (int column = 0; column < width; ++column)
+        {
+            partials[column] = 16777216.0f;
+            partials[width + column] = -16777216.0f;
+            partials[2 * width + column] = static_cast<float>(column - 18) * 0.125f;
+        }
+        const bool use_avx512 = activeISALevel() >= ISALevel::AVX512;
+        for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                 CPUProjectionNumericalPolicy::GPUAlignedExpert})
+            for (int live = 1; live <= width; ++live)
+            {
+                SCOPED_TRACE(live);
+                std::array<float, width + 2> destination;
+                destination.fill(guard);
+                reduceNativeQuantisedKTilePartialsExact(partials.data(), destination.data() + 1,
+                    live, 3, use_avx512, policy);
+                EXPECT_EQ(destination.front(), guard);
+                for (int column = 0; column < live; ++column)
+                    EXPECT_EQ(destination[column + 1], partials[2 * width + column]);
+                for (int index = live + 1; index < static_cast<int>(destination.size()); ++index)
+                    EXPECT_EQ(destination[index], guard);
+            }
+    }
+#endif
+
     /** Prompt scheduling retains every format's serial arithmetic for odd worker/M tails. */
     TEST_F(CPUNativeQuantisedGemvTest, ExpertPrefillSchedulingAllFormatsMatchesSerialDecode)
     {
@@ -1562,6 +1654,287 @@ namespace
             }
         }
     }
+
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+    /** @test Every prepared x86 decoder owns only its live serial tail across K continuations. */
+    TEST_F(CPUNativeQuantisedGemvTest, SerialBoundedOutputAllFormats)
+    {
+        constexpr int width = 64, columns = width + 3;
+        constexpr int inner = 512, blocks = inner / Q8_1Block::BLOCK_SIZE;
+        constexpr float guard = -113.25f;
+        const auto input = TestTensorFactory::createFP32Random({inner}, -0.5f, 0.5f, 91743);
+        for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                                  CPUProjectionNumericalPolicy::GPUAlignedExpert})
+        {
+            SCOPED_TRACE(static_cast<int>(policy));
+            std::array<Q8_1Block, blocks> activation{};
+            quantize_activations_to_q8_1(input->data(), activation.data(), 1, inner, blocks, policy);
+            for (const auto &format : quantizedMoEVerifierFormats())
+            {
+                SCOPED_TRACE(format.label);
+                auto weights = format.create({columns, inner}, 91751);
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, policy);
+                ASSERT_TRUE(kernel.isValid());
+                const auto &packed = kernel.packedWeights();
+                const auto lut256 = packed.usesNibbleLUT()
+                    ? build_decode_lut_avx2_for_codebook(packed.codebook_id) : _mm256_setzero_si256();
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                const bool use_avx512 = activeISALevel() >= ISALevel::AVX512;
+                const auto lut512 = use_avx512 && packed.usesNibbleLUT()
+                    ? build_decode_lut(packed.codebook_id) : _mm512_setzero_si512();
+#endif
+                const auto leaf = [&]<bool Bounded>(float *out, int chunk, int first,
+                    int end, bool accumulate, int live) {
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                    if (use_avx512)
+                    {
+                        if (packed.usesNibbleLUT())
+                            return gemv_native_quantised_avx512_chunk_native<Bounded>(
+                                packed, activation.data(), out, chunk, first, end, lut512, accumulate, live);
+                        return gemv_native_quantised_avx512_chunk_non_nibble<Bounded>(
+                            packed, activation.data(), out, chunk, first, end, accumulate, live);
+                    }
+#endif
+                    if (packed.usesNibbleLUT())
+                        return gemv_avx2_chunk_native<Bounded>(
+                            packed, activation.data(), out, chunk, first, end, lut256, accumulate, live);
+                    return gemv_avx2_chunk_non_nibble<Bounded>(
+                        packed, activation.data(), out, chunk, first, end, accumulate, live);
+                };
+                std::array<float, 2 * width> full{};
+                for (int chunk = 0; chunk < 2; ++chunk)
+                    leaf.template operator()<false>(full.data() + chunk * width, chunk, 0, blocks, false, width);
+                std::array<float, columns + 2> row;
+                row.fill(guard);
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (use_avx512)
+                    gemv_native_quantised_avx512_block(packed, activation.data(), row.data() + 1,
+                        0, 2, blocks, columns, lut512);
+                else
+#endif
+                    gemv_avx2_block(packed, activation.data(), row.data() + 1,
+                        0, 2, blocks, columns, lut256);
+                EXPECT_EQ(std::memcmp(row.data() + 1, full.data(), columns * sizeof(float)), 0);
+                EXPECT_EQ(row.front(), guard);
+                EXPECT_EQ(row.back(), guard);
+
+                for (int live : {1, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64})
+                {
+                    SCOPED_TRACE(live);
+                    std::array<float, width + 2> continued;
+                    continued.fill(guard);
+                    leaf.template operator()<true>(continued.data() + 1, 0, 0, blocks / 2, false, live);
+                    leaf.template operator()<true>(continued.data() + 1, 0, blocks / 2, blocks, true, live);
+                    EXPECT_EQ(std::memcmp(continued.data() + 1, full.data(), live * sizeof(float)), 0);
+                    EXPECT_EQ(continued.front(), guard);
+                    for (int col = live + 1; col < static_cast<int>(continued.size()); ++col)
+                        EXPECT_EQ(continued[col], guard);
+                }
+            }
+        }
+    }
+
+    /** @test Shared-weight x86 leaves resume and publish only their two live output prefixes. */
+    TEST_F(CPUNativeQuantisedGemvTest, PairedBoundedOutputAllFormats)
+    {
+        constexpr int width = 64, inner = 512, blocks = inner / Q8_1Block::BLOCK_SIZE;
+        constexpr float guard = -93.125f;
+        const auto input = TestTensorFactory::createFP32Random({2, inner}, -0.75f, 0.75f, 91791);
+        for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                                  CPUProjectionNumericalPolicy::GPUAlignedExpert})
+        {
+            SCOPED_TRACE(static_cast<int>(policy));
+            std::array<Q8_1Block, 2 * blocks> activation{};
+            quantize_activations_to_q8_1(input->data(), activation.data(), 2, inner, blocks, policy);
+            for (const auto &format : quantizedMoEVerifierFormats())
+            {
+                SCOPED_TRACE(format.label);
+                auto weights = format.create({width, inner}, 91795);
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, policy);
+                ASSERT_TRUE(kernel.isValid());
+                const auto &packed = kernel.packedWeights();
+                const auto lut256 = packed.usesNibbleLUT()
+                    ? build_decode_lut_avx2_for_codebook(packed.codebook_id) : _mm256_setzero_si256();
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                const bool use_avx512 = activeISALevel() >= ISALevel::AVX512;
+                const auto lut512 = use_avx512 && packed.usesNibbleLUT()
+                    ? build_decode_lut(packed.codebook_id) : _mm512_setzero_si512();
+#else
+                const bool use_avx512 = false;
+#endif
+                const auto run = [&](float *a, float *b, int first, int end, bool accumulate, int live) {
+                    publishNativeQuantisedTwoRows(packed, activation.data(), activation.data() + blocks,
+                        a, b, 0, first, end, accumulate, live, use_avx512,
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                        lut512,
+#endif
+                        lut256);
+                };
+                std::array<std::array<float, width>, 2> full{};
+                run(full[0].data(), full[1].data(), 0, blocks, false, width);
+                for (int live : {1, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64})
+                {
+                    SCOPED_TRACE(live);
+                    std::array<std::array<float, width + 2>, 2> actual;
+                    for (auto &row : actual) row.fill(guard);
+                    run(actual[0].data() + 1, actual[1].data() + 1, 0, blocks / 2, false, live);
+                    run(actual[0].data() + 1, actual[1].data() + 1, blocks / 2, blocks, true, live);
+                    for (int row = 0; row < 2; ++row)
+                    {
+                        EXPECT_EQ(std::memcmp(actual[row].data() + 1, full[row].data(), live * sizeof(float)), 0);
+                        EXPECT_EQ(actual[row].front(), guard);
+                        for (int col = live + 1; col < static_cast<int>(actual[row].size()); ++col)
+                            EXPECT_EQ(actual[row][col], guard);
+                    }
+                }
+            }
+        }
+    }
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    /** @test The three- and four-row weight-sharing leaves publish only live AVX512 columns. */
+    TEST_F(CPUNativeQuantisedGemvTest, WideBoundedOutputAllFormats)
+    {
+        ASSERT_GE(activeISALevel(), ISALevel::AVX512);
+        constexpr int width = 64, inner = 512, blocks = inner / Q8_1Block::BLOCK_SIZE;
+        constexpr float guard = -79.625f;
+        const auto input = TestTensorFactory::createFP32Random({4, inner}, -0.875f, 0.875f, 91801);
+        for (const auto policy : {CPUProjectionNumericalPolicy::BackendNative,
+                                  CPUProjectionNumericalPolicy::GPUAlignedExpert})
+        {
+            SCOPED_TRACE(static_cast<int>(policy));
+            std::array<Q8_1Block, 4 * blocks> activation{};
+            quantize_activations_to_q8_1(input->data(), activation.data(), 4, inner, blocks, policy);
+            const std::array<const Q8_1Block *, 4> inputs{
+                activation.data(), activation.data() + blocks, activation.data() + 2 * blocks,
+                activation.data() + 3 * blocks};
+            for (const auto &format : quantizedMoEVerifierFormats())
+            {
+                SCOPED_TRACE(format.label);
+                auto weights = format.create({width, inner}, 91803);
+                CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1, policy);
+                ASSERT_TRUE(kernel.isValid());
+                const auto &packed = kernel.packedWeights();
+                const auto lut = packed.usesNibbleLUT() ? build_decode_lut(packed.codebook_id) : _mm512_setzero_si512();
+                for (int rows : {3, 4})
+                {
+                    SCOPED_TRACE(rows);
+                    std::array<std::array<float, width>, 4> reference{};
+                    const std::array outputs{reference[0].data(), reference[1].data(), reference[2].data(), reference[3].data()};
+                    publishNativeQuantisedAVX512WideRows(packed, inputs.data(), outputs.data(),
+                        rows, 0, 0, blocks, false, width, lut);
+                    for (int live : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64})
+                    {
+                        SCOPED_TRACE(live);
+                        std::array<std::array<float, width + 2>, 4> result;
+                        for (auto &row : result) row.fill(guard);
+                        const std::array destination{result[0].data() + 1, result[1].data() + 1,
+                            result[2].data() + 1, result[3].data() + 1};
+                        publishNativeQuantisedAVX512WideRows(packed, inputs.data(), destination.data(),
+                            rows, 0, 0, blocks / 2, false, live, lut);
+                        publishNativeQuantisedAVX512WideRows(packed, inputs.data(), destination.data(),
+                            rows, 0, blocks / 2, blocks, true, live, lut);
+                        for (int row = 0; row < rows; ++row)
+                        {
+                            EXPECT_EQ(std::memcmp(destination[row], outputs[row], live * sizeof(float)), 0);
+                            EXPECT_EQ(result[row].front(), guard);
+                            for (int col = live + 1; col < static_cast<int>(result[row].size()); ++col)
+                                EXPECT_EQ(result[row][col], guard);
+                        }
+                        if (rows == 3)
+                            EXPECT_TRUE(std::all_of(result[3].begin(), result[3].end(),
+                                [](float x) { return x == guard; }));
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    /** @test Every compact decoder publishes and resumes a partial vector in its own destination. */
+    TEST_F(CPUNativeQuantisedGemvTest, CompactBoundedOutputRetainsOrderedArithmetic)
+    {
+        constexpr int width = 64, inner = 512, blocks = inner / Q8_1Block::BLOCK_SIZE;
+        constexpr float guard = -113.25f;
+        const auto input = TestTensorFactory::createFP32Random({inner}, -0.5f, 0.5f, 91707);
+        std::array<Q8_1Block, blocks> quantized{};
+        quantize_activations_to_q8_1(input->data(), quantized.data(), 1, inner, blocks,
+            CPUProjectionNumericalPolicy::GPUAlignedExpert);
+        const std::array<const Q8_1Block *, 1> activation{quantized.data()};
+
+        for (const auto &format : quantizedMoEVerifierFormats())
+        {
+            if (format.source_codebook_id != 9 && format.source_codebook_id != 10 &&
+                format.source_codebook_id != 13 && format.source_codebook_id != 14 &&
+                format.source_codebook_id != 17)
+                continue;
+            SCOPED_TRACE(format.label);
+            auto weights = format.create({width, inner}, 91721);
+            CPUNativeQuantisedGemmKernel kernel(weights.get(), 0, -1,
+                CPUProjectionNumericalPolicy::GPUAlignedExpert);
+            ASSERT_TRUE(kernel.isValid());
+            const auto &packed = kernel.packedWeights();
+            ASSERT_TRUE(packed.usesCompactMultiScale());
+
+            const auto exercise = [&]<int Lanes>() {
+                std::array<float, width> reference{}, ordered_reference{};
+                multi_scale::dispatch<Lanes>(packed, activation, std::array{reference.data()}, 0, 0, blocks, false);
+                multi_scale::dispatchOrdered<Lanes>(packed, activation, std::array{ordered_reference.data()},
+                    0, blocks, 8, blocks / 8);
+                for (int columns : {1, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64})
+                {
+                    SCOPED_TRACE(columns);
+                    std::array<float, width + 2> continued, ordered;
+                    continued.fill(guard);
+                    ordered.fill(guard);
+                    const std::array destination{continued.data() + 1};
+                    multi_scale::dispatch<Lanes>(packed, activation, destination, 0, 0, blocks / 2, false, columns);
+                    multi_scale::dispatch<Lanes>(packed, activation, destination, 0, blocks / 2, blocks, true, columns);
+                    multi_scale::dispatchOrdered<Lanes>(packed, activation, std::array{ordered.data() + 1},
+                        0, blocks, 8, blocks / 8, columns);
+                    EXPECT_EQ(std::memcmp(continued.data() + 1, reference.data(), columns * sizeof(float)), 0);
+                    EXPECT_EQ(std::memcmp(ordered.data() + 1, ordered_reference.data(), columns * sizeof(float)), 0);
+                    EXPECT_EQ(continued.front(), guard);
+                    EXPECT_EQ(ordered.front(), guard);
+                    for (int column = columns + 1; column < static_cast<int>(continued.size()); ++column)
+                    {
+                        EXPECT_EQ(continued[column], guard);
+                        EXPECT_EQ(ordered[column], guard);
+                    }
+                }
+                constexpr int ragged = width + 3;
+                auto ragged_weights = format.create({ragged, inner}, 91739);
+                CPUNativeQuantisedGemmKernel ragged_kernel(ragged_weights.get(), 0, -1,
+                    CPUProjectionNumericalPolicy::GPUAlignedExpert);
+                ASSERT_TRUE(ragged_kernel.isValid());
+                const auto &ragged_packed = ragged_kernel.packedWeights();
+                std::array<float, 2 * width> padded_reference{};
+                for (int chunk = 0; chunk < 2; ++chunk)
+                    multi_scale::dispatch<Lanes>(ragged_packed, activation, std::array{padded_reference.data() + chunk * width},
+                        chunk, 0, blocks, false);
+                std::array<float, ragged + 2> actual;
+                actual.fill(guard);
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if constexpr (Lanes == 16)
+                    gemv_native_quantised_avx512_block(ragged_packed, activation[0], actual.data() + 1,
+                        0, 2, blocks, ragged, _mm512_setzero_si512());
+                else
+#endif
+                    gemv_avx2_block(ragged_packed, activation[0], actual.data() + 1,
+                        0, 2, blocks, ragged, _mm256_setzero_si256());
+                EXPECT_EQ(std::memcmp(actual.data() + 1, padded_reference.data(), ragged * sizeof(float)), 0);
+                EXPECT_EQ(actual.front(), guard);
+                EXPECT_EQ(actual.back(), guard);
+            };
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+            if (activeISALevel() >= ISALevel::AVX512)
+                exercise.template operator()<16>();
+            else
+#endif
+                exercise.template operator()<8>();
+        }
+    }
+#endif
 
     /** Independent scalar decoder proves the fused tree, not just two shared SIMD paths. */
     TEST_F(CPUNativeQuantisedGemvTest, CompactOrderedPartitionsMatchIndependentScalarDecoder)
@@ -3121,6 +3494,7 @@ namespace
                 record.tags.at("route") == "row_chunk_grid" ||
                 record.tags.at("route") == "two_row_n_major" ||
                 record.tags.at("route") == "two_row_pair_grid" ||
+                record.tags.at("route") == "four_row_grid" ||
                 record.tags.at("route") == "packed_panel");
             if (record.tags.at("route") == "packed_panel")
             {
@@ -3168,8 +3542,11 @@ namespace
             const int m = std::stoi(record.tags.at("m"));
             const int n = std::stoi(record.tags.at("n"));
             const int nbc = std::stoi(record.tags.at("n_block_chunks"));
+            const int row_tile = record.tags.count("row_tile")
+                ? std::stoi(record.tags.at("row_tile"))
+                : 2;
             const int expected_tasks =
-                ((m + 1) / 2) * (((n + 63) / 64 + nbc - 1) / nbc);
+                ((m + row_tile - 1) / row_tile) * (((n + 63) / 64 + nbc - 1) / nbc);
             EXPECT_EQ(
                 std::stoi(record.tags.at("parallel_tasks")),
                 expected_tasks);

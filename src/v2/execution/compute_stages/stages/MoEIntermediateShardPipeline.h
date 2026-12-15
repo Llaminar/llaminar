@@ -136,7 +136,7 @@ namespace llaminar2
         ComputeGraph &graph, MoEIntermediateShardPipelineParams params,
         const MoEOverlayParticipantLayerBank &source);
 
-    /** @brief Preweighted original route-slot partials for the tier-aware final reducer. */
+    /** @brief Raw original route-slot partials for the tier-aware reducer's single router multiply. */
     struct MoEIntermediateShardRouteSlots
     {
         std::string producer;
@@ -158,6 +158,21 @@ namespace llaminar2
     MoEIntermediateShardRouteSlots appendMoEIntermediateShardRouteSlots(
         ComputeGraph &graph, MoEIntermediateShardPipelineParams params,
         const MoEOverlayParticipantLayerBank &source);
+
+    /**
+     * @brief Keep independent shared FFN math after the CPU packet and inside its original producer unit.
+     * @param graph Participant-local graph with the original dispatch and ticket contract.
+     * @param shared Original shared FFN node.
+     * @param packet Original mapped CPU packet producer, present only on its owner.
+     * @param cutpoint Original end of the producer unit, present for an explicit CPU ticket.
+     * @throws std::invalid_argument For a foreign participant, stage, or capture boundary.
+     *
+     * The packet may start CPU service while the retained GPU producer still runs.
+     * A follower places its shared math in the matching unit without owning a packet.
+     * The following captured ingress and the existing collectives own their original dependencies.
+     */
+    void orderMappedDecodeSharedFFN(ComputeGraph &graph, const std::string &shared,
+        const std::optional<std::string> &packet, const std::optional<std::string> &cutpoint);
 
     /**
      * @brief Reuse the production compute/fold stages for one original cold prepared sample.
@@ -255,4 +270,84 @@ namespace llaminar2
      * @param previous_write_node Original attention write terminal.
      */
     void lowerRetainedM1HCFFNMainInference(ComputeGraph& graph,const std::string& previous_write_node);
+
+    /**
+     * @brief Close one mapped CUDA M1 region at its existing local route producer.
+     * @param graph Original composed participant graph with explicit ticket and collective nodes.
+     * @param previous_write_node Original attention residual write joined to the staged FFN read.
+     */
+    void lowerCUDAMappedRetainedM1HCFFN(ComputeGraph& graph,const std::string& previous_write_node);
+
+    /**
+     * @brief Close one mapped ROCm M1 region into the two-kernel prefix+suffix megakernel.
+     * @param graph Original composed participant graph with explicit ticket and collective nodes.
+     * @param previous_write_node Original attention residual write joined to the staged FFN read.
+     */
+    void lowerROCmMappedRetainedM1HCFFN(ComputeGraph& graph,const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm prefill post-attention HC+Router+Shared+Routed MoE FFN
+     *        region into ONE persistent cooperative megakernel launch supporting all 18 NativeQuantised codebooks.
+     * @param graph Original composed participant-local prefill graph before preparation.
+     * @param previous_write_node Original attention residual write boundary (`composition.attention_terminal`).
+     * @return True when the closed prefill region was lowered; false when the topology does not match.
+     */
+    bool lowerROCmRetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm grouped MTP verifier post-attention
+     *        HC+Router+Shared+Routed MoE FFN region into ONE persistent cooperative megakernel
+     *        launch preserving 0-ULP serial-M1 equivalence across all 19 NativeQuantised codebooks.
+     * @param graph Original composed participant-local grouped verifier graph before preparation.
+     * @param previous_write_node Original attention residual write boundary (`composition.attention_terminal`).
+     * @return True when the closed grouped verifier region was lowered; false when it does not match.
+     */
+    bool lowerROCmGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-1 prefill (`M=2..512`)
+     *        subgraph (HC + Router + inline CPU ticket / O(1) dispatch batch + local Shared & Routed)
+     *        into ONE persistent cooperative megakernel launch.
+     */
+    bool lowerROCmMappedRetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-1 grouped verifier (`M=1..16`)
+     *        subgraph into ONE 0-ULP persistent cooperative megakernel launch.
+     */
+    bool lowerROCmMappedRetainedGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local ROCm mapped continuation Region-2 subgraph
+     *        (`{stage_sparse, canonical_ticket_consume_*(0..8), return_consume_batch, ordered_reduce, shared_gate}`)
+     *        on RootOwner, or 3-kernel peer sparse publish on NonRootParticipant, into ONE HIP kernel.
+     */
+    bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
+
+    /**
+     * @brief Collapse one participant-local CUDA prefill post-attention HC+Router+Shared+Routed MoE FFN
+     *        region into ONE persistent cooperative Tensor-Core megakernel launch.
+     */
+    bool lowerCUDARetainedPrefillHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one participant-local CUDA M = 1..16 (M1 Decode, MTPCondition, GroupedMTPVerifier,
+     *        or 1L MTP predictor) post-attention HC+Router+Shared+Routed MoE FFN region into ONE
+     *        persistent cooperative megakernel launch with 0-ULP serial-M1 bit-equivalence.
+     */
+    bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph& graph, const std::string& previous_write_node);
+
+    /**
+     * @brief Collapse one continuation-root CUDA TieredOverlay Region-2 return path
+     *        (`[early_stage_sparse] -> return_consume_batch -> ordered_reduce -> [shared_expert_gate]`)
+     *        into ONE persistent cooperative `CUDAMappedOverlayReturnFoldGate` megakernel launch.
+     *
+     * Supports both `MainPrefill` (`M = 1..512`, `FixedPoint32Adaptive16` and `FP32`) and
+     * `GroupedMTPVerifier` / `Decode` (`M = 1..16`, `FP32` strict ascending-slot `0-ULP` fold).
+     *
+     * @param graph Participant-local compute graph before preparation.
+     * @param layer_prefix Layer stage-name prefix (e.g. `"layer0_"`).
+     * @return True when the closed Region-2 return+fold+gate region was lowered.
+     */
+    bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
 }

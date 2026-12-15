@@ -750,7 +750,7 @@ namespace llaminar2
                 }
             }
             EXPECT_EQ(qualified_coded, 13u);
-            EXPECT_EQ(qualified_single_scale, 9u);
+            EXPECT_EQ(qualified_single_scale, 10u);
         }
 
         /** @test Original GPU K origins determine real shadow-slot capacity and both conversion directions. */
@@ -1719,7 +1719,7 @@ namespace llaminar2
             constexpr int N = 70;
             constexpr int K = 256;
             constexpr std::uint32_t kUnitsPerChunk = 4;
-            ASSERT_EQ(test::quantizedVerifierFormats().size(), 22u);
+            ASSERT_EQ(test::quantizedVerifierFormats().size(), 23u);
 
             TestHIPStream stream;
             bool rejection_contract_checked = false;
@@ -3946,6 +3946,90 @@ namespace llaminar2
                 EXPECT_EQ(actual_payload[sub*13+8],original.qh[sub]);
                 EXPECT_EQ(std::memcmp(actual_payload.data()+sub*13+9,original.signs+sub*4,4),0);
             }
+        }
+
+        /**
+         * @test Per-transfer timing capture toggles device timing events cleanly.
+         *
+         * Production PlacementChange waves pass `Disabled` on lanes materialized
+         * with timing events for calibration, avoiding ROCm `hipEventDefault`
+         * stalls while keeping `Enabled` and `LaneDefault` exact for calibration.
+         */
+        TEST_F(
+            ROCmExpertTierWeightKernelsTest,
+            PerTransferTimingCaptureDisabledSkipsDeviceTimingEvents)
+        {
+            constexpr std::size_t bytes = 16384u;
+            constexpr std::size_t staging_bytes = 4096u;
+            const DeviceId device = DeviceId::rocm(0);
+            const auto staging = TransferEngine::instance()
+                                     .allocatePersistentTransferStagingSlices(
+                                         staging_bytes, 2u, device);
+            const auto execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(
+                TransferEngine::instance(), 1u, device,
+                "rocm_per_transfer_timing_capture_contract").front();
+
+            ExpertTierWeightTransferLane timed_lane({
+                .device = device,
+                .staging = staging[0],
+                .execution = execution,
+                .progress = BackgroundTransferProgressBinding::nativeStream(),
+                .lane_name = "rocm_timing_capture_timed",
+                .perf_device = "rocm:0",
+                .collect_timing_measurements = true,
+            });
+            ExpertTierWeightTransferLane untimed_lane({
+                .device = device,
+                .staging = staging[1],
+                .execution = execution,
+                .progress = BackgroundTransferProgressBinding::nativeStream(),
+                .lane_name = "rocm_timing_capture_untimed",
+                .perf_device = "rocm:0",
+                .collect_timing_measurements = false,
+            });
+            std::string error;
+            ASSERT_TRUE(timed_lane.materialize(&error)) << error;
+            ASSERT_TRUE(untimed_lane.materialize(&error)) << error;
+
+            std::vector<std::uint8_t> source(bytes);
+            for (std::size_t i = 0; i < bytes; ++i)
+                source[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xffu);
+            TestHIPBuffer<std::uint8_t> destination_buf(bytes);
+            const ContiguousFloatingPointWeightDescriptor destination{
+                .data = destination_buf.data(),
+                .type = TensorType::FP16,
+                .n = 1,
+                .k = static_cast<int>(bytes / sizeof(std::uint16_t)),
+                .bytes = bytes,
+            };
+
+            // 1. Disabled on a timed lane omits device timing events while remaining byte-exact.
+            ASSERT_TRUE(timed_lane.startCpuToGpuContiguous(
+                source, destination, &error, ExpertTierDeviceTimingCapture::Disabled))
+                << error;
+            ASSERT_EQ(pollLaneToCompletion(timed_lane), ExpertTierWeightTransferProgress::Ready);
+            EXPECT_EQ(timed_lane.stats().last_measurement.device_nanoseconds, 0u);
+            EXPECT_GT(timed_lane.stats().last_measurement.wall_nanoseconds, 0u);
+            EXPECT_EQ(timed_lane.stats().timing_measurement_failures, 0u);
+
+            std::vector<std::uint8_t> observed;
+            ASSERT_EQ(destination_buf.download(observed), hipSuccess);
+            EXPECT_EQ(observed, source);
+
+            // 2. Enabled on the same timed lane captures positive device timing.
+            ASSERT_TRUE(timed_lane.startCpuToGpuContiguous(
+                source, destination, &error, ExpertTierDeviceTimingCapture::Enabled))
+                << error;
+            ASSERT_EQ(pollLaneToCompletion(timed_lane), ExpertTierWeightTransferProgress::Ready);
+            EXPECT_GT(timed_lane.stats().last_measurement.device_nanoseconds, 0u);
+            EXPECT_EQ(timed_lane.stats().timing_measurement_failures, 0u);
+
+            // 3. Requesting Enabled on an untimed lane fails fast before submission.
+            error.clear();
+            EXPECT_FALSE(untimed_lane.startCpuToGpuContiguous(
+                source, destination, &error, ExpertTierDeviceTimingCapture::Enabled));
+            EXPECT_FALSE(error.empty());
+            EXPECT_TRUE(untimed_lane.quiescent());
         }
     } // namespace
 } // namespace llaminar2

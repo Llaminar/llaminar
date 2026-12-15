@@ -312,7 +312,7 @@ namespace llaminar2
                 }
             }
             EXPECT_EQ(coded, 13u);
-            EXPECT_EQ(ordinary, 9u);
+            EXPECT_EQ(ordinary, 10u);
 
             // The old converter admitted this caller-constructed representation.
             // Reject it before submission in either direction; its CPU geometry
@@ -812,6 +812,7 @@ namespace llaminar2
                 makeProjection(6, 20, false, false),
                 makeProjection(7, 20, true, false),
                 makeProjection(kNativeQuantisedMXFP4Codebook, 16, false, false),
+                makeProjection(kNativeQuantisedQ2_0Codebook, 8, false, false),
                 makeProjection(19, 32, false, false),
                 makeQ8Projection(native_quantised_formats::Q8_1),
                 makeQ8Projection(native_quantised_formats::Q8_K)));
@@ -973,7 +974,7 @@ namespace llaminar2
         {
             // This is the totality guard: adding a supported quantized source
             // without a direction-complete migration layout fails this unit.
-            ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+            ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
             for (const NativeQuantisedSourceFormat &entry :
                  native_quantised_formats::kAllSourceFormats)
             {
@@ -1206,7 +1207,7 @@ namespace llaminar2
 
         TEST(CpuExpertSlotPool, EveryCatalogedFormatBuildsStableTripletMetadata)
         {
-            ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+            ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
             int participant_id = 0;
             for (const NativeQuantisedSourceFormat &entry :
                  native_quantised_formats::kAllSourceFormats)

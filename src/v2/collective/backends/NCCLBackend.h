@@ -60,7 +60,8 @@ namespace llaminar2
          *                If provided and world_size > 1, uses MPI to broadcast
          *                NCCL unique ID for distributed communicator setup.
          */
-        explicit NCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx = nullptr);
+        explicit NCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx = nullptr,
+                             RankOrderedQuotePolicy peer_quote = RankOrderedQuotePolicy::ExplicitOnly);
         ~NCCLBackend() override;
 
         // =====================================================================
@@ -272,6 +273,18 @@ namespace llaminar2
             CollectiveOp op,
             const std::vector<void *> &streams) override;
         bool supportsAllreduceMultiOnStreams() const override;
+        bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept override;
+        bool allreduceFP32ViaFP16MultiOnStreams(
+            const std::vector<void *> &buffers,
+            size_t count,
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {}) override;
+        bool allreduceFP32ViaFP16SingleDeviceOnStream(
+            void *buffer,
+            size_t count,
+            const NativeCollectiveRows *live_rows,
+            int device_idx,
+            void *stream) override;
 
         bool allreduceWithSidebandsMultiOnStreams(
             const std::vector<void *> &buffers,
@@ -333,6 +346,16 @@ namespace llaminar2
         NativeCollectiveEnqueueResult nativeBroadcastBytesOnStream(const void* send, void* receive,
             const NativeCollectiveBytes& bytes, int root, int participant, void* stream) override;
 
+        /** @copydoc ICollectiveBackend::rankOrderedResources */
+        std::vector<RankOrderedNativeResources> rankOrderedResources() const override;
+        /** @copydoc ICollectiveBackend::hasRankOrderedPeerPush */
+        bool hasRankOrderedPeerPush() const noexcept override;
+        /** @copydoc ICollectiveBackend::prepareRankOrderedResources */
+        bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory) override;
+        /** @copydoc ICollectiveBackend::rankOrderedFP32OnStream */
+        bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+            const NativeCollectiveRows &rows, int participant, void *stream) override;
+
         /** @copydoc ICollectiveBackend::nativeRowsOnStream */
         bool nativeRowsOnStream(
             NativeRowCollective operation, const void *send, void *receive,
@@ -363,6 +386,41 @@ namespace llaminar2
             int device_idx,
             void *stream) override;
         bool supportsBroadcastSingleDeviceOnStream() const override;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(
+            const void *send_buf,
+            void *recv_buf,
+            size_t count,
+            int root,
+            int device_idx,
+            void *stream) override;
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept override;
+        bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept override;
+        bool exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept override;
+        bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool broadcastPackedSingleDeviceOnStream(
+            const PeerPushPackedBroadcastPacket &packet,
+            int root,
+            int device_idx,
+            void *stream) override;
+        bool supportsPackedBroadcastSingleDeviceOnStream() const override;
 
         bool groupedP2PSingleDeviceOnStream(
             const std::vector<CollectiveP2POp> &ops,
@@ -484,11 +542,16 @@ namespace llaminar2
         int localRank() const { return local_rank_; }
 
     private:
+        friend class LocalTPContext;
+        /** @brief End the original model's CUDA peer lease after its last graph reader. */
+        void retireRankOrderedAttachmentAfterGraphRelease() noexcept;
+
         bool initialized_ = false;
         std::string last_error_;
         int num_ranks_ = 0;
         int local_rank_ = 0;
         std::shared_ptr<IMPIContext> mpi_ctx_;
+        RankOrderedQuotePolicy peer_quote_ = RankOrderedQuotePolicy::ExplicitOnly;
         bool is_multi_gpu_single_process_ = false;
 
 #ifdef HAVE_NCCL

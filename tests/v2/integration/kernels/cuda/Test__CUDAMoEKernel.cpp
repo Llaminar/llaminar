@@ -10,6 +10,10 @@
  * Retained original rank-bank publication guards all route/bank/guard bytes
  * at QFN prefill geometry, including nonfinite copies and dirty live prefixes.
  * Disabled paired events and event-free profile modes isolate one real bridge.
+ * Optional projection references time the captured weight address pattern after
+ * a byte-wise checksum of the identical prepared operand planes.
+ * Replicated drafter timing retains each participant's complete captured MoE
+ * transaction and the compiler resource inventory of its physical kernels.
  * CPU router references bind the production-declared Q8_1 publication root at
  * each routed shape before routing, exactly as the CPU routing stage does.
  */
@@ -28,6 +32,7 @@
 #include "kernels/common/SamplingMath.h"
 #include "kernels/common/RouterQ8Launch.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
@@ -57,6 +62,8 @@
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
 
+#include "../../../performance/kernels/cuda/roofline/CUDAMoEWeightReference.h"
+#include "../../../utils/CUDACapturedKernelProbe.h"
 #include "../../../utils/CPURouterKernelTestAdmission.h"
 #include "../../../utils/GpuPreparedGemmHarness.h"
 #include "../../../utils/MoEOverlayServiceTelemetryCoverageTest.h"
@@ -74,6 +81,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1212,46 +1220,6 @@ namespace
         EXPECT_GE(match->value, 1.0);
     }
 
-    void expectFusedDecodeSubkernelTimer(
-        const char *timer_name,
-        int top_k,
-        int d_model,
-        int intermediate)
-    {
-        const auto records =
-            llaminar2::PerfStatsCollector::snapshot({std::string("kernel_cuda.") + timer_name});
-        ASSERT_FALSE(records.empty()) << "missing perf timer " << timer_name;
-
-        const auto expected_top_k = std::to_string(top_k);
-        const auto expected_d_model = std::to_string(d_model);
-        const auto expected_intermediate = std::to_string(intermediate);
-        const auto match = std::find_if(
-            records.begin(),
-            records.end(),
-            [&](const llaminar2::PerfStatRecord &record)
-            {
-                auto tag_equals = [&](const char *key, const std::string &value)
-                {
-                    const auto it = record.tags.find(key);
-                    return it != record.tags.end() && it->second == value;
-                };
-                return record.name == timer_name &&
-                       record.domain == "kernel_cuda" &&
-                       tag_equals("source", "fused_runtime") &&
-                       tag_equals("stage_type", "MOE_EXPERT_FFN") &&
-                       tag_equals("top_k", expected_top_k) &&
-                       tag_equals("d_model", expected_d_model) &&
-                       tag_equals("intermediate", expected_intermediate);
-            });
-        ASSERT_NE(match, records.end()) << "missing matching perf timer " << timer_name
-                                        << "\n"
-                                        << llaminar2::PerfStatsCollector::summaryString(
-                                               {std::string("kernel_cuda.") + timer_name});
-        EXPECT_EQ(match->count, 1u)
-            << "captured graph replay must not add eager sub-kernel timing events";
-        EXPECT_GT(match->total_ns, 0u);
-    }
-
     void expectPrefillSwiGLUPathRecord(
         const char *swiglu_path,
         int seq_len,
@@ -1657,6 +1625,7 @@ namespace
         const char *label;
         uint8_t codebook_id;
         CUDAMoEWeightCreator create;
+        bool source_is_superblock; ///< Original tensor stores 256-value blocks along K.
     };
 
     std::vector<CUDAMoEFormatCase> cudaMoEGroupedNativeFormats()
@@ -1668,7 +1637,8 @@ namespace
             formats.push_back({
                 format.label,
                 format.device_execution_codebook_id,
-                format.create});
+                format.create,
+                format.source_is_superblock});
         }
         return formats;
     }
@@ -1738,35 +1708,99 @@ namespace
                     row_count,
                     stream,
                     "payload");
-                scales_ = compactPlane(
-                    matrix.scales,
-                    sizeof(uint16_t),
-                    matrix,
-                    first_row,
-                    row_count,
-                    stream,
-                    "scales");
-                if (is_asymmetric != 0u)
+                if (llaminar2::nativeQuantisedLayoutRepresentation(matrix.metadata_layout) ==
+                    llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded)
                 {
-                    mins_ = compactPlane(
-                        matrix.mins,
-                        sizeof(uint16_t),
-                        matrix,
-                        first_row,
-                        row_count,
-                        stream,
-                        "minimums");
+                    const uint32_t phase = llaminar2::nativeQuantisedLayoutPhase(matrix.metadata_layout);
+                    const uint32_t superblocks =
+                        llaminar2::native_quantised_superblock::superblocksPerRow(matrix.blocks_per_row, phase);
+                    const size_t field_bytes =
+                        llaminar2::native_quantised_superblock::superblockFieldBytes(matrix.codebook_id);
+                    const size_t sb_src_pitch = static_cast<size_t>(matrix.n) * field_bytes;
+                    const size_t sb_dst_pitch = static_cast<size_t>(row_count) * field_bytes;
+                    mins_ = std::make_unique<CudaAllocation>(sb_dst_pitch * superblocks);
+                    checkCuda(
+                        cudaMemcpy2DAsync(
+                            mins_->get(),
+                            sb_dst_pitch,
+                            static_cast<const uint8_t *>(matrix.mins) +
+                                static_cast<size_t>(first_row) * field_bytes,
+                            sb_src_pitch,
+                            sb_dst_pitch,
+                            superblocks,
+                            cudaMemcpyDeviceToDevice,
+                            stream),
+                        "superblock minimums");
+                    const uint32_t code_bits =
+                        llaminar2::native_quantised_superblock::superblockCodePlaneBits(matrix.codebook_id);
+                    if (code_bits > 0u)
+                    {
+                        const auto src_bytes = llaminar2::NativeQuantisedMetadataPlaneBytes::coded(
+                            matrix.codebook_id, static_cast<size_t>(matrix.n), matrix.blocks_per_row, phase);
+                        const auto dst_bytes = llaminar2::NativeQuantisedMetadataPlaneBytes::coded(
+                            matrix.codebook_id, static_cast<size_t>(row_count), matrix.blocks_per_row, phase);
+                        std::vector<uint8_t> src_codes(src_bytes.scales, 0u);
+                        std::vector<uint8_t> dst_codes(dst_bytes.scales, 0u);
+                        checkCuda(
+                            cudaMemcpyAsync(src_codes.data(), matrix.scales, src_codes.size(),
+                                cudaMemcpyDeviceToHost, stream),
+                            "download coded scales");
+                        checkCuda(cudaStreamSynchronize(stream), "sync coded scales");
+                        for (uint32_t blk = 0; blk < matrix.blocks_per_row; ++blk)
+                        {
+                            for (int r = 0; r < row_count; ++r)
+                            {
+                                const size_t src_bit =
+                                    (static_cast<size_t>(blk) * matrix.n + first_row + r) * code_bits;
+                                const size_t dst_bit =
+                                    (static_cast<size_t>(blk) * row_count + r) * code_bits;
+                                const uint32_t code = llaminar2::native_quantised_superblock::loadPackedBits(
+                                    src_codes.data(), src_bit, code_bits);
+                                for (uint32_t b = 0; b < code_bits; ++b)
+                                    if ((code >> b) & 1u)
+                                        dst_codes[(dst_bit + b) >> 3] |= static_cast<uint8_t>(1u << ((dst_bit + b) & 7u));
+                            }
+                        }
+                        scales_ = std::make_unique<CudaAllocation>(dst_codes.size());
+                        checkCuda(
+                            cudaMemcpyAsync(scales_->get(), dst_codes.data(), dst_codes.size(),
+                                cudaMemcpyHostToDevice, stream),
+                            "upload coded scales");
+                        checkCuda(cudaStreamSynchronize(stream), "sync uploaded coded scales");
+                    }
                 }
-                if (has_emins != 0u)
+                else
                 {
-                    emins_ = compactPlane(
-                        matrix.emins,
-                        sizeof(uint32_t),
+                    scales_ = compactPlane(
+                        matrix.scales,
+                        llaminar2::nativeQuantisedScalePlaneBytes(matrix.codebook_id),
                         matrix,
                         first_row,
                         row_count,
                         stream,
-                        "extended minimums");
+                        "scales");
+                    if (is_asymmetric != 0u)
+                    {
+                        mins_ = compactPlane(
+                            matrix.mins,
+                            sizeof(uint16_t),
+                            matrix,
+                            first_row,
+                            row_count,
+                            stream,
+                            "minimums");
+                    }
+                    if (has_emins != 0u)
+                    {
+                        emins_ = compactPlane(
+                            matrix.emins,
+                            sizeof(uint32_t),
+                            matrix,
+                            first_row,
+                            row_count,
+                            stream,
+                            "extended minimums");
+                    }
                 }
             }
             catch (...)
@@ -1778,7 +1812,8 @@ namespace
 
             descriptor_ = matrix;
             descriptor_.payload = static_cast<const uint8_t *>(payload_->get());
-            descriptor_.scales = scales_->get();
+            descriptor_.scales = scales_ ? scales_->get()
+                : (matrix.scales == matrix.payload ? descriptor_.payload : nullptr);
             descriptor_.mins = mins_ ? mins_->get() : nullptr;
             descriptor_.emins = emins_ ? emins_->get() : nullptr;
             descriptor_.n = row_count;
@@ -1856,8 +1891,8 @@ namespace
     struct CUDANativeQuantisedHostImage
     {
         std::vector<uint8_t> payload;
-        std::vector<uint16_t> scales;
-        std::vector<uint16_t> mins;
+        std::vector<uint8_t> scales;
+        std::vector<uint8_t> mins;
         std::vector<uint32_t> emins;
     };
 
@@ -1899,13 +1934,34 @@ namespace
 
         const size_t block_count =
             static_cast<size_t>(matrix.n) * matrix.blocks_per_row;
+        const bool is_superblock_coded =
+            llaminar2::nativeQuantisedLayoutRepresentation(matrix.metadata_layout) ==
+            llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded;
+        const auto metadata_bytes =
+            is_superblock_coded
+                ? llaminar2::NativeQuantisedMetadataPlaneBytes::coded(
+                      matrix.codebook_id,
+                      static_cast<size_t>(matrix.n),
+                      matrix.blocks_per_row,
+                      llaminar2::nativeQuantisedLayoutPhase(matrix.metadata_layout))
+                : llaminar2::NativeQuantisedMetadataPlaneBytes::of(
+                      block_count,
+                      matrix.codebook_id,
+                      is_asymmetric != 0u,
+                      has_emins != 0u);
+        const uint32_t coded_bits = is_superblock_coded
+            ? llaminar2::native_quantised_superblock::superblockCodePlaneBits(matrix.codebook_id)
+            : 0u;
+        const size_t live_coded_bits = is_superblock_coded ? block_count * coded_bits : 0u;
+        const size_t live_scales_bytes = is_superblock_coded
+            ? (live_coded_bits + 7u) / 8u
+            : metadata_bytes.scales;
         CUDANativeQuantisedHostImage image;
         image.payload.resize(block_count * payload_bytes_per_block);
-        image.scales.resize(block_count);
-        if (is_asymmetric != 0u)
-            image.mins.resize(block_count);
-        if (has_emins != 0u)
-            image.emins.resize(block_count);
+        image.scales.resize(live_scales_bytes);
+        image.mins.resize(metadata_bytes.secondary);
+        if (metadata_bytes.emins != 0u)
+            image.emins.resize(metadata_bytes.emins / sizeof(uint32_t));
 
         require_cuda(cudaSetDevice(device_ordinal), "cudaSetDevice");
         require_cuda(
@@ -1916,21 +1972,24 @@ namespace
                 cudaMemcpyDeviceToHost,
                 stream),
             "copy NativeQuantised payload");
-        require_cuda(
-            cudaMemcpyAsync(
-                image.scales.data(),
-                matrix.scales,
-                image.scales.size() * sizeof(uint16_t),
-                cudaMemcpyDeviceToHost,
-                stream),
-            "copy NativeQuantised scales");
+        if (!image.scales.empty())
+        {
+            require_cuda(
+                cudaMemcpyAsync(
+                    image.scales.data(),
+                    matrix.scales,
+                    image.scales.size(),
+                    cudaMemcpyDeviceToHost,
+                    stream),
+                "copy NativeQuantised scales");
+        }
         if (!image.mins.empty())
         {
             require_cuda(
                 cudaMemcpyAsync(
                     image.mins.data(),
                     matrix.mins,
-                    image.mins.size() * sizeof(uint16_t),
+                    image.mins.size(),
                     cudaMemcpyDeviceToHost,
                     stream),
                 "copy NativeQuantised minimums");
@@ -1949,6 +2008,8 @@ namespace
         require_cuda(
             cudaStreamSynchronize(stream),
             "synchronize NativeQuantised fixture observation");
+        if (is_superblock_coded && (live_coded_bits & 7u) != 0u && !image.scales.empty())
+            image.scales.back() &= static_cast<uint8_t>((1u << (live_coded_bits & 7u)) - 1u);
         return image;
     }
 
@@ -4061,6 +4122,144 @@ TEST_F(Test__CUDAMoEKernel,
 
     }
     ASSERT_EQ(cudaFree(device_positions), cudaSuccess);
+#endif
+}
+
+/**
+ * @brief Replay batched multi-layer verifier histogram commit against single-layer oracle.
+ *
+ * Proves that commitGroupedVerifierHistogramsBatch launches a single 2D-grid kernel
+ * node across all contiguous layers and produces byte-identical DeviceMoELayerRuntime
+ * histograms across full, partial, zero-accepted, gated-off, and repeated replays.
+ */
+TEST_F(Test__CUDAMoEKernel, BatchedVerifierHistogramCommitReplay)
+{
+#ifndef HAVE_CUDA
+    GTEST_SKIP() << "CUDA support not compiled";
+#else
+    if (!hasCudaDevice())
+        GTEST_SKIP() << "No CUDA device available";
+
+    constexpr int num_layers = 4;
+    constexpr int max_m = 8;
+    constexpr int num_experts = 64;
+    constexpr int top_k = 4;
+    constexpr int max_slots = max_m * top_k;
+    const auto device = llaminar2::DeviceId::cuda(0);
+
+    llaminar2::DeviceMoERuntimeTable::Config cfg;
+    cfg.device_id = device;
+    cfg.num_layers = num_layers;
+    cfg.num_experts = num_experts;
+    cfg.top_k = top_k;
+    cfg.mirror_to_device = true;
+    cfg.prefill_token_capacity = max_m;
+    cfg.deferred_verifier_token_capacity = max_m;
+    llaminar2::MoERuntimeTable batch_table(cfg);
+    llaminar2::MoERuntimeTable oracle_table(cfg);
+
+    CudaAllocation accepted_dev(sizeof(int32_t));
+    CudaAllocation pub_ok_dev(sizeof(int32_t));
+
+    // Capture batched (1 kernel node) and oracle (4 kernel nodes) CUDA graphs.
+    ScopedCudaTestGraph batch_graph(stream_, "batched verifier histogram commit");
+    ASSERT_TRUE(cuda_kernel_->commitGroupedVerifierHistogramsBatch(
+        launchContext(),
+        batch_table.deviceLayerState(0),
+        num_layers,
+        sizeof(llaminar2::DeviceMoELayerRuntime),
+        static_cast<const int32_t *>(accepted_dev.get()),
+        static_cast<const int32_t *>(pub_ok_dev.get()),
+        /*request_count=*/1,
+        /*rows_per_request=*/max_m,
+        /*total_rows=*/max_m,
+        num_experts,
+        top_k));
+    ASSERT_TRUE(batch_graph.finishAndInstantiate());
+
+    ScopedCudaTestGraph oracle_graph(stream_, "single-layer verifier histogram oracle");
+    for (int layer = 0; layer < num_layers; ++layer)
+    {
+        ASSERT_TRUE(cuda_kernel_->commitGroupedVerifierHistograms(
+            launchContext(),
+            oracle_table.deviceLayerState(layer),
+            static_cast<const int32_t *>(accepted_dev.get()),
+            static_cast<const int32_t *>(pub_ok_dev.get()),
+            /*request_count=*/1,
+            /*rows_per_request=*/max_m,
+            /*total_rows=*/max_m,
+            num_experts,
+            top_k));
+    }
+    ASSERT_TRUE(oracle_graph.finishAndInstantiate());
+
+    size_t batch_nodes = 0, oracle_nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(batch_graph.nativeGraphForInspection(), nullptr, &batch_nodes), cudaSuccess);
+    ASSERT_EQ(cudaGraphGetNodes(oracle_graph.nativeGraphForInspection(), nullptr, &oracle_nodes), cudaSuccess);
+    EXPECT_EQ(batch_nodes, 1u);
+    EXPECT_EQ(oracle_nodes, static_cast<size_t>(num_layers));
+
+    const std::array<std::pair<int32_t, int32_t>, 6> cases{{
+        {8, 1}, {3, 1}, {1, 1}, {0, 1}, {8, 0}, {8, 1},
+    }};
+    for (size_t step = 0; step < cases.size(); ++step)
+    {
+        SCOPED_TRACE("step=" + std::to_string(step));
+        const int32_t accepted_rows = cases[step].first;
+        const int32_t pub_ok = cases[step].second;
+        for (int layer = 0; layer < num_layers; ++layer)
+        {
+            llaminar2::DeviceMoELayerRuntime base_b{}, base_o{};
+            std::memcpy(&base_b, &batch_table.hostLayerState(layer), sizeof(base_b));
+            std::memcpy(&base_o, &oracle_table.hostLayerState(layer), sizeof(base_o));
+            base_b.participant_id = base_o.participant_id = static_cast<uint32_t>(layer % 3);
+            base_b.participant_count = base_o.participant_count = 3u;
+            std::array<int32_t, max_slots> experts{}, pids{};
+            for (int s = 0; s < max_slots; ++s)
+            {
+                experts[static_cast<size_t>(s)] =
+                    (layer * 13 + s * 5 + static_cast<int>(step) * 3) % num_experts;
+                pids[static_cast<size_t>(s)] = (layer + s) % 3;
+            }
+            for (int e = 0; e < num_experts; ++e)
+            {
+                base_b.decode_histogram[e] = base_o.decode_histogram[e] =
+                    static_cast<uint64_t>(100 + layer * 10 + e);
+                base_b.grouped_verifier_histogram[e] =
+                    base_o.grouped_verifier_histogram[e] =
+                        static_cast<uint64_t>(50 + layer + e + step);
+                base_b.grouped_verifier_local_histogram[e] =
+                    base_o.grouped_verifier_local_histogram[e] =
+                        static_cast<uint64_t>(20 + layer + e);
+            }
+            ASSERT_EQ(cudaMemcpyAsync(batch_table.deviceLayerState(layer), &base_b, sizeof(base_b), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(oracle_table.deviceLayerState(layer), &base_o, sizeof(base_o), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(base_b.deferred_verifier_route_expert_ids, experts.data(), sizeof(experts), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(base_b.deferred_verifier_route_participant_ids, pids.data(), sizeof(pids), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(base_o.deferred_verifier_route_expert_ids, experts.data(), sizeof(experts), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(base_o.deferred_verifier_route_participant_ids, pids.data(), sizeof(pids), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+        }
+        ASSERT_EQ(cudaMemcpyAsync(accepted_dev.get(), &accepted_rows, sizeof(accepted_rows), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(pub_ok_dev.get(), &pub_ok, sizeof(pub_ok), cudaMemcpyHostToDevice, stream_), cudaSuccess);
+        ASSERT_TRUE(batch_graph.launch());
+        ASSERT_TRUE(oracle_graph.launch());
+        ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+
+        for (int layer = 0; layer < num_layers; ++layer)
+        {
+            llaminar2::DeviceMoELayerRuntime actual{}, expected{};
+            ASSERT_EQ(cudaMemcpy(&actual, batch_table.deviceLayerState(layer), sizeof(actual), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(&expected, oracle_table.deviceLayerState(layer), sizeof(expected), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (int e = 0; e < num_experts; ++e)
+            {
+                EXPECT_EQ(actual.decode_histogram[e], expected.decode_histogram[e]);
+                EXPECT_EQ(actual.grouped_verifier_histogram[e], expected.grouped_verifier_histogram[e])
+                    << "layer=" << layer << " expert=" << e;
+                EXPECT_EQ(actual.grouped_verifier_local_histogram[e], expected.grouped_verifier_local_histogram[e])
+                    << "layer=" << layer << " expert=" << e;
+            }
+        }
+    }
 #endif
 }
 
@@ -22177,7 +22376,352 @@ TEST_F(Test__CUDAMoEKernel, GroupedDecodeMatchesGroupedPrefillForSingleTokenNati
 #endif
 }
 
-TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphReplays)
+#ifdef HAVE_CUDA
+namespace
+{
+    /**
+     * @brief Read the QFN fixture's selected-expert count for a retained measurement.
+     * @param qfn_geometry Whether the caller prepared the QFN projection widths.
+     * @return Selected route count, or the legacy eight-route probe count when unset.
+     * @throws std::invalid_argument for an override outside the CUDA admission contract.
+     */
+    int qfnFixtureSelectedRoutes(bool qfn_geometry)
+    {
+        const char *requested = std::getenv("LLAMINAR_TEST_CUDA_MOE_QFN_ROUTE_COUNT");
+        if (!requested)
+            return 8;
+        const char *end = requested + std::strlen(requested);
+        int routes = 0;
+        const auto number = std::from_chars(requested, end, routes);
+        if (!qfn_geometry || number.ec != std::errc{} || number.ptr != end ||
+            routes <= 0 || routes > static_cast<int>(llaminar2::kDeviceMoEMaxTopK))
+            throw std::invalid_argument("QFN CUDA MoE route count requires an admitted QFN projection shape");
+        return routes;
+    }
+
+    /** Indices of physical parameters in one captured projection ABI. */
+    struct MoEWeightReferenceArguments
+    {
+        size_t count;
+        size_t expert_ids;
+        size_t output;
+        size_t n;
+        int grouped_map = -1;
+        int first_slot = -1;
+        int route_count = -1;
+        int partitions = -1;
+        bool route_in_grid_z = false;
+    };
+
+    /** Return the exact producer ABI, in which N, K and expert count are consecutive. */
+    MoEWeightReferenceArguments weightReferenceArguments(llaminar2::test::CUDAMoEWeightPhase phase)
+    {
+        using llaminar2::test::CUDAMoEWeightPhase;
+        switch (phase)
+        {
+        case CUDAMoEWeightPhase::VerifierDown:
+            return {.count = 11, .expert_ids = 4, .output = 6, .n = 8,
+                    .grouped_map = 3, .first_slot = 7};
+        case CUDAMoEWeightPhase::VerifierGateUp:
+            return {.count = 15, .expert_ids = 6, .output = 7, .n = 11,
+                    .grouped_map = 5, .first_slot = 9, .route_count = 10, .partitions = 14};
+        case CUDAMoEWeightPhase::DecodeGateUp:
+            return {.count = 12, .expert_ids = 4, .output = 5, .n = 8,
+                    .route_count = 7, .partitions = 11, .route_in_grid_z = true};
+        case CUDAMoEWeightPhase::DecodeDown:
+            return {.count = 9, .expert_ids = 3, .output = 5, .n = 6};
+        }
+        throw std::logic_error("unknown MoE weight reference projection");
+    }
+
+    /**
+     * @brief Record the dependent original nodes and their logical weight traffic.
+     * @param path JSONL destination for native-event samples.
+     * @param launches Original nodes in producer-to-publication order.
+     * @param stream Exact producer stream of the warmed fixture.
+     * @param workload Captured stage, source format and projection geometry.
+     * @param codebook Physical decoder of the captured projection.
+     * @param routes Number of live routes in the fixture.
+     * @param projections Number of weight sets streamed by the stage.
+     */
+    void measureCudaMoEStage(const char *path,
+        std::span<llaminar2::test::cuda_kernel_probe_detail::KernelLaunch> launches,
+        cudaStream_t stream, const llaminar2::test::CUDACapturedKernelProbeIdentity &workload,
+        uint8_t codebook, int routes, int projections)
+    {
+        using namespace llaminar2::test;
+        using namespace llaminar2::test::cuda_kernel_probe_detail;
+        const auto *source = llaminar2::native_quantised_formats::forQuantType(workload.format);
+        ASSERT_NE(source, nullptr);
+        const auto packed = llaminar2::nativeQuantisedPackedRegionSizes(workload.n, workload.k, *source);
+        std::vector<std::string> symbols;
+        symbols.reserve(launches.size());
+        for (const auto &launch : launches)
+        {
+            const char *symbol = nullptr;
+            ASSERT_EQ(cudaFuncGetName(&symbol, launch.params.func), cudaSuccess);
+            ASSERT_NE(symbol, nullptr);
+            symbols.emplace_back(symbol);
+        }
+        appendCUDAKernelProbeRecords(path, {{{"mode", workload.operation},
+            {"format", workload.format}, {"execution_codebook", codebook},
+            {"m", workload.m}, {"n", workload.n}, {"k", workload.k}, {"routes", routes},
+            {"nodes", launches.size()}, {"kernel_symbols", symbols},
+            {"samples_us", measureKernelSequence(launches, stream, {})},
+            {"logical_weight_request_bytes", packed.logicalBytes() * routes * projections}}});
+    }
+
+    /**
+     * @brief Check captured QFN publication across signed gates and binary16 scale boundaries.
+     * @param launch Production reducer and its borrowed captured arguments.
+     * @param stream Owning test stream, ordered after the route-map producer.
+     * @param routes Number of live routes in this fixture.
+     * @param columns Complete output width in K32 packets.
+     * @pre The caller replays the whole graph after this check to restore
+     *      the graph-owned partial and publication buffers.
+     */
+    void verifyCapturedQFNSwiGLUNumericalBoundaries(
+        const llaminar2::test::cuda_kernel_probe_detail::KernelLaunch &launch,
+        cudaStream_t stream, int routes, int columns)
+    {
+        using namespace llaminar2::test::cuda_kernel_probe_detail;
+        using namespace llaminar2::device_q8_activation_contract;
+        constexpr int packet_width = 32;
+        constexpr int partitions = llaminar2::CUDAMoEBatchInvariantPolicy::gate_up_k_partitions;
+        ASSERT_EQ(columns % packet_width, 0);
+        ASSERT_EQ(launch.params.gridDim.y, static_cast<unsigned>(routes));
+        ASSERT_NE(launch.params.kernelParams, nullptr);
+        const auto argument = [&]<typename T>(size_t index) {
+            size_t offset = 0, size = 0;
+            require(cudaFuncGetParamInfo(launch.params.func, index, &offset, &size),
+                "inspect captured SwiGLU argument");
+            if (size != sizeof(T) || !launch.params.kernelParams[index])
+                throw std::logic_error("captured SwiGLU argument has an unexpected extent");
+            T value{};
+            std::memcpy(&value, launch.params.kernelParams[index], sizeof(value));
+            return value;
+        };
+        ASSERT_EQ(argument.operator()<int>(5), 0);
+        ASSERT_EQ(argument.operator()<int>(6), routes);
+        ASSERT_EQ(argument.operator()<int>(7), columns);
+        auto *gate = argument.operator()<float *>(0);
+        auto *up = argument.operator()<float *>(1);
+        const auto *route_map = argument.operator()<const int *>(2);
+        const auto *codes = argument.operator()<const int8_t *>(3);
+        const auto *scales = argument.operator()<const float *>(4);
+        std::vector<int> grouped(routes);
+        ASSERT_EQ(cudaMemcpyAsync(grouped.data(), route_map, grouped.size() * sizeof(int),
+            cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        auto sorted_routes = grouped;
+        std::sort(sorted_routes.begin(), sorted_routes.end());
+        for (int route = 0; route < routes; ++route)
+            ASSERT_EQ(sorted_routes[route], route);
+
+        const int packets = columns / packet_width;
+        const size_t elements = static_cast<size_t>(routes) * columns;
+        std::vector<float> gate_input(elements * partitions);
+        std::vector<float> up_input(elements * partitions);
+        std::vector<int8_t> expected_codes(elements), actual_codes(elements);
+        std::vector<float> expected_scales(elements / packet_width), actual_scales(elements / packet_width);
+        constexpr std::array exponents{-36, -26, -22, -14, -7, 0, 8, 24};
+        const std::array signed_gates{
+            std::nextafter(-87.0f, -88.0f), -87.0f, std::nextafter(-87.0f, -86.0f),
+            -4.0f, -1.0f, -0.0f, 0.0f, 1.0f, 4.0f, 87.0f};
+        for (int route = 0; route < routes; ++route)
+        {
+            for (int packet = 0; packet < packets; ++packet)
+            {
+                std::array<float, packet_width> values{};
+                float maximum = 0.0f;
+                const auto sample_id = static_cast<size_t>(route * packets + packet);
+                const auto sample = sample_id % (exponents.size() + 1);
+                const bool mixed_signs = (sample_id / (exponents.size() + 1)) % 2 != 0;
+                for (int lane = 0; lane < packet_width; ++lane)
+                {
+                    const float signed_lane = static_cast<float>(lane % 2 ? -lane - 1 : lane + 1);
+                    const float lane_gate = mixed_signs ? signed_gates[lane % signed_gates.size()] : 1.0f;
+                    // Make the smallest admitted sigmoid at -87 visible in the Q8 publication.
+                    const float input = sample == 0 ? 0.0f : std::scalbn(signed_lane,
+                        mixed_signs && sample == 1 && lane_gate < -86.0f ? 120 : exponents[sample - 1]);
+                    const auto index = static_cast<size_t>(route) * partitions * columns +
+                        packet * packet_width + lane;
+                    gate_input[index] = lane_gate;
+                    up_input[index] = input;
+                    // The first partition is folded from positive zero.
+                    values[lane] = llaminar2::device_swiglu_contract::swigluValue(0.0f + lane_gate, input);
+                    maximum = maximumAbsoluteValue(maximum, values[lane]);
+                }
+                const float scale_value = scale(maximum);
+                const size_t output_packet = static_cast<size_t>(grouped[route]) * packets + packet;
+                expected_scales[output_packet] = scale_value;
+                for (int lane = 0; lane < packet_width; ++lane)
+                    expected_codes[output_packet * packet_width + lane] = static_cast<int8_t>(
+                        quantize(values[lane], scale_value));
+            }
+        }
+        EXPECT_TRUE(std::ranges::any_of(expected_scales, [](float value) { return value == 0x1p-24f; }));
+        EXPECT_TRUE(std::ranges::any_of(expected_scales, [](float value) {
+            return value > 0x1p-24f && value < 0x1p-14f;
+        }));
+        EXPECT_TRUE(std::ranges::any_of(expected_scales, [](float value) { return value == 65504.0f; }));
+        EXPECT_TRUE(std::ranges::any_of(expected_scales, [](float value) { return value == 1.0f; }));
+
+        GraphOwner replay;
+        cudaGraphNode_t node{};
+        ASSERT_EQ(cudaGraphAddKernelNode(&node, replay.graph, nullptr, 0, &launch.params), cudaSuccess);
+        ASSERT_EQ(cudaGraphKernelNodeCopyAttributes(node, launch.source), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&replay.executable, replay.graph, 0), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(gate, gate_input.data(), gate_input.size() * sizeof(float),
+            cudaMemcpyHostToDevice, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(up, up_input.data(), up_input.size() * sizeof(float),
+            cudaMemcpyHostToDevice, stream), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(replay.executable, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(actual_codes.data(), codes, actual_codes.size() * sizeof(int8_t),
+            cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(actual_scales.data(), scales, actual_scales.size() * sizeof(float),
+            cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        EXPECT_EQ(actual_codes, expected_codes);
+        EXPECT_EQ(std::memcmp(actual_scales.data(), expected_scales.data(),
+            expected_scales.size() * sizeof(float)), 0);
+    }
+
+    /**
+     * @brief Calibrate a captured MoE projection with its original weight arguments.
+     * @param path JSONL destination for the aligned reader's native-event samples.
+     * @param launch Original projection node and borrowed argument storage.
+     * @param stream Exact stream on which the fixture warmed the captured graph.
+     * @param phase Original operation and its captured argument layout.
+     * @param codebook Physical format of the selected prepared descriptors.
+     * @param workload Original source format and measured projection geometry.
+     * @param routes Number of live routes in the retained fixture.
+     * @pre All reported routes have local prepared weights and the caller
+     *      replays the original graph before reading its output again.
+     */
+    void measureCudaMoEWeightReference(const char *path,
+        const llaminar2::test::cuda_kernel_probe_detail::KernelLaunch &launch,
+        cudaStream_t stream, llaminar2::test::CUDAMoEWeightPhase phase,
+        uint8_t codebook, const llaminar2::test::CUDACapturedKernelProbeIdentity &workload,
+        int routes)
+    {
+        using namespace llaminar2::test;
+        using namespace llaminar2::test::cuda_kernel_probe_detail;
+        ASSERT_NE(stream, nullptr);
+        ASSERT_GT(routes, 0);
+        ASSERT_EQ(workload.n % 4, 0);
+        ASSERT_NE(launch.params.kernelParams, nullptr);
+        ASSERT_EQ(launch.params.extra, nullptr);
+
+        const auto abi = weightReferenceArguments(phase);
+        const bool gate_up = abi.partitions >= 0;
+        const auto grid = launch.params.gridDim;
+        const int k_partitions = static_cast<int>(abi.route_in_grid_z ? grid.y : grid.z);
+        ASSERT_EQ(abi.route_in_grid_z ? grid.z : grid.y, static_cast<unsigned>(routes));
+        const auto argument = [&]<typename T>(size_t index) {
+            size_t offset = 0, size = 0;
+            require(cudaFuncGetParamInfo(launch.params.func, index, &offset, &size),
+                "inspect captured MoE reference argument");
+            if (size != sizeof(T) || !launch.params.kernelParams[index])
+                throw std::logic_error("captured MoE reference argument has an unexpected extent");
+            T value{};
+            std::memcpy(&value, launch.params.kernelParams[index], sizeof(value));
+            return value;
+        };
+        ASSERT_EQ(argument.template operator()<int>(abi.n), workload.n);
+        ASSERT_EQ(argument.template operator()<int>(abi.n + 1), workload.k);
+        if (abi.route_count >= 0)
+            ASSERT_EQ(argument.template operator()<int>(abi.route_count), routes);
+        if (gate_up)
+            ASSERT_EQ(argument.template operator()<int>(abi.partitions), k_partitions);
+        else
+            ASSERT_EQ(k_partitions, 1);
+        if (abi.first_slot >= 0)
+            ASSERT_EQ(argument.template operator()<int>(abi.first_slot), 0);
+        const auto *expert_ids = argument.template operator()<const int *>(abi.expert_ids);
+        ASSERT_NE(expert_ids, nullptr);
+        const int experts = argument.template operator()<int>(abi.n + 2);
+        std::vector<int> selected(routes);
+        ASSERT_EQ(cudaMemcpyAsync(selected.data(), expert_ids, selected.size() * sizeof(int),
+            cudaMemcpyDeviceToHost, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        ASSERT_TRUE(std::all_of(selected.begin(), selected.end(),
+            [experts](int expert) { return expert >= 0 && expert < experts; }));
+        if (abi.grouped_map >= 0)
+        {
+            const auto *grouped = argument.template operator()<const int *>(abi.grouped_map);
+            ASSERT_NE(grouped, nullptr);
+            ASSERT_EQ(cudaMemcpyAsync(selected.data(), grouped, selected.size() * sizeof(int),
+                cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            ASSERT_TRUE(std::all_of(selected.begin(), selected.end(),
+                [routes](int slot) { return slot >= 0 && slot < routes; }));
+        }
+
+        const auto words = static_cast<size_t>(routes) * k_partitions * workload.n;
+        std::array<void *, 2> outputs{
+            argument.template operator()<void *>(abi.output),
+            gate_up ? argument.template operator()<void *>(abi.output + 1) : nullptr};
+        const size_t output_count = gate_up ? 2 : 1;
+        std::vector<uint32_t> oracle_output(words * output_count);
+        std::vector<uint32_t> aligned_output(words * output_count);
+        const auto read_planes = [&](CUDAWeightPacketAccess access, int poison,
+            GraphOwner &reader, std::vector<uint32_t> &result) {
+            auto params = launch.params;
+            params.func = const_cast<void *>(cudaMoEWeightReferenceEntry(phase, codebook, access));
+            ASSERT_NE(params.func, nullptr);
+            for (size_t index = 0; index < abi.count; ++index)
+            {
+                size_t original_offset = 0, original_bytes = 0, ref_offset = 0, ref_bytes = 0;
+                ASSERT_EQ(cudaFuncGetParamInfo(launch.params.func, index, &original_offset, &original_bytes),
+                    cudaSuccess);
+                ASSERT_EQ(cudaFuncGetParamInfo(params.func, index, &ref_offset, &ref_bytes), cudaSuccess);
+                ASSERT_EQ(original_offset, ref_offset);
+                ASSERT_EQ(original_bytes, ref_bytes);
+            }
+            cudaGraphNode_t node{};
+            ASSERT_EQ(cudaGraphAddKernelNode(&node, reader.graph, nullptr, 0, &params), cudaSuccess);
+            ASSERT_EQ(cudaGraphKernelNodeCopyAttributes(node, launch.source), cudaSuccess);
+            ASSERT_EQ(cudaGraphInstantiate(&reader.executable, reader.graph, 0), cudaSuccess);
+            for (size_t index = 0; index < output_count; ++index)
+            {
+                ASSERT_NE(outputs[index], nullptr);
+                ASSERT_EQ(cudaMemsetAsync(outputs[index], poison, words * sizeof(uint32_t), stream), cudaSuccess);
+            }
+            ASSERT_EQ(cudaGraphLaunch(reader.executable, stream), cudaSuccess);
+            for (size_t index = 0; index < output_count; ++index)
+                ASSERT_EQ(cudaMemcpyAsync(result.data() + index * words, outputs[index],
+                    words * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        };
+        GraphOwner oracle, aligned;
+        ASSERT_NO_FATAL_FAILURE(read_planes(CUDAWeightPacketAccess::ByteOracle, 0x53, oracle, oracle_output));
+        ASSERT_NO_FATAL_FAILURE(read_planes(CUDAWeightPacketAccess::Aligned, 0xad, aligned, aligned_output));
+        ASSERT_EQ(std::memcmp(oracle_output.data(), aligned_output.data(), words * output_count * sizeof(uint32_t)), 0);
+        for (size_t index = 0; index < output_count; ++index)
+            ASSERT_TRUE(std::any_of(aligned_output.begin() + index * words,
+                aligned_output.begin() + (index + 1) * words, [](uint32_t value) { return value != 0; }));
+        auto records = probeIndependentCUDAKernels(aligned.graph, stream,
+            CUDAIndependentKernelFixture::StatelessProjection, workload);
+        ASSERT_EQ(records.size(), 1u);
+        const auto *source = llaminar2::native_quantised_formats::forQuantType(workload.format);
+        ASSERT_NE(source, nullptr);
+        const auto packed = llaminar2::nativeQuantisedPackedRegionSizes(workload.n, workload.k, *source);
+        records.front()["logical_weight_request_bytes"] = packed.logicalBytes() * routes * output_count;
+        records.front()["execution_codebook"] = codebook;
+        records.front()["checksum_matches_scalar"] = true;
+        appendCUDAKernelProbeRecords(path, records);
+    }
+}
+#endif
+
+/**
+ * @test Replay recorded staged bytes through direct SwiGLU packet publication.
+ * Optional projection source overrides exercise the same publication on the
+ * 320-column QFN shard or the 256-column all-source shard. The other
+ * projection uses Q8_0 unless also selected.
+ */
+TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeSwiGLUPublicationReplay)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA support not compiled";
@@ -22191,32 +22735,79 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
     using llaminar2::DeviceMoERuntimeTable;
     constexpr int num_layers = 1;
     constexpr int seq_len = 1;
-    constexpr int top_k = 8;
-    constexpr int num_experts = 8;
-    constexpr int d_model = 512;
-    constexpr int intermediate = 256;
+    const char *source_probe = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_SOURCE");
+    const char *gate_probe = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_GATE_UP_FORMAT");
+    const char *down_probe = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_DOWN_FORMAT");
+    const char *geometry = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_GEOMETRY");
+    ASSERT_TRUE(!geometry || ((gate_probe || down_probe) && std::string_view(geometry) == "wide"))
+        << "wide geometry requires explicit M1 projection sources";
+    const std::string_view source = source_probe ? source_probe : "iq2_fixture";
+    const bool model_geometry = source_probe || gate_probe || down_probe;
+    const int top_k = qfnFixtureSelectedRoutes(model_geometry);
+    const int num_experts = top_k;
+    const int d_model = model_geometry ? 2560 : 512;
+    const int intermediate = geometry ? 256 : 320;
     const auto device = llaminar2::DeviceId::cuda(0);
+    std::string_view gate_source = "IQ2_S", down_source = "IQ4_NL";
+    if (source == "main")
+    {
+        gate_source = "Q4_K";
+        down_source = "Q5_1";
+    }
+    else if (source == "main_q5")
+    {
+        gate_source = "Q5_K";
+        down_source = "Q8_0";
+    }
+    else if (source == "drafter")
+        gate_source = down_source = "Q8_0";
+    else
+        ASSERT_EQ(source, "iq2_fixture");
+    if (gate_probe || down_probe)
+    {
+        ASSERT_EQ(source_probe, nullptr) << "select either a named fixture or explicit projection sources";
+        gate_source = gate_probe ? gate_probe : "Q8_0";
+        down_source = down_probe ? down_probe : "Q8_0";
+    }
+    const auto formats = cudaMoEGroupedNativeFormats();
+    const auto format_named = [&](std::string_view name) {
+        return std::find_if(formats.begin(), formats.end(),
+            [=](const auto &candidate) { return name == candidate.label; });
+    };
+    const auto gate_format = format_named(gate_source);
+    const auto down_format = format_named(down_source);
+    ASSERT_NE(gate_format, formats.end());
+    ASSERT_NE(down_format, formats.end());
+    ASSERT_EQ(intermediate % (down_format->source_is_superblock ? 256 : 32), 0)
+        << "the Down reduction must contain complete source blocks";
+    std::unique_ptr<llaminar2::DeviceWorkspaceManager> projection_workspace;
+    if (model_geometry)
+    {
+        const auto requirements = llaminar2::MoEWorkspaceBuffers::cudaMoE(
+            seq_len, d_model, intermediate, num_experts, top_k);
+        projection_workspace = std::make_unique<llaminar2::DeviceWorkspaceManager>(
+            device, requirements.total_bytes_with_alignment() + 4 * 1024 * 1024);
+        ASSERT_TRUE(projection_workspace->allocate(requirements));
+        cuda_kernel_->bindWorkspace(projection_workspace.get());
+    }
+    struct WorkspaceRestore
+    {
+        llaminar2::CUDAMoEKernel* kernel;
+        llaminar2::DeviceWorkspaceManager* original;
+        bool restore;
+        ~WorkspaceRestore() { if (restore) kernel->bindWorkspace(original); }
+    } restore{cuda_kernel_, workspace_.get(), model_geometry};
 
     std::vector<std::unique_ptr<llaminar2::TensorBase>> owned_weights;
     std::vector<llaminar2::test::GpuPreparedGemm> prepared_weights;
     owned_weights.reserve(static_cast<size_t>(num_experts * 3));
     prepared_weights.reserve(static_cast<size_t>(num_experts * 3));
 
-    auto add_prepared_desc = [&](int rows, int cols, int seed, const char *role, int expected_codebook)
+    auto add_prepared_desc = [&](int rows, int cols, int seed, const char *role, const CUDAMoEFormatCase &format)
     {
-        std::unique_ptr<llaminar2::TensorBase> weight;
-        if (expected_codebook == 13)
-        {
-            weight = llaminar2::test::TestTensorFactory::createIQ2_SRandom(
-                {static_cast<size_t>(rows), static_cast<size_t>(cols)},
-                static_cast<unsigned>(seed));
-        }
-        else
-        {
-            weight = llaminar2::test::TestTensorFactory::createIQ4_NLRandom(
-                {static_cast<size_t>(rows), static_cast<size_t>(cols)},
-                static_cast<unsigned>(seed));
-        }
+        auto weight = format.create(
+            {static_cast<size_t>(rows), static_cast<size_t>(cols)},
+            static_cast<unsigned>(seed));
         auto *weight_ptr = weight.get();
         owned_weights.push_back(std::move(weight));
         prepared_weights.push_back(llaminar2::test::makeGpuPreparedGemm(
@@ -22230,7 +22821,7 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
             << "failed to export native descriptor for " << role;
         EXPECT_EQ(desc.n, rows);
         EXPECT_EQ(desc.k, cols);
-        EXPECT_EQ(desc.codebook_id, expected_codebook);
+        EXPECT_EQ(desc.codebook_id, format.codebook_id);
         return desc;
     };
 
@@ -22242,9 +22833,9 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
     down_descs.reserve(num_experts);
     for (int expert = 0; expert < num_experts; ++expert)
     {
-        gate_descs.push_back(add_prepared_desc(intermediate, d_model, 5100 + expert, "gate", 13));
-        up_descs.push_back(add_prepared_desc(intermediate, d_model, 5200 + expert, "up", 13));
-        down_descs.push_back(add_prepared_desc(d_model, intermediate, 5300 + expert, "down", 4));
+        gate_descs.push_back(add_prepared_desc(intermediate, d_model, 5100 + expert, "gate", *gate_format));
+        up_descs.push_back(add_prepared_desc(intermediate, d_model, 5200 + expert, "up", *gate_format));
+        down_descs.push_back(add_prepared_desc(d_model, intermediate, 5300 + expert, "down", *down_format));
     }
 
     const int gateup_table = cuda_kernel_->uploadGroupedExpertGateUpDescriptorTables(
@@ -22270,6 +22861,13 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
     runtime_update.expert_count = num_experts;
     runtime_update.experts.resize(num_experts);
     markAllExpertsLocalForRouting(runtime_update, num_experts);
+    for (int expert = 0; expert < num_experts; ++expert)
+    {
+        auto &entry = runtime_update.experts[expert];
+        entry.gate = gate_descs[expert];
+        entry.up = up_descs[expert];
+        entry.down = down_descs[expert];
+    }
     ASSERT_TRUE(cuda_table.prepareInactiveBank(0, runtime_update));
     ASSERT_TRUE(cuda_table.flipActiveBank(
         0, runtime_update.epoch, stream_));
@@ -22290,33 +22888,30 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
         }
     }
 
-    auto hidden = makeTensor({seq_len, d_model}, hidden_values);
-    auto router = makeTensor({num_experts, d_model}, router_values);
+    const auto hidden_width = static_cast<size_t>(d_model);
+    auto hidden = makeTensor({seq_len, hidden_width}, hidden_values);
+    auto router = makeTensor({static_cast<size_t>(num_experts), hidden_width}, router_values);
 
-    auto gate0 = makeZeros({intermediate});
-    auto gate1 = makeZeros({intermediate});
-    auto gate2 = makeZeros({intermediate});
-    auto gate3 = makeZeros({intermediate});
-    auto gate4 = makeZeros({intermediate});
-    auto gate5 = makeZeros({intermediate});
-    auto gate6 = makeZeros({intermediate});
-    auto gate7 = makeZeros({intermediate});
-    auto up0 = makeZeros({intermediate});
-    auto up1 = makeZeros({intermediate});
-    auto up2 = makeZeros({intermediate});
-    auto up3 = makeZeros({intermediate});
-    auto up4 = makeZeros({intermediate});
-    auto up5 = makeZeros({intermediate});
-    auto up6 = makeZeros({intermediate});
-    auto up7 = makeZeros({intermediate});
-    std::array<llaminar2::ITensor *, top_k> gate_outputs = {
-        gate0.get(), gate1.get(), gate2.get(), gate3.get(),
-        gate4.get(), gate5.get(), gate6.get(), gate7.get()};
-    std::array<llaminar2::ITensor *, top_k> up_outputs = {
-        up0.get(), up1.get(), up2.get(), up3.get(),
-        up4.get(), up5.get(), up6.get(), up7.get()};
-    auto two_step_output = makeZeros({d_model});
-    auto fused_output = makeZeros({d_model});
+    std::vector<std::shared_ptr<llaminar2::FP32Tensor>> gate_rows, up_rows;
+    std::vector<llaminar2::ITensor *> gate_outputs, up_outputs;
+    for (int slot = 0; slot < top_k; ++slot)
+    {
+        gate_rows.push_back(makeZeros({static_cast<size_t>(intermediate)}));
+        up_rows.push_back(makeZeros({static_cast<size_t>(intermediate)}));
+        gate_outputs.push_back(gate_rows.back().get());
+        up_outputs.push_back(up_rows.back().get());
+    }
+    auto two_step_output = makeZeros({hidden_width});
+    auto fused_output = makeZeros({hidden_width});
+    auto route_rows = makeZeros({static_cast<size_t>(top_k), hidden_width});
+    const auto run_fused = [&]() {
+        return cuda_kernel_->groupedExpertDecodeFromRuntime(
+            runtime_layer, hidden.get(), gateup_table, down_table, top_k,
+            nullptr, d_model, intermediate, llaminar2::MoEDecodeDescriptorSource::RuntimePlacementTable,
+            route_rows.get()) &&
+            cuda_kernel_->reduceCanonicalRouteContributions(route_rows.get(),
+                fused_output.get(), seq_len, top_k, d_model);
+    };
 
     llaminar2::TransferEngine::prepareDeviceInput(hidden.get(), device, stream_);
     llaminar2::TransferEngine::prepareDeviceInput(router.get(), device, stream_);
@@ -22332,6 +22927,8 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
     llaminar2::TransferEngine::prepareDeviceOutput(
         fused_output.get(), device, stream_);
 
+    llaminar2::TransferEngine::prepareDeviceOutput(route_rows.get(), device, stream_);
+
     ASSERT_TRUE(cuda_kernel_->decodeRouteSelect(
         runtime_layer, hidden.get(), router.get(), d_model, num_experts, top_k,
         true, nullptr, nullptr, /*write_legacy_outputs=*/false, /*update_runtime_histogram=*/false,
@@ -22342,55 +22939,234 @@ TEST_F(Test__CUDAMoEKernel, RuntimeGroupedDecodeFusedMatchesTwoStepAndGraphRepla
     ASSERT_TRUE(cuda_kernel_->groupedExpertDownDecodeFromRuntime(
         gate_outputs.data(), up_outputs.data(), runtime_layer, down_table, top_k,
         two_step_output.get(), d_model, intermediate));
-    ASSERT_TRUE(cuda_kernel_->groupedExpertDecodeFromRuntime(
-        runtime_layer, hidden.get(), gateup_table, down_table, top_k,
-        fused_output.get(), d_model, intermediate));
+    ASSERT_TRUE(run_fused());
     ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
 
-    std::vector<float> two_step_values(
-        two_step_output->data(),
-        two_step_output->data() + two_step_output->numel());
-    std::vector<float> fused_values(
-        fused_output->data(),
-        fused_output->data() + fused_output->numel());
-    expectVectorsClose(fused_values, two_step_values,
-                       0.9999, 0.006, /*row_width=*/d_model,
-                       /*min_row_cosine=*/0.9998,
-                       /*max_row_relative_l2=*/0.008,
-                       /*max_row_kl=*/1.0e-4);
+    const auto two_step_values = copyCudaFP32TensorToHost(two_step_output, stream_);
+    const auto fused_values = copyCudaFP32TensorToHost(fused_output, stream_);
+    ASSERT_GT(l2Norm(two_step_values.data(), two_step_values.size()), 1.0e-7);
+    ASSERT_GT(l2Norm(fused_values.data(), fused_values.size()), 1.0e-7);
+    expectBitwiseFP32RowsEqual("direct SwiGLU versus staged output",
+        fused_values.data(), two_step_values.data(), fused_values.size(), d_model);
 
     ScopedCudaTestGraph graph(
         stream_,
         "fused runtime expert decode capture");
-    const bool captured_fused = cuda_kernel_->groupedExpertDecodeFromRuntime(
-        runtime_layer, hidden.get(), gateup_table, down_table, top_k,
-        fused_output.get(), d_model, intermediate);
+    const bool captured_fused = run_fused();
     EXPECT_TRUE(captured_fused);
     ASSERT_TRUE(graph.finishAndInstantiate());
-    ASSERT_TRUE(graph.launchAndPublishOutputs({fused_output.get()}));
-    ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    std::size_t count = 0;
+    const auto native = graph.nativeGraphForInspection();
+    ASSERT_EQ(cudaGraphGetNodes(native, nullptr, &count), cudaSuccess);
+    std::vector<cudaGraphNode_t> nodes(count);
+    ASSERT_EQ(cudaGraphGetNodes(native, nodes.data(), &count), cudaSuccess);
+    int fused_publications = 0;
+    int direct_down_rows = 0;
+    std::vector<llaminar2::test::cuda_kernel_probe_detail::KernelLaunch> gate_sequence;
+    std::vector<llaminar2::test::cuda_kernel_probe_detail::KernelLaunch> down_sequence;
+    const char *weight_reference = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_WEIGHT_REFERENCE_JSONL");
+    const char *m1_samples = std::getenv("LLAMINAR_TEST_CUDA_MOE_M1_PROBE_JSONL");
+    cudaDeviceProp hardware{};
+    ASSERT_EQ(cudaGetDeviceProperties(&hardware, 0), cudaSuccess);
+    namespace native_formats = llaminar2::native_quantised_formats;
+    const auto gate_codebook = gate_format->codebook_id;
+    const bool expect_fixed_reader = model_geometry && !geometry && hardware.major == 8 && hardware.minor == 6 &&
+        (gate_codebook == native_formats::Q4_K.codebook_id ||
+         gate_codebook == native_formats::Q5_K.codebook_id ||
+         gate_codebook == native_formats::Q8_0.codebook_id ||
+         llaminar2::CUDAMoEBatchInvariantPolicy::qfnPackedGateUp(gate_codebook));
+    const bool expect_fixed_down = model_geometry && geometry && hardware.major == 8 && hardware.minor == 6 &&
+        llaminar2::CUDAMoEBatchInvariantPolicy::qfnPackedShortDown(down_format->codebook_id);
+    for (auto node : nodes)
+    {
+        cudaGraphNodeType type{};
+        ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+        if (type != cudaGraphNodeTypeKernel)
+            continue;
+        cudaKernelNodeParams params{};
+        ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+        const char *symbol = nullptr;
+        ASSERT_EQ(cudaFuncGetName(&symbol, params.func), cudaSuccess);
+        ASSERT_NE(symbol, nullptr);
+        const std::string_view name{symbol};
+        EXPECT_EQ(name.find("grouped_swiglu_quantize_blockwise_kernel"), std::string_view::npos);
+        EXPECT_EQ(name.find("grouped_native_quantised_down_kpart_decode_route_kernel"), std::string_view::npos);
+        if (name.find("grouped_native_quantised_down_decode_publish_k32_kernel") != std::string_view::npos)
+        {
+            ++direct_down_rows;
+            down_sequence.push_back({node, params});
+            if (!m1_samples && !weight_reference)
+                EXPECT_EQ(name.contains("ELb1EEE"), expect_fixed_down);
+            EXPECT_EQ(params.gridDim.x, static_cast<unsigned>((d_model + 63) / 64));
+            EXPECT_EQ(params.gridDim.y, static_cast<unsigned>(top_k));
+            EXPECT_EQ(params.gridDim.z, 1u);
+            EXPECT_EQ(params.blockDim.x, 64u);
+            cudaFuncAttributes attributes{};
+            ASSERT_EQ(cudaFuncGetAttributes(&attributes, params.func), cudaSuccess);
+            if (expect_fixed_down)
+                EXPECT_EQ(attributes.localSizeBytes, 0u);
+        }
+        if (name.find("grouped_native_quantised_gate_up_kpart_decode_kernel") != std::string_view::npos)
+        {
+            // Raw timing can compare older core libraries. Production replay
+            // checks the captured fixed packet program on the actual card.
+            if (!m1_samples)
+                EXPECT_EQ(name.contains("ELb1EEE"), expect_fixed_reader);
+            gate_sequence.insert(gate_sequence.begin(), {node, params});
+        }
+        if (name.find("grouped_native_quantised_gate_up_kpart_reduce_kernelILb1E") != std::string_view::npos)
+        {
+            ++fused_publications;
+            gate_sequence.push_back({node, params});
+            EXPECT_EQ(params.gridDim.x, static_cast<unsigned>((intermediate + 63) / 64));
+            EXPECT_EQ(params.gridDim.y, static_cast<unsigned>(top_k));
+            EXPECT_EQ(params.blockDim.x, 64u);
+            cudaFuncAttributes attributes{};
+            ASSERT_EQ(cudaFuncGetAttributes(&attributes, params.func), cudaSuccess);
+            EXPECT_EQ(attributes.localSizeBytes, 0u);
+        }
+    }
+    EXPECT_EQ(fused_publications, 1);
+    EXPECT_EQ(direct_down_rows, 1);
+    ASSERT_EQ(gate_sequence.size(), 2u);
+    for (int repeat = 0; repeat < 3; ++repeat)
+    {
+        ASSERT_TRUE(graph.launchAndPublishOutputs({fused_output.get()}));
+        const auto replay_values = copyCudaFP32TensorToHost(fused_output, stream_);
+        expectBitwiseFP32RowsEqual("captured direct SwiGLU versus staged output",
+            replay_values.data(), two_step_values.data(), replay_values.size(), d_model);
+    }
 
-    std::vector<float> replay_values(
-        fused_output->data(),
-        fused_output->data() + fused_output->numel());
-    expectVectorsClose(replay_values, two_step_values,
-                       0.9999, 0.006, /*row_width=*/d_model,
-                       /*min_row_cosine=*/0.9998,
-                       /*max_row_relative_l2=*/0.008,
-                       /*max_row_kl=*/1.0e-4);
+    if (const char *samples = m1_samples ? m1_samples : weight_reference)
+    {
+        using namespace llaminar2::test;
+        appendCUDAKernelProbeRecords(samples, probeIndependentCUDAKernels(
+            native, stream_, CUDAIndependentKernelFixture::StatelessProjection,
+            {.operation = "routed_expert_decode", .format = std::string(gate_source) + "+" + std::string(down_source),
+             .m = 1, .n = d_model, .k = intermediate}));
+        ASSERT_EQ(down_sequence.size(), 1u);
+        ASSERT_NO_FATAL_FAILURE(measureCudaMoEStage(samples, gate_sequence, stream_,
+            {.operation = "gate_up_native_graph", .format = std::string(gate_source),
+             .m = 1, .n = intermediate, .k = d_model}, gate_format->codebook_id, top_k, 2));
+        ASSERT_NO_FATAL_FAILURE(measureCudaMoEStage(samples, down_sequence, stream_,
+            {.operation = "down_native_graph", .format = std::string(down_source),
+             .m = 1, .n = d_model, .k = intermediate}, down_format->codebook_id, top_k, 1));
+        if (weight_reference)
+        {
+            ASSERT_NO_FATAL_FAILURE(measureCudaMoEWeightReference(weight_reference,
+                gate_sequence.front(), stream_, CUDAMoEWeightPhase::DecodeGateUp,
+                gate_format->codebook_id,
+                {.operation = "decode_gate_up_weight_planes", .format = std::string(gate_source),
+                 .m = 1, .n = intermediate, .k = d_model}, top_k));
+            ASSERT_NO_FATAL_FAILURE(measureCudaMoEWeightReference(weight_reference,
+                down_sequence.front(), stream_, CUDAMoEWeightPhase::DecodeDown,
+                down_format->codebook_id,
+                {.operation = "decode_down_weight_planes", .format = std::string(down_source),
+                 .m = 1, .n = d_model, .k = intermediate}, top_k));
+            ASSERT_TRUE(graph.launchAndPublishOutputs({fused_output.get()}));
+            const auto replay = copyCudaFP32TensorToHost(fused_output, stream_);
+            expectBitwiseFP32RowsEqual("captured direct SwiGLU after weight-reference replay",
+                replay.data(), two_step_values.data(), replay.size(), d_model);
+        }
+    }
 
     expectGroupedDecodeCounter(
         "cuda_moe_grouped_decode_fused_calls", "runtime", top_k, d_model, intermediate,
         "fused_block_down");
-    expectFusedDecodeSubkernelTimer(
-        "cuda_moe_fused_decode_hidden_quantize", top_k, d_model, intermediate);
-    expectFusedDecodeSubkernelTimer(
-        "cuda_moe_fused_decode_gateup_kpart", top_k, d_model, intermediate);
-    expectFusedDecodeSubkernelTimer(
-        "cuda_moe_fused_decode_swiglu_quantize", top_k, d_model, intermediate);
-    expectFusedDecodeSubkernelTimer(
-        "cuda_moe_fused_decode_down_warp_reduce", top_k, d_model, intermediate);
+    expectGroupedDecodeCounter(
+        "cuda_moe_grouped_decode_swiglu_publication_calls", "runtime", top_k, d_model, intermediate,
+        "ordered_gate_reducer");
     llaminar2::PerfStatsCollector::reset();
+#endif
+}
+
+namespace
+{
+#ifdef HAVE_CUDA
+    /**
+     * @brief Time the original replicated drafter graph with native CUDA events.
+     * @param path JSONL destination for this qualified diagnostic.
+     * @param graph Retained graph after both replicas have completed warm replay.
+     * @param stream Exact capture and replay stream on @p device.
+     * @param device Physical CUDA participant owning the graph.
+     * @param format Original source format and prepared execution codebook.
+     * @param hidden Participant-local input and output width.
+     * @param intermediate Participant-local expert intermediate width.
+     * @param routes Number of live distinct routed experts.
+     */
+    void measureReplicatedDrafterMoE(const char *path, ScopedCudaTestGraph &graph,
+        cudaStream_t stream, int device, const CUDAMoEFormatCase &format,
+        int hidden, int intermediate, int routes)
+    {
+        using namespace llaminar2::test;
+        using namespace llaminar2::test::cuda_kernel_probe_detail;
+        constexpr int samples = 31;
+        require(cudaSetDevice(device), "bind replicated drafter timing participant");
+        const auto native = graph.nativeGraphForInspection();
+        size_t node_count = 0;
+        require(cudaGraphGetNodes(native, nullptr, &node_count), "count replicated drafter nodes");
+        ASSERT_GT(node_count, 0u);
+        std::vector<cudaGraphNode_t> nodes(node_count);
+        require(cudaGraphGetNodes(native, nodes.data(), &node_count), "inspect replicated drafter nodes");
+        auto kernels = nlohmann::json::array();
+        for (auto node : nodes)
+        {
+            cudaGraphNodeType type{};
+            require(cudaGraphNodeGetType(node, &type), "identify replicated drafter node");
+            if (type == cudaGraphNodeTypeMemset || type == cudaGraphNodeTypeEmpty)
+                continue;
+            ASSERT_EQ(type, cudaGraphNodeTypeKernel) << "drafter MoE capture must stay device-resident";
+            cudaKernelNodeParams params{};
+            const char *name = nullptr;
+            cudaFuncAttributes attributes{};
+            int active_blocks = 0;
+            require(cudaGraphKernelNodeGetParams(node, &params), "inspect replicated drafter launch");
+            require(cudaFuncGetName(&name, params.func), "name replicated drafter kernel");
+            ASSERT_NE(name, nullptr);
+            require(cudaFuncGetAttributes(&attributes, params.func), "inspect replicated drafter resources");
+            require(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks, params.func,
+                params.blockDim.x * params.blockDim.y * params.blockDim.z, params.sharedMemBytes),
+                "inspect replicated drafter occupancy ceiling");
+            kernels.push_back({{"kernel", name},
+                {"grid", {params.gridDim.x, params.gridDim.y, params.gridDim.z}},
+                {"block", {params.blockDim.x, params.blockDim.y, params.blockDim.z}},
+                {"registers", attributes.numRegs}, {"local_bytes", attributes.localSizeBytes},
+                {"shared_bytes", attributes.sharedSizeBytes + params.sharedMemBytes},
+                {"active_blocks_per_sm_ceiling", active_blocks}});
+        }
+        ASSERT_FALSE(kernels.empty());
+
+        // Each complete replay republishes its route and activation and advances
+        // the same histogram. Keep its scheduler edges and time one graph per
+        // sample. Observe only after the last stop event has retired.
+        std::array<TimingEvent, samples> starts, stops;
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            require(cudaEventRecord(starts[sample].handle, stream), "start replicated drafter sample");
+            ASSERT_TRUE(graph.launch());
+            require(cudaEventRecord(stops[sample].handle, stream), "stop replicated drafter sample");
+        }
+        require(cudaEventSynchronize(stops.back().handle), "observe terminal replicated drafter sample");
+        std::array<double, samples> elapsed{};
+        for (int sample = 0; sample < samples; ++sample)
+        {
+            float ms = 0;
+            require(cudaEventElapsedTime(&ms, starts[sample].handle, stops[sample].handle),
+                "read replicated drafter sample");
+            elapsed[sample] = 1000.0 * ms;
+        }
+
+        const auto *source = llaminar2::native_quantised_formats::forQuantType(format.label);
+        ASSERT_NE(source, nullptr);
+        const auto gate = llaminar2::nativeQuantisedPackedRegionSizes(intermediate, hidden, *source);
+        const auto down = llaminar2::nativeQuantisedPackedRegionSizes(hidden, intermediate, *source);
+        appendCUDAKernelProbeRecords(path, {{{"diagnostic_only", true},
+            {"mode", "replicated_drafter_moe_native_graph"}, {"device_ordinal", device},
+            {"format", format.label}, {"execution_codebook", format.codebook_id},
+            {"m", 1}, {"hidden", hidden}, {"intermediate", intermediate}, {"routes", routes},
+            {"graph_nodes", node_count}, {"kernels", std::move(kernels)}, {"samples_us", elapsed},
+            {"logical_expert_weight_bytes", routes * (2 * gate.logicalBytes() + down.logicalBytes())}}});
+    }
 #endif
 }
 
@@ -22422,8 +23198,12 @@ TEST_F(Test__CUDAMoEKernel, ReplicatedMTPRoutedExpertCUDA2AllNativeFormatsAreByt
     if (device_count < 2)
         GTEST_SKIP() << "replicated MTP routed-expert regression needs two CUDA devices";
 
+    const char *timing_path = std::getenv("LLAMINAR_TEST_CUDA_MOE_REPLICATED_MTP_TIMING_JSONL");
+    const char *geometry = std::getenv("LLAMINAR_TEST_CUDA_MOE_REPLICATED_MTP_GEOMETRY");
+    ASSERT_TRUE(!geometry || std::string_view(geometry) == "qfn-hidden")
+        << "unknown replicated drafter geometry " << geometry;
     constexpr int seq_len = 1;
-    constexpr int d_model = 2048;
+    const int d_model = geometry ? 2560 : 2048;
     constexpr int intermediate = 512;
     constexpr int num_experts = 256;
     constexpr int top_k = 8;
@@ -22790,16 +23570,17 @@ TEST_F(Test__CUDAMoEKernel, ReplicatedMTPRoutedExpertCUDA2AllNativeFormatsAreByt
         ASSERT_TRUE(runtime0.flipActiveBank(0, update0.epoch, stream_));
         ASSERT_TRUE(runtime1.flipActiveBank(0, update1.epoch, stream1.get()));
 
-        auto hidden0 = makeTensor({seq_len, d_model}, hidden_values);
-        auto hidden1 = makeTensor({seq_len, d_model}, hidden_values);
-        auto router0 = makeTensor({num_experts, d_model}, router_values);
-        auto router1 = makeTensor({num_experts, d_model}, router_values);
+        const auto hidden_columns = static_cast<size_t>(d_model);
+        auto hidden0 = makeTensor({seq_len, hidden_columns}, hidden_values);
+        auto hidden1 = makeTensor({seq_len, hidden_columns}, hidden_values);
+        auto router0 = makeTensor({num_experts, hidden_columns}, router_values);
+        auto router1 = makeTensor({num_experts, hidden_columns}, router_values);
         auto route_indices0 = makeZeros({top_k});
         auto route_indices1 = makeZeros({top_k});
         auto route_weights0 = makeZeros({top_k});
         auto route_weights1 = makeZeros({top_k});
-        auto output0 = makeZeros({d_model});
-        auto output1 = makeZeros({d_model});
+        auto output0 = makeZeros({hidden_columns});
+        auto output1 = makeZeros({hidden_columns});
         auto absolute_position0 = makeZeros({1});
         auto absolute_position1 = makeZeros({1});
         ASSERT_TRUE(hidden0->ensureOnDevice(device0, stream_));
@@ -22899,6 +23680,16 @@ TEST_F(Test__CUDAMoEKernel, ReplicatedMTPRoutedExpertCUDA2AllNativeFormatsAreByt
         ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
         ASSERT_EQ(cudaStreamSynchronize(stream1.get()), cudaSuccess);
 
+        std::vector<float> before_timing;
+        if (timing_path)
+        {
+            before_timing = copy_fp32_device_tensor(output0, 0, stream_);
+            ASSERT_NO_FATAL_FAILURE(measureReplicatedDrafterMoE(
+                timing_path, *graph0, stream_, 0, format, d_model, intermediate, top_k));
+            ASSERT_NO_FATAL_FAILURE(measureReplicatedDrafterMoE(
+                timing_path, *graph1, stream1.get(), 1, format, d_model, intermediate, top_k));
+        }
+
         llaminar2::DeviceMoELayerRuntime runtime0_host{};
         llaminar2::DeviceMoELayerRuntime runtime1_host{};
         ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
@@ -22972,6 +23763,9 @@ TEST_F(Test__CUDAMoEKernel, ReplicatedMTPRoutedExpertCUDA2AllNativeFormatsAreByt
                 output_values0.size() * sizeof(float)),
             0)
             << "replicated CUDA participants produced different routed-expert bytes";
+        if (timing_path)
+            expectBitwiseFP32RowsEqual("replicated drafter before and after timing",
+                output_values0.data(), before_timing.data(), output_values0.size(), d_model);
 
         const auto reuse_records = llaminar2::PerfStatsCollector::snapshot(
             {"kernel.cuda_moe_gateup_reused_router_q8_hidden_calls"});
@@ -23934,11 +24728,29 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
     cuda_moe_config.cuda_moe_router_q8 = true;
     cuda_moe_config.cuda_moe_reuse_router_q8_hidden = true;
 
-    constexpr int top_k = 4;
-    constexpr int num_experts = 8;
-    constexpr int d_model = 512;
-    constexpr int intermediate = 256;
+    // The default inventory sweeps every source format and supported verifier
+    // depth. The wider probes isolate M=4 and keep the same serial oracle.
+    const char *requested_geometry = std::getenv("LLAMINAR_TEST_CUDA_MOE_M4_DOWN_GEOMETRY");
+    const std::string_view geometry = requested_geometry ? requested_geometry : "";
+    const bool qfn_main = geometry == "qfn-main";
+    const bool qfn_main_q5 = geometry == "qfn-main-q5";
+    const bool qfn_all_gate = geometry == "qfn-all-gate";
+    const bool qfn_all_down = geometry == "qfn-all-down";
+    const bool qfn_mixed_iq4 = geometry == "qfn-iq4-mixed";
+    const bool qfn_width = geometry == "qfn" || qfn_main || qfn_main_q5 ||
+        qfn_all_gate || qfn_all_down || qfn_mixed_iq4;
+    const bool mixed_iq4 = geometry == "iq4-mixed" || qfn_mixed_iq4;
+    ASSERT_TRUE(geometry.empty() || qfn_width || geometry == "iq4" || mixed_iq4 || geometry == "wide");
+    const bool wide_geometry = !geometry.empty();
+    const int selected_routes = qfnFixtureSelectedRoutes(qfn_width);
+    const int top_k = wide_geometry ? selected_routes : 4;
+    const int num_experts = 2 * top_k;
+    const int d_model = wide_geometry ? 2560 : 512;
+    const int intermediate = qfn_width ? 320 : 256;
     const auto device = llaminar2::DeviceId::cuda(0);
+    cudaDeviceProp hardware{};
+    ASSERT_EQ(cudaGetDeviceProperties(&hardware, 0), cudaSuccess);
+    const bool sm86 = hardware.major == 8 && hardware.minor == 6;
 
     std::vector<int> row_inventory(
         kGroupedVerifierRuntimeRows.begin(),
@@ -23950,12 +24762,53 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
      * focused integration test.
      */
     row_inventory.push_back(65);
+    if (wide_geometry)
+        row_inventory = {4};
 
     const auto formats = cudaMoEGroupedNativeFormats();
+    const auto q8_source = std::find_if(formats.begin(), formats.end(), [](const auto &source) {
+        return std::string_view(source.label) == "Q8_0";
+    });
+    ASSERT_NE(q8_source, formats.end());
     for (size_t format_index = 0; format_index < formats.size(); ++format_index)
     {
-        const auto &format = formats[format_index];
-        SCOPED_TRACE(format.label);
+        const auto &source = formats[format_index];
+        // Gate/Up has K=2560 for every source. A Down tensor with K=320
+        // requires 32-value source blocks, so use QFN's Q8 Down for the Gate/Up sweep.
+        if (qfn_all_down && source.source_is_superblock)
+            continue;
+        const auto &format = (qfn_all_gate || qfn_mixed_iq4) ? *q8_source : source;
+        if (qfn_main && std::string_view(format.label) != "Q5_1")
+            continue;
+        if (qfn_main_q5 && std::string_view(format.label) != "Q8_0")
+            continue;
+        if (qfn_width && !qfn_all_gate && !qfn_all_down && std::string_view(format.label) != "Q5_1" &&
+            std::string_view(format.label) != "Q8_0")
+            continue;
+        const std::string_view down_source_format{format.label};
+        const bool iq4_format = down_source_format == "IQ4_NL" || down_source_format == "IQ4_XS";
+        if ((geometry == "iq4" || mixed_iq4) &&
+            std::string_view(source.label) != "IQ4_NL" && std::string_view(source.label) != "IQ4_XS")
+            continue;
+        SCOPED_TRACE(source.label);
+        const std::string_view gate_source = qfn_main ? "Q4_K" : qfn_main_q5 ? "Q5_K" : source.label;
+        const auto gate_format = std::find_if(formats.begin(), formats.end(),
+            [gate_source](const auto &candidate) { return candidate.label == gate_source; });
+        ASSERT_NE(gate_format, formats.end());
+        const auto gate_reader = gate_format->codebook_id;
+        using llaminar2::CUDAMoEBatchInvariantPolicy;
+        namespace native_formats = llaminar2::native_quantised_formats;
+        const bool packed_qfn_reader = CUDAMoEBatchInvariantPolicy::qfnPackedGateUp(gate_reader);
+        const bool measured_qfn_gate_tile = sm86 && qfn_width && top_k == 10 && packed_qfn_reader &&
+            gate_reader != native_formats::Q2_K.codebook_id && gate_reader != native_formats::Q6_K.codebook_id;
+        const int expected_gate_tile = cuda_moe_config.cuda_moe_gateup_ordered_kpart_tile_n_override_active
+            ? cuda_moe_config.cuda_moe_gateup_ordered_kpart_tile_n
+            : (measured_qfn_gate_tile ? 64 : 128);
+        const std::string_view up_source = mixed_iq4
+            ? (gate_source == "IQ4_NL" ? "IQ4_XS" : "IQ4_NL") : gate_source;
+        const auto up_format = std::find_if(formats.begin(), formats.end(),
+            [up_source](const auto &candidate) { return candidate.label == up_source; });
+        ASSERT_NE(up_format, formats.end());
         llaminar2::PerfStatsCollector::reset();
 
         auto moe_reqs = llaminar2::MoEWorkspaceBuffers::cudaMoE(
@@ -23982,12 +24835,13 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
         owned_weights.reserve(static_cast<size_t>(num_experts * 3));
         prepared_weights.reserve(static_cast<size_t>(num_experts * 3));
 
-        auto add_prepared_desc = [&](int rows,
+        auto add_prepared_desc = [&](const auto &source_format,
+                                     int rows,
                                      int cols,
                                      uint32_t seed,
                                      const char *role)
         {
-            auto weight = format.create(
+            auto weight = source_format.create(
                 {static_cast<size_t>(rows), static_cast<size_t>(cols)},
                 seed);
             auto *weight_ptr = weight.get();
@@ -23996,7 +24850,7 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
                 weight_ptr,
                 device,
                 std::string("test.cuda_moe.runtime_verifier_all_formats.") +
-                    format.label + "." + role + "." + std::to_string(seed),
+                    source_format.label + "." + role + "." + std::to_string(seed),
                 llaminar2::ModelContextId{
                     1500000 + static_cast<uint64_t>(format_index) * 1000u + seed}));
 
@@ -24007,8 +24861,8 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
             llaminar2::DeviceNativeQuantisedMatrixDesc desc{};
             EXPECT_TRUE(kernel->exportNativeQuantisedMatrixDesc(desc))
                 << format.label << " descriptor export for " << role;
-            EXPECT_EQ(desc.codebook_id, format.codebook_id)
-                << format.label << " must exercise the expected runtime grouped MoE codebook";
+            EXPECT_EQ(desc.codebook_id, source_format.codebook_id)
+                << source_format.label << " must exercise the expected runtime grouped MoE codebook";
             EXPECT_EQ(desc.n, rows);
             EXPECT_EQ(desc.k, cols);
             return desc;
@@ -24020,15 +24874,15 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
         for (int expert = 0; expert < num_experts; ++expert)
         {
             gate_descs[static_cast<size_t>(expert)] =
-                add_prepared_desc(intermediate, d_model,
+                add_prepared_desc(*gate_format, intermediate, d_model,
                                   701000u + static_cast<uint32_t>(expert),
                                   "gate");
             up_descs[static_cast<size_t>(expert)] =
-                add_prepared_desc(intermediate, d_model,
+                add_prepared_desc(*up_format, intermediate, d_model,
                                   702000u + static_cast<uint32_t>(expert),
                                   "up");
             down_descs[static_cast<size_t>(expert)] =
-                add_prepared_desc(d_model, intermediate,
+                add_prepared_desc(format, d_model, intermediate,
                                   703000u + static_cast<uint32_t>(expert),
                                   "down");
         }
@@ -24129,43 +24983,44 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
             ASSERT_TRUE(
                 canonical_route_contributions->ensureOnDevice(device, stream_));
 
-            ASSERT_TRUE(moe_kernel.routeVerifierRowsDecodeEquivalent(
-                hidden.get(),
-                router_gate.get(),
-                seq_len,
-                d_model,
-                num_experts,
-                top_k,
-                /*normalize_weights=*/true,
-                routing_indices.get(),
-                routing_weights.get()))
-                << format.label << " production grouped router M=" << seq_len;
-            ASSERT_TRUE(moe_kernel.publishCompleteGroupedPrefillPlanFromRouter(
-                runtime_table.deviceLayerState(0),
-                routing_indices.get(),
-                routing_weights.get(),
-                seq_len,
-                seq_len,
-                num_experts,
-                top_k,
-                gateup_table,
-                down_table,
-                /*filter_to_local_runtime_experts=*/false))
-                << format.label << " complete runtime plan M=" << seq_len;
-            ASSERT_TRUE(moe_kernel.executeGroupedPrefillPipelineFromPublishedRuntimePlan(
-                runtime_table.deviceLayerState(0),
-                runtime_table.hostLayerState(0),
-                hidden.get(),
-                runtime_prefill_output.get(),
-                gateup_table,
-                down_table,
-                seq_len,
-                d_model,
-                intermediate,
-                num_experts,
-                top_k,
-                canonical_route_contributions.get()))
-                << format.label << " runtime grouped verifier prefill M=" << seq_len;
+            const auto run_grouped = [&]() {
+                return moe_kernel.routeVerifierRowsDecodeEquivalent(
+                    hidden.get(),
+                    router_gate.get(),
+                    seq_len,
+                    d_model,
+                    num_experts,
+                    top_k,
+                    /*normalize_weights=*/true,
+                    routing_indices.get(),
+                    routing_weights.get()) &&
+                    moe_kernel.publishCompleteGroupedPrefillPlanFromRouter(
+                    runtime_table.deviceLayerState(0),
+                    routing_indices.get(),
+                    routing_weights.get(),
+                    seq_len,
+                    seq_len,
+                    num_experts,
+                    top_k,
+                    gateup_table,
+                    down_table,
+                    /*filter_to_local_runtime_experts=*/false) &&
+                    moe_kernel.executeGroupedPrefillPipelineFromPublishedRuntimePlan(
+                    runtime_table.deviceLayerState(0),
+                    runtime_table.hostLayerState(0),
+                    hidden.get(),
+                    runtime_prefill_output.get(),
+                    gateup_table,
+                    down_table,
+                    seq_len,
+                    d_model,
+                    intermediate,
+                    num_experts,
+                    top_k,
+                    canonical_route_contributions.get());
+            };
+            ASSERT_TRUE(run_grouped())
+                << format.label << " runtime grouped publication M=" << seq_len;
             ASSERT_EQ(runtime_prefill_output->gpu_data_ptr(), nullptr)
                 << format.label << " M=" << seq_len
                 << " runtime canonical producer must leave the later reducer "
@@ -24249,10 +25104,269 @@ TEST_F(Test__CUDAMoEKernel, RuntimeVerifierSmallMPrefillAllNativeFormatsMatchRun
                 serial_values.data(),
                 grouped_values.size(),
                 static_cast<size_t>(d_model));
+            const char *probe_path = std::getenv("LLAMINAR_TEST_CUDA_MOE_VERIFIER_DOWN_PROBE_JSONL");
+            const char *weight_probe_path =
+                std::getenv("LLAMINAR_TEST_CUDA_MOE_VERIFIER_DOWN_WEIGHT_REFERENCE_JSONL");
+            const char *gate_weight_probe_path =
+                std::getenv("LLAMINAR_TEST_CUDA_MOE_VERIFIER_GATE_UP_WEIGHT_REFERENCE_JSONL");
+            const char *timing_path = probe_path ? probe_path : weight_probe_path;
+            if (seq_len == 4)
+            {
+                ScopedCudaTestGraph graph(stream_, "M4 original-route verifier publication");
+                ASSERT_TRUE(run_grouped());
+                ASSERT_TRUE(moe_kernel.reduceCanonicalRouteContributions(
+                    canonical_route_contributions.get(), runtime_prefill_output.get(), seq_len, top_k, d_model));
+                ASSERT_TRUE(graph.finishAndInstantiate());
+
+                const auto native = graph.nativeGraphForInspection();
+                std::size_t count = 0;
+                ASSERT_EQ(cudaGraphGetNodes(native, nullptr, &count), cudaSuccess);
+                std::vector<cudaGraphNode_t> nodes(count);
+                ASSERT_EQ(cudaGraphGetNodes(native, nodes.data(), &count), cudaSuccess);
+                int direct_publications = 0;
+                cudaGraphNode_t down_source = nullptr;
+                cudaKernelNodeParams down_params{};
+                using llaminar2::test::cuda_kernel_probe_detail::KernelLaunch;
+                std::optional<KernelLaunch> gate_scatter;
+                std::optional<KernelLaunch> gate_reduce;
+                for (auto node : nodes)
+                {
+                    cudaGraphNodeType type{};
+                    ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+                    if (type != cudaGraphNodeTypeKernel)
+                        continue;
+                    cudaKernelNodeParams params{};
+                    ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+                    const char *symbol = nullptr;
+                    ASSERT_EQ(cudaFuncGetName(&symbol, params.func), cudaSuccess);
+                    ASSERT_NE(symbol, nullptr);
+                    const std::string_view name{symbol};
+                    EXPECT_EQ(name.find("grouped_prefill_down_canonical_kpart_reduce_kernel"), std::string_view::npos);
+                    if (name.contains("grouped_native_quantised_gate_up_ordered_kpart_scatter_kernel"))
+                    {
+                        ASSERT_FALSE(gate_scatter);
+                        gate_scatter = KernelLaunch{node, params};
+                        constexpr int partitions = llaminar2::CUDAMoEBatchInvariantPolicy::gate_up_k_partitions;
+                        EXPECT_EQ(params.blockDim.x, static_cast<unsigned>(expected_gate_tile));
+                        EXPECT_EQ(params.gridDim.x, (intermediate + params.blockDim.x - 1) / params.blockDim.x);
+                        EXPECT_EQ(params.gridDim.y, static_cast<unsigned>(seq_len * top_k));
+                        EXPECT_EQ(params.gridDim.z, static_cast<unsigned>(partitions));
+                        cudaFuncAttributes attributes{};
+                        ASSERT_EQ(cudaFuncGetAttributes(&attributes, params.func), cudaSuccess);
+                        EXPECT_EQ(attributes.localSizeBytes, 0u);
+                        if (!gate_weight_probe_path && !probe_path)
+                        {
+                            const bool fixed_qfn_tile = packed_qfn_reader &&
+                                (params.blockDim.x == 64 || params.blockDim.x == 128);
+                            const bool fixed_qfn_default = params.blockDim.x == 128 &&
+                                (gate_reader == native_formats::Q4_K.codebook_id ||
+                                 gate_reader == native_formats::Q5_K.codebook_id ||
+                                 llaminar2::isNativeQuantisedIQ4LUTCodebook(gate_reader));
+                            const bool fixed_source = qfn_width ? fixed_qfn_tile || fixed_qfn_default
+                                : params.blockDim.x == 128 && (wide_geometry || !iq4_format);
+                            const std::string fixed_schedule = "ELi" + std::to_string(intermediate) +
+                                "ELi" + std::to_string(d_model / (32 * partitions)) + "E";
+                            EXPECT_EQ(name.contains(fixed_schedule), sm86 && fixed_source)
+                                << gate_source << " captured the wrong verifier Gate/Up schedule";
+                            const bool exact_qfn_tile = sm86 && qfn_width && params.blockDim.x == 64 &&
+                                packed_qfn_reader && gate_reader != native_formats::Q2_K.codebook_id &&
+                                gate_reader != native_formats::Q3_K.codebook_id &&
+                                gate_reader != native_formats::Q6_K.codebook_id &&
+                                gate_reader != native_formats::IQ3_S.codebook_id;
+                            const bool direct_activation = exact_qfn_tile && top_k == 10 &&
+                                (gate_reader == native_formats::IQ1_S.codebook_id ||
+                                 gate_reader == native_formats::IQ2_XXS.codebook_id);
+                            const bool plan_validated = exact_qfn_tile && top_k == 10;
+                            EXPECT_EQ(name.contains("ELi64ELj"),
+                                exact_qfn_tile)
+                                << gate_source << " captured the wrong QFN tile";
+                            EXPECT_EQ(name.contains("ELi64ELj10E"), direct_activation)
+                                << gate_source << " captured the wrong original-route address";
+                            const auto admitted_symbol = direct_activation ? "ELi64ELj10ELb1EEE" : "ELi64ELj0ELb1EEE";
+                            EXPECT_EQ(name.contains(admitted_symbol), plan_validated)
+                                << gate_source << " captured the wrong descriptor-validation owner";
+                            const bool bounded_registers = plan_validated &&
+                                (gate_reader == native_formats::IQ1_M.codebook_id ||
+                                 gate_reader == native_formats::IQ1_S.codebook_id ||
+                                 gate_reader == native_formats::IQ2_S.codebook_id ||
+                                 gate_reader == native_formats::IQ2_XS.codebook_id);
+                            EXPECT_EQ(name.contains("scatter_kernel_bounded"), bounded_registers)
+                                << gate_source << " captured the wrong register schedule";
+                        }
+                    }
+                    if (name.contains("grouped_native_quantised_gate_up_ordered_kpart_reduce_swiglu_kernel"))
+                    {
+                        ASSERT_FALSE(gate_reduce);
+                        gate_reduce = KernelLaunch{node, params};
+                        constexpr unsigned packet_width = 32;
+                        EXPECT_EQ(params.blockDim.x, packet_width);
+                        EXPECT_EQ(params.gridDim.x, (intermediate + packet_width - 1) / packet_width);
+                        EXPECT_EQ(params.gridDim.y, static_cast<unsigned>(seq_len * top_k));
+                        EXPECT_EQ(params.gridDim.z, 1u);
+                        cudaFuncAttributes attributes{};
+                        ASSERT_EQ(cudaFuncGetAttributes(&attributes, params.func), cudaSuccess);
+                        EXPECT_EQ(attributes.localSizeBytes, 0u);
+                        if (!gate_weight_probe_path && !probe_path)
+                        {
+                            const bool fixed_qfn_publication = sm86 && qfn_width &&
+                                (expected_gate_tile == 64 || expected_gate_tile == 128);
+                            EXPECT_EQ(name.contains("ILi320E"), fixed_qfn_publication);
+                        }
+                        const bool shared_sigmoid = sm86 && qfn_width && top_k == 10 && expected_gate_tile == 64 &&
+                            llaminar2::CUDAMoEBatchInvariantPolicy::qfnVerifierPlanValidatedGate(gate_format->codebook_id);
+                        EXPECT_EQ(name.contains("ILi320ELb1EE"), shared_sigmoid)
+                            << gate_source << " captured the wrong SwiGLU schedule";
+                    }
+                    if (name.find("grouped_prefill_down_canonical_publish_k32_kernel") != std::string_view::npos)
+                    {
+                        ++direct_publications;
+                        down_source = node;
+                        down_params = params;
+                        if (!probe_path)
+                        {
+                            const std::string_view source_format{format.label};
+                            const bool wide_grid_reader = d_model == 2560 && intermediate == 256 &&
+                                (source_format == "IQ1_S" || source_format == "IQ1_M" ||
+                                 source_format == "IQ2_S" || source_format == "IQ2_XS" ||
+                                 source_format == "IQ2_XXS" || source_format == "IQ3_S" ||
+                                 source_format == "IQ3_XXS" || (sm86 && iq4_format));
+                            const bool qfn_iq4_reader = sm86 && qfn_width && iq4_format;
+                            EXPECT_EQ(name.contains("ELb1ELi256ELi"), wide_grid_reader)
+                                << format.label << " captured the wrong wide Down reader";
+                            EXPECT_EQ(name.contains("ELb1ELi320ELi"), qfn_iq4_reader)
+                                << format.label << " captured the wrong QFN Down reader";
+                        }
+                        const bool measured_wide_tile = sm86 && d_model == 2560 && intermediate == 256 &&
+                            seq_len == 4 && top_k == 8 &&
+                            (down_source_format == "IQ1_S" || down_source_format == "IQ2_S" ||
+                             down_source_format == "IQ2_XXS" || down_source_format == "IQ3_S");
+                        const unsigned down_tile = measured_wide_tile ? 256u : 64u;
+                        EXPECT_EQ(params.gridDim.x, (static_cast<unsigned>(d_model) + down_tile - 1) / down_tile);
+                        EXPECT_EQ(params.gridDim.y, static_cast<unsigned>(seq_len * top_k));
+                        EXPECT_EQ(params.gridDim.z, 1u);
+                        EXPECT_EQ(params.blockDim.x, down_tile);
+                        cudaFuncAttributes attributes{};
+                        ASSERT_EQ(cudaFuncGetAttributes(&attributes, params.func), cudaSuccess);
+                        EXPECT_EQ(attributes.localSizeBytes, 0u);
+                        if (!probe_path && !weight_probe_path && !gate_weight_probe_path)
+                        {
+                            const bool short_q8 = sm86 && d_model == 512 && intermediate == 256 &&
+                                format.codebook_id == llaminar2::native_quantised_formats::Q8_0.codebook_id;
+                            EXPECT_EQ(name.contains("canonical_publish_k32_kernel_short_q8"), short_q8);
+                        }
+                        if (sm86 && d_model == 2560 && intermediate == 256 &&
+                            !probe_path && !weight_probe_path && !gate_weight_probe_path)
+                        {
+                            if (down_source_format == "IQ1_M")
+                                EXPECT_EQ(attributes.sharedSizeBytes, (256 / 32) * 2 * 4 * sizeof(float));
+                            if (down_source_format == "IQ3_S")
+                                EXPECT_EQ(attributes.sharedSizeBytes, 512 * sizeof(uint32_t));
+                            if (down_source_format == "IQ3_XXS")
+                                EXPECT_EQ(attributes.sharedSizeBytes, 256 * sizeof(uint32_t));
+                            if (down_source_format == "IQ4_NL")
+                                EXPECT_EQ(attributes.sharedSizeBytes, (256 / 32) * (32 + sizeof(float)));
+                        }
+                    }
+                }
+                ASSERT_EQ(direct_publications, 1);
+                ASSERT_TRUE(gate_scatter && gate_reduce)
+                    << "the fixture must capture one ordered Gate/Up scatter and publication";
+                if (sm86 && qfn_all_gate && top_k == 10 && (gate_source == "Q4_0" || gate_source == "IQ2_XS") &&
+                    !probe_path && !weight_probe_path && !gate_weight_probe_path)
+                {
+                    ASSERT_NO_FATAL_FAILURE(verifyCapturedQFNSwiGLUNumericalBoundaries(
+                        *gate_reduce, stream_, seq_len * top_k, intermediate));
+                }
+                for (int repeat = 0; repeat < 3; ++repeat)
+                {
+                    ASSERT_TRUE(graph.launchAndPublishOutputs({runtime_prefill_output.get()}));
+                    const auto replay = copyCudaFP32TensorToHost(runtime_prefill_output, stream_);
+                    expectBitwiseFP32RowsEqual("captured M4 direct Down publication",
+                        replay.data(), serial_values.data(), replay.size(), d_model);
+                }
+                if (gate_weight_probe_path)
+                {
+                    using namespace llaminar2::test;
+                    using namespace llaminar2::test::cuda_kernel_probe_detail;
+                    ASSERT_NE(gate_scatter->params.kernelParams, nullptr);
+                    ASSERT_NE(gate_reduce->params.kernelParams, nullptr);
+                    for (size_t plane = 0; plane < 2; ++plane)
+                        ASSERT_EQ(std::memcmp(gate_scatter->params.kernelParams[7 + plane],
+                            gate_reduce->params.kernelParams[plane], sizeof(void *)), 0)
+                            << "ordered Gate/Up publication must consume the captured scatter";
+                    std::array<KernelLaunch, 2> gate_stage{*gate_scatter, *gate_reduce};
+                    const int routes = seq_len * top_k;
+                    ASSERT_NO_FATAL_FAILURE(measureCudaMoEStage(gate_weight_probe_path, gate_stage, stream_,
+                        {.operation = "verifier_gate_up_native_graph", .format = std::string(gate_source),
+                         .m = seq_len, .n = intermediate, .k = d_model}, gate_format->codebook_id, routes, 2));
+                    GraphOwner scatter;
+                    cudaGraphNode_t node = nullptr;
+                    require(cudaGraphAddKernelNode(&node, scatter.graph, nullptr, 0, &gate_scatter->params),
+                        "isolate original grouped Gate/Up scatter");
+                    require(cudaGraphKernelNodeCopyAttributes(node, gate_scatter->source),
+                        "retain original grouped Gate/Up scatter attributes");
+                    appendCUDAKernelProbeRecords(gate_weight_probe_path, probeIndependentCUDAKernels(
+                        scatter.graph, stream_, CUDAIndependentKernelFixture::StatelessProjection,
+                        {.operation = "verifier_routed_gate_up", .format = std::string(gate_source),
+                         .m = seq_len, .n = intermediate, .k = d_model}));
+                    ASSERT_NO_FATAL_FAILURE(measureCudaMoEWeightReference(gate_weight_probe_path,
+                        *gate_scatter, stream_, CUDAMoEWeightPhase::VerifierGateUp, gate_format->codebook_id,
+                        {.operation = "verifier_routed_gate_up_weight_planes", .format = std::string(gate_source),
+                         .m = seq_len, .n = intermediate, .k = d_model}, routes));
+                }
+                if (timing_path)
+                {
+                    using namespace llaminar2::test;
+                    using namespace llaminar2::test::cuda_kernel_probe_detail;
+                    // Retain the actual route tape for the byte-volume analysis.
+                    ASSERT_TRUE(graph.launchAndPublishOutputs({routing_indices.get()}));
+                    ASSERT_TRUE(routing_indices->ensureOnHost(stream_));
+                    std::vector<float> routes(routing_indices->data(),
+                        routing_indices->data() + seq_len * top_k);
+                    std::sort(routes.begin(), routes.end());
+                    std::size_t same_expert_pairs = 0;
+                    for (std::size_t route = 1; route < routes.size(); route += 2)
+                        same_expert_pairs += routes[route] == routes[route - 1];
+
+                    GraphOwner leaf;
+                    cudaGraphNode_t node = nullptr;
+                    require(cudaGraphAddKernelNode(&node, leaf.graph, nullptr, 0, &down_params),
+                        "isolate original grouped Down publication");
+                    require(cudaGraphKernelNodeCopyAttributes(node, down_source),
+                        "retain original grouped Down publication attributes");
+                    auto records = probeIndependentCUDAKernels(leaf.graph, stream_,
+                        CUDAIndependentKernelFixture::StatelessProjection,
+                        {.operation = "verifier_routed_down", .format = format.label,
+                         .m = seq_len, .n = d_model, .k = intermediate});
+                    const auto *source = llaminar2::native_quantised_formats::forQuantType(format.label);
+                    ASSERT_NE(source, nullptr);
+                    const auto packed = llaminar2::nativeQuantisedPackedRegionSizes(d_model, intermediate, *source);
+                    ASSERT_EQ(records.size(), 1u);
+                    records.front()["paired_expert_routes"] = same_expert_pairs;
+                    records.front()["logical_weight_request_bytes"] =
+                        packed.logicalBytes() * routes.size();
+                    records.front()["execution_codebook"] = format.codebook_id;
+                    appendCUDAKernelProbeRecords(timing_path, records);
+                    if (weight_probe_path)
+                        ASSERT_NO_FATAL_FAILURE(measureCudaMoEWeightReference(weight_probe_path,
+                            {down_source, down_params}, stream_, CUDAMoEWeightPhase::VerifierDown,
+                            format.codebook_id, {.operation = "verifier_routed_down_weight_planes",
+                             .format = format.label, .m = seq_len, .n = d_model, .k = intermediate},
+                            seq_len * top_k));
+                }
+                if (timing_path || gate_weight_probe_path)
+                {
+                    ASSERT_TRUE(graph.launchAndPublishOutputs({runtime_prefill_output.get()}));
+                    const auto replay = copyCudaFP32TensorToHost(runtime_prefill_output, stream_);
+                    expectBitwiseFP32RowsEqual("captured M4 verifier after isolated projection timing",
+                        replay.data(), serial_values.data(), replay.size(), d_model);
+                }
+            }
+            // The declared tile participates in both capture and PerfStats.
             expectPrefillSwiGLUPathRecord("fused", seq_len, top_k, num_experts, 0,
                                           "kpart_prefill",
                                           "ordered_kpart_prefill",
-                                          "row_ordered_kpart");
+                                          "row_ordered_kpart", -1, expected_gate_tile);
 
             const auto reuse_records =
                 llaminar2::PerfStatsCollector::snapshot(

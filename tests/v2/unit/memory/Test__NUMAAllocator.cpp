@@ -1146,3 +1146,51 @@ TEST(Test__NUMAAllocator, LargeAllocation)
         GTEST_SKIP() << "System doesn't have enough memory for 100MB allocation";
     }
 }
+
+TEST(Test__NUMAAllocator, ParallelLargeExternalRangeCertifiesEveryPageOnTargetNode)
+{
+    auto &allocator = NUMAAllocator::instance();
+    if (!allocator.isNUMAAvailable())
+    {
+        GTEST_SKIP() << "NUMA not available";
+    }
+
+    constexpr size_t kSize = 48u * 1024u * 1024u; // >= 32 MiB parallel first-touch threshold
+    void *region = ::mmap(nullptr, kSize, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(region, MAP_FAILED);
+    struct UnmapGuard
+    {
+        void *ptr;
+        size_t len;
+        ~UnmapGuard() { ::munmap(ptr, len); }
+    } guard{region, kSize};
+
+    const int nodes = allocator.numNUMANodes();
+    ASSERT_GE(nodes, 1);
+    const auto incoming_affinity = placementCallerMask();
+    for (int node = 0; node < std::min(nodes, 2); ++node)
+    {
+        SCOPED_TRACE(node);
+        // Probe single-page capability first so constrained containers skip cleanly.
+        void *probe = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(probe, MAP_FAILED);
+        const bool capable = allocator.prepareExternalReceiveRangeOnNode(probe, 4096, node);
+        ::munmap(probe, 4096);
+        if (!capable)
+            continue;
+
+        ASSERT_TRUE(allocator.prepareExternalReceiveRangeOnNode(region, kSize, node));
+        const auto after_affinity = placementCallerMask();
+        EXPECT_TRUE(CPU_EQUAL(&incoming_affinity, &after_affinity));
+        for (const size_t offset : {size_t{0}, size_t{4096}, size_t{16u * 1024u * 1024u},
+                                    size_t{24u * 1024u * 1024u + 4096},
+                                    size_t{32u * 1024u * 1024u}, kSize - 4096})
+        {
+            EXPECT_EQ(allocator.getNUMANodeForAddress(
+                          static_cast<uint8_t *>(region) + offset),
+                      node);
+        }
+    }
+}

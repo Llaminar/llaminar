@@ -113,7 +113,8 @@ json saveLogits(IOrchestrationRunner &runner, std::ofstream &output, size_t posi
  * @throws std::invalid_argument For changed source, unsupported topology or missing owner proof.
  */
 json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestrationRunner &runner,
-                     const ModelContextReuseContract &original_owner,bool joint_follower=false)
+                     const ModelContextReuseContract &original_owner, bool joint_follower = false,
+                     const OrchestrationConfig *original_request_config = nullptr)
 {
     using accuracy::requireQFN;
     const auto *owner = &original_owner;
@@ -127,10 +128,12 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
         .runner_vocabulary=runner.vocabSize()},runner.config(),runner.executionPlan(),joint_follower);
     requireQFN(!joint_follower || bool(owner->prepared_routed_weight_plan),
                "QFN follower lacks original prepared source placement");
+    const OrchestrationConfig *surface_config =
+        original_request_config ? original_request_config : &runner.config();
     auto surface = joint_follower
         ? accuracy::qfnCPUJointFollowerSurface(runner.config(),runner.executionPlan(),
             owner->prepared_weight_plan,*owner->prepared_routed_weight_plan)
-        : accuracy::qfnObservationSurface(runner.executionPlan(),&runner.config());
+        : accuracy::qfnObservationSurface(runner.executionPlan(),surface_config);
     const auto &expected = request.corpus().at("source");
     requireQFN(model.path() == runner.config().model_path, "QFN original model path differs from actual parsed configuration");
     const auto paths = model.artifactPaths();
@@ -163,8 +166,20 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
         requireQFN(request.topology().at("arithmetic").at(key) == value, "QFN inherited correction selector differs");
     if(!joint_follower) {
         const auto placement = model.resolvedImmutableRowTablePlacement();
-        requireQFN(bool(placement), "QFN observer original PLE placement is missing");
-        placement->requireRequestedPolicy(runner.config().ngram_table_policy);
+        if (surface == accuracy::QFNObservationSurface::AutoGPUPipeline)
+        {
+            // Only the embedding/first pipeline stage materializes PLE rows;
+            // downstream stages hold no PLE table. Validate whenever present.
+            if (!runner.executionPlan().prev_rank.has_value())
+                requireQFN(bool(placement), "QFN auto GPU pipeline stage 0 original PLE placement is missing");
+            if (placement)
+                placement->requireRequestedPolicy(runner.config().ngram_table_policy);
+        }
+        else
+        {
+            requireQFN(bool(placement), "QFN observer original PLE placement is missing");
+            placement->requireRequestedPolicy(runner.config().ngram_table_policy);
+        }
     } else requireQFN(accuracy::qfnDistributedCPUJointIntent(runner.config()) && surface==accuracy::QFNObservationSurface::CPUExpertFollower,
                       "QFN follower source authentication requires original distributed CPU joint intent");
     if (joint_follower)
@@ -221,6 +236,40 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
                    weights->preparedRecordCountForDevice(runner.executionPlan().primary_device.toLocalDeviceId()) > 0 &&
                    !owner->pipeline_prepared_plan,
                    "QFN observer lacks its actual ordinary CPU prepared/store/PMA owner");
+    }
+    else if (surface == accuracy::QFNObservationSurface::AutoGPUPipeline)
+    {
+        const auto weights = model.concreteWeightManager();
+        const auto store = weights ? weights->preparedWeightStoreIfInitialized() : nullptr;
+        requireQFN(weights && store && store->physicalMemoryAuthority().get() == owner->physical_memory_authority.get(),
+                   "QFN auto GPU pipeline lacks its actual prepared/store/PMA owner");
+        if (owner->pipeline_prepared_plan)
+        {
+            requireQFN(owner->pipeline_prepared_plan->admission() &&
+                       owner->pipeline_prepared_plan->admission()->physicalAdmission() &&
+                       owner->pipeline_prepared_plan->admission()->physicalAdmission().get() ==
+                           owner->physical_memory_authority->admission().get() &&
+                       !owner->pipeline_prepared_plan->stages().empty(),
+                       "QFN auto GPU pipeline lacks original per-stage prepared/source admission");
+            for (const auto &stage : owner->pipeline_prepared_plan->stages())
+                requireQFN(stage.placement && stage.placement->enabled && !stage.placement->placements.empty() &&
+                           stage.metadata.num_layers > 0 && stage.metadata.num_experts == 512 &&
+                           validateMoERoutedExpertPlacementPlan(*stage.placement,
+                               {.layer_count=stage.metadata.num_layers, .routed_expert_count=512}).ok(),
+                           "QFN auto GPU pipeline has incomplete original expert coverage");
+        }
+        const auto &plan = runner.executionPlan();
+        if (plan.usesLocalTP())
+        {
+            for (const auto &address : plan.local_tp_devices)
+                requireQFN(weights->preparedRecordCountForDevice(address.toLocalDeviceId()) > 0,
+                           "QFN auto GPU pipeline participant lacks prepared GPU weight records");
+        }
+        else
+        {
+            requireQFN(weights->preparedRecordCountForDevice(plan.primary_device.toLocalDeviceId()) > 0,
+                       "QFN auto GPU pipeline singleton lacks prepared GPU weight records");
+        }
     }
     else if (surface == accuracy::QFNObservationSurface::CPUTailPipeline ||
              surface == accuracy::QFNObservationSurface::FixedNativePipeline)
@@ -380,9 +429,12 @@ bool qfnResetBytesEqual(const std::filesystem::path &a, const std::filesystem::p
  * @return Original positive path records retained for external source/build/driver joins.
  * @throws std::runtime_error For absent, partial, eager or unsupported native phase evidence.
  */
-json requireQFNPath(IOrchestrationRunner &runner, const json &observation)
+json requireQFNPath(IOrchestrationRunner &runner, const json &observation,
+                    const OrchestrationConfig *original_request_config = nullptr)
 {
-    const auto physical=accuracy::qfnObservationSurface(runner.executionPlan(),&runner.config());
+    const OrchestrationConfig *surface_config =
+        original_request_config ? original_request_config : &runner.config();
+    const auto physical=accuracy::qfnObservationSurface(runner.executionPlan(),surface_config);
     const auto surface=physical==accuracy::QFNObservationSurface::HomogeneousLocalTP
         ? static_cast<accuracy::QFNObservationSurface>(observation.at("surface").get<int>()):physical;
     accuracy::requireQFN(physical!=accuracy::QFNObservationSurface::HomogeneousLocalTP ||
@@ -467,7 +519,11 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
     json result={{"schema","llaminar.model-kld-observation.v2"},{"complete",false},
                  {"cases",json::array()},{"proofs",json::object()}};
     bool owns_output=false;
-    bool distributed_joint=false;int observation_rank=-1;
+    bool distributed_joint=false;
+    bool auto_gpu_pp=false;
+    int observation_rank=-1;
+    int coordinated_world_size=1;
+    int coordinated_authority_rank=0;
     // This owner outlives selected runtime teardown on every original rank.
     // Excluded ranks wait in the same terminal outcome protocol, not in file polling.
     std::optional<MPIProcessSession> original_process_session;
@@ -482,11 +538,17 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
     {
         using accuracy::requireQFN;
         auto config=OrchestrationConfigParser{}.parseArgs(engine_argc,engine_argv);
+        const OrchestrationConfig original_request_config = config;
         const auto request=accuracy::QFNObserverRequest::parse(workload,config);
         const bool observed_pipeline=isObservedFixedNativePipeline(config);
         distributed_joint=accuracy::qfnDistributedCPUJointIntent(config);
-        const bool original_multi_rank=distributed_joint || observed_pipeline;
-        const int original_size=original_multi_rank?config.mpi_procs:1;
+        auto_gpu_pp=accuracy::qfnAutoGPUPipelineIntent(config);
+        const bool coordinated_multi_rank=distributed_joint || auto_gpu_pp;
+        const bool original_multi_rank=coordinated_multi_rank || observed_pipeline;
+        const auto initial_launch = MPIBootstrap::detectMPIEnvironment();
+        const int original_size = auto_gpu_pp
+            ? (initial_launch.is_mpi_process ? initial_launch.detected_world_size : std::max(1, config.mpi_procs))
+            : (original_multi_rank ? config.mpi_procs : 1);
         if(!original_multi_rank)requireQFN(!std::filesystem::exists(output),"QFN observer output directory must be fresh");
         if (original_multi_rank || MPIBootstrapPhase::classifyDeviceIntent(config) == BootstrapDeviceIntent::CpuOnly)
         {
@@ -497,7 +559,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             requireQFN(original_multi_rank || (config.mpi_procs == 1 && config.hostfile.empty() &&
                 !config.execution_rank_selection), "QFN CPU observer requires explicit one-rank local bootstrap");
             const auto launch = MPIBootstrap::detectMPIEnvironment();
-            requireQFN(!launch.is_mpi_process || launch.detected_world_size == original_size,
+            requireQFN(!launch.is_mpi_process || auto_gpu_pp || launch.detected_world_size == original_size,
                        "QFN observer rejects unexpected bootstrap membership");
             const auto bootstrap = MPIBootstrapPhase{}.execute(config, original_argc, original_argv,
                 MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
@@ -514,7 +576,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         for(const char *key:{"backend","runtime_config_digest","arithmetic"}) result[key]=request.topology().at(key);
         result["topology_id"]=request.topology().at("id");
         const auto launch=MPIBootstrap::detectMPIEnvironment();
-        requireQFN(!launch.is_mpi_process || launch.detected_world_size==original_size,
+        requireQFN(!launch.is_mpi_process || auto_gpu_pp || launch.detected_world_size==original_size,
                    "QFN observer rejects unresolved original MPI launch membership");
         const auto original_selection=config.execution_rank_selection;
         if (observed_pipeline)
@@ -549,12 +611,16 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         }
         requireQFN(std::holds_alternative<AppContext>(startup),"QFN runtime did not return its original model owner");
         auto context=std::move(std::get<AppContext>(startup));
-        requireQFN(context.mpi_ctx && context.mpi_ctx->world_size()==(distributed_joint?config.mpi_procs:1),
+        requireQFN(context.mpi_ctx &&
+                   (auto_gpu_pp ? context.mpi_ctx->world_size() >= 2
+                                : context.mpi_ctx->world_size() == (distributed_joint ? config.mpi_procs : 1)),
                    "QFN observer lost original MPI membership");
         observation_rank=context.mpi_ctx->rank();
+        coordinated_world_size=context.mpi_ctx->world_size();
         requireQFN(bool(context.runner), "QFN observer lost its original runner");
         accuracy::requireQFNOriginalRank(context.runner->executionPlan(), observation_rank);
         const bool authority=context.coordinatedRequestRole()==CoordinatedRequestRole::Authority;
+        coordinated_authority_rank=context.runner->coordinatedRootRank();
         if(observed_pipeline) {
             requireQFN(authority && original_selection &&
                 original_selection->executionRank(launch.detected_rank)==observation_rank,
@@ -563,8 +629,9 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             owns_output=true; // Selected authority owns terminal numerical publication only.
             result["observed_pipeline_binding"]=observeFixedNativePipelineBinding(*context.runner,*context.mpi_ctx);
         }
-        if(distributed_joint) {
-            requireQFN(context.runner->coordinatedRootRank()==0,"QFN CPU joint observer lost original rank-zero authority");
+        if(coordinated_multi_rank) {
+            if(distributed_joint)
+                requireQFN(coordinated_authority_rank==0,"QFN CPU joint observer lost original rank-zero authority");
             const auto ready=RankInitializationLifecycle::execute({0,"qfn_observer_output"},[&] {
                 if(authority) {owns_output=std::filesystem::create_directories(output);return owns_output;}
                 return true;
@@ -575,18 +642,18 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         runner.setSkipLogitsGatherDecode(false); runner.setSkipLogitsGatherPrefill(false);
         requireQFN(runner.prepareForInference(),"QFN production preparation failed");
         json rank_record={{"schema","llaminar.qfn-observer-rank.v1"},{"rank",observation_rank},
-            {"world_size",context.mpi_ctx->world_size()},{"authority_rank",runner.coordinatedRootRank()},
+            {"world_size",coordinated_world_size},{"authority_rank",coordinated_authority_rank},
             {"role",authority?"authority":"follower"},{"runtime_config_digest",request.topology().at("runtime_config_digest")},
             {"corpus_manifest_digest",accuracy::qfnMetadataDigest(request.corpus())},{"complete",false}};
         const auto observe=[&](const ModelContextReuseContract &original_owner) {
-        result["actual_owner"]=authenticateQFN(request,runner,original_owner);
+        result["actual_owner"]=authenticateQFN(request,runner,original_owner,false,&original_request_config);
         rank_record["actual_owner"]=result["actual_owner"];
         const auto executable=sha256FileHex("/proc/self/exe");
         requireQFN(bool(executable),"QFN observer cannot authenticate its actual executable");
         result["native_identity"]={{"executable_sha256",*executable},
             {"actual_config_sha256",accuracy::qfnMetadataDigest(result["actual_owner"].at("actual_config"))},
             {"actual_source_descriptor_sha256",result["actual_owner"].at("source_file_set_identity")}};
-        const bool local_tp=accuracy::qfnObservationSurface(runner.executionPlan(),&runner.config())==accuracy::QFNObservationSurface::HomogeneousLocalTP;
+        const bool local_tp=accuracy::qfnObservationSurface(runner.executionPlan(),&original_request_config)==accuracy::QFNObservationSurface::HomogeneousLocalTP;
         const auto publication_before=local_tp?qfnTPHostPublications(runner.executionPlan().local_tp_devices.size()):0;
         std::uint64_t expected_publications=0;
         std::uint64_t expected_prefill_rows=0;
@@ -647,9 +714,11 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         }
         requireQFN(qfnResetBytesEqual(baseline.at("logits_file").get<std::string>(),
                     result["reset_case"].at("logits_file").get<std::string>()),"QFN real request reset changed original logits bytes");
-        result["path_records"]=requireQFNPath(runner,result["actual_owner"]);
+        result["path_records"]=requireQFNPath(runner,result["actual_owner"],&original_request_config);
+        if (auto_gpu_pp)
+            rank_record["path_records"]=result["path_records"];
         // Recheck original admitted source/policies before terminal teardown.
-        requireQFN(authenticateQFN(request,runner,original_owner)==result["actual_owner"],"QFN original owner/config changed across histories");
+        requireQFN(authenticateQFN(request,runner,original_owner,false,&original_request_config)==result["actual_owner"],"QFN original owner/config changed across histories");
         if(observed_pipeline) {
             requireQFN(observeFixedNativePipelineBinding(runner,*context.mpi_ctx)==result["observed_pipeline_binding"],
                 "QFN original selected fixed owners changed across histories");
@@ -660,22 +729,30 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         }
         };
         const auto record_follower=[&](const ModelContextReuseContract& original_owner) {
+            if (auto_gpu_pp)
+            {
+                rank_record["actual_owner"]=authenticateQFN(request,runner,original_owner,false,&original_request_config);
+                rank_record["path_records"]=requireQFNPath(runner,rank_record["actual_owner"],&original_request_config);
+                return;
+            }
             requireQFN(original_owner.prepared_routed_weight_plan && original_owner.physical_memory_authority &&
                 original_owner.context,"QFN follower lost original admitted source/prepared/PMA authority");
             rank_record["actual_owner"]=authenticateQFN(request,runner,original_owner,true);
         };
-        if(distributed_joint)
+        if(coordinated_multi_rank)
             accuracy::observeQFNCoordinatedWithFinalOwner(context.runner,authority,observe,record_follower);
         else accuracy::observeQFNWithFinalOwner(context.runner,observe);
         // Every rank reaches this publication only after its actual runner and
         // original model/native source retire. No follower writes final logits.
-        if(distributed_joint) {
-            rank_record["path_records"]=completedQFNRankPathRecords();rank_record["native_retired"]=true;rank_record["complete"]=true;
+        if(coordinated_multi_rank) {
+            if (!auto_gpu_pp)
+                rank_record["path_records"]=completedQFNRankPathRecords();
+            rank_record["native_retired"]=true;rank_record["complete"]=true;
             publish(output/("rank-"+std::to_string(observation_rank)+".json"),rank_record);
             if(!authority)return 0;
             json ranks=json::array();
-            for(int rank=0;rank<config.mpi_procs;++rank)ranks.push_back("rank-"+std::to_string(rank)+".json");
-            result["distributed_observer"]={{"world_size",config.mpi_procs},{"authority_rank",0},{"rank_reports",ranks}};
+            for(int rank=0;rank<coordinated_world_size;++rank)ranks.push_back("rank-"+std::to_string(rank)+".json");
+            result["distributed_observer"]={{"world_size",coordinated_world_size},{"authority_rank",coordinated_authority_rank},{"rank_reports",ranks}};
         }
         if(observed_pipeline) {
             // The selected rank has retired the runner before publishing its
@@ -753,71 +830,7 @@ int main(int argc, char **argv)
         if (workload.value("schema", std::string{}) == "llaminar.model-kld-workload.v2")
             return runQFNObserver(workload, output, engine_argc, engine_argv_pointer, argc, argv);
         std::filesystem::create_directories(output);
-        OrchestrationConfigParser parser;
-        auto config = parser.parseArgs(engine_argc,engine_argv.data());
-        if (config.mtp_activation_policy != MTPActivationPolicy::Disabled || config.mtp.enabled ||
-            config.prefix_cache.enabled || config.activation_precision != "fp32" ||
-            config.kv_cache_precision != "fp16" || config.prefill_max_bucket_size != 512 ||
-            (!config.tp_devices.empty() || !config.device_for_this_rank.has_value() ||
-             (config.device_for_this_rank->device_type != DeviceType::CUDA &&
-              config.device_for_this_rank->device_type != DeviceType::ROCm) ||
-             config.device_for_this_rank->device_ordinal != 0 ||
-             config.device_for_this_rank->hostname != "localhost"))
-            throw std::runtime_error("KL observer requires explicit cuda:0 or rocm:0, no TP, M512, FP32 activations, FP16 KV, MTP/prefix off");
-        result["contract"] = {{"topology","single_device"},{"device",config.device_for_this_rank->device_type == DeviceType::CUDA ? "cuda:0" : "rocm:0"},
-            {"physical_devices",1},{"local_tp_devices",0},{"prefill_max_bucket",512},
-            {"activation_precision","fp32"},{"kv_precision","fp16"},{"mtp",false},
-            {"prefix_cache",false},{"event_ordered_host_logits",true},
-            {"gdn_arithmetic",gdnProjectionArithmeticName(debugEnv().gemm.gdn_projection_arithmetic)}};
-        auto startup = RuntimeInitPhase().execute(config,engine_argc,engine_argv_pointer);
-        if (!std::holds_alternative<AppContext>(startup))
-            throw std::runtime_error("Production runtime initialization did not return an owner");
-        auto context = std::move(std::get<AppContext>(startup));
-        auto &runner = *context.runner;
-        // Record the source-owned concrete policy, never an unresolved setup selection.
-        result["contract"]["router_arithmetic"] = moeRouterArithmeticName(
-            resolveMoERouterArithmetic(debugEnv().gemm.moe_router_arithmetic, runner.architecture()));
-        if (context.mpi_ctx->world_size()!=1)
-            throw std::runtime_error("This observer requires exactly one MPI rank");
-        runner.setSkipLogitsGatherDecode(false);
-        runner.setSkipLogitsGatherPrefill(false);
-        if (!runner.prepareForInference())
-            throw std::runtime_error("Production preparation failed: "+runner.lastError());
-        for (const auto &item : workload.at("cases"))
-        {
-            const auto prompt=item.at("prompt_ids").get<std::vector<int32_t>>();
-            const auto continuation=item.at("continuation_ids").get<std::vector<int32_t>>();
-            const auto name=item.at("name").get<std::string>();
-            if (prompt.empty() || continuation.size()<2 || name.find('/')!=std::string::npos)
-                throw std::runtime_error("Malformed teacher-forcing case");
-            runner.clearCache();
-            if (!runner.prefill(prompt)) throw std::runtime_error("Prefill failed: "+runner.lastError());
-            std::ofstream logits(output/(name+".f32"),std::ios::binary);
-            json rows=json::array();
-            rows.push_back(saveLogits(runner,logits,prompt.size()));
-            for (size_t step=0; step<continuation.size(); ++step)
-            {
-                const auto forced=runner.forceDecodeToken(continuation[step]);
-                if (!forced.success() || forced.tokens.size()!=1 || forced.tokens[0]!=continuation[step])
-                    throw std::runtime_error("Forced production token failed: "+forced.error);
-                // This experiment deliberately measures serial target arithmetic.
-                // Its public deferred contract means the first call publishes a
-                // pending token, and each successor forwards exactly that token.
-                if (forced.returned_token_commit!=ReturnedTokenCommitState::Pending)
-                    throw std::runtime_error("Unexpected forced-token commit contract");
-                if (step>0) rows.push_back(saveLogits(runner,logits,prompt.size()+step));
-            }
-            logits.close();
-            result["cases"].push_back({{"name",name},{"prompt_tokens",prompt.size()},
-                {"rows",rows},{"continuation_ids",continuation},
-                {"logits_file",(output/(name+".f32")).string()}});
-            publish(output/"logits.json",result);
-        }
-        runner.shutdown();
-        context.runner.reset();
-        if (!PerfStatsCollector::flushFromEnv())
-            throw std::runtime_error("Accuracy observer could not publish production-path counters");
-        result["passed"]=true;
+        throw std::invalid_argument("Legacy v1 KLD canary is retired; require schema llaminar.model-kld-workload.v2");
     }
     catch (const std::exception &error)
     {

@@ -28,7 +28,7 @@ std::unique_ptr<PreparedWeightStore::CPUPreparation> PreparedWeightStore::beginC
        original.tensor || original.tensor_owner || original.prepared || original.projection_source_owner ||
        original.floating_operand_precision!=source.operand_precision)
         throw std::invalid_argument("CPU source preparation requires exact unmaterialized original model/PMA binding");
-    if(original.native_source && (original.native_source->original!=source.original || original.native_source->range!=source.range || original.native_source->matrix_count!=source.matrix_count || original.native_source->assembly!=source.assembly))
+    if(original.native_source && (original.native_source->original!=source.original || original.native_source->range!=source.range || original.native_source->matrix_count!=source.matrix_count || original.native_source->assembly!=source.assembly || original.native_source->columns!=source.columns))
         throw std::invalid_argument("CPU source preparation changed its original native projection");
     if(original.joint_source) {
         const auto& selection=*original.joint_source;
@@ -63,7 +63,8 @@ WeightBinding PreparedWeightStore::finishCPUPreparation(std::unique_ptr<CPUPrepa
     const auto device=binding.residency.resident_device.value_or(binding.residency.home_device);
     if(!result.final_tensor) {
         if(!result.kernel)throw std::logic_error("CPU final commit has neither actual engine nor final tensor");
-        result.final_tensor=PreparedCPUWeightTensor::fromCommitted(result.kernel,{source.assembly?source.assembly->final_rows:source.range.rows,source.assembly?source.assembly->final_columns:source.range.columns},source.destination_precision==WeightPrecision::CONVERT_TO_INT8?TensorType::Q8_0:source.original.original_type,device);
+        const size_t final_columns=source.assembly?source.assembly->final_columns:(source.columns?size_t(source.columns->columns()):source.range.columns);
+        result.final_tensor=PreparedCPUWeightTensor::fromCommitted(result.kernel,{source.assembly?source.assembly->final_rows:source.range.rows,final_columns},source.destination_precision==WeightPrecision::CONVERT_TO_INT8?TensorType::Q8_0:source.original.original_type,device);
     }
     binding.tensor_owner=result.final_tensor;binding.tensor=result.final_tensor.get();binding.immutable=true;
     // The incomplete source binding deliberately has no raw bytes. Publication
@@ -76,7 +77,7 @@ WeightBinding PreparedWeightStore::finishCPUPreparation(std::unique_ptr<CPUPrepa
     // Packed metadata has no raw bytes and retains its separate engine root.
     if(binding.residency.raw_host_data_available)
         binding.residency.host_policy=WeightHostPolicy::RequiredForCPUExecution;
-    binding.native_source=NativeWeightSourceProjection{.original=source.original,.range=source.range,.matrix_count=source.matrix_count,.assembly=source.assembly};
+    binding.native_source=NativeWeightSourceProjection{.original=source.original,.range=source.range,.matrix_count=source.matrix_count,.assembly=source.assembly,.columns=source.columns};
     binding.projection_source_owner.reset();
     const auto kind=source.consumer==CPUWeightConsumer::PreparedGemm?PreparedWeightKind::CpuPackedGemm:PreparedWeightKind::CPUResidentTensor;
     auto ref=makeRef(binding.binding_id,kind,device);binding.prepared=ref;

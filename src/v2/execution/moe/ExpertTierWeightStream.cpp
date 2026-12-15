@@ -103,7 +103,8 @@ namespace llaminar2
         bool isNibbleCodebook(uint8_t codebook) noexcept
         {
             return codebook == 0 || codebook == 4 || codebook == 5 ||
-                   codebook == kNativeQuantisedMXFP4Codebook;
+                   codebook == kNativeQuantisedMXFP4Codebook ||
+                   codebook == kNativeQuantisedQ2_0Codebook;
         }
 
 

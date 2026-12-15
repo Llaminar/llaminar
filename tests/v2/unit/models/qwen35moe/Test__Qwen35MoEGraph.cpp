@@ -15,6 +15,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../../SourceShardReader.h"
 
 #include "execution/moe/MoEExpertOverlayRuntimePlan.h"
 #include "execution/moe/MoEOverlayParticipantResidency.h"
@@ -2014,11 +2015,8 @@ TEST(Test__Qwen35MoEGraph, PhaseSplitOverlayApportionsPrefillButReplicatesVerifi
 
 TEST(Test__Qwen35MoEGraph, ReplicatedOverlayPublishesExplicitRuntimeOwnerMetadata)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t assignment = source.find(
         "expert_params.runtime_decode_has_explicit_owner_metadata =");
@@ -5592,6 +5590,124 @@ TEST(Test__Qwen35MoEGraph, PrefillRuntimeTableDoesNotRegisterDecodeHistogramSync
         << "Decode runtime-table sync should fail fast when no producer stream was recorded";
 }
 
+TEST(Test__Qwen35MoEGraph,
+     ObserveMappedOverlayRegistersRootRuntimeHistogramSyncOnly)
+{
+    auto make_mapped_plan = [](bool same_node) {
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled = true;
+        plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan->continuation_domain = "gpu_hot";
+        plan->shared_expert_domain = "gpu_hot";
+        plan->residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan->owner_order = RoutedExpertOwnerOrder::Ordinal;
+        plan->authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+        plan->continuation_domain_spec.logical_root_participant = 0;
+
+        RoutedExpertDomain hot;
+        hot.name = "gpu_hot";
+        hot.scope = ExecutionDomainScope::RANK_LOCAL;
+        hot.owner_rank = 0;
+        hot.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        hot.participants = {
+            GlobalDeviceAddress{.hostname = "n0", .numa_node = 0, .device_type = DeviceType::CUDA, .device_ordinal = 0},
+            GlobalDeviceAddress{.hostname = "n0", .numa_node = 0, .device_type = DeviceType::CUDA, .device_ordinal = 1},
+        };
+        RoutedExpertDomain cold;
+        cold.name = "cpu_cold";
+        cold.scope = ExecutionDomainScope::SINGLE;
+        cold.owner_rank = 1;
+        cold.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        cold.participants = {
+            GlobalDeviceAddress{.hostname = same_node ? "n0" : "n1", .numa_node = 1, .device_type = DeviceType::CPU, .device_ordinal = 0},
+        };
+        plan->domains = {hot, cold};
+        plan->routed_tiers = {
+            RoutedExpertTier{.name = "tier_0", .domain = "gpu_hot", .priority = 0, .resolved_live_experts_per_layer = {2}},
+            RoutedExpertTier{.name = "tier_1", .domain = "cpu_cold", .priority = 1, .fallback = true, .resolved_live_experts_per_layer = {2}},
+        };
+        plan->placements = {
+            RoutedExpertLayerPlacement{.layer = 0, .routed_expert_tier = {0, 0, 1, 1}},
+        };
+        return plan;
+    };
+
+    auto run_case = [&](MoERebalanceRuntimeMode mode,
+                        bool same_node,
+                        int device_ordinal,
+                        int tp_device_idx) -> uint64_t {
+        const auto plan = make_mapped_plan(same_node);
+        const auto owner_map = std::make_shared<MoEExpertOwnerMap>(MoEExpertOwnerMap::build(*plan));
+        DecodeExpertHistogramConfig hist_config;
+        hist_config.num_layers = 1;
+        hist_config.num_experts = 4;
+        hist_config.top_k = 2;
+        hist_config.window_size = 16;
+        hist_config.placement_ownership = owner_map;
+        DecodeExpertHistogram histogram(hist_config);
+
+        auto authority = std::make_shared<MoEOverlayResidencyAuthority>(
+            MoEOverlayResidencyAuthority::Config{
+                .initial_plan = *plan,
+                .model_metadata = MoERoutedExpertModelMetadata{
+                    .num_layers = 1,
+                    .num_experts = 4,
+                    .d_model = 4,
+                    .routed_intermediate_size = 4,
+                    .shared_intermediate_size = 4,
+                    .has_shared_expert = true,
+                    .routed_quant_type = "F32",
+                    .shared_quant_type = "F32",
+                },
+                .maintenance_mode = mode,
+                .histogram = &histogram,
+                .perf_device = "CUDA/CPU",
+            });
+        auto mpi = std::make_shared<MockMPIContext>(/*rank=*/0, /*world_size=*/2);
+        mpi->set_topology(MockMPITopology::createSimple(
+            /*rank=*/0, /*world_size=*/2, /*ranks_per_node=*/same_node ? 2 : 1));
+
+        GraphConfig config = makeMoEConfig();
+        config.n_layers = 1;
+        config.total_n_layers = 1;
+        config.moe.num_experts = 4;
+        config.moe.top_k = 2;
+        config.tp_device_idx = tp_device_idx;
+        config.moe.rebalance_config.mode = mode;
+        config.moe.routed_expert_plan = plan;
+        config.moe.overlay_mpi_ctx = mpi;
+        config.moe.expert_overlay_residency_authority = authority;
+
+        TestableQwen35MoEGraph graph_builder(config, nullptr);
+        graph_builder.setDecodeHistogramForTesting(&histogram);
+
+        DeviceMoERuntimeTable table(
+            DeviceId::cuda(device_ordinal), /*num_layers=*/1, /*num_experts=*/4,
+            /*top_k=*/2, /*mirror_to_device=*/false);
+        auto *layer_state = table.deviceLayerState(0);
+        layer_state->decode_histogram[0] = 5;
+        layer_state->decode_histogram[2] = 3;
+        layer_state->decode_histogram[3] = 2;
+        int fake_stream = 0;
+        table.recordDecodeHistogramProducerStream(&fake_stream);
+
+        graph_builder.registerRuntimeTableHistogramSyncForTesting(
+            "cuda:" + std::to_string(device_ordinal), &table);
+        EXPECT_TRUE(histogram.syncRuntimeHistograms());
+        return histogram.activationCount(0, 0) + histogram.activationCount(0, 1) +
+               histogram.activationCount(0, 2) + histogram.activationCount(0, 3);
+    };
+
+    // Mapped Observe on continuation logical root drains exact counts once.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/true, 0, 0), 10u);
+    // TP sibling on the same mapped topology must NOT double-register.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/true, 1, 1), 0u);
+    // Dynamic mode must never attach a host runtime-table drain.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Dynamic, /*same_node=*/true, 0, 0), 0u);
+    // Cross-node host-boundary overlay already publishes via MoEExpertDispatchStage.
+    EXPECT_EQ(run_case(MoERebalanceRuntimeMode::Observe, /*same_node=*/false, 0, 0), 0u);
+}
+
 TEST(Test__Qwen35MoEGraph, RuntimeHistogramProducerPolicyIsSemanticNotPhysicalM)
 {
     EXPECT_EQ(
@@ -5618,11 +5734,8 @@ TEST(Test__Qwen35MoEGraph, RuntimeHistogramProducerPolicyIsSemanticNotPhysicalM)
         MoERuntimeHistogramProducerRole::NotProducer)
         << "Device-resident maintenance must not acquire a host drain";
 
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t decode_branch = source.find("if (total_tokens == 1 &&");
     ASSERT_NE(decode_branch, std::string::npos);
@@ -5709,11 +5822,8 @@ TEST(Test__Qwen35MoEGraph, RuntimeHistogramCollectionFollowsMaintenanceMode)
 
 TEST(Test__Qwen35MoEGraph, CurrentBatchLLEPPrefillCannotAliasDurableDecodeRuntime)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t identity_begin = source.find(
         "const MoERuntimeTableIdentity runtime_table_identity");
@@ -5764,11 +5874,8 @@ TEST(Test__Qwen35MoEGraph, CurrentBatchLLEPPrefillCannotAliasDurableDecodeRuntim
 TEST(Test__Qwen35MoEGraph,
      DurableOverlayPlacementSurvivesResetAndIsExcludedFromPrefixPayloads)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t reset_begin =
         source.find("void Qwen35MoEGraph::resetState(void *execution_stream)");
@@ -5824,11 +5931,8 @@ TEST(Test__Qwen35MoEGraph,
 
 TEST(Test__Qwen35MoEGraph, PhaseSplitMTPSidecarDisablesGroupedSharedExpertDecodeShortcut)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t shared_params =
         source.find("SharedExpertFFNStage::Params shared_params;");
@@ -5917,11 +6021,8 @@ TEST(Test__Qwen35MoEGraph, MTPSidecarUsesReplicatedDecodeBindingsForSharedExpert
 
 TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceApplyPiggybacksOnRouting)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
     std::string routing_stage_path = LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
     const std::string graph_suffix = "models/qwen35moe/Qwen35MoEGraph.cpp";
     const size_t graph_suffix_pos = routing_stage_path.find(graph_suffix);
@@ -6005,11 +6106,8 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceApplyPiggybacksOnRouting)
 
 TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceRejectsFixedPayloadArenas)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t selector = source.find("selectGraphRebalanceTransferMode");
     ASSERT_NE(selector, std::string::npos);
@@ -6050,11 +6148,8 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceRejectsFixedPayloadArenas)
 
 TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSkipsDecodeHistogramSideband)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t producer_mode =
         source.find("const bool producer_runs_in_maintenance_graph");
@@ -6078,11 +6173,8 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSkipsDecodeHistogramSid
 
 TEST(Test__Qwen35MoEGraph, GroupedMainVerifierCreatesDecodeMaintenanceBinding)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     EXPECT_NE(source.find("const bool grouped_main_verifier_layer"),
               std::string::npos)
@@ -6113,11 +6205,8 @@ TEST(Test__Qwen35MoEGraph, GroupedMainVerifierCreatesDecodeMaintenanceBinding)
  */
 TEST(Test__Qwen35MoEGraph, GroupedMainVerifierBindsStandardGpuRuntimeGrouping)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     EXPECT_NE(
         source.find(
@@ -6151,12 +6240,8 @@ TEST(Test__Qwen35MoEGraph, GroupedMainVerifierBindsStandardGpuRuntimeGrouping)
  */
 TEST(Test__Qwen35MoEGraph, CapturedOverlayRouteLedgerHasOneTypedProducerLifecycle)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open())
-        << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t lifecycle = source.find(
         "enum class CapturedOverlayRouteLedgerWorkload");
@@ -6203,12 +6288,8 @@ TEST(Test__Qwen35MoEGraph, CapturedOverlayRouteLedgerHasOneTypedProducerLifecycl
 TEST(Test__Qwen35MoEGraph,
      DistributedOverlayAuthorityPinsRouteEvidenceForEveryTransport)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open())
-        << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t transport_selection = source.find(
         "use_mapped_activation_parent =");
@@ -6218,7 +6299,7 @@ TEST(Test__Qwen35MoEGraph,
         transport_selection);
     ASSERT_NE(authority_binding, std::string::npos);
     const size_t follower_branch = source.find(
-        "else if (mapped_activation_topology &&",
+        "else if (!mapped_cuda_retained_m1 && mapped_activation_topology &&",
         authority_binding);
     ASSERT_NE(follower_branch, std::string::npos);
     const std::string authority_body = source.substr(
@@ -6250,11 +6331,8 @@ TEST(Test__Qwen35MoEGraph,
 
 TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSelectsDecodeBindingByRole)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t finder =
         source.find("Qwen35MoEGraph::findDeviceMoERebalanceMaintenanceBinding");
@@ -6336,11 +6414,8 @@ TEST(Test__Qwen35MoEGraph, DeviceSideRebalanceMaintenanceSelectsDecodeBindingByR
 TEST(Test__Qwen35MoEGraph,
      CurrentBatchLLEPEconomyPolicyIsIndependentOfDurableResidencyMaintenance)
 {
-    std::ifstream in(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
-    ASSERT_TRUE(in.is_open()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
-    const std::string source(
-        (std::istreambuf_iterator<char>(in)),
-        std::istreambuf_iterator<char>());
+    const std::string source = llaminar2::test_support::readSourceFileOrFamily(LLAMINAR_QWEN35_MOE_GRAPH_SOURCE);
+    ASSERT_FALSE(source.empty()) << "Unable to open " << LLAMINAR_QWEN35_MOE_GRAPH_SOURCE;
 
     const size_t config_builder = source.find("auto makeGraphRebalanceConfig =");
     ASSERT_NE(config_builder, std::string::npos);

@@ -178,6 +178,39 @@ namespace llaminar2
         }
 
         /**
+         * @brief Record an external timestamp start event inside an active native graph capture.
+         * @param idx Stage schedule index.
+         * @param gpu_ctx Exact device worker context owning the capturing stream.
+         * @param stream Exact non-null capturing stream.
+         * @return True when the external timestamp node was recorded (or index out of range).
+         */
+        bool recordCapturedStart(size_t idx, IWorkerGPUContext *gpu_ctx, void *stream)
+        {
+            if (idx < records_.size() && records_[idx].event_start)
+                return gpu_ctx->recordCapturedTimingEventChecked(records_[idx].event_start, stream);
+            return true;
+        }
+
+        /**
+         * @brief Record an external timestamp stop event inside an active native graph capture.
+         * @param idx Stage schedule index.
+         * @param gpu_ctx Exact device worker context owning the capturing stream.
+         * @param stream Exact non-null capturing stream.
+         * @return True when the external timestamp node was recorded.
+         */
+        bool recordCapturedStop(size_t idx, IWorkerGPUContext *gpu_ctx, void *stream)
+        {
+            if (idx < records_.size() && records_[idx].event_stop)
+            {
+                if (!gpu_ctx->recordCapturedTimingEventChecked(records_[idx].event_stop, stream))
+                    return false;
+                records_[idx].event_stream = stream;
+                records_[idx].valid = true;
+            }
+            return true;
+        }
+
+        /**
          * @brief Synchronize and collect all GPU event timings
          *
          * Syncs recorded stop events in schedule order, then queries elapsed
@@ -210,6 +243,23 @@ namespace llaminar2
             }
 
             // Query all elapsed times (CPU-only after sync, no GPU waits)
+            for (auto &rec : records_)
+            {
+                if (rec.valid && rec.event_start && rec.event_stop)
+                {
+                    rec.gpu_ms = gpu_ctx->eventElapsedTime(rec.event_start, rec.event_stop);
+                }
+            }
+        }
+
+        /**
+         * @brief Query elapsed times after the caller has already synchronized the terminal event.
+         * @param gpu_ctx Exact device worker context owning the recorded timing events.
+         */
+        void collectAlreadySynchronized(IWorkerGPUContext *gpu_ctx)
+        {
+            if (!hasValidRecords() || !gpu_ctx)
+                return;
             for (auto &rec : records_)
             {
                 if (rec.valid && rec.event_start && rec.event_stop)

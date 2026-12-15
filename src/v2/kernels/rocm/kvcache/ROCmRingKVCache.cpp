@@ -141,11 +141,13 @@ namespace llaminar2
         const hip_bfloat16 *const *, const hip_bfloat16 *const *,
         const int *, const int *, int, int, int, int, int, int, int,
         float, int, int, hipStream_t);
-    extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1(
+    extern "C" hipError_t hip_ring_gather_batched_converted_device_state_q8_1_hadamard(
         _Float16 *, _Float16 *,
         const Q8_1Block *const *, const Q8_1Block *const *,
         const int *, const int *, int, int, int, int, int, int, int,
-        float, int, int, hipStream_t);
+        float, int, int,
+        std::uint8_t, std::uint8_t, int,
+        hipStream_t);
 
     // Dynamic head append wrappers (graph-capturable)
     extern "C" void hip_ring_append_dynamic_fp32(
@@ -169,6 +171,27 @@ namespace llaminar2
     extern "C" bool hip_ring_append_converted_bf16(
         hip_bfloat16 *, hip_bfloat16 *, const void *, const void *, TensorType,
         const int *, const int *, int, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp32(
+        float *, float *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_fp16(
+        _Float16 *, _Float16 *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" bool hip_ring_append_converted_and_advance_m1_bf16(
+        hip_bfloat16 *, hip_bfloat16 *, const void *, const void *, TensorType,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp32(
+        float *, float *, const float *, const float *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_fp16(
+        _Float16 *, _Float16 *, const _Float16 *, const _Float16 *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_bf16(
+        hip_bfloat16 *, hip_bfloat16 *, const hip_bfloat16 *, const hip_bfloat16 *,
+        int *, int *, const int *, int, int, hipStream_t);
+    extern "C" void hip_ring_append_dynamic_and_advance_m1_q8_1(
+        Q8_1Block *, Q8_1Block *, const Q8_1Block *, const Q8_1Block *,
+        int *, int *, const int *, int, int, hipStream_t);
     extern "C" void hip_kv_sequence_state_advance(
         int *, int *, int, int, hipStream_t);
     extern "C" void hip_kv_sequence_state_advance_dynamic(
@@ -194,12 +217,15 @@ namespace llaminar2
         int count,
         hipStream_t stream);
 
-    extern "C" bool hip_convert_tensor_to_q8_1(
+    extern "C" bool hip_convert_tensor_to_q8_1_hadamard(
         const void *d_src,
         TensorType src_type,
         Q8_1Block *d_dst,
         int rows,
         int cols,
+        int head_dim,
+        std::uint8_t basis_raw,
+        int rotary_dim,
         hipStream_t stream);
 
     // =========================================================================
@@ -419,25 +445,34 @@ namespace llaminar2
             // --- Profiling: Q8_1 conversion kernels ---
             const auto conv_start = std::chrono::high_resolution_clock::now();
 
-            const bool k_ok = hip_convert_tensor_to_q8_1(
+            const auto hpol = this->q81HadamardPolicy();
+            const int head_dim = (hpol.head_dim > 0) ? hpol.head_dim : kv_dim;
+            const bool k_ok = hip_convert_tensor_to_q8_1_hadamard(
                 d_k,
                 K->native_type(),
                 d_k_q8,
                 num_tokens,
                 kv_dim,
+                head_dim,
+                static_cast<std::uint8_t>(hpol.k_basis),
+                hpol.rotary_dim,
                 stream);
-            const bool v_ok = hip_convert_tensor_to_q8_1(
+            const bool v_ok = hip_convert_tensor_to_q8_1_hadamard(
                 d_v,
                 V->native_type(),
                 d_v_q8,
                 num_tokens,
                 kv_dim,
+                head_dim,
+                static_cast<std::uint8_t>(hpol.v_basis),
+                0,
                 stream);
             if (!k_ok || !v_ok)
             {
                 LOG_ERROR("[IROCmRingKVCache::appendWithStream] GPU Q8_1 conversion failed");
                 return false;
             }
+            this->markQ81DataWritten();
 
             const auto conv_end = std::chrono::high_resolution_clock::now();
 
@@ -667,30 +702,18 @@ namespace llaminar2
                 "[ROCmRingKVCache] Failed to allocate canonical pooled KV storage");
         }
 
-        // Zero-initialize the entire pool
-        hipStream_t init_stream = static_cast<hipStream_t>(
-            GPUDeviceContextPool::instance().getAMDContext(device_id_).defaultStream());
-        const hipError_t memset_status =
-            init_stream
-                ? hipMemsetAsync(pool_base_, 0, pool_size_, init_stream)
-                : hipErrorInvalidResourceHandle;
-        const hipError_t sync_status =
-            memset_status == hipSuccess
-                ? hipStreamSynchronize(init_stream)
-                : memset_status;
-        if (memset_status != hipSuccess || sync_status != hipSuccess)
-        {
-            backend->free(pool_base_, device_id_);
-            pool_base_ = nullptr;
-            pool_size_ = 0;
-            throw std::runtime_error(
-                "[ROCmRingKVCache] Failed to initialize canonical pooled KV storage");
-        }
+        // Track 6 K4b: Cursor-bounded fresh-ring zero-init elimination (-6 GiB dead writes at 262K).
+        // Canonical device head/count metadata (d_head_params_, d_count_params_) is zero-initialized
+        // and synchronized in allocateDeviceParams(), and every production reader (ROCmFlashAttention,
+        // ROCmQwenSparseAttention, linearize_to, get_kv_for_attention, gather_kv_batched, and
+        // exportLogicalBlock) bounds reads strictly to [0, cached_tokens). Unwritten physical ring
+        // tail slots are therefore never read, so zeroing the multi-GiB KV slab on allocation is dead
+        // work and an unnecessary blocking host sync.
 
         LOG_DEBUG("[ROCmRingKVCache] Pooled KV cache: one backend allocation for "
                   << total_entries << " entries × 2 buffers = "
                   << (pool_size_ / (1024 * 1024)) << " MB (replaced "
-                  << (total_entries * 2) << " individual hipMalloc calls)");
+                  << (total_entries * 2) << " individual hipMalloc calls; cursor-bounded, zero-init elided)");
     }
 
     template <ActivationPrecision Precision>
@@ -975,13 +998,47 @@ namespace llaminar2
                          << " d_append_count=" << static_cast<const void *>(d_append_count)
                          << " stream=" << static_cast<void *>(stream));
             }
-            launch_append_kernel_dynamic(entry, d_k, d_v,
-                                         &d_head_params_[idx], d_append_count,
-                                         num_tokens, stream);
-            hip_kv_sequence_state_advance_dynamic(
-                &d_head_params_[idx], &d_count_params_[idx],
-                d_append_count,
-                num_tokens, max_seq_len_, stream);
+            if (num_tokens == 1 && kv_storage_dim_ <= 8192)
+            {
+                if constexpr (Precision == ActivationPrecision::FP32)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_fp32(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::FP16)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_fp16(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::BF16)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_bf16(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+                else if constexpr (Precision == ActivationPrecision::Q8_1)
+                {
+                    hip_ring_append_dynamic_and_advance_m1_q8_1(
+                        entry.d_K, entry.d_V, d_k, d_v,
+                        &d_head_params_[idx], &d_count_params_[idx],
+                        d_append_count, max_seq_len_, kv_storage_dim_, stream);
+                }
+            }
+            else
+            {
+                launch_append_kernel_dynamic(entry, d_k, d_v,
+                                             &d_head_params_[idx], d_append_count,
+                                             num_tokens, stream);
+                hip_kv_sequence_state_advance_dynamic(
+                    &d_head_params_[idx], &d_count_params_[idx],
+                    d_append_count,
+                    num_tokens, max_seq_len_, stream);
+            }
         }
 
         return true;
@@ -1124,16 +1181,22 @@ namespace llaminar2
                 if (!ensureConvScratch(std::max(q8_bytes(k_convert_rows, k_convert_cols),
                                                 q8_bytes(v_convert_rows, v_convert_cols))))
                     return false;
-                if (!hip_convert_tensor_to_q8_1(d_k_src, K->native_type(),
-                                                static_cast<Q8_1Block *>(conv_scratch_k_),
-                                                k_convert_rows, k_convert_cols, stream) ||
-                    !hip_convert_tensor_to_q8_1(d_v_src, V->native_type(),
-                                                static_cast<Q8_1Block *>(conv_scratch_v_),
-                                                v_convert_rows, v_convert_cols, stream))
+                const auto hpol = this->q81HadamardPolicy();
+                if (!hip_convert_tensor_to_q8_1_hadamard(
+                        d_k_src, K->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_k_),
+                        k_convert_rows, k_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream) ||
+                    !hip_convert_tensor_to_q8_1_hadamard(
+                        d_v_src, V->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_v_),
+                        v_convert_rows, v_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.v_basis), 0, stream))
                 {
                     LOG_ERROR("[ROCmRingKVCache] Q8_1 verifier append conversion failed");
                     return false;
                 }
+                this->markQ81DataWritten();
                 typed_k = static_cast<const DataT *>(conv_scratch_k_);
                 typed_v = static_cast<const DataT *>(conv_scratch_v_);
             }
@@ -1279,9 +1342,44 @@ namespace llaminar2
                 LOG_ERROR("[ROCmRingKVCache::appendConvertedWithStream] Canonical device sequence state is unavailable");
                 return false;
             }
-            const int *d_head = &d_head_params_[idx];
             const int *d_append_count =
                 deviceDynamicAppendCountPtr(layer, seq_idx);
+            if constexpr (Precision != ActivationPrecision::Q8_1)
+            {
+                if (num_tokens == 1 && kv_dim_ <= 8192)
+                {
+                    bool fused_ok = false;
+                    if constexpr (Precision == ActivationPrecision::FP32)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_fp32(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    else if constexpr (Precision == ActivationPrecision::FP16)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_fp16(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    else if constexpr (Precision == ActivationPrecision::BF16)
+                    {
+                        fused_ok = hip_ring_append_converted_and_advance_m1_bf16(
+                            entry.d_K, entry.d_V, d_k_src, d_v_src, src_type,
+                            &d_head_params_[idx], &d_count_params_[idx],
+                            d_append_count, max_seq_len_, kv_dim_, stream);
+                    }
+                    if (!fused_ok)
+                    {
+                        LOG_ERROR("[ROCmRingKVCache::appendConvertedWithStream] Fused M=1 converted append+advance launch failed");
+                        return false;
+                    }
+                    return true;
+                }
+            }
+
+            const int *d_head = &d_head_params_[idx];
 
             bool launch_ok = false;
             if constexpr (Precision == ActivationPrecision::FP32)
@@ -2106,11 +2204,6 @@ namespace llaminar2
         if (physical_capacity)
             *physical_capacity = 0;
 
-        if constexpr (Precision == ActivationPrecision::Q8_1)
-        {
-            return false;
-        }
-        else
         {
             if (layer < 0 || layer >= n_layers_ || seq_idx < 0 ||
                 seq_idx >= batch_size_ || max_seq_len_ <= 0 ||
@@ -2142,15 +2235,20 @@ namespace llaminar2
                     return TensorType::FP16;
                 if constexpr (Precision == ActivationPrecision::BF16)
                     return TensorType::BF16;
+                if constexpr (Precision == ActivationPrecision::Q8_1)
+                    return TensorType::Q8_1;
                 return TensorType::FP32;
             }();
+            const std::size_t view_cols = (Precision == ActivationPrecision::Q8_1)
+                                              ? static_cast<std::size_t>(kv_storage_dim_)
+                                              : static_cast<std::size_t>(kv_dim_);
             auto &views = device_ring_views_[layer][seq_idx];
             if (!views[0])
             {
                 views[0] = std::make_unique<GpuTensorView>(
                     entry.d_K,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::rocm(device_id_));
             }
@@ -2159,7 +2257,7 @@ namespace llaminar2
                 views[1] = std::make_unique<GpuTensorView>(
                     entry.d_V,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::rocm(device_id_));
             }
@@ -2203,6 +2301,22 @@ namespace llaminar2
             .head_stride_bytes=head_bytes,.codec=codec};
         auto value = key;
         value.data = entry.d_V;
+        if constexpr (Precision == ActivationPrecision::Q8_1)
+        {
+            this->configureQ81KeyCachePolicy(policy);
+            const auto hpol = this->q81HadamardPolicy();
+            const int read_rotary_dim = kv_hadamard::resolveRotaryDim(head_dim_, policy.partial_rotary_factor);
+            if (!kv_hadamard::isCompatibleDirectKeyReadBasis(
+                    hpol.k_basis, policy.transformsOnRead(), head_dim_, read_rotary_dim))
+            {
+                throw std::logic_error(
+                    "ROCmRingKVCache<Q8_1>: incompatible Q8_1 Hadamard key basis for direct QSA read");
+            }
+            key.q81_hadamard_basis = hpol.k_basis;
+            key.q81_hadamard_rotary_dim = hpol.rotary_dim;
+            value.q81_hadamard_basis = hpol.v_basis;
+            value.q81_hadamard_rotary_dim = 0;
+        }
         return {.keys=key,.values=value,.addressing=qwen4exp::QwenSparseKVAddressing::RowParameters,
                 .row_parameters=rows,.key_policy=policy};
     }
@@ -2229,14 +2343,17 @@ namespace llaminar2
         }();
         if (request.kind == DeviceReadStorageKind::NativeRing)
         {
-            if (Precision == ActivationPrecision::Q8_1 || request.request_count != 1)
+            if (request.request_count != 1)
                 return std::nullopt;
             const auto &entry = entries_[request.layer][request.first_sequence];
             if (!entry.d_K || !entry.d_V)
                 return std::nullopt;
+            const size_t ring_cols = (Precision == ActivationPrecision::Q8_1)
+                                         ? static_cast<size_t>(kv_storage_dim_)
+                                         : static_cast<size_t>(kv_dim_);
             return DeviceReadStorage{
                 entry.d_K, entry.d_V, static_cast<size_t>(max_seq_len_),
-                static_cast<size_t>(kv_dim_), native_type, DeviceId::rocm(device_id_)};
+                ring_cols, native_type, DeviceId::rocm(device_id_)};
         }
 
         // Reading metadata must not call ensureConvScratch(): that is the
@@ -2524,13 +2641,18 @@ namespace llaminar2
         }
         else if constexpr (Precision == ActivationPrecision::Q8_1)
         {
-            status = hip_ring_gather_batched_converted_device_state_q8_1(
+            const auto hpol = this->q81HadamardPolicy();
+            status = hip_ring_gather_batched_converted_device_state_q8_1_hadamard(
                 k_output, v_output,
                 const_cast<const Q8_1Block *const *>(d_batched_k_entry_table_),
                 const_cast<const Q8_1Block *const *>(d_batched_v_entry_table_),
                 d_head_params_, d_count_params_, entry_offset, request_count,
                 max_seq_len_, max_seq_len_, kv_dim_, local_n_kv_heads_, head_dim_,
-                read.rope_theta, read.position_start, effective_rope_dim, stream);
+                read.rope_theta, read.position_start, effective_rope_dim,
+                static_cast<std::uint8_t>(hpol.k_basis),
+                static_cast<std::uint8_t>(hpol.v_basis),
+                hpol.rotary_dim,
+                stream);
         }
         if (status != hipSuccess)
         {

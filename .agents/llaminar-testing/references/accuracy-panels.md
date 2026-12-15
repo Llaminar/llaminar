@@ -128,10 +128,12 @@ scorer, topology inventory or private acceptance runner. Add focused regressions
 for row alignment, scoring, reset, source identity and full-stage replay as part
 of that migration, then run the migrated panel.
 
-The older dense/MoE canaries in `scripts/ci/model_kld_canary.py` remain separate
-from the RC panel adapter. Convert any unmigrated test before running it under
-this policy; do not label legacy results as panel coverage. Broad diagnostic
-coverage does not add blessed release cells. A skill edit does not change
-executable registrations or grant a CI/image certificate. Keep
-large corpus payloads in the optional `Llaminar/corpora` repository and use the
+The obsolete legacy single-prompt dense/MoE `kld-canary`
+(`scripts/ci/model_kld_canary.py`, `scripts/ci/approved_model_kld_corpus.json`)
+has been retired; the multi-prompt frozen-history PyTorch/HF KLD panel is the
+sole golden accuracy reference. Convert any unmigrated test before running it
+under this policy; do not label legacy results as panel coverage. Broad
+diagnostic coverage does not add blessed release cells. A skill edit does not
+change executable registrations or grant a CI/image certificate. Keep large
+corpus payloads in the optional `Llaminar/corpora` repository and use the
 existing typed matrix for backend/topology coverage.

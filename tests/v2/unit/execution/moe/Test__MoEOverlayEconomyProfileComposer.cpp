@@ -10,6 +10,7 @@
 
 #include "execution/moe/MoEOverlayEconomyProfileComposer.h"
 #include "execution/moe/MoEOverlayEconomyCalibrationPlanner.h"
+#include "execution/moe/MoEOverlayResidencyAuthority.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <gtest/gtest.h>
@@ -1037,6 +1038,138 @@ namespace llaminar2::test
             }
             const auto foreign = ExpertHistogramProductionTopology::uniform(2, kAllExpertHistogramProductionSources, first + 1);
             EXPECT_THROW((void)MoEOverlayEconomyProfileComposer::normalizeEquivalentServiceTotals(totals, foreign, catalog), std::invalid_argument);
+        }
+    }
+
+    /** @brief A 100% continuation-tier predictor layer with frozen zero remote quota skips remote calibration/service cleanly. */
+    TEST(MoEOverlayEconomyProfileComposer, PinnedFullTier0PredictorLayerSkipsZeroQuotaRemoteMigrationAndService)
+    {
+        // Note: arbitraryPriorityPlan() puts external coverage_zeta at tier 0 (participant 0)
+        // and continuation_alpha at tier 1 (participants 1, 2), num_experts = 6.
+        auto plan = arbitraryPriorityPlan();
+        plan.routed_tiers[0].resolved_live_experts_per_layer = {2, 0};
+        plan.routed_tiers[1].resolved_live_experts_per_layer = {4, 6};
+        plan.routed_tiers[1].max_experts_per_layer = 6;
+        plan.placements[1].routed_expert_tier = {1, 1, 1, 1, 1, 1};
+        EXPECT_TRUE(plan.tierHasFrozenResidencyForLayer(0, 0));
+        EXPECT_TRUE(plan.tierHasFrozenResidencyForLayer(1, 0));
+        EXPECT_FALSE(plan.tierHasFrozenResidencyForLayer(0, 1));
+        EXPECT_TRUE(plan.tierHasFrozenResidencyForLayer(1, 1));
+        EXPECT_TRUE(plan.layerHasExternalTierResidency(0));
+        EXPECT_FALSE(plan.layerHasExternalTierResidency(1));
+
+        const auto owners = MoEExpertOwnerMap::build(plan);
+        auto snapshot = std::make_shared<MoEOverlayResidencySnapshot>();
+        snapshot->epoch = 1;
+        snapshot->placement_plan = std::make_shared<MoERoutedExpertPlacementPlan>(plan);
+        snapshot->owner_map = owners;
+        snapshot->layered_ownership = owners.layeredOwnership(2, 6, 0);
+        ASSERT_TRUE(snapshot->valid());
+
+        MoEOverlayEconomyCalibrationPlanner planner({
+            .live_snapshot = snapshot,
+            .complete_expert_bytes_per_layer = {4096u, 4096u},
+            .calibration_layers = {0, 1},
+        });
+        const auto coords = planner.requiredTargetCoordinates();
+        ASSERT_FALSE(coords.empty());
+        for (const auto &coord : coords)
+        {
+            if (coord.layer == 1)
+            {
+                // External tier 0 (participant 0) is frozen-zero on layer 1: only intra-tier-1 pairs exist.
+                EXPECT_NE(coord.source_target.word(), 0);
+                EXPECT_NE(coord.destination_target.word(), 0);
+            }
+        }
+
+        auto measurements = completeMeasurements();
+        for (auto &row : measurements.participant_service)
+        {
+            const auto *p = owners.participantForId(row.participant_id);
+            ASSERT_NE(p, nullptr);
+            if (row.layer == 1 && p->tier_idx == 0)
+            {
+                row.nanoseconds_per_activation = {0, 0, 0};
+                row.sample_count = {0, 0, 0};
+            }
+        }
+        std::erase_if(
+            measurements.directed_migration,
+            [](const MoEOverlayParticipantLayerMigrationCost &row)
+            {
+                return row.layer == 1 &&
+                       (row.source_participant == 0 ||
+                        row.destination_participant == 0);
+            });
+
+        const auto profiles = MoEOverlayEconomyProfileComposer::compose(
+            plan, metadata(), owners, std::move(measurements), {});
+        ASSERT_TRUE(profiles.valid());
+        EXPECT_EQ(profiles.service->costs.size(), 4u);
+        for (const auto &row : profiles.migration->costs)
+        {
+            if (row.coordinate.layer == 1)
+            {
+                EXPECT_NE(row.coordinate.source_target.word(), 0);
+                EXPECT_NE(row.coordinate.destination_target.word(), 0);
+            }
+        }
+
+        // Verify host-side MoEOverlayResidencyAuthority also certifies the
+        // composed profiles with a frozen-zero remote tier on layer 1.
+        DecodeExpertHistogramConfig histogram_config;
+        histogram_config.num_layers = metadata().num_layers;
+        histogram_config.num_experts = metadata().num_experts;
+        histogram_config.top_k = 1;
+        histogram_config.window_size = 16;
+        histogram_config.sockets = {
+            DeviceId::cpu(),
+            DeviceId::cuda(0),
+            DeviceId::cuda(1)};
+        histogram_config.ownership = owners.layeredOwnership(
+            metadata().num_layers, metadata().num_experts, 0);
+        DecodeExpertHistogram histogram(histogram_config);
+        EXPECT_NO_THROW({
+            MoEOverlayResidencyAuthority authority(
+                MoEOverlayResidencyAuthority::Config{
+                    .initial_plan = plan,
+                    .model_metadata = metadata(),
+                    .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                    .histogram = &histogram,
+                    .phase_service_profile = profiles.service,
+                    .migration_cost_profile = profiles.migration,
+                    .migration_economy_policy = profiles.policy,
+                    .perf_device = "test_pinned_predictor",
+                });
+            EXPECT_TRUE(authority.hasEconomyCertification());
+        });
+
+        // Also test single-target continuation tier on layer 1 -> ZERO migration coordinates on layer 1!
+        auto single_cont = plan;
+        single_cont.domains[1].participants = {GlobalDeviceAddress::cuda(0, 0)};
+        single_cont.domains[1].scope = ExecutionDomainScope::SINGLE;
+        single_cont.domains[1].world_ranks = {0};
+        single_cont.domains[1].owner_rank = 0;
+        const auto single_owners = MoEExpertOwnerMap::build(single_cont);
+        auto single_snap = std::make_shared<MoEOverlayResidencySnapshot>();
+        single_snap->epoch = 1;
+        single_snap->placement_plan =
+            std::make_shared<MoERoutedExpertPlacementPlan>(single_cont);
+        single_snap->owner_map = single_owners;
+        single_snap->layered_ownership = single_owners.layeredOwnership(2, 6, 0);
+        ASSERT_TRUE(single_snap->valid());
+        MoEOverlayEconomyCalibrationPlanner single_planner({
+            .live_snapshot = single_snap,
+            .complete_expert_bytes_per_layer = {4096u, 4096u},
+            .calibration_layers = {0, 1},
+        });
+        const auto single_coords = single_planner.requiredTargetCoordinates();
+        ASSERT_FALSE(single_coords.empty());
+        for (const auto &coord : single_coords)
+        {
+            EXPECT_EQ(coord.layer, 0)
+                << "Single-target 100% tier-0 predictor layer 1 must emit zero migration coordinates";
         }
     }
 } // namespace llaminar2::test

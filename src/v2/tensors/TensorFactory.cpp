@@ -306,6 +306,8 @@ namespace llaminar2
             return std::make_unique<IQ1_MTensor>(shape, raw_data);
         case TensorType::MXFP4:
             return std::make_unique<MXFP4Tensor>(shape, raw_data);
+        case TensorType::Q2_0:
+            return std::make_unique<Q2_0Tensor>(shape, raw_data);
         default:
             LOG_ERROR("TensorFactory::createQuantized: unsupported type " << static_cast<int>(type));
             std::ostringstream oss;
@@ -376,6 +378,8 @@ namespace llaminar2
             return std::make_unique<IQ1_MTensor>(shape, std::move(raw_data),original_allocator);
         case TensorType::MXFP4:
             return std::make_unique<MXFP4Tensor>(shape, std::move(raw_data), original_allocator);
+        case TensorType::Q2_0:
+            return std::make_unique<Q2_0Tensor>(shape, std::move(raw_data),original_allocator);
         default:
             throw std::runtime_error(
                 "TensorFactory::createQuantizedOwned: unsupported type " +
@@ -456,6 +460,8 @@ namespace llaminar2
             return std::make_unique<IQ1_MTensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
         case TensorType::MXFP4:
             return std::make_unique<MXFP4Tensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
+        case TensorType::Q2_0:
+            return std::make_unique<Q2_0Tensor>(shape, mmap_data, byte_size, std::move(mmap_lifetime_owner));
         default:
             LOG_ERROR("TensorFactory::createQuantizedZeroCopy: unsupported type " << static_cast<int>(type));
             std::ostringstream oss;

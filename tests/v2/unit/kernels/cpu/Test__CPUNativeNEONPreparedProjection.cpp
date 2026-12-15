@@ -139,6 +139,11 @@ int sourceInteger(const CPUNativeQuantisedWeightView &packed, int column, int bl
         const int value = (grid >> (8 * (k % 4))) & 255;
         return signs & (1 << (k % 8)) ? -value : value;
     }
+    if (packed.codebook_id == kNativeQuantisedQ2_0Codebook)
+    {
+        const int byte = unit[(k / 16) * 256 + local * 4 + (k / 4) % 4];
+        return ((byte >> (2 * (k % 4))) & 3) - 1;
+    }
     const int raw = unit[((k % 16) / 4) * 256 + local * 4 + k % 4];
     const int nibble = k < 16 ? raw & 15 : raw >> 4;
     if (packed.usesCompactMultiScale() && packed.codebook_id == 7)

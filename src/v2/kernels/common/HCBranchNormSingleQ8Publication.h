@@ -32,7 +32,7 @@ class Qwen4ExpPrimitiveStage;
 /** @brief Cold checked original operands, banks and exact submission provenance. */
 class HCBranchNormSingleQ8Publication final {
  enum class Submission {None,Eager,Capture};
- DeviceId device_;int hidden_;float epsilon_;
+ DeviceId device_;int hidden_;float epsilon_;int rows_=1;const int* liveRows_=nullptr;
  std::array<const TensorBase*,4> tensors_;
  DeviceWorkspaceManager* workspace_=nullptr;
  std::uint64_t workspaceId_=0,generation_=0;
@@ -49,15 +49,18 @@ class HCBranchNormSingleQ8Publication final {
    throw std::logic_error("HC norm SingleQ8 lost its canonical FP32 root declaration");
  }
 public:
- /** @brief Declare one original ordinary M1 norm before workspace admission. */
+ /** @brief Declare one original ordinary norm (rows >= 1) before workspace admission. */
  HCBranchNormSingleQ8Publication(DeviceId device,int hidden,float epsilon,const TensorBase& input,
-     const TensorBase& gain,const TensorBase& normalized,const TensorBase& down)
-  :device_(device),hidden_(hidden),epsilon_(epsilon),tensors_{&input,&gain,&normalized,&down} {
-  if(!device.is_gpu()||hidden<=0||hidden%32||hidden>INT_MAX/4||!std::isfinite(epsilon)||epsilon<=0||
+     const TensorBase& gain,const TensorBase& normalized,const TensorBase& down,
+     int rows=1,const int* liveRows=nullptr)
+  :device_(device),hidden_(hidden),epsilon_(epsilon),rows_(rows),liveRows_(liveRows),
+   tensors_{&input,&gain,&normalized,&down} {
+  if(!device.is_gpu()||rows<=0||hidden<=0||hidden%32||hidden>INT_MAX/4||!std::isfinite(epsilon)||epsilon<=0||
      &input==&normalized||&gain==&normalized||&input==&gain||
      &down==&input||&down==&gain||&down==&normalized||down.isMapped()||!down.numel()||
-     input.numel()<std::size_t(4)*hidden||gain.numel()<std::size_t(4)*hidden||normalized.numel()<std::size_t(4)*hidden)
-   throw std::invalid_argument("HC norm SingleQ8 requires distinct original GPU M1 FP32 branches and complete K32 gains");
+     input.numel()<static_cast<std::size_t>(rows)*4*hidden||gain.numel()<std::size_t(4)*hidden||
+     normalized.numel()<static_cast<std::size_t>(rows)*4*hidden)
+   throw std::invalid_argument("HC norm SingleQ8 requires distinct original GPU FP32 branches and complete K32 gains");
   declarations();
  }
  /** @brief Bind the existing consumer owner; no memory is allocated or rebound. */
@@ -85,7 +88,8 @@ public:
   const std::array<const char*,4> names{GemmWorkspaceBuffers::QUANT_A,GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,
    device_.is_rocm()?GemmWorkspaceBuffers::SCALES_A:GemmWorkspaceBuffers::GEMV_KPAR_PARTIALS,
    device_.is_rocm()?GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL:GemmWorkspaceBuffers::ACC_INT32};
-  const std::array<std::size_t,4> needed{std::size_t(4)*hidden_,std::size_t(4)*hidden_/32*sizeof(float),sizeof(float),sizeof(float)};
+  const auto totalValues=static_cast<std::size_t>(rows_)*4*hidden_;
+  const std::array<std::size_t,4> needed{totalValues,totalValues/32*sizeof(float),sizeof(float),sizeof(float)};
   std::array<std::shared_ptr<const WorkspaceBufferLease>,4> banks;
   for(std::size_t i=0;i<names.size();++i) {
    if(!workspace_->getBuffer(names[i])||workspace_->getBufferSize(names[i])<needed[i])
@@ -97,7 +101,8 @@ public:
    Q8ResidualStorageSpan{tensors_[3]->gpu_data_ptr(),tensors_[3]->size_bytes(),4},
    Q8ResidualStorageSpan{banks[device_.is_rocm()?3:2]->data(),banks[device_.is_rocm()?3:2]->sizeBytes(),4}};
   const std::array reads{Q8ResidualStorageSpan{tensors_[0]->gpu_data_ptr(),tensors_[0]->size_bytes(),4},
-   Q8ResidualStorageSpan{tensors_[1]->gpu_data_ptr(),tensors_[1]->size_bytes(),4}};
+   Q8ResidualStorageSpan{tensors_[1]->gpu_data_ptr(),tensors_[1]->size_bytes(),4},
+   Q8ResidualStorageSpan{liveRows_,liveRows_?sizeof(int):0,alignof(int)}};
   validateQ8ResidualStorage(writes,reads);
   for(std::size_t i=0;i<tensors_.size();++i){pointers_[i]=tensors_[i]->gpu_data_ptr();bytes_[i]=tensors_[i]->size_bytes();}
   operands_=std::move(operands);shapes_=std::move(shapes);banks_=std::move(banks);
@@ -126,9 +131,10 @@ public:
  }
  /** @brief Authenticate producer declarations as well as the exact prepared bindings. */
  void requireProducer(const TensorBase& input,const TensorBase& gain,const TensorBase& normalized,
-     int hidden,float epsilon,void* stream)const {
+     int hidden,float epsilon,void* stream,int rows=1,const int* liveRows=nullptr)const {
   if(pending_!=Submission::None)throw std::logic_error("HC norm SingleQ8 prior original consumer was not submitted");
   if(&input!=tensors_[0]||&gain!=tensors_[1]||&normalized!=tensors_[2]||hidden!=hidden_||
+     rows!=rows_||liveRows!=liveRows_||
      std::bit_cast<std::uint32_t>(epsilon)!=std::bit_cast<std::uint32_t>(epsilon_))
    throw std::logic_error("HC norm SingleQ8 producer declaration changed");
   validate(stream);
@@ -165,8 +171,16 @@ public:
  std::int8_t* codes()const {if(!prepared())throw std::logic_error("HC norm SingleQ8 codes were not prepared");return static_cast<std::int8_t*>(banks_[0]->data());}
  /** @return Original FP32 scale bank. */
  float* scales()const {if(!prepared())throw std::logic_error("HC norm SingleQ8 scales were not prepared");return static_cast<float*>(banks_[1]->data());}
+ /** @return Original disjoint scatter-partial scratch bank (ROCM_SCATTER_PARTIAL on ROCm). */
+ float* scatterScratch()const {if(!prepared())throw std::logic_error("HC norm SingleQ8 scatter scratch was not prepared");return static_cast<float*>(banks_[3]->data());}
+ /** @return Byte size of the leased scatter-partial scratch bank. */
+ std::size_t scatterScratchBytes()const {if(!prepared())throw std::logic_error("HC norm SingleQ8 scatter scratch was not prepared");return banks_[3]->sizeBytes();}
  /** @return Original complete normalized width. */
  int width()const{return 4*hidden_;}
+ /** @return Admitted physical rows. */
+ int rows()const{return rows_;}
+ /** @return Optional device-owned live row pointer. */
+ const int* liveRows()const{return liveRows_;}
  /** @return Original participant. */
  DeviceId device()const{return device_;}
 };

@@ -12,7 +12,10 @@
 
 #include "planning/OrchestrationCandidateAdmission.h"
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -82,6 +85,40 @@ namespace llaminar2
         OrchestrationSelectionCounts counts_;
     };
 
+    /** @brief Exact rational relative frontier band delta = num / den (Track 87). */
+    struct PlanningFrontierBandPolicy
+    {
+        std::uint64_t num = 2;   ///< Default delta = 2/199 (recovers exact optimum under +/-0.5% jitter).
+        std::uint64_t den = 199; ///< Positive denominator; num == 0 recovers exact minimum selection.
+    };
+
+    /** @brief Abstract record for permutation-invariant two-pass frontier selection (Track 87). */
+    struct PlanningFrontierRecord
+    {
+        std::size_t canonical_id = 0;
+        double estimate = 0.0;
+        double lower_bound = 0.0;
+        double upper_bound = 0.0;
+        std::int64_t quality_key = 0;
+    };
+
+    /**
+     * @brief Permutation-invariant two-pass relative frontier selector F_delta (Track 87).
+     * @return Canonical ID of the unique maximal `(quality_key, -estimate, -canonical_id)` finalist
+     *         with `den * estimate <= (den + num) * min(estimate)`, or std::nullopt if empty.
+     */
+    std::optional<std::size_t> planningSelectRelativeFrontier(
+        std::span<const PlanningFrontierRecord> rows,
+        PlanningFrontierBandPolicy band = {});
+
+    /**
+     * @brief Permutation-invariant two-pass covering-interval frontier selector F_int (Track 87).
+     * @return Canonical ID of the unique maximal `(quality_key, -estimate, -canonical_id)` finalist
+     *         with `lower_bound <= min(upper_bound)`, or std::nullopt if empty.
+     */
+    std::optional<std::size_t> planningSelectIntervalFrontier(
+        std::span<const PlanningFrontierRecord> rows);
+
     /** @brief Shared automatic-selection algorithm, independent of command and MPI lifecycle. */
     class AutomaticOrchestrationPlanner final
     {
@@ -93,35 +130,33 @@ namespace llaminar2
         using CapacityRejected = std::function<void(OrchestrationStrategy, std::string_view)>;
 
         /**
-         * @brief Minimize complete request latency across the existing candidate catalog.
-         * @param request Valid automatic intent; the caller's configuration is not mutated.
-         * @param source One retained metadata-only model owner for the complete search.
-         * @param inventory Canonical discovery observation, not another hardware query.
-         * @param memory Exact production capture/upload admission policy.
-         * @param workload Explicit objective geometry; must fit the request context.
-         * @param evaluate Required cost authority; missing/failed estimates are fatal.
-         * @param rejected Optional observer of rejected physical admissions.
-         * @return The fastest estimated admitted candidate and complete search counts.
-         * @throws PhysicalMemoryCapacityExhausted if every proposed candidate exhausts capacity.
-         * @throws std::invalid_argument for malformed intent, workload or cost evidence.
-         *
-         * Only typed physical exhaustion permits a rejected candidate. Compiler,
-         * backend and evaluator defects propagate; they cannot silently turn into
-         * a CPU/serial/different-topology execution. Hints break exact cost ties
-         * only, then fewer distinct compute endpoints win (single-device before
-         * multi-device); the complete serialized apply configuration breaks any
-         * remaining tie independently of enumeration order. Endpoint count never
-         * overrides a lower request cost or substitutes for measured link costs.
-         * No candidate model is loaded.
-         * CPU admission uses bounded batches of the actual OpenMP team, with
-         * worker-local pure source preparation and quote scopes. Evaluation and
-         * rejection callbacks run serially on the original caller in proposal
-         * order inside that team; they must not reenter automatic planning.
+         * @brief Minimize complete request latency using the Track 87 permutation-invariant relative frontier F_delta.
          */
         static SelectedAutomaticOrchestration select(const OrchestrationConfig &request,
             const PlanningModelSource &source, const ClusterInventory &inventory,
             const OrchestrationCandidateMemoryPolicy &memory,
             const OrchestrationPlanningWorkload &workload, const Evaluate &evaluate,
             const CapacityRejected &rejected = {});
+
+        /**
+         * @brief Minimize complete request latency with an explicit rational relative frontier tolerance F_delta.
+         */
+        static SelectedAutomaticOrchestration selectWithFrontierTolerance(
+            const OrchestrationConfig &request,
+            const PlanningModelSource &source, const ClusterInventory &inventory,
+            const OrchestrationCandidateMemoryPolicy &memory,
+            const OrchestrationPlanningWorkload &workload, const Evaluate &evaluate,
+            PlanningFrontierBandPolicy band,
+            const CapacityRejected &rejected = {});
+
+    private:
+        /**
+         * @brief Shared implementation under the exempted planning-time OpenMP fork site `select`.
+         */
+        static SelectedAutomaticOrchestration select(const OrchestrationConfig &request,
+            const PlanningModelSource &source, const ClusterInventory &inventory,
+            const OrchestrationCandidateMemoryPolicy &memory,
+            const OrchestrationPlanningWorkload &workload, const Evaluate &evaluate,
+            PlanningFrontierBandPolicy band, const CapacityRejected &rejected);
     };
 }

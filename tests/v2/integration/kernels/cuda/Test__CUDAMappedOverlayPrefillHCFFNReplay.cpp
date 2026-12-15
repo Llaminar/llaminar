@@ -1,0 +1,2340 @@
+/**
+ * @file Test__CUDAMappedOverlayPrefillHCFFNReplay.cpp
+ * @brief Captured CUDA replay proof for TieredOverlay O(1)-in-Lanes Region-1 & Region-2 megakernels.
+ *
+ * Exercises the real production CUDA TieredOverlay megakernels inside real captured CUDA graphs
+ * on explicit `cudaStreamNonBlocking` streams (`cudaGraphGetNodes` node-count proofs + reset replay):
+ *  1. `Region1RouteSlotPublicationAndRuntimeLedgerReplay`:
+ *     - Drives real `makeGpuPreparedGemm` + `exportNativeQuantisedMatrixDesc` +
+ *       `prepareCUDARetainedPrefillHCFFN` + `launchCUDARetainedPrefillHCFFN` with
+ *       `mapped_overlay::Region1OverlayBinding` (`publish_runtime_route_ledger = 1`, both
+ *       `preweight_route_slots = 1` and `preweight_route_slots = 0`), partial `local_compute_mask`,
+ *       and padded `live_rows < row_capacity` (`64 -> 19`) plus `trimmed_terminal_m1` (`1 -> 1`)
+ *       across specialized (`ShardIQ2`: `IQ2_XXS + Q2_0 + Q8_0`) and `GeneralCompat` (`Q4_K + Q6_K + Q8_0`).
+ *     - Proves: exactly 1 kernel node in the captured `cudaGraph_t`, `0-ULP` bit-exact local
+ *       canonical route slots vs unmasked `GeneralCompat` oracle, exact `0.0f` non-local slots,
+ *       exact runtime route ledger + `-1 / 0.0f / -1` padded sentinels, and byte-identical reset replay.
+ *  2. `Region2ReturnFoldGateZeroUlpAndFixedPointReplay`:
+ *     - Drives real `prepareCUDAMappedOverlayReturnFoldGate` + `launchCUDAMappedOverlayReturnFoldGate`
+ *       inside captured CUDA graphs across `M = 1, 8, 16, 64` (including padded `live_rows = 13 < 64`),
+ *       exercising BOTH `peer_count = 1` (node-local sparse peer acquire/stage/validate/fold +
+ *       `consumed_epoch` acknowledgment) AND `peer_count = 0` (single-root contract), BOTH
+ *       `FP32` strict ascending-slot `0-ULP` fold AND `FixedPoint32Adaptive16` adaptive-16/32b wire fold,
+ *       and fused `SharedExpertGate + ResidualAdd` + padded suffix zeroing.
+ *     - Proves: exactly 1 kernel node in the captured `cudaGraph_t` (`0` MEM_OP wait nodes, `0` extra
+ *       kernels), `0-ULP` bitwise parity (`memcmp == 0`) against independent host FP32 reference,
+ *       exact `consumed_epoch` progression (`0 -> 1 -> 2`), and byte-identical captured replay.
+ */
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include "backends/cuda/CUDAHardwareMetadata.h"
+#include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayDeviceHelpers.cuh"
+#include "kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.h"
+#include "kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.h"
+#include "tensors/TensorClasses.h"
+
+#include "../../../utils/GpuPreparedGemmHarness.h"
+#include "../../../utils/QuantizedVerifierFormats.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace
+{
+    using namespace llaminar2;
+    using namespace llaminar2::test;
+    namespace pf = llaminar2::cuda::retained_prefill_hc_ffn;
+    namespace ovl = llaminar2::cuda::mapped_overlay;
+    namespace r2 = llaminar2::cuda::mapped_overlay_return_fold_gate;
+
+    void requireCUDA(cudaError_t err, const char *ctx)
+    {
+        if (err != cudaSuccess)
+            throw std::runtime_error(std::string(ctx) + ": " + cudaGetErrorString(err));
+    }
+
+    int selectVisibleCUDA0()
+    {
+        int count = 0;
+        requireCUDA(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
+        if (count <= 0)
+            throw std::runtime_error("No visible CUDA device available for replay preflight");
+        initializeCUDAHardwareMetadata();
+        requireCUDA(cudaSetDevice(0), "cudaSetDevice(0)");
+        return 0;
+    }
+
+    struct ScopedCUDAStream
+    {
+        cudaStream_t stream = nullptr;
+        ScopedCUDAStream()
+        {
+            requireCUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+        }
+        ~ScopedCUDAStream()
+        {
+            if (stream)
+            {
+                (void)cudaStreamSynchronize(stream);
+                (void)cudaStreamDestroy(stream);
+            }
+        }
+        ScopedCUDAStream(const ScopedCUDAStream &) = delete;
+        ScopedCUDAStream &operator=(const ScopedCUDAStream &) = delete;
+    };
+
+    struct ScopedCUDAGraphExec
+    {
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ~ScopedCUDAGraphExec()
+        {
+            if (exec) (void)cudaGraphExecDestroy(exec);
+            if (graph) (void)cudaGraphDestroy(graph);
+        }
+        ScopedCUDAGraphExec() = default;
+        ScopedCUDAGraphExec(const ScopedCUDAGraphExec &) = delete;
+        ScopedCUDAGraphExec &operator=(const ScopedCUDAGraphExec &) = delete;
+    };
+
+    template <typename T>
+    struct DeviceArray
+    {
+        T *ptr = nullptr;
+        std::size_t count = 0;
+
+        DeviceArray() = default;
+        explicit DeviceArray(std::size_t n) : count(n)
+        {
+            if (n > 0)
+                requireCUDA(cudaMalloc(&ptr, n * sizeof(T)), "cudaMalloc");
+        }
+        ~DeviceArray()
+        {
+            if (ptr) (void)cudaFree(ptr);
+        }
+        DeviceArray(DeviceArray &&o) noexcept : ptr(o.ptr), count(o.count)
+        {
+            o.ptr = nullptr;
+            o.count = 0;
+        }
+        DeviceArray &operator=(DeviceArray &&o) noexcept
+        {
+            if (this != &o)
+            {
+                if (ptr) (void)cudaFree(ptr);
+                ptr = o.ptr;
+                count = o.count;
+                o.ptr = nullptr;
+                o.count = 0;
+            }
+            return *this;
+        }
+        DeviceArray(const DeviceArray &) = delete;
+        DeviceArray &operator=(const DeviceArray &) = delete;
+
+        void zero(cudaStream_t stream) const
+        {
+            if (ptr && count > 0)
+                requireCUDA(cudaMemsetAsync(ptr, 0, count * sizeof(T), stream), "cudaMemsetAsync");
+        }
+        void upload(const std::vector<T> &host, cudaStream_t stream) const
+        {
+            if (host.size() != count)
+                throw std::runtime_error("DeviceArray::upload size mismatch");
+            if (count > 0)
+                requireCUDA(cudaMemcpyAsync(ptr, host.data(), count * sizeof(T), cudaMemcpyHostToDevice, stream),
+                            "cudaMemcpyAsync H2D");
+        }
+        void uploadOne(const T &val, cudaStream_t stream) const
+        {
+            if (count != 1)
+                throw std::runtime_error("DeviceArray::uploadOne count != 1");
+            requireCUDA(cudaMemcpyAsync(ptr, &val, sizeof(T), cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync H2D one");
+        }
+        std::vector<T> download(cudaStream_t stream) const
+        {
+            std::vector<T> out(count);
+            if (count > 0)
+            {
+                requireCUDA(cudaMemcpyAsync(out.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost, stream),
+                            "cudaMemcpyAsync D2H");
+                requireCUDA(cudaStreamSynchronize(stream), "cudaStreamSynchronize D2H");
+            }
+            return out;
+        }
+        T downloadOne(cudaStream_t stream) const
+        {
+            if (count != 1)
+                throw std::runtime_error("DeviceArray::downloadOne count != 1");
+            T out{};
+            requireCUDA(cudaMemcpyAsync(&out, ptr, sizeof(T), cudaMemcpyDeviceToHost, stream),
+                        "cudaMemcpyAsync D2H one");
+            requireCUDA(cudaStreamSynchronize(stream), "cudaStreamSynchronize D2H one");
+            return out;
+        }
+    };
+
+    struct PreparedCUDAQuantMatrix
+    {
+        std::unique_ptr<TensorBase> host_tensor;
+        GpuPreparedGemm prepared;
+        DeviceNativeQuantisedMatrixDesc desc{};
+    };
+
+    std::uint16_t floatToHalfBits(float v)
+    {
+        const __half h = __float2half_rn(v);
+        std::uint16_t bits = 0;
+        std::memcpy(&bits, &h, sizeof(bits));
+        return bits;
+    }
+
+    PreparedCUDAQuantMatrix prepareQuantMatrix(
+        const char *fmt_label, int N, int K, std::uint32_t seed, DeviceId device,
+        const std::string &name, bool force_pow2_iq2_d = false)
+    {
+        const auto &fmt = quantizedMoEVerifierFormat(fmt_label);
+        PreparedCUDAQuantMatrix out;
+        out.host_tensor = fmt.create({static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, seed);
+        if (force_pow2_iq2_d)
+        {
+            const bool is_xxs = (std::string(fmt_label) == "IQ2_XXS");
+            const std::size_t blk_bytes = is_xxs ? 66u : 82u;
+            const std::size_t num_sb = (static_cast<std::size_t>(N) * static_cast<std::size_t>(K)) / 256u;
+            std::vector<std::uint8_t> raw(num_sb * blk_bytes);
+            std::memcpy(raw.data(), out.host_tensor->raw_data(), raw.size());
+            const std::uint16_t d_pow2 = 0x3000u; // exact 0.125f
+            for (std::size_t sb = 0; sb < num_sb; ++sb)
+                std::memcpy(raw.data() + sb * blk_bytes, &d_pow2, sizeof(d_pow2));
+            const std::vector<std::size_t> shape{static_cast<std::size_t>(N), static_cast<std::size_t>(K)};
+            out.host_tensor = is_xxs
+                ? std::unique_ptr<TensorBase>(std::make_unique<IQ2_XXSTensor>(shape, raw))
+                : std::unique_ptr<TensorBase>(std::make_unique<IQ2_STensor>(shape, raw));
+        }
+        out.prepared = makeGpuPreparedGemm(
+            out.host_tensor.get(), device, name, ModelContextId{seed}, GPUPreparedWeightPoolLayout::SourceNative);
+        if (!out.prepared.kernel || !out.prepared.kernel->exportNativeQuantisedMatrixDesc(out.desc) || !out.desc.valid())
+            throw std::runtime_error("Failed to prepare CUDA NativeQuantised matrix for " + std::string(fmt_label));
+        return out;
+    }
+
+    PreparedCUDAQuantMatrix prepareZeroQ8Matrix(int N, int K, DeviceId device, const std::string &name, std::uint32_t id)
+    {
+        const std::size_t bpr = static_cast<std::size_t>(K) / Q8_0Block::BLOCK_SIZE;
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * bpr * sizeof(Q8_0Block), 0u);
+        PreparedCUDAQuantMatrix out;
+        out.host_tensor = std::make_unique<Q8_0Tensor>(
+            std::vector<std::size_t>{static_cast<std::size_t>(N), static_cast<std::size_t>(K)}, raw);
+        out.prepared = makeGpuPreparedGemm(
+            out.host_tensor.get(), device, name, ModelContextId{id}, GPUPreparedWeightPoolLayout::SourceNative);
+        if (!out.prepared.kernel || !out.prepared.kernel->exportNativeQuantisedMatrixDesc(out.desc) || !out.desc.valid())
+            throw std::runtime_error("Failed to prepare zero Q8_0 matrix " + name);
+        return out;
+    }
+
+    pf::PrefillMatrixOperand makePrefillQuantOp(const DeviceNativeQuantisedMatrixDesc &desc)
+    {
+        pf::PrefillMatrixOperand op{};
+        op.encoding = pf::WeightEncoding::NativeQuantised;
+        op.quantised = desc;
+        op.n = desc.n;
+        op.k = desc.k;
+        return op;
+    }
+
+    std::size_t countCapturedKernelNodes(cudaGraph_t graph)
+    {
+        std::size_t num_nodes = 0;
+        requireCUDA(cudaGraphGetNodes(graph, nullptr, &num_nodes), "cudaGraphGetNodes count");
+        std::vector<cudaGraphNode_t> nodes(num_nodes);
+        if (num_nodes > 0)
+            requireCUDA(cudaGraphGetNodes(graph, nodes.data(), &num_nodes), "cudaGraphGetNodes list");
+        std::size_t kernel_nodes = 0;
+        for (cudaGraphNode_t node : nodes)
+        {
+            cudaGraphNodeType type{};
+            requireCUDA(cudaGraphNodeGetType(node, &type), "cudaGraphNodeGetType");
+            if (type == cudaGraphNodeTypeKernel)
+                ++kernel_nodes;
+        }
+        return kernel_nodes;
+    }
+
+    constexpr float kPrefillFixedScale = 4096.0f;
+    constexpr float kPrefillFixedInvScale = 1.0f / 4096.0f;
+    constexpr float kPrefillFixedClamp = 16000.0f;
+
+    std::int32_t hostQuantizePrefillFixed32(float v) noexcept
+    {
+        const float clamped = std::clamp(v, -kPrefillFixedClamp, kPrefillFixedClamp);
+        return static_cast<std::int32_t>(std::nearbyintf(clamped * kPrefillFixedScale));
+    }
+} // namespace
+
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region1RouteSlotPublicationAndRuntimeLedgerReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 32;
+    constexpr int kTopK = 2;
+    constexpr int kFr = 160;
+    constexpr int kFs = 256;
+
+    auto hc_down = prepareZeroQ8Matrix(kR, 4 * kH, device, "ovl_r1.hc_down", 71010u);
+    auto hc_up   = prepareZeroQ8Matrix(4 * kH, kR, device, "ovl_r1.hc_up", 71011u);
+    auto sh_g    = prepareQuantMatrix("Q8_0", kFs, kH, 71001, device, "ovl_r1.sh_g");
+    auto sh_u    = prepareQuantMatrix("Q8_0", kFs, kH, 71002, device, "ovl_r1.sh_u");
+    auto sh_d    = prepareQuantMatrix("Q8_0", kH, kFs, 71003, device, "ovl_r1.sh_d");
+
+    // Deterministic router weights:
+    //  - Even rows -> top-2 experts {0 (local on CUDA:0), 2 (non-local -> participant 1)}
+    //  - Odd  rows -> top-2 experts {1 (non-local -> participant 2), 3 (local on CUDA:0)}
+    std::vector<std::uint16_t> h_router(static_cast<std::size_t>(kE) * kH, floatToHalfBits(0.0f));
+    h_router[static_cast<std::size_t>(0) * kH + 0] = floatToHalfBits(4.0f);
+    h_router[static_cast<std::size_t>(2) * kH + 0] = floatToHalfBits(2.0f);
+    h_router[static_cast<std::size_t>(1) * kH + 1] = floatToHalfBits(4.0f);
+    h_router[static_cast<std::size_t>(3) * kH + 1] = floatToHalfBits(2.0f);
+
+    std::vector<std::uint8_t> h_local_mask(kE, 0u);
+    h_local_mask[0] = 1u;
+    h_local_mask[3] = 1u;
+    std::vector<std::int32_t> h_owner_part(kE, 2);
+    h_owner_part[0] = 0;
+    h_owner_part[2] = 1;
+    h_owner_part[1] = 2;
+    h_owner_part[3] = 0;
+
+    struct CaseSpec
+    {
+        const char *label;
+        const char *gu_fmt;
+        const char *dn_fmt;
+        int gu_cb;
+        int dn_cb;
+        int row_cap;
+        int live_rows;
+        bool preweight_slots;
+        bool force_compat;
+    };
+    const std::array<CaseSpec, 3> specs = {{
+        {"ShardIQ2_M64_Live19_Preweighted", "IQ2_XXS", "Q2_0", 15, 26, 64, 19, true,  false},
+        {"CompatQ45_M64_Live19_RawSlots",   "Q4_K",    "Q6_K", 4,  6,  64, 19, false, true},
+        {"ShardIQ2_M1_TrimmedTerminal",     "IQ2_XXS", "Q2_0", 15, 26, 1,  1,  true,  false},
+    }};
+
+    std::uint64_t next_gen = 9101u;
+    for (std::size_t ci = 0; ci < specs.size(); ++ci)
+    {
+        const auto &tc = specs[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+
+        std::vector<float> h_trunk(static_cast<std::size_t>(M) * 4 * kH);
+        for (int r = 0; r < M; ++r)
+        {
+            for (int b = 0; b < 4; ++b)
+            {
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((r * 97 + b * 19 + c * 13 + ci * 7) * 2654435761u);
+                    float v = (static_cast<int>(h & 0xFFu) - 128) * 0.0078125f;
+                    if (c == 0) v = ((r & 1) == 0) ? 2.0f : -2.0f;
+                    if (c == 1) v = ((r & 1) == 0) ? -2.0f : 2.0f;
+                    h_trunk[(static_cast<std::size_t>(r) * 4 + b) * kH + c] = v;
+                }
+            }
+        }
+        std::vector<float> h_gain(4 * kH, 1.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f);
+
+        std::array<PreparedCUDAQuantMatrix, 4> g_mats, u_mats, d_mats;
+        const bool pow2_iq2 = (std::string(tc.gu_fmt) == "IQ2_XXS" || std::string(tc.gu_fmt) == "IQ2_S");
+        for (int e = 0; e < 4; ++e)
+        {
+            const std::uint32_t sd = 72000u + static_cast<std::uint32_t>(ci) * 100u + static_cast<std::uint32_t>(e) * 3u;
+            g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, sd + 0u, device, std::string("ovl_r1.g.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, sd + 1u, device, std::string("ovl_r1.u.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, sd + 2u, device, std::string("ovl_r1.d.") + std::to_string(ci) + "." + std::to_string(e), false);
+        }
+        std::vector<DeviceNativeQuantisedMatrixDesc> h_gd(kE), h_ud(kE), h_dd(kE);
+        for (int e = 0; e < kE; ++e)
+        {
+            h_gd[e] = g_mats[e & 3].desc;
+            h_ud[e] = u_mats[e & 3].desc;
+            h_dd[e] = d_mats[e & 3].desc;
+        }
+
+        DeviceArray<float> d_trunk(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_gain(4 * kH);
+        DeviceArray<float> d_norm(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_raw_down(static_cast<std::size_t>(M) * kR);
+        DeviceArray<float> d_act_down(static_cast<std::size_t>(M) * kR);
+        DeviceArray<float> d_read_logits(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_mixed(static_cast<std::size_t>(M) * kH);
+        DeviceArray<std::uint16_t> d_router(static_cast<std::size_t>(kE) * kH);
+        DeviceArray<float> d_r_idx(static_cast<std::size_t>(M) * kTopK);
+        DeviceArray<float> d_r_wts(static_cast<std::size_t>(M) * kTopK);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_partials(static_cast<std::size_t>(M) * kTopK * kH);
+        DeviceArray<float> d_routed(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined(static_cast<std::size_t>(M) * kH);
+        DeviceArray<std::int32_t> d_live_rows(1);
+        DeviceArray<DeviceNativeQuantisedMatrixDesc> d_gd(kE), d_ud(kE), d_dd(kE);
+        DeviceArray<std::uint8_t> d_local_mask(kE);
+        DeviceArray<std::int32_t> d_rt_eids(static_cast<std::size_t>(M) * kTopK);
+        DeviceArray<float> d_rt_wts(static_cast<std::size_t>(M) * kTopK);
+        DeviceArray<std::int32_t> d_rt_parts(static_cast<std::size_t>(M) * kTopK);
+        DeviceArray<DeviceMoELayerRuntime> d_rt_layer(1);
+        DeviceArray<ovl::Region1OverlayBinding> d_ovl(1);
+
+        const std::size_t base_scratch = pf::retainedCUDAPrefillHCFFNScratchBytes(M, kH, kR, kE, kTopK, kFr, kFs);
+        const std::size_t cta_scratch_bytes = 256u * ovl::kRegion1OverlayCtaScratchStrideBytes + 64u;
+        DeviceArray<std::uint8_t> d_scratch(base_scratch + cta_scratch_bytes);
+
+        d_trunk.upload(h_trunk, s.stream);
+        d_gain.upload(h_gain, s.stream);
+        d_router.upload(h_router, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_gd.upload(h_gd, s.stream);
+        d_ud.upload(h_ud, s.stream);
+        d_dd.upload(h_dd, s.stream);
+        d_local_mask.upload(h_local_mask, s.stream);
+
+        DeviceMoELayerRuntime h_rt{};
+        h_rt.active_bank = 0u;
+        h_rt.route_expert_ids = d_rt_eids.ptr;
+        h_rt.route_weights = d_rt_wts.ptr;
+        h_rt.route_participant_ids = d_rt_parts.ptr;
+        for (int e = 0; e < kE; ++e)
+        {
+            h_rt.banks[0].experts[e].owner_participant = h_owner_part[e];
+            h_rt.banks[0].experts[e].gate = h_gd[e];
+            h_rt.banks[0].experts[e].up   = h_ud[e];
+            h_rt.banks[0].experts[e].down = h_dd[e];
+            h_rt.banks[0].local_compute_mask[e] = h_local_mask[e];
+        }
+        d_rt_layer.uploadOne(h_rt, s.stream);
+
+        ovl::Region1OverlayBinding h_ovl{};
+        h_ovl.runtime_layer = d_rt_layer.ptr;
+        h_ovl.direct_local_mask = d_local_mask.ptr;
+        h_ovl.routing_indices = d_r_idx.ptr;
+        h_ovl.routing_weights = d_r_wts.ptr;
+        h_ovl.route_partials = d_partials.ptr;
+        h_ovl.cta_scratch = d_scratch.ptr + base_scratch;
+        h_ovl.row_capacity = M;
+        h_ovl.top_k = kTopK;
+        h_ovl.hidden = kH;
+        h_ovl.publish_runtime_route_ledger = 1u;
+        h_ovl.preweight_route_slots = tc.preweight_slots ? 1u : 0u;
+        d_ovl.uploadOne(h_ovl, s.stream);
+
+        const bool all_coded = (g_mats[0].desc.metadata_layout & 0x80u) != 0u;
+        auto makeInv = [&](bool with_overlay, bool force_compat) {
+            pf::PrefillHCFFNInvocation inv{};
+            inv.row_capacity = M;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_norm.ptr;
+            inv.hc_down = makePrefillQuantOp(hc_down.desc);
+            inv.hc_raw_down_out = d_raw_down.ptr;
+            inv.hc_activated_down_out = d_act_down.ptr;
+            inv.hc_up = makePrefillQuantOp(hc_up.desc);
+            inv.hc_read_logits_out = d_read_logits.ptr;
+            inv.hc_mixed_out = d_mixed.ptr;
+            inv.router_weights.encoding = pf::WeightEncoding::FP16;
+            inv.router_weights.floating_weights = d_router.ptr;
+            inv.router_weights.n = kE;
+            inv.router_weights.k = kH;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wts.ptr;
+            inv.shared_gate = makePrefillQuantOp(sh_g.desc);
+            inv.shared_up   = makePrefillQuantOp(sh_u.desc);
+            inv.shared_down = makePrefillQuantOp(sh_d.desc);
+            inv.shared_gate_inp = with_overlay ? nullptr : d_sh_gate.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.direct_gate_descs = d_gd.ptr;
+            inv.direct_up_descs   = d_ud.ptr;
+            inv.direct_down_descs = d_dd.ptr;
+            inv.direct_local_mask = with_overlay ? d_local_mask.ptr : nullptr;
+            inv.runtime_layer = with_overlay ? d_rt_layer.ptr : nullptr;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = with_overlay ? nullptr : d_routed.ptr;
+            inv.combined_out = with_overlay ? nullptr : d_combined.ptr;
+            inv.overlay = with_overlay ? d_ovl.ptr : nullptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = base_scratch;
+            inv.routed_gate_up_codebook_mask = (1ull << tc.gu_cb) | (force_compat ? (1ull << 19) : 0ull);
+            inv.routed_down_codebook_mask    = (1ull << tc.dn_cb) | (force_compat ? (1ull << 19) : 0ull);
+            inv.routed_gate_up_all_coded     = all_coded && !force_compat;
+            return inv;
+        };
+
+        // 1) Oracle pass: unmasked GeneralCompat (for M == 1, run unmasked overlay-mode GeneralCompat
+        //    since stationary fold_and_combine enforces row_capacity >= 2).
+        const std::uint64_t oracle_gen = next_gen++;
+        pf::PrefillHCFFNInvocation oracle_inv = makeInv(/*with_overlay=*/false, /*force_compat=*/true);
+        ovl::Region1OverlayBinding h_oracle_ovl = h_ovl;
+        h_oracle_ovl.direct_local_mask = nullptr;
+        h_oracle_ovl.runtime_layer = nullptr;
+        h_oracle_ovl.publish_runtime_route_ledger = 0u;
+        h_oracle_ovl.preweight_route_slots = 0u;
+        DeviceArray<ovl::Region1OverlayBinding> d_oracle_ovl(1);
+        d_oracle_ovl.uploadOne(h_oracle_ovl, s.stream);
+        if (M == 1)
+        {
+            oracle_inv.overlay = d_oracle_ovl.ptr;
+            oracle_inv.shared_gate_inp = nullptr;
+            oracle_inv.routed_out = nullptr;
+            oracle_inv.combined_out = nullptr;
+        }
+        const auto oracle_adm = pf::prepareCUDARetainedPrefillHCFFN(device, oracle_inv, oracle_gen);
+        ASSERT_EQ(oracle_adm.shard, pf::PrefillHCFFNCodebookShard::GeneralCompat);
+
+        d_partials.zero(s.stream);
+        d_combined.zero(s.stream);
+        pf::launchCUDARetainedPrefillHCFFN(oracle_adm, s.stream, oracle_gen);
+        requireCUDA(cudaStreamSynchronize(s.stream), "sync oracle");
+        const auto oracle_r_idx = d_r_idx.download(s.stream);
+        const auto oracle_partials = d_partials.download(s.stream);
+
+        // 2) Production Region-1 TieredOverlay pass inside a real captured CUDA graph!
+        const std::uint64_t ovl_gen = next_gen++;
+        pf::PrefillHCFFNInvocation ovl_inv = makeInv(/*with_overlay=*/true, /*force_compat=*/tc.force_compat);
+        const auto ovl_adm = pf::prepareCUDARetainedPrefillHCFFN(device, ovl_inv, ovl_gen);
+        if (!tc.force_compat)
+            ASSERT_EQ(ovl_adm.shard, pf::PrefillHCFFNCodebookShard::ShardIQ2);
+
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "BeginCapture R1");
+        pf::launchCUDARetainedPrefillHCFFN(ovl_adm, s.stream, ovl_gen);
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture R1");
+        EXPECT_EQ(countCapturedKernelNodes(cap.graph), 1u)
+            << "Region-1 TieredOverlay megakernel must record exactly 1 CUDA kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate R1");
+
+        auto runCaptured = [&]() {
+            // Poison route_partials & ledger before launch to prove zero stale reads.
+            std::vector<float> poison_partials(static_cast<std::size_t>(M) * kTopK * kH, 7.5f);
+            std::vector<std::int32_t> poison_i32(static_cast<std::size_t>(M) * kTopK, 999);
+            std::vector<float> poison_f32(static_cast<std::size_t>(M) * kTopK, -3.25f);
+            d_partials.upload(poison_partials, s.stream);
+            d_rt_eids.upload(poison_i32, s.stream);
+            d_rt_parts.upload(poison_i32, s.stream);
+            d_rt_wts.upload(poison_f32, s.stream);
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch R1");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync R1");
+        };
+
+        runCaptured();
+        const auto run1_r_wts    = d_r_wts.download(s.stream);
+        const auto run1_partials = d_partials.download(s.stream);
+        const auto run1_eids     = d_rt_eids.download(s.stream);
+        const auto run1_wts      = d_rt_wts.download(s.stream);
+        const auto run1_parts    = d_rt_parts.download(s.stream);
+
+        // Verify runtime route ledger on live rows AND exact sentinels on padded rows.
+        for (int r = 0; r < M; ++r)
+        {
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const int flat = r * kTopK + k;
+                if (r < live_M)
+                {
+                    const std::int32_t exp_eid = static_cast<std::int32_t>(oracle_r_idx[flat]);
+                    EXPECT_EQ(run1_eids[flat], exp_eid) << "row=" << r << " slot=" << k;
+                    EXPECT_EQ(std::memcmp(&run1_wts[flat], &run1_r_wts[flat], sizeof(float)), 0)
+                        << "row=" << r << " slot=" << k;
+                    EXPECT_EQ(run1_parts[flat], h_owner_part[exp_eid]) << "row=" << r << " slot=" << k;
+
+                    const bool is_local = (h_local_mask[exp_eid] != 0u);
+                    const float w = run1_r_wts[flat];
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const std::size_t idx = static_cast<std::size_t>(flat) * kH + c;
+                        const float got = run1_partials[idx];
+                        const float expected = is_local
+                            ? (tc.preweight_slots ? (w * oracle_partials[idx]) : oracle_partials[idx])
+                            : 0.0f;
+                        ASSERT_EQ(std::memcmp(&got, &expected, sizeof(float)), 0)
+                            << "0-ULP mismatch row=" << r << " slot=" << k << " col=" << c
+                            << " local=" << is_local << " got=" << got << " exp=" << expected;
+                    }
+                }
+                else
+                {
+                    EXPECT_EQ(run1_eids[flat], -1) << "padded sentinel row=" << r << " slot=" << k;
+                    EXPECT_EQ(run1_wts[flat], 0.0f) << "padded sentinel row=" << r << " slot=" << k;
+                    EXPECT_EQ(run1_parts[flat], -1) << "padded sentinel row=" << r << " slot=" << k;
+                }
+            }
+        }
+
+        // Byte-identical captured reset replay on all live slots and full runtime route ledger!
+        runCaptured();
+        const auto run2_partials = d_partials.download(s.stream);
+        const auto run2_eids     = d_rt_eids.download(s.stream);
+        const auto run2_wts      = d_rt_wts.download(s.stream);
+        const auto run2_parts    = d_rt_parts.download(s.stream);
+        const std::size_t live_partial_bytes = static_cast<std::size_t>(live_M) * kTopK * kH * sizeof(float);
+        EXPECT_EQ(std::memcmp(run1_partials.data(), run2_partials.data(), live_partial_bytes), 0);
+        EXPECT_EQ(run1_eids, run2_eids);
+        EXPECT_EQ(std::memcmp(run1_wts.data(), run2_wts.data(), run1_wts.size() * sizeof(float)), 0);
+        EXPECT_EQ(run1_parts, run2_parts);
+    }
+}
+
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndFixedPointReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    constexpr int kH = 2560;
+    constexpr int kTopK = 6;
+
+    struct R2Case
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        std::uint32_t peer_count;
+        MoENodeLocalRoutePayloadPrecision precision;
+        bool has_shared_gate;
+        bool fuse_peer_shared_reduce;
+    };
+    const std::array<R2Case, 9> cases = {{
+        {"M1_Peer1_FP32_SharedGate",                 1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
+        {"M1_Peer1_FP32_FusedPeerSharedGate",        1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
+        {"M8_Peer1_FP32_SharedGate",                 8,  8,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
+        {"M16_Peer0_FP32_NoGate",                    16, 16, 0u, MoENodeLocalRoutePayloadPrecision::FP32,                   false, false},
+        {"M16_Peer1_FP32_SharedGate",                16, 16, 1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
+        {"M64_Live13_Peer1_FP32_SharedGate",         64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
+        {"M64_Live13_Peer1_FP32_FusedPeerShared",    64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
+        {"M64_Live13_Peer1_Fixed16_Gate",            64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  false},
+        {"M64_Live13_Peer1_Fixed16_FusedPeerShared", 64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true},
+    }};
+
+    std::uint64_t next_gen = 9501u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+        const bool fixed_pt =
+            (M > 1 && tc.precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16);
+
+        // Route assignments across slots:
+        //  - slot % 3 == 0: root (participant 0)
+        //  - slot % 3 == 1: peer (participant 1) when peer_count == 1, else root (0)
+        //  - slot % 3 == 2: remote materialized in root canonical bank (participant -1)
+        //  - padded rows (row >= live_M): participant -1
+        std::vector<std::int32_t> h_parts(total_slots, -1);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                if (k % 3 == 0)
+                    h_parts[sl] = 0;
+                else if (k % 3 == 1)
+                    h_parts[sl] = (tc.peer_count > 0u) ? 1 : 0;
+                else
+                    h_parts[sl] = -1;
+            }
+        }
+
+        // Exact dyadic FP32 values for local/remote/peer slots + shared_output.
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_peer_fp32(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_peer_wire(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<std::uint64_t> h_slot_epochs(total_slots, 0u);
+        std::vector<float> h_norm_in(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // dot == 0 -> exact sigmoid(0) == 0.5f (0-ULP!)
+        std::vector<float> h_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_peer_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 53 + c * 11 + ci * 29) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                h_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 6) & 0x3Fu) - 32) * 0.03125f;
+                h_peer_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 12) & 0x3Fu) - 32) * 0.03125f;
+            }
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                const std::int32_t part = h_parts[sl];
+                // Make every other peer slot wide (> 32767 in Q14) to exercise BOTH 16-bit and 32-bit adaptive wire!
+                const bool make_wide = fixed_pt && (part == 1) && ((r & 1) == 1);
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((sl * 131 + c * 17 + ci * 7) * 2654435761u);
+                    float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                    if (make_wide && c == 0)
+                        v = 10.5f; // 10.5 * 4096 = 43008 > 32767 -> forces 32-bit wide lane!
+                    if (part == 0)
+                    {
+                        h_root_slots[base + c] = v;
+                    }
+                    else if (part == -1)
+                    {
+                        if (fixed_pt)
+                        {
+                            const std::int32_t q = hostQuantizePrefillFixed32(v);
+                            std::memcpy(&h_root_slots[base + c], &q, sizeof(q));
+                        }
+                        else
+                        {
+                            h_root_slots[base + c] = v;
+                        }
+                    }
+                    else if (part == 1)
+                    {
+                        h_peer_fp32[base + c] = v;
+                    }
+                }
+                if (part == 1)
+                {
+                    if (fixed_pt)
+                    {
+                        if (make_wide)
+                        {
+                            auto *dst_i32 = reinterpret_cast<std::int32_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i32[c] = hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                            h_slot_epochs[sl] = (std::uint64_t{1} << 63u) | 1u;
+                        }
+                        else
+                        {
+                            auto *dst_i16 = reinterpret_cast<std::int16_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i16[c] = static_cast<std::int16_t>(hostQuantizePrefillFixed32(h_peer_fp32[base + c]));
+                            h_slot_epochs[sl] = 1u;
+                        }
+                    }
+                    else
+                    {
+                        std::memcpy(h_peer_wire.data() + base, h_peer_fp32.data() + base, kH * sizeof(float));
+                        h_slot_epochs[sl] = 1u;
+                    }
+                }
+            }
+        }
+
+        // Independent host reference computing exact ascending-slot FP32 or FixedPoint32Adaptive16 fold + SharedGate.
+        std::vector<float> ref_routed(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_combined(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_shared_gated(static_cast<std::size_t>(M) * kH, 0.0f);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                float routed_val = 0.0f;
+                if (fixed_pt)
+                {
+                    std::int32_t acc = 0;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        if (part == 0)
+                            acc += hostQuantizePrefillFixed32(h_root_slots[base + c]);
+                        else if (part == -1)
+                        {
+                            std::int32_t q = 0;
+                            std::memcpy(&q, &h_root_slots[base + c], sizeof(q));
+                            acc += q;
+                        }
+                        else if (part == 1)
+                            acc += hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                    }
+                    routed_val = static_cast<float>(acc) * kPrefillFixedInvScale;
+                }
+                else
+                {
+                    float acc = 0.0f;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        const float contrib = (part == 1) ? h_peer_fp32[base + c] : h_root_slots[base + c];
+                        acc = acc + contrib;
+                    }
+                    routed_val = acc;
+                }
+                const std::size_t idx = static_cast<std::size_t>(r) * kH + c;
+                ref_routed[idx] = routed_val;
+                if (tc.has_shared_gate)
+                {
+                    const float sh_sum = (tc.fuse_peer_shared_reduce && tc.peer_count > 0u)
+                        ? (h_sh_out[idx] + h_peer_sh_out[idx])
+                        : h_sh_out[idx];
+                    const float sg = 0.5f * sh_sum;
+                    ref_shared_gated[idx] = sg;
+                    ref_combined[idx] = routed_val + sg;
+                }
+            }
+        }
+
+        DeviceArray<std::int32_t> d_parts(total_slots);
+        DeviceArray<float> d_root_slots(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_mapped(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_staged(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<std::uint64_t> d_slot_epochs(total_slots);
+        DeviceArray<MoENodeLocalRouteLaneControl> d_peer_ctrl(1);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> d_peers(1);
+        DeviceArray<std::int32_t> d_val_status(1);
+        DeviceArray<std::int32_t> d_live_rows(1);
+        DeviceArray<float> d_dense_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_norm_in(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_peer_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_gate_scratch(M);
+
+        d_parts.upload(h_parts, s.stream);
+        d_root_slots.upload(h_root_slots, s.stream);
+        d_peer_mapped.upload(h_peer_wire, s.stream);
+        d_peer_staged.zero(s.stream);
+        d_slot_epochs.upload(h_slot_epochs, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_norm_in.upload(h_norm_in, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_peer_sh_out.upload(h_peer_sh_out, s.stream);
+
+        MoENodeLocalRouteLaneControl h_ctrl{};
+        h_ctrl.producer_participant = 1;
+        h_ctrl.root_participant = 0;
+        h_ctrl.route_capacity = total_slots;
+        h_ctrl.d_model = kH;
+        h_ctrl.produced_epoch = 1u;
+        h_ctrl.consumed_epoch = 0u;
+        d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+
+        MoENodeLocalRoutePeerDeviceBinding h_peer{};
+        h_peer.control = d_peer_ctrl.ptr;
+        h_peer.slot_epochs = d_slot_epochs.ptr;
+        // Exercise non-P2P staging path (mapped != staged) for FixedPoint & FP32 coverage!
+        h_peer.route_payload = d_peer_staged.ptr;
+        h_peer.mapped_route_payload = d_peer_mapped.ptr;
+        h_peer.producer_participant = 1;
+        h_peer.route_capacity = total_slots;
+        h_peer.d_model = kH;
+        h_peer.shared_payload = d_peer_sh_out.ptr;
+        h_peer.mapped_shared_payload = d_peer_sh_out.ptr;
+        d_peers.uploadOne(h_peer, s.stream);
+
+        r2::MappedOverlayReturnFoldGateInvocation inv{};
+        inv.row_capacity = M;
+        inv.top_k = kTopK;
+        inv.d_model = kH;
+        inv.live_rows = d_live_rows.ptr;
+        inv.has_route_fold = true;
+        inv.route_consume.peers = (tc.peer_count > 0u) ? d_peers.ptr : nullptr;
+        inv.route_consume.peer_count = tc.peer_count;
+        inv.route_consume.root_canonical_route_contributions = d_root_slots.ptr;
+        inv.route_consume.domain_assignment.participant_ids = d_parts.ptr;
+        inv.route_consume.domain_assignment.capacity = total_slots;
+        inv.route_consume.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        inv.route_consume.dense_output = d_dense_out.ptr;
+        inv.route_consume.validation_status = d_val_status.ptr;
+        inv.route_consume.root_participant = 0;
+        inv.route_consume.physical_rows = static_cast<std::uint32_t>(M);
+        inv.route_consume.top_k = static_cast<std::uint32_t>(kTopK);
+        inv.route_consume.d_model = static_cast<std::uint32_t>(kH);
+        inv.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        inv.route_consume.payload_precision = tc.precision;
+        inv.has_shared_gate = tc.has_shared_gate;
+        inv.fuse_peer_shared_reduce = tc.fuse_peer_shared_reduce;
+        if (tc.has_shared_gate)
+        {
+            inv.normalized_input = d_norm_in.ptr;
+            inv.shared_gate_inp = d_sh_gate.ptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.combined_output = d_combined_out.ptr;
+            inv.gate_factors_scratch = d_gate_scratch.ptr;
+        }
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture R2");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture R2");
+        EXPECT_EQ(countCapturedKernelNodes(cap.graph), 1u)
+            << "Region-2 ReturnFoldGate megakernel must record exactly 1 CUDA kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate R2");
+
+        // Execute 2 consecutive epochs through the exact same captured graph (no recapture!).
+        std::vector<float> epoch1_routed, epoch1_combined, epoch1_shared;
+        for (std::uint64_t epoch = 1u; epoch <= 2u; ++epoch)
+        {
+            if (tc.peer_count > 0u)
+            {
+                h_ctrl.produced_epoch = epoch;
+                h_ctrl.consumed_epoch = epoch - 1u;
+                d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+                for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
+                {
+                    if (h_parts[sl] == 1)
+                    {
+                        const std::uint64_t wide_bit = h_slot_epochs[sl] & (std::uint64_t{1} << 63u);
+                        h_slot_epochs[sl] = wide_bit | epoch;
+                    }
+                }
+                d_slot_epochs.upload(h_slot_epochs, s.stream);
+            }
+            // Poison outputs + upload fresh shared_output (in-place gated) before replay.
+            std::vector<float> poison_out(static_cast<std::size_t>(M) * kH, -123.5f);
+            d_dense_out.upload(poison_out, s.stream);
+            if (tc.has_shared_gate)
+            {
+                d_sh_out.upload(h_sh_out, s.stream);
+                d_combined_out.upload(poison_out, s.stream);
+            }
+
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch R2");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync R2");
+
+            EXPECT_EQ(d_val_status.downloadOne(s.stream),
+                      static_cast<std::int32_t>(MoENodeLocalRouteExchangeCode::Success));
+            if (tc.peer_count > 0u)
+                EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
+
+            const auto got_routed = d_dense_out.download(s.stream);
+            ASSERT_EQ(std::memcmp(got_routed.data(), ref_routed.data(), got_routed.size() * sizeof(float)), 0)
+                << "0-ULP routed mismatch on epoch=" << epoch;
+
+            if (tc.has_shared_gate)
+            {
+                const auto got_shared = d_sh_out.download(s.stream);
+                const auto got_combined = d_combined_out.download(s.stream);
+                ASSERT_EQ(std::memcmp(got_shared.data(), ref_shared_gated.data(), got_shared.size() * sizeof(float)), 0)
+                    << "0-ULP shared_output mismatch on epoch=" << epoch;
+                ASSERT_EQ(std::memcmp(got_combined.data(), ref_combined.data(), got_combined.size() * sizeof(float)), 0)
+                    << "0-ULP combined_output mismatch on epoch=" << epoch;
+                if (epoch == 1u)
+                {
+                    epoch1_shared = got_shared;
+                    epoch1_combined = got_combined;
+                }
+                else
+                {
+                    EXPECT_EQ(std::memcmp(epoch1_shared.data(), got_shared.data(), got_shared.size() * sizeof(float)), 0);
+                    EXPECT_EQ(std::memcmp(epoch1_combined.data(), got_combined.data(), got_combined.size() * sizeof(float)), 0);
+                }
+            }
+            if (epoch == 1u)
+                epoch1_routed = got_routed;
+            else
+                EXPECT_EQ(std::memcmp(epoch1_routed.data(), got_routed.data(), got_routed.size() * sizeof(float)), 0);
+        }
+    }
+}
+
+/**
+ * @test Zero-copy direct-from-mapped remote return fold (`slot_remote_tag != nullptr`) and
+ *       vectorized 128-bit FP32 0-ULP fold (including `-0.0f` sign-bit preservation, `M=1`
+ *       Phase-1 gate overlap, partial live rows, multi-route Fixed16 rows with wide 32-bit
+ *       fallback, and proof that remote slots in root VRAM are NEVER written/materialized).
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectRemoteFoldAndVec4FP32ZeroULP)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+    constexpr int kH = 256;
+    constexpr int kTopK = 10;
+    constexpr std::uint32_t kReturnLanes = 2u;
+    constexpr float kRootRemotePoison = 777.25f;
+
+    struct DirectCase
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        MoENodeLocalRoutePayloadPrecision precision;
+        bool fuse_peer_shared_reduce;
+        bool fold_lane1_into_lane0;
+        bool use_direct_remote_fold;
+    };
+    const std::array<DirectCase, 7> cases = {{
+        {"M1_DirectRemote_FP32_NegZero_GateOverlap",          1,  1, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false, true},
+        {"M1_DirectRemote_Fixed16_RowWideFlag2_SingleCta",    1,  1, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true,  true},
+        {"M8_DirectRemote_FP32_Vec4",                         8,  8, MoENodeLocalRoutePayloadPrecision::FP32,                   false, false, true},
+        {"M16_Live11_DirectRemote_FP32_Vec4",                16, 11, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false, true},
+        {"M16_Live11_DirectRemote_Fixed16_RowWideFlag2",     16, 11, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true,  true},
+        {"M16_Live11_NonDirect_Fixed16_RowWideFlag2",        16, 11, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true,  false},
+        {"M64_Live13_DirectRemote_Fixed16_WideMix",          64, 13, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  false, true},
+    }};
+
+    std::uint64_t next_gen = 19501u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+        const bool fixed_pt =
+            (tc.precision == MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16);
+        const MoEOverlayInferenceGraphRole graph_role =
+            fixed_pt
+                ? ((M == 1) ? MoEOverlayInferenceGraphRole::MainDecode
+                            : MoEOverlayInferenceGraphRole::MainPrefill)
+                : MoEOverlayInferenceGraphRole::MTPGroupedVerifier;
+        const MoEOverlayActivationPrefillWirePolicy wire_policy =
+            fixed_pt ? MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles
+                     : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+
+        // Assign slots across root (0), peer (1), remote lane 0 (-1, even remote), remote lane 1 (-1, odd remote).
+        // Each row has multiple slots owned by remote lane 0 (k=2,5,8) and lane 1 (k=4,7) to test
+        // multi-route-per-row Fixed16 folding (orig0 carries row sum, orig1..k-1 stay untagged!).
+        std::vector<std::int32_t> h_parts(total_slots, -1);
+        std::vector<int> h_remote_lane(total_slots, -1);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                if (k == 0 || k == 3 || k == 6 || k == 9)
+                {
+                    h_parts[sl] = 0;
+                }
+                else if (k == 1)
+                {
+                    h_parts[sl] = 1;
+                }
+                else if (k == 2 || k == 5 || k == 8)
+                {
+                    h_parts[sl] = -1;
+                    h_remote_lane[sl] = 0;
+                }
+                else
+                {
+                    h_parts[sl] = -1;
+                    h_remote_lane[sl] = 1;
+                }
+            }
+        }
+
+        // Pre-poison root_slots for remote slots with kRootRemotePoison to prove zero-copy!
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, kRootRemotePoison);
+        std::vector<float> h_peer_fp32(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_peer_wire(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<std::uint64_t> h_slot_epochs(total_slots, 0u);
+        std::vector<float> h_norm_in(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // dot == 0 -> exact sigmoid(0) == 0.5f
+        std::vector<float> h_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> h_peer_sh_out(static_cast<std::size_t>(M) * kH, 0.0f);
+
+        std::array<std::vector<float>, kReturnLanes> h_ret_fp32;
+        std::array<std::vector<float>, kReturnLanes> h_ret_wire;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_row_ids;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_entry_offsets;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_orig_slots;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_compact_slots;
+        std::array<std::vector<std::int32_t>, kReturnLanes> h_ret_row_wide;
+        for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+        {
+            h_ret_fp32[li].assign(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+            h_ret_wire[li].assign(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+            h_ret_entry_offsets[li].push_back(0);
+        }
+
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 67 + c * 19 + ci * 31) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                h_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 6) & 0x3Fu) - 32) * 0.03125f;
+                h_peer_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 12) & 0x3Fu) - 32) * 0.03125f;
+            }
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                const std::int32_t part = h_parts[sl];
+                const bool make_peer_wide = fixed_pt && (part == 1) && ((r & 1) == 1);
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((sl * 131 + c * 17 + ci * 13) * 2654435761u);
+                    float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
+                    // On M=1 col 0, make every route -0.0f to verify exact IEEE -0.0f + 0.0f = +0.0f!
+                    if (M == 1 && c == 0)
+                        v = -0.0f;
+                    if (make_peer_wide && c == 0)
+                        v = 10.5f;
+                    if (part == 0)
+                        h_root_slots[base + c] = v;
+                    else if (part == 1)
+                        h_peer_fp32[base + c] = v;
+                    else
+                        h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c] = v;
+                }
+                if (part == 1)
+                {
+                    if (fixed_pt)
+                    {
+                        if (make_peer_wide)
+                        {
+                            auto *dst_i32 = reinterpret_cast<std::int32_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i32[c] = hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                            h_slot_epochs[sl] = (std::uint64_t{1} << 63u) | 1u;
+                        }
+                        else
+                        {
+                            auto *dst_i16 = reinterpret_cast<std::int16_t *>(h_peer_wire.data() + base);
+                            for (int c = 0; c < kH; ++c)
+                                dst_i16[c] = static_cast<std::int16_t>(hostQuantizePrefillFixed32(h_peer_fp32[base + c]));
+                            h_slot_epochs[sl] = 1u;
+                        }
+                    }
+                    else
+                    {
+                        std::memcpy(h_peer_wire.data() + base, h_peer_fp32.data() + base, kH * sizeof(float));
+                        h_slot_epochs[sl] = 1u;
+                    }
+                }
+            }
+
+            // Build compact dispatch metadata + return wire payload for each remote lane on this row.
+            std::vector<std::int32_t> lane1_slots_for_fold;
+            if (fixed_pt && tc.fold_lane1_into_lane0)
+            {
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    if (h_remote_lane[sl] == 1)
+                        lane1_slots_for_fold.push_back(static_cast<std::int32_t>(sl));
+                }
+            }
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+            {
+                std::vector<std::int32_t> lane_slots;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    if (h_remote_lane[sl] == static_cast<int>(li))
+                        lane_slots.push_back(static_cast<std::int32_t>(sl));
+                }
+                if (lane_slots.empty())
+                    continue;
+                const int cr = static_cast<int>(h_ret_row_ids[li].size());
+                h_ret_row_ids[li].push_back(r);
+                for (std::size_t idx = 0u; idx < lane_slots.size(); ++idx)
+                {
+                    h_ret_orig_slots[li].push_back(lane_slots[idx]);
+                    h_ret_compact_slots[li].push_back(cr * kTopK + static_cast<int>(idx));
+                }
+                h_ret_entry_offsets[li].push_back(static_cast<std::int32_t>(h_ret_orig_slots[li].size()));
+
+                if (fixed_pt)
+                {
+                    const std::size_t orig0_base = static_cast<std::size_t>(lane_slots[0]) * kH;
+                    if (tc.fold_lane1_into_lane0 && li == 1u)
+                    {
+                        // Pillar-1 P2P in-switch follower reduction contract: lane 1 folded its
+                        // contribution into lane 0 and stamped kMoEOverlayRowWideFlagFoldedIntoPeer (2).
+                        // Poison lane 1's return payload with qNaN to prove ReturnFoldGate reads 0 bytes!
+                        h_ret_row_wide[li].push_back(kMoEOverlayRowWideFlagFoldedIntoPeer);
+                        const float qnan = std::numeric_limits<float>::quiet_NaN();
+                        for (int c = 0; c < kH; ++c)
+                            h_ret_wire[li][orig0_base + c] = qnan;
+                        continue;
+                    }
+                    // Sum all routes for this lane/row into orig0 in Q14 (plus lane 1 when peer-folded!).
+                    const bool row_wide = ((r + static_cast<int>(li)) & 1) != 0;
+                    h_ret_row_wide[li].push_back(row_wide ? 1 : 0);
+                    if (row_wide)
+                    {
+                        auto *dst32 = reinterpret_cast<std::int32_t *>(h_ret_wire[li].data() + orig0_base);
+                        for (int c = 0; c < kH; ++c)
+                        {
+                            std::int32_t acc = 0;
+                            for (std::int32_t sl : lane_slots)
+                            {
+                                float v = h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c];
+                                if (c == 0 && sl == lane_slots[0])
+                                {
+                                    v = 11.25f; // force wide 32-bit value
+                                    h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c] = v;
+                                }
+                                acc += hostQuantizePrefillFixed32(v);
+                            }
+                            if (tc.fold_lane1_into_lane0 && li == 0u)
+                            {
+                                for (std::int32_t sl : lane1_slots_for_fold)
+                                    acc += hostQuantizePrefillFixed32(
+                                        h_ret_fp32[1u][static_cast<std::size_t>(sl) * kH + c]);
+                            }
+                            dst32[c] = acc;
+                        }
+                    }
+                    else
+                    {
+                        auto *dst16 = reinterpret_cast<std::int16_t *>(h_ret_wire[li].data() + orig0_base);
+                        for (int c = 0; c < kH; ++c)
+                        {
+                            std::int32_t acc = 0;
+                            for (std::int32_t sl : lane_slots)
+                                acc += hostQuantizePrefillFixed32(h_ret_fp32[li][static_cast<std::size_t>(sl) * kH + c]);
+                            if (tc.fold_lane1_into_lane0 && li == 0u)
+                            {
+                                for (std::int32_t sl : lane1_slots_for_fold)
+                                    acc += hostQuantizePrefillFixed32(
+                                        h_ret_fp32[1u][static_cast<std::size_t>(sl) * kH + c]);
+                            }
+                            dst16[c] = static_cast<std::int16_t>(acc);
+                        }
+                    }
+                }
+                else
+                {
+                    h_ret_row_wide[li].push_back(0);
+                    for (std::int32_t sl : lane_slots)
+                    {
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        std::memcpy(h_ret_wire[li].data() + base, h_ret_fp32[li].data() + base, kH * sizeof(float));
+                    }
+                }
+            }
+        }
+
+        // Compute independent host reference.
+        std::vector<float> ref_routed(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_combined(static_cast<std::size_t>(M) * kH, 0.0f);
+        std::vector<float> ref_shared_gated(static_cast<std::size_t>(M) * kH, 0.0f);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                float routed_val = 0.0f;
+                if (fixed_pt)
+                {
+                    std::int32_t acc = 0;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        if (part == 0)
+                            acc += hostQuantizePrefillFixed32(h_root_slots[base + c]);
+                        else if (part == 1)
+                            acc += hostQuantizePrefillFixed32(h_peer_fp32[base + c]);
+                        else
+                            acc += hostQuantizePrefillFixed32(
+                                h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c]);
+                    }
+                    routed_val = static_cast<float>(acc) * kPrefillFixedInvScale;
+                }
+                else
+                {
+                    float acc = 0.0f;
+                    for (int k = 0; k < kTopK; ++k)
+                    {
+                        const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                        const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                        const std::int32_t part = h_parts[sl];
+                        float contrib = 0.0f;
+                        if (part == 0)
+                            contrib = h_root_slots[base + c];
+                        else if (part == 1)
+                            contrib = h_peer_fp32[base + c];
+                        else
+                            contrib = h_ret_fp32[static_cast<std::size_t>(h_remote_lane[sl])][base + c];
+                        acc = acc + contrib;
+                    }
+                    routed_val = acc;
+                }
+                const std::size_t idx = static_cast<std::size_t>(r) * kH + c;
+                ref_routed[idx] = routed_val;
+                const float sh_sum = tc.fuse_peer_shared_reduce
+                    ? (h_sh_out[idx] + h_peer_sh_out[idx])
+                    : h_sh_out[idx];
+                const float sg = 0.5f * sh_sum;
+                ref_shared_gated[idx] = sg;
+                ref_combined[idx] = routed_val + sg;
+            }
+        }
+
+        // Allocate device arrays.
+        DeviceArray<std::int32_t> d_parts(total_slots);
+        DeviceArray<float> d_root_slots(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<float> d_peer_wire(static_cast<std::size_t>(total_slots) * kH);
+        DeviceArray<std::uint64_t> d_slot_epochs(total_slots);
+        DeviceArray<MoENodeLocalRouteLaneControl> d_peer_ctrl(1);
+        DeviceArray<MoENodeLocalRoutePeerDeviceBinding> d_peers(1);
+        DeviceArray<std::int32_t> d_val_status(1);
+        DeviceArray<std::int32_t> d_live_rows(1);
+        DeviceArray<float> d_dense_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_norm_in(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_peer_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_gate_scratch(M);
+        DeviceArray<std::int32_t> d_lane_valid(kReturnLanes);
+        DeviceArray<std::uint8_t> d_slot_remote_tag(total_slots);
+
+        d_parts.upload(h_parts, s.stream);
+        d_root_slots.upload(h_root_slots, s.stream);
+        d_peer_wire.upload(h_peer_wire, s.stream);
+        d_slot_epochs.upload(h_slot_epochs, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_norm_in.upload(h_norm_in, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_peer_sh_out.upload(h_peer_sh_out, s.stream);
+
+        struct RetLaneDev
+        {
+            DeviceArray<MoEOverlayActivationEpochControl> ctrl;
+            DeviceArray<MoEOverlayActivationDeviceEpochGrant> grant;
+            DeviceArray<float> dummy_hidden;
+            DeviceArray<float> ret_buf;
+            DeviceArray<std::int32_t> row_ids, entry_offsets, expert_ids, orig_slots, compact_slots, row_wide;
+            DeviceArray<float> dummy_weights;
+            MoEOverlayActivationEpochControl h_ctrl{};
+            MoEOverlayActivationDeviceEpochGrant h_grant{};
+        };
+        std::vector<RetLaneDev> ret_devs;
+        ret_devs.reserve(kReturnLanes);
+        std::vector<r2::MappedOverlayReturnLane> h_return_lanes(kReturnLanes);
+
+        const std::uint32_t stage_ord = 0u;
+        const std::uint32_t buf_idx = moeOverlayActivationBufferIndex(stage_ord);
+        const std::uint64_t expected_tl = moeOverlayActivationLeasedTimelineValue(
+            moeOverlayActivationBufferVisit(stage_ord));
+
+        for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+        {
+            const std::uint64_t l_rows = h_ret_row_ids[li].size();
+            const std::uint64_t l_entries = h_ret_orig_slots[li].size();
+            RetLaneDev rd{
+                DeviceArray<MoEOverlayActivationEpochControl>(1),
+                DeviceArray<MoEOverlayActivationDeviceEpochGrant>(1),
+                DeviceArray<float>(static_cast<std::size_t>(M) * kH),
+                DeviceArray<float>(static_cast<std::size_t>(total_slots) * kH),
+                DeviceArray<std::int32_t>(M),
+                DeviceArray<std::int32_t>(M + 1),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(total_slots),
+                DeviceArray<std::int32_t>(M),
+                DeviceArray<float>(total_slots),
+            };
+            rd.dummy_hidden.zero(s.stream);
+            rd.expert_ids.zero(s.stream);
+            rd.dummy_weights.zero(s.stream);
+            rd.ret_buf.upload(h_ret_wire[li], s.stream);
+            h_ret_row_ids[li].resize(static_cast<std::size_t>(M), 0);
+            rd.row_ids.upload(h_ret_row_ids[li], s.stream);
+            h_ret_entry_offsets[li].resize(static_cast<std::size_t>(M) + 1u, static_cast<std::int32_t>(l_entries));
+            rd.entry_offsets.upload(h_ret_entry_offsets[li], s.stream);
+            h_ret_orig_slots[li].resize(total_slots, 0);
+            h_ret_compact_slots[li].resize(total_slots, 0);
+            rd.orig_slots.upload(h_ret_orig_slots[li], s.stream);
+            rd.compact_slots.upload(h_ret_compact_slots[li], s.stream);
+            h_ret_row_wide[li].resize(static_cast<std::size_t>(M), 0);
+            rd.row_wide.upload(h_ret_row_wide[li], s.stream);
+
+            auto &c = rd.h_ctrl;
+            c.channel.magic = kMoEOverlayActivationMagic;
+            c.channel.abi_version = kMoEOverlayActivationABIVersion;
+            c.channel.buffer_count = kMoEOverlayActivationBufferCount;
+            c.channel.stage_count = 1u;
+            c.channel.lane_ordinal = li;
+            c.channel.return_role = static_cast<std::uint32_t>(MoEOverlayActivationReturnRole::Ordinary);
+            c.channel.cohort_target = -1;
+            c.channel.channel_nonce = 0x55AA1100ULL + li;
+            c.channel.workspace_generation = next_gen;
+            c.channel.stage_manifest_digest = 0xDEADBEEF12340001ULL;
+            c.channel.source_world_rank = 0;
+            c.channel.target_world_rank = 1;
+            c.channel.source_participant_id = 0;
+            c.channel.target_participant_id = static_cast<std::int32_t>(2 + li);
+            c.channel.source_tier_priority = 0u;
+            c.channel.target_tier_priority = 1u;
+            c.channel.source_domain_ordinal = 0u;
+            c.channel.target_domain_ordinal = 1u;
+            c.channel.graph_role_mask = (1u << static_cast<std::uint32_t>(graph_role));
+
+            c.identity.epoch_generation = 1u;
+            c.identity.placement_epoch_floor = 7u;
+            c.identity.stage_count = c.channel.stage_count;
+            c.identity.lane_ordinal = c.channel.lane_ordinal;
+            c.identity.return_role = c.channel.return_role;
+            c.identity.cohort_target = c.channel.cohort_target;
+            c.identity.channel_nonce = c.channel.channel_nonce;
+            c.identity.workspace_generation = c.channel.workspace_generation;
+            c.identity.stage_manifest_digest = c.channel.stage_manifest_digest;
+            c.identity.source_world_rank = c.channel.source_world_rank;
+            c.identity.target_world_rank = c.channel.target_world_rank;
+            c.identity.source_participant_id = c.channel.source_participant_id;
+            c.identity.target_participant_id = c.channel.target_participant_id;
+            c.identity.source_tier_priority = c.channel.source_tier_priority;
+            c.identity.target_tier_priority = c.channel.target_tier_priority;
+            c.identity.source_domain_ordinal = c.channel.source_domain_ordinal;
+            c.identity.target_domain_ordinal = c.channel.target_domain_ordinal;
+            c.identity.graph_role = static_cast<std::uint32_t>(graph_role);
+            c.identity.request_count = 1u;
+            c.identity.physical_rows_per_request = static_cast<std::uint32_t>(M);
+            c.identity.digest = moeOverlayActivationIdentityDigest(c.identity);
+
+            c.admission.ready_signal = kMoEOverlayActivationAdmissionTimeline;
+            c.admission.state = static_cast<std::uint32_t>(MoEOverlayActivationAdmissionState::Armed);
+            c.admission.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            c.admission.digest = c.identity.digest;
+            c.admission.last_generation = 1u;
+
+            c.continuation_status.digest = c.identity.digest;
+            c.continuation_status.generation = 1u;
+            c.continuation_status.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Armed);
+            c.continuation_status.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            c.continuation_status.last_published_stage = 0;
+            c.continuation_status.last_consumed_stage = -1;
+
+            auto &buf = c.buffers[buf_idx];
+            buf.return_signal.value = expected_tl;
+            buf.return_descriptor.digest = c.identity.digest;
+            buf.return_descriptor.timeline = expected_tl;
+            buf.return_descriptor.placement_epoch = 7u;
+            buf.return_descriptor.stage_ordinal = stage_ord;
+            buf.return_descriptor.model_layer_index = 0;
+            buf.return_descriptor.live_rows = l_rows;
+            buf.return_descriptor.live_entries = l_entries;
+            buf.return_descriptor.payload_bytes = moeOverlayReturnPayloadBytesWithPolicy(
+                l_rows, l_entries, static_cast<std::uint32_t>(kH), fixed_pt);
+
+            auto &g = rd.h_grant;
+            g.digest = c.identity.digest;
+            g.generation = 1u;
+            g.placement_epoch = 7u;
+            g.live_rows = static_cast<std::uint32_t>(l_rows);
+            g.live_entries = static_cast<std::uint32_t>(l_entries);
+            g.stage_count = 1u;
+            g.physical_rows = M;
+            g.last_published_stage = 0;
+            g.last_consumed_stage = -1;
+            g.endpoint = static_cast<std::uint32_t>(MoEOverlayActivationEndpoint::Continuation);
+            g.state = static_cast<std::uint32_t>(MoEOverlayActivationEndpointState::Active);
+            g.code = static_cast<std::uint32_t>(MoEOverlayActivationStatusCode::Success);
+            g.graph_role = graph_role;
+            g.channel_cohort_target = -1;
+            g.channel_return_role = c.channel.return_role;
+
+            rd.ctrl.uploadOne(c, s.stream);
+            rd.grant.uploadOne(g, s.stream);
+
+            auto &rl = h_return_lanes[li];
+            rl.packet.dispatch.row_ids = rd.row_ids.ptr;
+            rl.packet.dispatch.entry_offsets = rd.entry_offsets.ptr;
+            rl.packet.dispatch.expert_ids = rd.expert_ids.ptr;
+            rl.packet.dispatch.route_weights = rd.dummy_weights.ptr;
+            rl.packet.dispatch.original_route_slots = rd.orig_slots.ptr;
+            rl.packet.dispatch.compact_route_slots = rd.compact_slots.ptr;
+            rl.packet.dispatch.hidden_rows_fp32 = rd.dummy_hidden.ptr;
+            rl.packet.dispatch.row_capacity = static_cast<std::size_t>(M);
+            rl.packet.dispatch.entry_capacity = total_slots;
+            rl.packet.dispatch.d_model = kH;
+            rl.packet.dispatch.top_k = kTopK;
+            rl.packet.returned.canonical_route_contributions_fp32 = rd.ret_buf.ptr;
+            rl.packet.returned.route_slot_capacity = total_slots;
+            rl.packet.returned.d_model = kH;
+            rl.packet.returned.row_wide_flags = rd.row_wide.ptr;
+            rl.packet.control = rd.ctrl.ptr;
+            rl.packet.grant = rd.grant.ptr;
+            rl.packet.canonical_route_contributions_fp32 = d_root_slots.ptr;
+            rl.packet.retained_stage_count = 1u;
+            rl.packet.physical_rows = M;
+            rl.packet.stage_ordinal = stage_ord;
+            rl.packet.model_layer_index = 0;
+            rl.packet.prefill_wire_policy = wire_policy;
+            rl.wait.signal = &rd.ctrl.ptr->buffers[buf_idx].return_signal.value;
+            rl.wait.value = expected_tl;
+
+            ret_devs.push_back(std::move(rd));
+        }
+
+        DeviceArray<r2::MappedOverlayReturnLane> d_return_lanes(kReturnLanes);
+        d_return_lanes.upload(h_return_lanes, s.stream);
+
+        MoENodeLocalRouteLaneControl h_ctrl{};
+        h_ctrl.producer_participant = 1;
+        h_ctrl.root_participant = 0;
+        h_ctrl.route_capacity = total_slots;
+        h_ctrl.d_model = kH;
+        h_ctrl.produced_epoch = 1u;
+        h_ctrl.consumed_epoch = 0u;
+        d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+
+        MoENodeLocalRoutePeerDeviceBinding h_peer{};
+        h_peer.control = d_peer_ctrl.ptr;
+        h_peer.slot_epochs = d_slot_epochs.ptr;
+        h_peer.route_payload = d_peer_wire.ptr;
+        h_peer.mapped_route_payload = d_peer_wire.ptr; // direct P2P peer
+        h_peer.producer_participant = 1;
+        h_peer.route_capacity = total_slots;
+        h_peer.d_model = kH;
+        h_peer.shared_payload = d_peer_sh_out.ptr;
+        h_peer.mapped_shared_payload = d_peer_sh_out.ptr;
+        d_peers.uploadOne(h_peer, s.stream);
+
+        r2::MappedOverlayReturnFoldGateInvocation inv{};
+        inv.row_capacity = M;
+        inv.top_k = kTopK;
+        inv.d_model = kH;
+        inv.live_rows = d_live_rows.ptr;
+        inv.return_lanes = d_return_lanes.ptr;
+        inv.lane_valid = d_lane_valid.ptr;
+        inv.slot_remote_tag = tc.use_direct_remote_fold ? d_slot_remote_tag.ptr : nullptr;
+        inv.return_lane_count = kReturnLanes;
+        inv.retire_final_stage = false;
+        inv.has_route_fold = true;
+        inv.route_consume.peers = d_peers.ptr;
+        inv.route_consume.peer_count = 1u;
+        inv.route_consume.root_canonical_route_contributions = d_root_slots.ptr;
+        inv.route_consume.domain_assignment.participant_ids = d_parts.ptr;
+        inv.route_consume.domain_assignment.capacity = total_slots;
+        inv.route_consume.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        inv.route_consume.dense_output = d_dense_out.ptr;
+        inv.route_consume.validation_status = d_val_status.ptr;
+        inv.route_consume.root_participant = 0;
+        inv.route_consume.physical_rows = static_cast<std::uint32_t>(M);
+        inv.route_consume.top_k = static_cast<std::uint32_t>(kTopK);
+        inv.route_consume.d_model = static_cast<std::uint32_t>(kH);
+        inv.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        inv.route_consume.payload_precision = tc.precision;
+        inv.has_shared_gate = true;
+        inv.fuse_peer_shared_reduce = tc.fuse_peer_shared_reduce;
+        inv.normalized_input = d_norm_in.ptr;
+        inv.shared_gate_inp = d_sh_gate.ptr;
+        inv.shared_output = d_sh_out.ptr;
+        inv.combined_output = d_combined_out.ptr;
+        inv.gate_factors_scratch = d_gate_scratch.ptr;
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(device, inv, next_gen++));
+
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture DirectR2");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(device, inv, s.stream));
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture DirectR2");
+        EXPECT_EQ(countCapturedKernelNodes(cap.graph), 1u);
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate DirectR2");
+
+        for (std::uint64_t epoch = 1u; epoch <= 2u; ++epoch)
+        {
+            h_ctrl.produced_epoch = epoch;
+            h_ctrl.consumed_epoch = epoch - 1u;
+            d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+            for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
+            {
+                if (h_parts[sl] == 1)
+                    h_slot_epochs[sl] = (h_slot_epochs[sl] & (std::uint64_t{1} << 63u)) | epoch;
+            }
+            d_slot_epochs.upload(h_slot_epochs, s.stream);
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+            {
+                ret_devs[li].h_grant.last_consumed_stage = -1;
+                ret_devs[li].grant.uploadOne(ret_devs[li].h_grant, s.stream);
+            }
+            // Re-poison root_slots & outputs before each replay!
+            d_root_slots.upload(h_root_slots, s.stream);
+            std::vector<float> poison_out(static_cast<std::size_t>(M) * kH, -123.5f);
+            d_dense_out.upload(poison_out, s.stream);
+            d_sh_out.upload(h_sh_out, s.stream);
+            d_combined_out.upload(poison_out, s.stream);
+
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch DirectR2");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync DirectR2");
+
+            EXPECT_EQ(d_val_status.downloadOne(s.stream),
+                      static_cast<std::int32_t>(MoENodeLocalRouteExchangeCode::Success));
+            EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).consumed_epoch, epoch);
+            const auto got_lv = d_lane_valid.download(s.stream);
+            for (std::uint32_t li = 0u; li < kReturnLanes; ++li)
+                EXPECT_EQ(got_lv[li], 1) << "lane " << li << " failed return validation";
+
+            const auto got_routed = d_dense_out.download(s.stream);
+            const auto got_shared = d_sh_out.download(s.stream);
+            const auto got_combined = d_combined_out.download(s.stream);
+            ASSERT_EQ(std::memcmp(got_routed.data(), ref_routed.data(), got_routed.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP routed mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got_shared.data(), ref_shared_gated.data(), got_shared.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP shared mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got_combined.data(), ref_combined.data(), got_combined.size() * sizeof(float)), 0)
+                << "DirectRemoteFold 0-ULP combined mismatch on epoch=" << epoch;
+
+            // Prove zero-copy on direct_remote_fold: remote slots in root VRAM were NEVER written!
+            if (tc.use_direct_remote_fold)
+            {
+                const auto got_root = d_root_slots.download(s.stream);
+                for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
+                {
+                    if (h_parts[sl] == -1)
+                    {
+                        EXPECT_EQ(got_root[static_cast<std::size_t>(sl) * kH], kRootRemotePoison)
+                            << "Zero-copy violated: remote slot " << sl << " was copied into root VRAM!";
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2DirectP2PBroadcastOverlapReplay)
+{
+    int device_count = 0;
+    requireCUDA(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
+    if (device_count < 2)
+        GTEST_SKIP() << "Requires >= 2 visible CUDA GPUs for direct-P2P broadcast overlap replay";
+
+    int can_0_to_1 = 0, can_1_to_0 = 0;
+    requireCUDA(cudaDeviceCanAccessPeer(&can_0_to_1, 0, 1), "cudaDeviceCanAccessPeer(0,1)");
+    requireCUDA(cudaDeviceCanAccessPeer(&can_1_to_0, 1, 0), "cudaDeviceCanAccessPeer(1,0)");
+    if (!can_0_to_1 || !can_1_to_0)
+        GTEST_SKIP() << "Requires bidirectional direct P2P between CUDA:0 and CUDA:1";
+
+    initializeCUDAHardwareMetadata();
+    auto enablePeer = [](int dev, int peer) {
+        requireCUDA(cudaSetDevice(dev), "cudaSetDevice enablePeer");
+        const cudaError_t err = cudaDeviceEnablePeerAccess(peer, 0);
+        if (err == cudaErrorPeerAccessAlreadyEnabled)
+            (void)cudaGetLastError();
+        else
+            requireCUDA(err, "cudaDeviceEnablePeerAccess");
+    };
+    enablePeer(0, 1);
+    enablePeer(1, 0);
+
+    const DeviceId dev0 = DeviceId::cuda(0);
+    const DeviceId dev1 = DeviceId::cuda(1);
+    requireCUDA(cudaSetDevice(0), "set dev0");
+    ScopedCUDAStream s0;
+    requireCUDA(cudaSetDevice(1), "set dev1");
+    ScopedCUDAStream s1;
+
+    constexpr int kH = 2560;
+    constexpr int kTopK = 4;
+    constexpr std::size_t kGuardFloats = 1024u;
+    constexpr float kGuardValue = 31337.5f;
+
+    struct P2PCase
+    {
+        const char *label;
+        int row_cap;
+        int live_rows;
+        bool use_fp16;
+        bool use_fixed_fold;
+    };
+    const std::array<P2PCase, 9> cases = {{
+        {"M1_Live1_FP16",        1,   1,   true,  false},
+        {"M1_Live1_FP32",        1,   1,   false, false},
+        {"M8_Live8_FP16",        8,   8,   true,  false},
+        {"M16_Live16_FP32",      16,  16,  false, false},
+        {"M64_Live19_FP16",      64,  19,  true,  true},
+        {"M64_Live45_FP16",      64,  45,  true,  true},
+        {"M64_Live19_FP32",      64,  19,  false, true},
+        {"M512_Live512_FP16",    512, 512, true,  true},
+        {"M512_Live512_FP32",    512, 512, false, true},
+    }};
+
+    struct MappedDenseBlock
+    {
+        alignas(64) MoENodeLocalDensePublicationControl ctrl;
+        alignas(64) MoENodeLocalDensePublicationPeer peer;
+        alignas(64) float dummy_payload[16];
+    };
+    MappedDenseBlock *h_mapped = nullptr;
+    requireCUDA(cudaSetDevice(0), "set dev0 alloc mapped");
+    requireCUDA(
+        cudaHostAlloc(reinterpret_cast<void **>(&h_mapped), sizeof(MappedDenseBlock),
+                      cudaHostAllocPortable | cudaHostAllocMapped),
+        "cudaHostAlloc MappedDenseBlock");
+    struct MappedGuard
+    {
+        MappedDenseBlock *p;
+        ~MappedGuard() { if (p) (void)cudaFreeHost(p); }
+    } mapped_guard{h_mapped};
+
+    // Allocate local-VRAM direct-P2P mailboxes matching MoEOverlayNodeLocalRouteExchange::materialize().
+    requireCUDA(cudaSetDevice(0), "set dev0 mailbox alloc");
+    DeviceArray<MoENodeLocalDirectP2PRootMailboxSlot> d0_root_mb(1u);
+    DeviceArray<MoENodeLocalDirectP2PPeerMailbox *> d0_peer_mb_ptrs(1u);
+    DeviceArray<std::uint64_t> d0_p2p_scratch(3u);
+    requireCUDA(cudaSetDevice(1), "set dev1 mailbox alloc");
+    DeviceArray<MoENodeLocalDirectP2PPeerMailbox> d1_peer_mb(1u);
+    requireCUDA(cudaSetDevice(0), "set dev0 mailbox ptr upload");
+    d0_peer_mb_ptrs.uploadOne(d1_peer_mb.ptr, s0.stream);
+    requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 mailbox ptr upload");
+
+    auto resolveBinding = [&](int dev_ord, bool is_root, std::uint64_t cap_elems) {
+        requireCUDA(cudaSetDevice(dev_ord), "set dev resolveBinding");
+        void *dev_base = nullptr;
+        requireCUDA(cudaHostGetDevicePointer(&dev_base, h_mapped, 0u), "cudaHostGetDevicePointer");
+        auto *const blk = static_cast<MappedDenseBlock *>(dev_base);
+        MoENodeLocalDensePublicationDeviceBinding b{};
+        b.control = &blk->ctrl;
+        b.peers = &blk->peer;
+        b.local_peer = is_root ? nullptr : &blk->peer;
+        b.payload = blk->dummy_payload;
+        b.participant_id = is_root ? 0 : 1;
+        b.root_participant = 0;
+        b.peer_count = 1u;
+        b.element_capacity = cap_elems;
+        b.role = is_root ? MoENodeLocalDensePublicationRole::RootProducer
+                         : MoENodeLocalDensePublicationRole::PeerConsumer;
+        b.direct_p2p_root_mailbox = d0_root_mb.ptr;
+        b.direct_p2p_peer_mailbox = is_root ? nullptr : d1_peer_mb.ptr;
+        b.direct_p2p_peer_mailboxes = is_root ? d0_peer_mb_ptrs.ptr : nullptr;
+        b.direct_p2p_root_scratch = is_root ? d0_p2p_scratch.ptr : nullptr;
+        return b;
+    };
+
+    std::uint64_t next_gen = 9801u;
+    for (std::size_t ci = 0; ci < cases.size(); ++ci)
+    {
+        const auto &tc = cases[ci];
+        SCOPED_TRACE(tc.label);
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        const std::size_t cap_elems = static_cast<std::size_t>(M) * kH;
+        const std::uint32_t total_slots = static_cast<std::uint32_t>(M * kTopK);
+
+        *h_mapped = MappedDenseBlock{};
+        h_mapped->ctrl.peer_count = 1u;
+        h_mapped->ctrl.d_model = kH;
+        h_mapped->ctrl.element_capacity = cap_elems;
+        h_mapped->peer.participant_id = 1;
+
+        // Build deterministic host inputs on CUDA:0 (peer_count == 0 on route fold so this
+        // test isolates the direct-P2P combined_output broadcast overlap & peer unpack path).
+        std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
+        std::vector<float> h_norm_in(cap_elems, 0.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f); // exact sigmoid(0) == 0.5f
+        std::vector<float> h_sh_out(cap_elems, 0.0f);
+
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                const std::uint32_t h = static_cast<std::uint32_t>((r * 73 + c * 19 + ci * 31) * 2654435761u);
+                h_norm_in[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>(h & 0x3Fu) - 32) * 0.015625f;
+                // Deliberately include non-FP16-exact values (e.g., 1/3, 1/7) to prove RN FP16 rounding match!
+                h_sh_out[static_cast<std::size_t>(r) * kH + c] =
+                    (static_cast<int>((h >> 6) & 0x7Fu) - 64) * 0.0137f + 0.00017f;
+            }
+            for (int k = 0; k < kTopK; ++k)
+            {
+                const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                const std::size_t base = static_cast<std::size_t>(sl) * kH;
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((sl * 107 + c * 23 + ci * 11) * 2654435761u);
+                    h_root_slots[base + c] = (static_cast<int>(h & 0x7Fu) - 64) * 0.0193f;
+                }
+            }
+        }
+
+        // Exact host oracle for combined_output (matching RN FP16 when use_fp16, else exact FP32).
+        std::vector<float> ref_combined(cap_elems, 0.0f);
+        for (int r = 0; r < live_M; ++r)
+        {
+            for (int c = 0; c < kH; ++c)
+            {
+                float acc = 0.0f;
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
+                    acc += h_root_slots[static_cast<std::size_t>(sl) * kH + c];
+                }
+                const float g = 0.5f * h_sh_out[static_cast<std::size_t>(r) * kH + c];
+                float comb = acc + g;
+                if (tc.use_fp16)
+                    comb = __half2float(__float2half_rn(comb));
+                ref_combined[static_cast<std::size_t>(r) * kH + c] = comb;
+            }
+        }
+
+        // Allocate CUDA:0 buffers.
+        requireCUDA(cudaSetDevice(0), "set dev0 alloc");
+        DeviceArray<float> d0_root_slots(h_root_slots.size());
+        DeviceArray<float> d0_dense_out(cap_elems);
+        DeviceArray<std::int32_t> d0_val_status(1);
+        DeviceArray<float> d0_norm_in(cap_elems);
+        DeviceArray<float> d0_sh_gate(kH);
+        DeviceArray<float> d0_sh_out(cap_elems);
+        DeviceArray<float> d0_combined_out(cap_elems);
+        DeviceArray<float> d0_gate_scratch(M);
+        DeviceArray<std::int32_t> d0_live_rows(1);
+
+        d0_root_slots.upload(h_root_slots, s0.stream);
+        d0_norm_in.upload(h_norm_in, s0.stream);
+        d0_sh_gate.upload(h_sh_gate, s0.stream);
+        d0_live_rows.uploadOne(live_M, s0.stream);
+        d0_root_mb.zero(s0.stream);
+        d0_p2p_scratch.zero(s0.stream);
+        requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 init");
+
+        // Allocate CUDA:1 buffers (including trailing guard floats to prove zero OOB P2P writes).
+        requireCUDA(cudaSetDevice(1), "set dev1 alloc");
+        DeviceArray<float> d1_combined_with_guard(cap_elems + kGuardFloats);
+        DeviceArray<std::int32_t> d1_live_rows(1);
+        d1_live_rows.uploadOne(live_M, s1.stream);
+        d1_peer_mb.zero(s1.stream);
+        requireCUDA(cudaStreamSynchronize(s1.stream), "sync dev1 init");
+
+        // Prepare & capture CUDA:0 ReturnFoldGate with fuse_direct_p2p_broadcast = true.
+        requireCUDA(cudaSetDevice(0), "set dev0 prep");
+        r2::MappedOverlayReturnFoldGateInvocation inv0{};
+        inv0.row_capacity = M;
+        inv0.top_k = kTopK;
+        inv0.d_model = kH;
+        inv0.live_rows = (live_M < M) ? d0_live_rows.ptr : nullptr;
+        inv0.has_route_fold = true;
+        inv0.route_consume.peers = nullptr;
+        inv0.route_consume.peer_count = 0u;
+        inv0.route_consume.root_canonical_route_contributions = d0_root_slots.ptr;
+        inv0.route_consume.external_route_source = MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
+        inv0.route_consume.dense_output = d0_dense_out.ptr;
+        inv0.route_consume.validation_status = d0_val_status.ptr;
+        inv0.route_consume.root_participant = 0;
+        inv0.route_consume.physical_rows = static_cast<std::uint32_t>(M);
+        inv0.route_consume.top_k = static_cast<std::uint32_t>(kTopK);
+        inv0.route_consume.d_model = static_cast<std::uint32_t>(kH);
+        inv0.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        inv0.route_consume.payload_precision = tc.use_fixed_fold
+            ? MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16
+            : MoENodeLocalRoutePayloadPrecision::FP32;
+        inv0.has_shared_gate = true;
+        inv0.normalized_input = d0_norm_in.ptr;
+        inv0.shared_gate_inp = d0_sh_gate.ptr;
+        inv0.shared_output = d0_sh_out.ptr;
+        inv0.combined_output = d0_combined_out.ptr;
+        inv0.gate_factors_scratch = d0_gate_scratch.ptr;
+        inv0.fuse_direct_p2p_broadcast = true;
+        inv0.direct_p2p_broadcast_fp16 = tc.use_fp16;
+        inv0.dense_pub = resolveBinding(0, /*is_root=*/true, cap_elems);
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayReturnFoldGate(dev0, inv0, next_gen++));
+        ScopedCUDAGraphExec cap0;
+        requireCUDA(cudaStreamBeginCapture(s0.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture dev0");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayReturnFoldGate(dev0, inv0, s0.stream));
+        requireCUDA(cudaStreamEndCapture(s0.stream, &cap0.graph), "EndCapture dev0");
+        EXPECT_EQ(countCapturedKernelNodes(cap0.graph), 1u)
+            << "Root ReturnFoldGate with fused direct-P2P broadcast must capture as 1 kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap0.exec, cap0.graph, nullptr, nullptr, 0), "Instantiate dev0");
+
+        // Prepare & capture CUDA:1 PeerReceiveCombined.
+        requireCUDA(cudaSetDevice(1), "set dev1 prep");
+        r2::MappedOverlayPeerReceiveCombinedInvocation inv1{};
+        inv1.row_capacity = M;
+        inv1.d_model = kH;
+        inv1.live_rows = (live_M < M) ? d1_live_rows.ptr : nullptr;
+        inv1.combined_output = d1_combined_with_guard.ptr;
+        inv1.dense_pub = resolveBinding(1, /*is_root=*/false, cap_elems);
+        inv1.use_fp16 = tc.use_fp16;
+
+        ASSERT_TRUE(r2::prepareCUDAMappedOverlayPeerReceiveCombined(dev1, inv1, next_gen++));
+        ScopedCUDAGraphExec cap1;
+        requireCUDA(cudaStreamBeginCapture(s1.stream, cudaStreamCaptureModeThreadLocal), "BeginCapture dev1");
+        ASSERT_TRUE(r2::launchCUDAMappedOverlayPeerReceiveCombined(dev1, inv1, s1.stream));
+        requireCUDA(cudaStreamEndCapture(s1.stream, &cap1.graph), "EndCapture dev1");
+        EXPECT_EQ(countCapturedKernelNodes(cap1.graph), 1u)
+            << "PeerReceiveCombined must capture as 1 kernel node";
+        requireCUDA(cudaGraphInstantiate(&cap1.exec, cap1.graph, nullptr, nullptr, 0), "Instantiate dev1");
+
+        // Replay 4 times concurrently, alternating arrival order (even: peer first, odd: root first).
+        std::vector<float> poison_root(cap_elems, -91.25f);
+        std::vector<float> poison_peer(cap_elems + kGuardFloats, -77.25f);
+        std::fill(poison_peer.begin() + static_cast<std::ptrdiff_t>(cap_elems), poison_peer.end(), kGuardValue);
+
+        for (std::uint64_t epoch = 1u; epoch <= 4u; ++epoch)
+        {
+            requireCUDA(cudaSetDevice(0), "set dev0 reset");
+            d0_sh_out.upload(h_sh_out, s0.stream);
+            d0_dense_out.upload(poison_root, s0.stream);
+            d0_combined_out.upload(poison_root, s0.stream);
+            requireCUDA(cudaStreamSynchronize(s0.stream), "sync dev0 reset");
+
+            requireCUDA(cudaSetDevice(1), "set dev1 reset");
+            d1_combined_with_guard.upload(poison_peer, s1.stream);
+            requireCUDA(cudaStreamSynchronize(s1.stream), "sync dev1 reset");
+
+            if ((epoch & 1u) == 0u)
+            {
+                requireCUDA(cudaSetDevice(1), "launch dev1 first");
+                requireCUDA(cudaGraphLaunch(cap1.exec, s1.stream), "GraphLaunch dev1");
+                requireCUDA(cudaSetDevice(0), "launch dev0 second");
+                requireCUDA(cudaGraphLaunch(cap0.exec, s0.stream), "GraphLaunch dev0");
+            }
+            else
+            {
+                requireCUDA(cudaSetDevice(0), "launch dev0 first");
+                requireCUDA(cudaGraphLaunch(cap0.exec, s0.stream), "GraphLaunch dev0");
+                requireCUDA(cudaSetDevice(1), "launch dev1 second");
+                requireCUDA(cudaGraphLaunch(cap1.exec, s1.stream), "GraphLaunch dev1");
+            }
+
+            requireCUDA(cudaSetDevice(0), "sync dev0");
+            requireCUDA(cudaStreamSynchronize(s0.stream), "cudaStreamSynchronize dev0");
+            requireCUDA(cudaSetDevice(1), "sync dev1");
+            requireCUDA(cudaStreamSynchronize(s1.stream), "cudaStreamSynchronize dev1");
+
+            requireCUDA(cudaSetDevice(0), "dl dev0 mailbox");
+            const auto got_root_mb = d0_root_mb.download(s0.stream);
+            requireCUDA(cudaSetDevice(1), "dl dev1 mailbox");
+            const auto got_peer_mb = d1_peer_mb.download(s1.stream);
+            EXPECT_EQ(got_root_mb[0].ready_epoch, epoch);
+            EXPECT_EQ(got_root_mb[0].done_shadow, epoch);
+            EXPECT_EQ(got_peer_mb[0].done_epoch, epoch);
+            EXPECT_EQ(got_peer_mb[0].local_ready_epoch, epoch);
+            EXPECT_EQ(h_mapped->ctrl.state, static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Ready));
+            EXPECT_EQ(h_mapped->peer.state, static_cast<std::uint32_t>(MoENodeLocalDensePublicationState::Ready));
+
+            requireCUDA(cudaSetDevice(0), "dl dev0");
+            const auto got0 = d0_combined_out.download(s0.stream);
+            requireCUDA(cudaSetDevice(1), "dl dev1");
+            const auto got1_full = d1_combined_with_guard.download(s1.stream);
+
+            ASSERT_EQ(std::memcmp(got0.data(), ref_combined.data(), cap_elems * sizeof(float)), 0)
+                << "Root combined_output mismatch on epoch=" << epoch;
+            ASSERT_EQ(std::memcmp(got1_full.data(), got0.data(), cap_elems * sizeof(float)), 0)
+                << "Peer combined_output != Root combined_output on epoch=" << epoch;
+            for (std::size_t g = 0u; g < kGuardFloats; ++g)
+            {
+                ASSERT_EQ(got1_full[cap_elems + g], kGuardValue)
+                    << "Peer guard suffix corrupted at offset " << g << " on epoch=" << epoch;
+            }
+        }
+    }
+    requireCUDA(cudaSetDevice(0), "restore dev0");
+}
+
+/**
+ * @test Wave-3 Phase-2 CUDA Region-1 direct P2P `SharedDown` (`direct_peer_shared_down = 1u`),
+ *       early `phasePeerRouteBeginEarly`, `skip_nonlocal_zero = 1u`, and fused Phase-8
+ *       `RoutedDownScatter` preweighting across specialized LargeQuant (`Q4_K`/`Q6_K`),
+ *       `Q2_0` (`IQ2_XXS`/`Q2_0`), and `GeneralCompat` shards inside a 1-node captured graph.
+ */
+TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region1DirectPeerSharedDownAndFusedPreweightReplay)
+{
+    const int ordinal = selectVisibleCUDA0();
+    const DeviceId device = DeviceId::cuda(ordinal);
+    ScopedCUDAStream s;
+
+    constexpr int kH = 2560;
+    constexpr int kR = 320;
+    constexpr int kE = 32;
+    constexpr int kTopK = 2;
+    constexpr int kFr = 160;
+    constexpr int kFs = 256;
+    constexpr float kSharedPoison = -913.25f;
+
+    auto hc_down = prepareZeroQ8Matrix(kR, 4 * kH, device, "ovl_p2_r1.hc_down", 75010u);
+    auto hc_up   = prepareZeroQ8Matrix(4 * kH, kR, device, "ovl_p2_r1.hc_up", 75011u);
+    auto sh_g    = prepareQuantMatrix("Q8_0", kFs, kH, 75001, device, "ovl_p2_r1.sh_g");
+    auto sh_u    = prepareQuantMatrix("Q8_0", kFs, kH, 75002, device, "ovl_p2_r1.sh_u");
+    auto sh_d    = prepareQuantMatrix("Q8_0", kH, kFs, 75003, device, "ovl_p2_r1.sh_d");
+
+    std::vector<std::uint16_t> h_router(static_cast<std::size_t>(kE) * kH, floatToHalfBits(0.0f));
+    h_router[static_cast<std::size_t>(0) * kH + 0] = floatToHalfBits(4.0f);
+    h_router[static_cast<std::size_t>(2) * kH + 0] = floatToHalfBits(2.0f);
+    h_router[static_cast<std::size_t>(1) * kH + 1] = floatToHalfBits(4.0f);
+    h_router[static_cast<std::size_t>(3) * kH + 1] = floatToHalfBits(2.0f);
+
+    // Participant 1 owns experts {0, 3}; participant 0 owns expert 2; remote (-1) owns expert 1.
+    std::vector<std::uint8_t> h_local_mask(kE, 0u);
+    h_local_mask[0] = 1u;
+    h_local_mask[3] = 1u;
+    std::vector<std::int32_t> h_owner_part(kE, -1);
+    h_owner_part[0] = 1;
+    h_owner_part[2] = 0;
+    h_owner_part[1] = -1;
+    h_owner_part[3] = 1;
+
+    struct MixSpec
+    {
+        const char *label;
+        const char *gu_fmt;
+        const char *dn_fmt;
+        int gu_cb;
+        int dn_cb;
+        bool force_compat;
+        int row_cap;
+        int live_rows;
+    };
+    const std::array<MixSpec, 4> specs = {{
+        {"LargeQuant_Q4K_Q6K", "Q4_K",    "Q6_K", 5,  8,  false,  64,  41},
+        {"Q20_IQ2XXS_Q20",     "IQ2_XXS", "Q2_0", 15, 26, false,  64,  41},
+        {"Q20_M512_BM64",      "IQ2_XXS", "Q2_0", 15, 26, false, 512, 333},
+        {"Compat_Q4K_Q6K",     "Q4_K",    "Q6_K", 5,  8,  true,   64,  41},
+    }};
+
+    std::uint64_t next_gen = 29101u;
+    for (std::size_t ci = 0; ci < specs.size(); ++ci)
+    {
+        const auto &tc = specs[ci];
+        const int M = tc.row_cap;
+        const int live_M = tc.live_rows;
+        SCOPED_TRACE(tc.label);
+
+        std::vector<float> h_trunk(static_cast<std::size_t>(M) * 4 * kH);
+        for (int r = 0; r < M; ++r)
+        {
+            for (int b = 0; b < 4; ++b)
+            {
+                for (int c = 0; c < kH; ++c)
+                {
+                    const std::uint32_t h = static_cast<std::uint32_t>((r * 83 + b * 29 + c * 17 + ci * 11) * 2654435761u);
+                    float v = (static_cast<int>(h & 0xFFu) - 128) * 0.0078125f;
+                    if (c == 0) v = ((r & 1) == 0) ? 2.0f : -2.0f;
+                    if (c == 1) v = ((r & 1) == 0) ? -2.0f : 2.0f;
+                    h_trunk[(static_cast<std::size_t>(r) * 4 + b) * kH + c] = v;
+                }
+            }
+        }
+        std::vector<float> h_gain(4 * kH, 1.0f);
+        std::vector<float> h_sh_gate(kH, 0.0f);
+
+        std::array<PreparedCUDAQuantMatrix, 4> g_mats, u_mats, d_mats;
+        const bool pow2_iq2 = (std::string(tc.gu_fmt) == "IQ2_XXS");
+        for (int e = 0; e < 4; ++e)
+        {
+            const std::uint32_t sd = 76000u + static_cast<std::uint32_t>(ci) * 100u + static_cast<std::uint32_t>(e) * 3u;
+            g_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, sd + 0u, device, std::string("ovl_p2.g.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            u_mats[e] = prepareQuantMatrix(tc.gu_fmt, kFr, kH, sd + 1u, device, std::string("ovl_p2.u.") + std::to_string(ci) + "." + std::to_string(e), pow2_iq2);
+            d_mats[e] = prepareQuantMatrix(tc.dn_fmt, kH, kFr, sd + 2u, device, std::string("ovl_p2.d.") + std::to_string(ci) + "." + std::to_string(e), false);
+        }
+        std::vector<DeviceNativeQuantisedMatrixDesc> h_gd(kE), h_ud(kE), h_dd(kE);
+        for (int e = 0; e < kE; ++e)
+        {
+            h_gd[e] = g_mats[e & 3].desc;
+            h_ud[e] = u_mats[e & 3].desc;
+            h_dd[e] = d_mats[e & 3].desc;
+        }
+
+        const std::size_t total_slots = static_cast<std::size_t>(M) * kTopK;
+        DeviceArray<float> d_trunk(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_gain(4 * kH);
+        DeviceArray<float> d_norm(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_raw_down(static_cast<std::size_t>(M) * kR);
+        DeviceArray<float> d_act_down(static_cast<std::size_t>(M) * kR);
+        DeviceArray<float> d_read_logits(static_cast<std::size_t>(M) * 4 * kH);
+        DeviceArray<float> d_mixed(static_cast<std::size_t>(M) * kH);
+        DeviceArray<std::uint16_t> d_router(static_cast<std::size_t>(kE) * kH);
+        DeviceArray<float> d_r_idx(total_slots);
+        DeviceArray<float> d_r_wts(total_slots);
+        DeviceArray<float> d_sh_gate(kH);
+        DeviceArray<float> d_sh_out(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_partials(total_slots * kH);
+        DeviceArray<float> d_routed(static_cast<std::size_t>(M) * kH);
+        DeviceArray<float> d_combined(static_cast<std::size_t>(M) * kH);
+        DeviceArray<std::int32_t> d_live_rows(1);
+        DeviceArray<DeviceNativeQuantisedMatrixDesc> d_gd(kE), d_ud(kE), d_dd(kE);
+        DeviceArray<std::uint8_t> d_local_mask(kE);
+        DeviceArray<std::int32_t> d_rt_eids(total_slots);
+        DeviceArray<float> d_rt_wts(total_slots);
+        DeviceArray<std::int32_t> d_rt_parts(total_slots);
+        DeviceArray<DeviceMoELayerRuntime> d_rt_layer(1);
+        DeviceArray<ovl::Region1OverlayBinding> d_ovl(1);
+
+        // Peer publish lane destination buffers (same GPU loopback proving direct SharedDown + peer route publish).
+        DeviceArray<MoENodeLocalRouteLaneControl> d_peer_ctrl(1);
+        DeviceArray<std::uint64_t> d_peer_slot_epochs(total_slots);
+        DeviceArray<float> d_peer_route_payload(total_slots * kH);
+        DeviceArray<float> d_peer_shared_payload(static_cast<std::size_t>(M) * kH);
+        DeviceArray<MoENodeLocalRoutePublishLaunch> d_peer_pub(1);
+
+        const std::size_t base_scratch = pf::retainedCUDAPrefillHCFFNScratchBytes(M, kH, kR, kE, kTopK, kFr, kFs);
+        const std::size_t cta_scratch_bytes = 256u * ovl::kRegion1OverlayCtaScratchStrideBytes + 64u;
+        DeviceArray<std::uint8_t> d_scratch(base_scratch + cta_scratch_bytes);
+        auto *const d_epoch_slot = reinterpret_cast<std::uint64_t *>(
+            d_scratch.ptr + base_scratch + 256u * ovl::kRegion1OverlayCtaScratchStrideBytes);
+
+        d_trunk.upload(h_trunk, s.stream);
+        d_gain.upload(h_gain, s.stream);
+        d_router.upload(h_router, s.stream);
+        d_sh_gate.upload(h_sh_gate, s.stream);
+        d_live_rows.uploadOne(live_M, s.stream);
+        d_gd.upload(h_gd, s.stream);
+        d_ud.upload(h_ud, s.stream);
+        d_dd.upload(h_dd, s.stream);
+        d_local_mask.upload(h_local_mask, s.stream);
+
+        DeviceMoELayerRuntime h_rt{};
+        h_rt.active_bank = 0u;
+        h_rt.route_expert_ids = d_rt_eids.ptr;
+        h_rt.route_weights = d_rt_wts.ptr;
+        h_rt.route_participant_ids = d_rt_parts.ptr;
+        for (int e = 0; e < kE; ++e)
+        {
+            h_rt.banks[0].experts[e].owner_participant = h_owner_part[e];
+            h_rt.banks[0].experts[e].gate = h_gd[e];
+            h_rt.banks[0].experts[e].up   = h_ud[e];
+            h_rt.banks[0].experts[e].down = h_dd[e];
+            h_rt.banks[0].local_compute_mask[e] = h_local_mask[e];
+        }
+        d_rt_layer.uploadOne(h_rt, s.stream);
+
+        MoENodeLocalRoutePublishLaunch h_pub{};
+        h_pub.lane.control = d_peer_ctrl.ptr;
+        h_pub.lane.slot_epochs = d_peer_slot_epochs.ptr;
+        h_pub.lane.route_payload = d_peer_route_payload.ptr;
+        h_pub.lane.mapped_route_payload = d_peer_route_payload.ptr;
+        h_pub.lane.shared_payload = d_peer_shared_payload.ptr;
+        h_pub.lane.mapped_shared_payload = d_peer_shared_payload.ptr;
+        h_pub.lane.producer_participant = 1;
+        h_pub.lane.route_capacity = total_slots;
+        h_pub.lane.d_model = kH;
+        h_pub.canonical_route_contributions = d_partials.ptr;
+        h_pub.domain_assignment.participant_ids = d_rt_parts.ptr;
+        h_pub.domain_assignment.capacity = total_slots;
+        h_pub.live_route_slots = static_cast<std::uint32_t>(total_slots);
+        h_pub.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        h_pub.payload_precision = MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16;
+        ASSERT_TRUE(h_pub.valid());
+        d_peer_pub.uploadOne(h_pub, s.stream);
+
+        ovl::Region1OverlayBinding h_ovl{};
+        h_ovl.runtime_layer = d_rt_layer.ptr;
+        h_ovl.direct_local_mask = d_local_mask.ptr;
+        h_ovl.routing_indices = d_r_idx.ptr;
+        h_ovl.routing_weights = d_r_wts.ptr;
+        h_ovl.route_partials = d_partials.ptr;
+        h_ovl.peer_route_publish = d_peer_pub.ptr;
+        h_ovl.peer_shared_output = d_sh_out.ptr;
+        h_ovl.live_rows_device = d_live_rows.ptr;
+        h_ovl.cta_scratch = d_scratch.ptr + base_scratch;
+        h_ovl.epoch_slot = d_epoch_slot;
+        h_ovl.row_capacity = M;
+        h_ovl.top_k = kTopK;
+        h_ovl.hidden = kH;
+        h_ovl.publish_runtime_route_ledger = 1u;
+        h_ovl.preweight_route_slots = 1u;
+        h_ovl.skip_nonlocal_zero = 1u;
+        h_ovl.direct_peer_shared_down = 1u;
+        d_ovl.uploadOne(h_ovl, s.stream);
+
+        const bool all_coded = (g_mats[0].desc.metadata_layout & 0x80u) != 0u;
+        auto makeInv = [&](bool with_overlay, bool force_compat) {
+            pf::PrefillHCFFNInvocation inv{};
+            inv.row_capacity = M;
+            inv.live_rows = d_live_rows.ptr;
+            inv.hidden = kH;
+            inv.low_rank = kR;
+            inv.num_experts = kE;
+            inv.top_k = kTopK;
+            inv.routed_intermediate = kFr;
+            inv.shared_intermediate = kFs;
+            inv.hc_eps = 1e-6f;
+            inv.norm_topk_prob = true;
+            inv.trunk_out = d_trunk.ptr;
+            inv.hc_norm_gain = d_gain.ptr;
+            inv.hc_normalized_out = d_norm.ptr;
+            inv.hc_down = makePrefillQuantOp(hc_down.desc);
+            inv.hc_raw_down_out = d_raw_down.ptr;
+            inv.hc_activated_down_out = d_act_down.ptr;
+            inv.hc_up = makePrefillQuantOp(hc_up.desc);
+            inv.hc_read_logits_out = d_read_logits.ptr;
+            inv.hc_mixed_out = d_mixed.ptr;
+            inv.router_weights.encoding = pf::WeightEncoding::FP16;
+            inv.router_weights.floating_weights = d_router.ptr;
+            inv.router_weights.n = kE;
+            inv.router_weights.k = kH;
+            inv.routing_indices_out = d_r_idx.ptr;
+            inv.routing_weights_out = d_r_wts.ptr;
+            inv.shared_gate = makePrefillQuantOp(sh_g.desc);
+            inv.shared_up   = makePrefillQuantOp(sh_u.desc);
+            inv.shared_down = makePrefillQuantOp(sh_d.desc);
+            inv.shared_gate_inp = nullptr;
+            inv.shared_output = d_sh_out.ptr;
+            inv.direct_gate_descs = d_gd.ptr;
+            inv.direct_up_descs   = d_ud.ptr;
+            inv.direct_down_descs = d_dd.ptr;
+            inv.direct_local_mask = with_overlay ? d_local_mask.ptr : nullptr;
+            inv.runtime_layer = with_overlay ? d_rt_layer.ptr : nullptr;
+            inv.route_partials = d_partials.ptr;
+            inv.routed_out = nullptr;
+            inv.combined_out = nullptr;
+            inv.overlay = with_overlay ? d_ovl.ptr : nullptr;
+            inv.scratch = d_scratch.ptr;
+            inv.scratch_bytes = base_scratch;
+            inv.routed_gate_up_codebook_mask = (1ull << tc.gu_cb) | (force_compat ? (1ull << 19) : 0ull);
+            inv.routed_down_codebook_mask    = (1ull << tc.dn_cb) | (force_compat ? (1ull << 19) : 0ull);
+            inv.routed_gate_up_all_coded     = all_coded && !force_compat;
+            return inv;
+        };
+
+        // 1) Oracle pass (same shard, unmasked raw route_partials, standard local shared_output).
+        ovl::Region1OverlayBinding h_oracle_ovl{};
+        h_oracle_ovl.routing_indices = d_r_idx.ptr;
+        h_oracle_ovl.routing_weights = d_r_wts.ptr;
+        h_oracle_ovl.route_partials = d_partials.ptr;
+        h_oracle_ovl.cta_scratch = d_scratch.ptr + base_scratch;
+        h_oracle_ovl.row_capacity = M;
+        h_oracle_ovl.top_k = kTopK;
+        h_oracle_ovl.hidden = kH;
+        h_oracle_ovl.publish_runtime_route_ledger = 0u;
+        h_oracle_ovl.preweight_route_slots = 0u;
+        h_oracle_ovl.skip_nonlocal_zero = 1u;
+        h_oracle_ovl.direct_peer_shared_down = 0u;
+        DeviceArray<ovl::Region1OverlayBinding> d_oracle_ovl(1);
+        d_oracle_ovl.uploadOne(h_oracle_ovl, s.stream);
+
+        pf::PrefillHCFFNInvocation oracle_inv = makeInv(/*with_overlay=*/false, /*force_compat=*/tc.force_compat);
+        oracle_inv.overlay = d_oracle_ovl.ptr;
+        const std::uint64_t oracle_gen = next_gen++;
+        const auto oracle_adm = pf::prepareCUDARetainedPrefillHCFFN(device, oracle_inv, oracle_gen);
+        d_sh_out.zero(s.stream);
+        d_partials.zero(s.stream);
+        pf::launchCUDARetainedPrefillHCFFN(oracle_adm, s.stream, oracle_gen);
+        requireCUDA(cudaStreamSynchronize(s.stream), "sync oracle p2");
+        const auto oracle_sh_out = d_sh_out.download(s.stream);
+        const auto oracle_partials = d_partials.download(s.stream);
+        const auto oracle_r_idx = d_r_idx.download(s.stream);
+        const auto oracle_r_wts = d_r_wts.download(s.stream);
+
+        // 2) Production captured Region-1 graph with direct_peer_shared_down=1 + fused preweight + skip_nonlocal_zero=1.
+        const std::uint64_t cand_gen = next_gen++;
+        pf::PrefillHCFFNInvocation cand_inv = makeInv(/*with_overlay=*/true, /*force_compat=*/tc.force_compat);
+        const auto cand_adm = pf::prepareCUDARetainedPrefillHCFFN(device, cand_inv, cand_gen);
+
+        ScopedCUDAGraphExec cap;
+        requireCUDA(cudaStreamBeginCapture(s.stream, cudaStreamCaptureModeRelaxed), "BeginCapture P2R1");
+        pf::launchCUDARetainedPrefillHCFFN(cand_adm, s.stream, cand_gen);
+        requireCUDA(cudaStreamEndCapture(s.stream, &cap.graph), "EndCapture P2R1");
+        EXPECT_EQ(countCapturedKernelNodes(cap.graph), 1u);
+        requireCUDA(cudaGraphInstantiate(&cap.exec, cap.graph, nullptr, nullptr, 0), "Instantiate P2R1");
+
+        std::vector<float> poison_sh(static_cast<std::size_t>(M) * kH, kSharedPoison);
+        std::vector<float> poison_partials(total_slots * kH, 7.25f);
+        for (std::uint64_t epoch = 1u; epoch <= 2u; ++epoch)
+        {
+            MoENodeLocalRouteLaneControl h_ctrl{};
+            h_ctrl.producer_participant = 1;
+            h_ctrl.root_participant = 0;
+            h_ctrl.route_capacity = total_slots;
+            h_ctrl.d_model = kH;
+            h_ctrl.produced_epoch = epoch - 1u;
+            h_ctrl.consumed_epoch = epoch - 1u;
+            d_peer_ctrl.uploadOne(h_ctrl, s.stream);
+            d_sh_out.upload(poison_sh, s.stream);
+            d_peer_shared_payload.zero(s.stream);
+            d_partials.upload(poison_partials, s.stream);
+            d_peer_route_payload.zero(s.stream);
+            d_peer_slot_epochs.zero(s.stream);
+
+            requireCUDA(cudaGraphLaunch(cap.exec, s.stream), "GraphLaunch P2R1");
+            requireCUDA(cudaStreamSynchronize(s.stream), "Sync P2R1");
+
+            EXPECT_EQ(d_peer_ctrl.downloadOne(s.stream).produced_epoch, epoch);
+
+            // Proof 1: local inv.shared_output was NEVER written (direct P2P SharedDown bypassed it!).
+            const auto got_local_sh = d_sh_out.download(s.stream);
+            for (std::size_t i = 0u; i < static_cast<std::size_t>(live_M) * kH; ++i)
+            {
+                ASSERT_EQ(got_local_sh[i], kSharedPoison)
+                    << "direct_peer_shared_down violated: local shared_output modified at " << i;
+            }
+
+            // Proof 2: lane.shared_payload is strict 0-ULP bit-identical to oracle shared_output!
+            const auto got_peer_sh = d_peer_shared_payload.download(s.stream);
+            ASSERT_EQ(std::memcmp(got_peer_sh.data(), oracle_sh_out.data(),
+                                  static_cast<std::size_t>(live_M) * kH * sizeof(float)), 0)
+                << "Direct P2P SharedDown 0-ULP mismatch on epoch=" << epoch;
+
+            // Proof 3: local route_partials carry exact fused Phase-8 preweighted values, non-local
+            // slots are NOT zeroed by Phase 9a (retaining non-zero poison or overlaid scratch), and
+            // peer route_payload + slot_epochs carry exact FixedPoint32Adaptive16 encodings!
+            const auto got_partials = d_partials.download(s.stream);
+            const auto got_peer_epochs = d_peer_slot_epochs.download(s.stream);
+            const auto got_peer_wire = d_peer_route_payload.download(s.stream);
+            std::size_t nonlocal_nonzero_count = 0u;
+            for (int r = 0; r < live_M; ++r)
+            {
+                for (int k = 0; k < kTopK; ++k)
+                {
+                    const std::size_t flat = static_cast<std::size_t>(r) * kTopK + k;
+                    const std::int32_t eid = static_cast<std::int32_t>(oracle_r_idx[flat]);
+                    if (h_local_mask[eid] == 0u)
+                    {
+                        if (got_partials[flat * kH] != 0.0f)
+                            ++nonlocal_nonzero_count;
+                        continue;
+                    }
+                    const float w = oracle_r_wts[flat];
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const std::size_t idx = flat * kH + c;
+                        const float expected = w * oracle_partials[idx];
+                        ASSERT_EQ(std::memcmp(&got_partials[idx], &expected, sizeof(float)), 0)
+                            << "Fused Phase-8 preweight 0-ULP mismatch flat=" << flat << " col=" << c;
+                    }
+                    const std::uint64_t tag = got_peer_epochs[flat];
+                    EXPECT_EQ(tag & ~kMoENodeLocalSlotEpochFlagsMask, epoch);
+                    const bool is_wide = (tag & kMoENodeLocalSlotEpochWideBit) != 0u;
+                    for (int c = 0; c < kH; ++c)
+                    {
+                        const std::int32_t exp_q = hostQuantizePrefillFixed32(got_partials[flat * kH + c]);
+                        const std::int32_t got_q = is_wide
+                            ? reinterpret_cast<const std::int32_t *>(got_peer_wire.data() + flat * kH)[c]
+                            : static_cast<std::int32_t>(
+                                  reinterpret_cast<const std::int16_t *>(got_peer_wire.data() + flat * kH)[c]);
+                        ASSERT_EQ(got_q, exp_q)
+                            << "Peer published fixed-point mismatch flat=" << flat << " col=" << c;
+                    }
+                }
+            }
+            EXPECT_GT(nonlocal_nonzero_count, 0u)
+                << "skip_nonlocal_zero=1 should leave non-local route_partials un-zeroed";
+        }
+    }
+}

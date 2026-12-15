@@ -480,6 +480,7 @@ namespace llaminar2
                 onResetLayerSequenceState(layer, seq_idx);
         }
         wrap_warned_ = false;
+        clearQ81DataWritten();
         if(auto *aux=auxiliaryState())aux->reset({0,2147483647,0,batch_size_},context.execution_stream);
         return true;
     }
@@ -665,6 +666,22 @@ namespace llaminar2
     }
 
     const int *CUDARingKVCacheBase::deviceRingHeadPtr(int layer, int seq_idx) const
+    {
+        if (!d_head_params_ || !validLayerSeq(layer, seq_idx))
+            return nullptr;
+        const int idx = layer * batch_size_ + seq_idx;
+        return &d_head_params_[idx];
+    }
+
+    int *CUDARingKVCacheBase::mutableDeviceCachedTokenCountPtr(int layer, int seq_idx)
+    {
+        if (!d_count_params_ || !validLayerSeq(layer, seq_idx))
+            return nullptr;
+        const int idx = layer * batch_size_ + seq_idx;
+        return &d_count_params_[idx];
+    }
+
+    int *CUDARingKVCacheBase::mutableDeviceRingHeadPtr(int layer, int seq_idx)
     {
         if (!d_head_params_ || !validLayerSeq(layer, seq_idx))
             return nullptr;

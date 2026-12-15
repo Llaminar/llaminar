@@ -87,6 +87,9 @@ namespace llaminar2
         case kNativeQuantisedMXFP4Codebook:
             visitor.template operator()<kNativeQuantisedMXFP4Codebook>();
             return;
+        case kNativeQuantisedQ2_0Codebook:
+            visitor.template operator()<kNativeQuantisedQ2_0Codebook>();
+            return;
         default:
             throw std::invalid_argument("TwoTerm GPU execution codebook has no compiled native projection");
         }

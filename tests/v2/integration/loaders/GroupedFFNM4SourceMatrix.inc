@@ -190,7 +190,8 @@ void runGroupedM4Source(const M4SourceCase& item,bool deferred,bool timing,int p
         shape.expected_q51_down_pitch=0;
         shape.verify_grouped_gate_tiles=false;
         shape.expected_grouped_decoder_family=item.family?item.family->groups:1;
-        nativeGate="groupedFFNFormatProgramGateILj"+std::to_string(shape.expected_grouped_decoder_family)+
+        const unsigned gateTemplateGroups=shape.expected_grouped_decoder_family==1?1u:15u;
+        nativeGate="groupedFFNFormatProgramGateILj"+std::to_string(gateTemplateGroups)+
             "ELin1ELi0ELi1ELb0EE";
         shape.grouped_matrix_symbol=nativeGate;
     }

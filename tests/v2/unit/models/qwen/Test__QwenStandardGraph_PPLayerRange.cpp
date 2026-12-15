@@ -435,4 +435,182 @@ namespace
             std::invalid_argument);
     }
 
+    // ============================================================================
+    // Regression: PP Terminal Shifted MTP Prefill & Terminal Hidden Publication
+    // ============================================================================
+
+    class NoOpProbeStage final : public IComputeStage
+    {
+    public:
+        NoOpProbeStage(DeviceId dev, std::string stage_name)
+            : IComputeStage(dev), name_(std::move(stage_name)) {}
+        std::string name() const override { return name_; }
+        ComputeStageType type() const override { return ComputeStageType::RMS_NORM; }
+        bool execute(IDeviceContext *) override { return true; }
+        bool supportsBackend(ComputeBackendType) const override { return true; }
+    protected:
+        StageDumpInfo buildDumpInfoImpl() const override { return StageDumpInfo{}; }
+    private:
+        std::string name_;
+    };
+
+    class ShiftedMTPProbeQwenGraph final : public QwenStandardGraph
+    {
+    public:
+        using QwenStandardGraph::QwenStandardGraph;
+        int mtp_build_calls = 0;
+        bool observed_kv_cache_only = false;
+        DeviceId observed_device{};
+
+        ComputeGraph buildMTPGraph(
+            int depth_idx,
+            const MTPDepthWeightBindings &,
+            const MTPForwardInput &input,
+            MTPForwardOutput &) override
+        {
+            EXPECT_EQ(depth_idx, 0);
+            ++mtp_build_calls;
+            observed_kv_cache_only = input.kv_cache_only;
+            observed_device = input.device;
+            ComputeGraph mtp_graph;
+            mtp_graph.addNode("mtp0_shifted_kv_append",
+                              std::make_unique<NoOpProbeStage>(input.device, "mtp0_shifted_kv_append"),
+                              input.device);
+            mtp_graph.setTerminalNode("mtp0_shifted_kv_append");
+            return mtp_graph;
+        }
+    };
+
+    TEST_F(Test__QwenStandardGraph_PPLayerRange, PartialTerminalEmbedsShiftedMTPPrefillTransaction)
+    {
+        GraphConfig config = makeConfig(LOCAL_LAYERS, TOTAL_LAYERS);
+        config.default_device = DeviceId::rocm(0);
+        config.mtp_shifted_prefill_hidden_publication =
+            MTPShiftedPrefillHiddenPublicationPolicy::GraphIntegratedKVTransaction;
+
+        createWeightsForLayers(TOTAL_LAYERS);
+        createBuffers();
+
+        ShiftedMTPProbeQwenGraph graph(config, mpi_ctx_);
+        graph.setWeights(weights_);
+        ModelWeightBindings bindings;
+        bindings.mtp.depth = 1;
+        bindings.mtp.depths.resize(1);
+        graph.setWeightBindings(bindings);
+        graph.setBuffers(buffers_);
+
+        auto terminal_archive = tensor_factory_->createFP32({1, static_cast<size_t>(D_MODEL)});
+        std::array<int32_t, 4> dummy_i32{1, 2, 3, 4};
+        IKVCache *fake_kv = reinterpret_cast<IKVCache *>(static_cast<uintptr_t>(0x1000));
+
+        ForwardInput input;
+        input.batch_size = 1;
+        input.seq_len = 4;
+        input.position_offset = 0;
+        input.device = DeviceId::rocm(0);
+        input.execution_role = ForwardExecutionRole::MainInference;
+        input.execution_phase = ForwardExecutionPhase::Prefill;
+        input.state_transaction = ForwardStateTransaction::Ordinary;
+        input.external_hidden_state = current_hidden_.get();
+        input.device_state_publication_stream =
+            reinterpret_cast<void *>(static_cast<uintptr_t>(0x2000));
+        input.position_ids_device = dummy_i32.data();
+        input.sequence_lengths_device = dummy_i32.data();
+
+        ShiftedMTPPrefillGraphBinding shifted;
+        shifted.kv_cache = fake_kv;
+        shifted.terminal_hidden_archive = terminal_archive.get();
+        shifted.request_token_ids_device = dummy_i32.data();
+        shifted.request_position_ids_device = dummy_i32.data();
+        shifted.request_segment_lengths_device = dummy_i32.data();
+        shifted.shifted_token_ids_device = dummy_i32.data();
+        shifted.shifted_position_ids_device = dummy_i32.data();
+        shifted.append_lengths_device = dummy_i32.data();
+        shifted.request_row_stride_device = dummy_i32.data();
+        shifted.main_cached_tokens_device = {dummy_i32.data()};
+        shifted.shifted_cached_tokens_device = {dummy_i32.data()};
+        shifted.capture_identity = 0x1234ULL;
+        input.shifted_mtp_prefill = std::move(shifted);
+
+        ForwardOutput output;
+        ComputeGraph compute_graph = graph.buildPartialForwardGraph(
+            input, output, 4, 8, /*has_embedding=*/false, /*has_lm_head=*/true);
+
+        EXPECT_EQ(graph.mtp_build_calls, 1);
+        EXPECT_TRUE(graph.observed_kv_cache_only);
+        EXPECT_EQ(graph.observed_device, DeviceId::rocm(0));
+
+        const ComputeNode *prepare = compute_graph.getNode("mtp_shifted_prefill_prepare_and_archive");
+        const ComputeNode *kv_append = compute_graph.getNode("mtp0_shifted_kv_append");
+        ASSERT_NE(prepare, nullptr);
+        ASSERT_NE(kv_append, nullptr);
+        EXPECT_NE(std::find(prepare->dependencies.begin(), prepare->dependencies.end(), "lm_head"),
+                  prepare->dependencies.end());
+        EXPECT_NE(std::find(kv_append->dependencies.begin(), kv_append->dependencies.end(),
+                            "mtp_shifted_prefill_prepare_and_archive"),
+                  kv_append->dependencies.end());
+        EXPECT_EQ(compute_graph.terminalNode(), "mtp0_shifted_kv_append");
+    }
+
+    TEST_F(Test__QwenStandardGraph_PPLayerRange, PartialTerminalEmbedsMTPMainTerminalHiddenPublication)
+    {
+        GraphConfig config = makeConfig(LOCAL_LAYERS, TOTAL_LAYERS);
+        createWeightsForLayers(TOTAL_LAYERS);
+        createBuffers();
+
+        QwenStandardGraph graph(config, mpi_ctx_);
+        graph.setWeights(weights_);
+        graph.setBuffers(buffers_);
+
+        auto terminal_archive = tensor_factory_->createFP32({1, static_cast<size_t>(D_MODEL)});
+        ForwardInput input = createForwardInput(/*batch_size=*/1, /*seq_len=*/1);
+        input.execution_role = ForwardExecutionRole::MainInference;
+        input.execution_phase = ForwardExecutionPhase::Decode;
+        input.external_hidden_state = current_hidden_.get();
+        input.mtp_main_terminal_hidden = MTPMainTerminalHiddenGraphBinding{
+            .terminal_hidden_archive = terminal_archive.get(),
+            .request_count = 1,
+            .source_row_start = 0,
+            .capture_identity = 0x5678ULL,
+        };
+
+        ForwardOutput output;
+        ComputeGraph compute_graph = graph.buildPartialForwardGraph(
+            input, output, 4, 8, /*has_embedding=*/false, /*has_lm_head=*/true);
+
+        const ComputeNode *pub = compute_graph.getNode("mtp_main_terminal_hidden_publish");
+        ASSERT_NE(pub, nullptr);
+        EXPECT_NE(std::find(pub->dependencies.begin(), pub->dependencies.end(), "lm_head"),
+                  pub->dependencies.end());
+        EXPECT_EQ(compute_graph.terminalNode(), "mtp_main_terminal_hidden_publish");
+    }
+
+    TEST_F(Test__QwenStandardGraph_PPLayerRange, PartialNonTerminalRejectsMTPPrefillAndTerminalPublication)
+    {
+        GraphConfig config = makeConfig(LOCAL_LAYERS, TOTAL_LAYERS);
+        createWeightsForLayers(TOTAL_LAYERS);
+        createBuffers();
+
+        QwenStandardGraph graph(config, mpi_ctx_);
+        graph.setWeights(weights_);
+        graph.setBuffers(buffers_);
+
+        auto terminal_archive = tensor_factory_->createFP32({1, static_cast<size_t>(D_MODEL)});
+        ForwardInput input = createForwardInput(/*batch_size=*/1, /*seq_len=*/1);
+        input.execution_role = ForwardExecutionRole::MainInference;
+        input.execution_phase = ForwardExecutionPhase::Decode;
+        input.mtp_main_terminal_hidden = MTPMainTerminalHiddenGraphBinding{
+            .terminal_hidden_archive = terminal_archive.get(),
+            .request_count = 1,
+            .source_row_start = 0,
+            .capture_identity = 0x5678ULL,
+        };
+
+        ForwardOutput output;
+        EXPECT_THROW(
+            graph.buildPartialForwardGraph(
+                input, output, 0, 4, /*has_embedding=*/true, /*has_lm_head=*/false),
+            std::invalid_argument);
+    }
+
 } // namespace

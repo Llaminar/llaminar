@@ -77,6 +77,10 @@ inline constexpr bool fmlalLeafCompiledInEnvelope() noexcept
 #include <arm_neon.h>
 #include <atomic>
 #endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+#include "../../../utils/CPUFeatures.h"
 #include "../../FloatingActivationOperandPrecision.h"
 /**
  * @brief Test-visible route evidence for the FMLAL leaf, evidence-only by
@@ -233,6 +237,88 @@ namespace llaminar2
         /** @brief Row height of the decode-equivalent skinny FP32 tile. */
         inline constexpr int kSkinnyFP32RowTile = 4;
 
+        /** @brief Fixed K-partition count for narrow wide-K FP32 projections (e.g. HC inject [4, 10240]). */
+        inline constexpr int kSkinnyFP32FixedKTiles = 4;
+        /** @brief Maximum output width admitted by the fixed-K 16-lane SIMD tree. */
+        inline constexpr int kSkinnyFP32FixedTreeMaxN = 8;
+        /** @brief Cache-line float stride per partial slot (64 bytes) to eliminate multi-core false sharing. */
+        inline constexpr int kSkinnyFP32PartialStrideFloats = 16;
+
+        /**
+         * @brief Return whether an FP32 transposed skinny projection uses the fixed 4x16 SIMD tree.
+         *
+         * Narrow wide-K projections like QFN `hc_inject` (`N=4, K=10240`) leave 24/28
+         * cores idle under N-only scalar loops. Using 4 fixed K-partitions of 16-lane
+         * FMA vectors gives 16 single-wave parallel tasks across all memory channels
+         * with a deterministic reduction order that is bitwise identical across Scalar,
+         * AVX2, AVX-512, every thread count, and M=1 vs grouped verifier execution.
+         * Narrow GDN projections (`N=24/48`) stay outside this predicate.
+         */
+        inline constexpr bool usesFixedTreeSkinnyFP32(int N, int K, bool transpose_B) noexcept
+        {
+            return transpose_B && N > 0 && N <= kSkinnyFP32FixedTreeMaxN &&
+                   K >= 2048 && (K % 64) == 0;
+        }
+
+        /**
+         * @brief Evaluate one 16-element-aligned `[begin, end)` FP32 dot tile with fixed 16-lane order.
+         * @pre `(end - begin) % 16 == 0`.
+         * @return Deterministic sum of lanes `0..15`, bit-identical across Scalar, AVX2, and AVX-512.
+         */
+        inline float dotFP32Fixed16LaneRange(
+            const float *a, const float *b, int begin, int end, ISALevel isa) noexcept
+        {
+            alignas(64) float lanes[16] = {};
+#if defined(__AVX512F__)
+            if (isa == ISALevel::AVX512)
+            {
+                __m512 acc = _mm512_setzero_ps();
+                for (int i = begin; i < end; i += 16)
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+                _mm512_store_ps(lanes, acc);
+            }
+            else
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+            if (isa >= ISALevel::AVX2)
+            {
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                for (int i = begin; i < end; i += 16)
+                {
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+                }
+                _mm256_store_ps(lanes, acc0);
+                _mm256_store_ps(lanes + 8, acc1);
+            }
+            else
+#endif
+            {
+                (void)isa;
+                for (int i = begin; i < end; i += 16)
+                {
+                    for (int l = 0; l < 16; ++l)
+                        lanes[l] = std::fma(a[i + l], b[i + l], lanes[l]);
+                }
+            }
+            float sum = lanes[0];
+            for (int l = 1; l < 16; ++l)
+                sum += lanes[l];
+            return sum;
+        }
+
+        /** @brief Evaluate a complete `[0, K)` FP32 dot in the exact fixed 8x16 partition tree. */
+        inline float dotFP32FixedTreeComplete(
+            const float *a, const float *b, int K, ISALevel isa) noexcept
+        {
+            const int tile_k = K / kSkinnyFP32FixedKTiles;
+            float total = 0.0f;
+            for (int t = 0; t < kSkinnyFP32FixedKTiles; ++t)
+                total += dotFP32Fixed16LaneRange(a, b, t * tile_k, (t + 1) * tile_k, isa);
+            return total;
+        }
+
         /**
          * @brief Compute one skinny FP32 tile's dot products in serial decode order.
          *
@@ -369,6 +455,119 @@ namespace llaminar2
             if(selection) {
                 if(selection->physicalRows()!=M)throw std::invalid_argument("Floating projection selection exceeds matrix rows");
                 selection->validateHostPublications();
+            }
+
+            if (usesFixedTreeSkinnyFP32(N, K, transpose_B))
+            {
+                const ISALevel isa = activeISALevel();
+                const int tile_k = K / kSkinnyFP32FixedKTiles;
+                constexpr int kStackMaxRows = 16;
+                if (M <= kStackMaxRows)
+                {
+                    // Pad each task slot to a full 64-byte cache line so concurrent workers
+                    // never trigger RFO false-sharing storms on adjacent partial floats.
+                    alignas(64) float tile_partials[kStackMaxRows * kSkinnyFP32FixedTreeMaxN *
+                                                    kSkinnyFP32FixedKTiles * kSkinnyFP32PartialStrideFloats];
+                    const int total_tasks = M * N * kSkinnyFP32FixedKTiles;
+                    auto run_k_tiles = [&]()
+                    {
+#pragma omp for schedule(static)
+                        for (int task = 0; task < total_tasks; ++task)
+                        {
+                            const int tile = task % kSkinnyFP32FixedKTiles;
+                            const int rc = task / kSkinnyFP32FixedKTiles;
+                            const int col = rc % N;
+                            const int row = rc / N;
+                            if (selection && !selection->hostRowIsActive(row))
+                                continue;
+                            tile_partials[task * kSkinnyFP32PartialStrideFloats] = dotFP32Fixed16LaneRange(
+                                A + static_cast<size_t>(row) * K,
+                                B + static_cast<size_t>(col) * K,
+                                tile * tile_k, (tile + 1) * tile_k, isa);
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(run_k_tiles);
+                    for (int row = 0; row < M; ++row)
+                    {
+                        if (selection && !selection->hostRowIsActive(row))
+                            continue;
+                        for (int col = 0; col < N; ++col)
+                        {
+                            const int base = (row * N + col) * kSkinnyFP32FixedKTiles;
+                            float acc = 0.0f;
+                            for (int tile = 0; tile < kSkinnyFP32FixedKTiles; ++tile)
+                                acc += tile_partials[(base + tile) * kSkinnyFP32PartialStrideFloats];
+                            float *output = C + static_cast<size_t>(row) * N + col;
+                            *output = completeSkinnyMatmulValue(acc, alpha, beta, output,
+                                bias ? bias + col : nullptr);
+                        }
+                    }
+                    return true;
+                }
+                auto run_large_m = [&]()
+                {
+                    // Stream each activation row A[row] ONCE into L1 across all N <= 8 columns
+                    // (e.g. QFN hc_write_projection [512, 10240] x [4, 10240]), cutting DRAM traffic
+                    // by N-fold while preserving the exact fixed 4x16 per-column reduction tree.
+#pragma omp for schedule(static)
+                    for (int row = 0; row < M; ++row)
+                    {
+                        if (selection && !selection->hostRowIsActive(row))
+                            continue;
+                        const float *a_row = A + static_cast<size_t>(row) * K;
+                        float col_acc[kSkinnyFP32FixedTreeMaxN] = {};
+                        for (int t = 0; t < kSkinnyFP32FixedKTiles; ++t)
+                        {
+                            const int begin = t * tile_k;
+                            const int end = begin + tile_k;
+#if defined(__AVX512F__)
+                            if (isa == ISALevel::AVX512 && N == 4)
+                            {
+                                const float *b0 = B;
+                                const float *b1 = B + static_cast<size_t>(K);
+                                const float *b2 = B + static_cast<size_t>(2) * K;
+                                const float *b3 = B + static_cast<size_t>(3) * K;
+                                __m512 acc0 = _mm512_setzero_ps();
+                                __m512 acc1 = _mm512_setzero_ps();
+                                __m512 acc2 = _mm512_setzero_ps();
+                                __m512 acc3 = _mm512_setzero_ps();
+                                for (int i = begin; i < end; i += 16)
+                                {
+                                    const __m512 av = _mm512_loadu_ps(a_row + i);
+                                    acc0 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b0 + i), acc0);
+                                    acc1 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b1 + i), acc1);
+                                    acc2 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b2 + i), acc2);
+                                    acc3 = _mm512_fmadd_ps(av, _mm512_loadu_ps(b3 + i), acc3);
+                                }
+                                alignas(64) float lanes[4][16];
+                                _mm512_store_ps(lanes[0], acc0);
+                                _mm512_store_ps(lanes[1], acc1);
+                                _mm512_store_ps(lanes[2], acc2);
+                                _mm512_store_ps(lanes[3], acc3);
+                                for (int col = 0; col < 4; ++col)
+                                {
+                                    float sum = lanes[col][0];
+                                    for (int l = 1; l < 16; ++l)
+                                        sum += lanes[col][l];
+                                    col_acc[col] += sum;
+                                }
+                                continue;
+                            }
+#endif
+                            for (int col = 0; col < N; ++col)
+                                col_acc[col] += dotFP32Fixed16LaneRange(
+                                    a_row, B + static_cast<size_t>(col) * K, begin, end, isa);
+                        }
+                        for (int col = 0; col < N; ++col)
+                        {
+                            float *output = C + static_cast<size_t>(row) * N + col;
+                            *output = completeSkinnyMatmulValue(col_acc[col], alpha, beta, output,
+                                bias ? bias + col : nullptr);
+                        }
+                    }
+                };
+                OMP_WORKSHARE_REGION(run_large_m);
+                return true;
             }
 
             /*
@@ -829,8 +1028,10 @@ namespace llaminar2
                                                 bool transpose_B,
                                                 float alpha = 1.0f,
                                                 float beta = 0.0f,
-                                                const FloatingProjectionRows *selection = nullptr)
+                                                const FloatingProjectionRows *selection = nullptr,
+                                                bool decode_equivalent = false)
         {
+            (void)decode_equivalent;
             return run_fp32x16_skinny_matmul(
                 A, B, C, M, N, K, transpose_B,
                 [](uint16_t value)
@@ -1030,6 +1231,103 @@ namespace llaminar2
             constexpr int kLanes =
                 floating_expert_numerical_contract::kReductionLanes;
             constexpr int kVectorLanes = 16;
+
+            // Fast M=1 decode path: keep all 16 ZMM lane accumulators live in
+            // registers across the entire K loop, process full 256-element stripes
+            // with zero branches/masks, and run the exact 256-lane binary reduction
+            // tree in registers (zero 1 KiB stack zero-init or reload traffic).
+            if constexpr (Rows == 1)
+            {
+                __m512 acc[16];
+#pragma GCC unroll 16
+                for (int b = 0; b < 16; ++b)
+                    acc[b] = _mm512_setzero_ps();
+
+                auto load_weight_full = [&](std::size_t idx) noexcept -> __m512 {
+                    if constexpr (WeightType == TensorType::FP32)
+                        return _mm512_loadu_ps(static_cast<const float *>(weights) + idx);
+                    else if constexpr (WeightType == TensorType::FP16)
+                        return _mm512_cvtph_ps(_mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx)));
+                    else
+                        return _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx))),
+                            16));
+                };
+
+                int base = 0;
+                for (; base + kLanes <= k; base += kLanes)
+                {
+#pragma GCC unroll 16
+                    for (int block = 0; block < 16; ++block)
+                    {
+                        const int first_k = base + block * kVectorLanes;
+                        const __m512 w = load_weight_full(weight_row + static_cast<std::size_t>(first_k));
+                        __m512 a;
+                        if constexpr (HalfStorage)
+                        {
+                            a = _mm512_cvtph_ps(_mm256_loadu_si256(
+                                reinterpret_cast<const __m256i *>(activations + first_k)));
+                        }
+                        else
+                        {
+                            a = _mm512_loadu_ps(activations + first_k);
+                            if constexpr (HalfRNE)
+                                a = _mm512_cvtph_ps(_mm512_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        }
+                        acc[block] = _mm512_fmadd_ps(a, w, acc[block]);
+                    }
+                }
+                if (base < k)
+                {
+#pragma GCC unroll 16
+                    for (int block = 0; block < 16; ++block)
+                    {
+                        const int first_k = base + block * kVectorLanes;
+                        if (first_k >= k)
+                            continue;
+                        const int valid = std::min(kVectorLanes, k - first_k);
+                        const __mmask16 mask =
+                            valid == kVectorLanes
+                                ? static_cast<__mmask16>(0xffffu)
+                                : static_cast<__mmask16>((std::uint32_t{1} << valid) - 1u);
+                        const __m512 w = load_gpu_aligned_expert_weight_avx512<WeightType>(
+                            weights, weight_row + static_cast<std::size_t>(first_k), mask);
+                        __m512 a;
+                        if constexpr (HalfStorage)
+                            a = load_gpu_aligned_expert_weight_avx512<TensorType::FP16>(activations + first_k, 0, mask);
+                        else
+                        {
+                            a = _mm512_maskz_loadu_ps(mask, activations + first_k);
+                            if constexpr (HalfRNE)
+                                a = _mm512_cvtph_ps(_mm512_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        }
+                        acc[block] = _mm512_fmadd_ps(a, w, acc[block]);
+                    }
+                }
+
+                // Exact 256-lane binary add tree in registers (identical parenthesization
+                // to reduce_gpu_aligned_expert_partials_avx512).
+#pragma GCC unroll 8
+                for (int i = 0; i < 8; ++i)
+                    acc[i] = _mm512_add_ps(acc[i], acc[i + 8]);
+#pragma GCC unroll 4
+                for (int i = 0; i < 4; ++i)
+                    acc[i] = _mm512_add_ps(acc[i], acc[i + 4]);
+                acc[0] = _mm512_add_ps(acc[0], acc[2]);
+                acc[1] = _mm512_add_ps(acc[1], acc[3]);
+                acc[0] = _mm512_add_ps(acc[0], acc[1]);
+
+                alignas(64) float tail16[16];
+                _mm512_store_ps(tail16, acc[0]);
+                for (int stride = 8; stride > 0; stride >>= 1)
+                    for (int lane = 0; lane < stride; ++lane)
+                        tail16[lane] = device_fp32_contract::add(tail16[lane], tail16[lane + stride]);
+                reduced[0] = tail16[0];
+                return;
+            }
+
             // Bound live accumulators to sixteen, leaving ample registers for
             // the current weights, activation, masks, and address arithmetic.
             constexpr int kLaneBlocksPerTile = 16 / Rows;
@@ -1123,6 +1421,124 @@ namespace llaminar2
                 reduced[row] =
                     reduce_gpu_aligned_expert_partials_avx512(partials[row]);
             }
+        }
+
+        /**
+         * @brief Compute a 4-row x 4-column prefill tile under the exact 256-lane
+         *        GPU-aligned FP32 reduction tree on AVX-512.
+         *
+         * Keeps 16 ZMM accumulators (`4 rows x 4 cols`) live per 16-lane block so
+         * activation loads and `HalfRNE` conversions are amortized 4x across columns
+         * and FP16/BF16 weight conversions are amortized 4x across rows, while
+         * executing the exact same per-lane ascending-K FMA sequence and 256-lane
+         * binary reduction tree as @ref dot_gpu_aligned_expert_rows_avx512.
+         */
+        template <TensorType WeightType, bool HalfRNE = false, bool HalfStorage = false>
+        inline void dot_gpu_aligned_expert_4x4_avx512(
+            const std::conditional_t<HalfStorage, uint16_t, float> *activations,
+            const void *weights,
+            std::size_t first_weight_row,
+            int k,
+            float reduced[4][4]) noexcept
+        {
+            constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+            constexpr int kVectorLanes = 16;
+            alignas(64) float partials[4][4][kLanes];
+
+            auto load_weight_full = [&](std::size_t idx) noexcept -> __m512 {
+                if constexpr (WeightType == TensorType::FP32)
+                    return _mm512_loadu_ps(static_cast<const float *>(weights) + idx);
+                else if constexpr (WeightType == TensorType::FP16)
+                    return _mm512_cvtph_ps(_mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx)));
+                else
+                    return _mm512_castsi512_ps(_mm512_slli_epi32(
+                        _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(static_cast<const std::uint16_t *>(weights) + idx))),
+                        16));
+            };
+
+            const std::size_t k_stride = static_cast<std::size_t>(k);
+            for (int lane_offset = 0; lane_offset < kLanes; lane_offset += kVectorLanes)
+            {
+                __m512 acc[4][4];
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        acc[r][c] = _mm512_setzero_ps();
+
+                int base = 0;
+                for (; base + lane_offset + kVectorLanes <= k; base += kLanes)
+                {
+                    const int first_k = base + lane_offset;
+                    __m512 a[4];
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const auto *ap = activations + static_cast<std::size_t>(r) * k_stride + static_cast<std::size_t>(first_k);
+                        if constexpr (HalfStorage)
+                        {
+                            a[r] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(ap)));
+                        }
+                        else
+                        {
+                            a[r] = _mm512_loadu_ps(ap);
+                            if constexpr (HalfRNE)
+                                a[r] = _mm512_cvtph_ps(_mm512_cvtps_ph(a[r], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        }
+                    }
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const __m512 w = load_weight_full(
+                            first_weight_row + static_cast<std::size_t>(c) * k_stride + static_cast<std::size_t>(first_k));
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                            acc[r][c] = _mm512_fmadd_ps(a[r], w, acc[r][c]);
+                    }
+                }
+                const int tail_k = base + lane_offset;
+                if (tail_k < k)
+                {
+                    const int valid = k - tail_k;
+                    const __mmask16 mask = static_cast<__mmask16>((std::uint32_t{1} << valid) - 1u);
+                    __m512 a[4];
+#pragma GCC unroll 4
+                    for (int r = 0; r < 4; ++r)
+                    {
+                        const auto *ap = activations + static_cast<std::size_t>(r) * k_stride + static_cast<std::size_t>(tail_k);
+                        if constexpr (HalfStorage)
+                            a[r] = load_gpu_aligned_expert_weight_avx512<TensorType::FP16>(ap, 0, mask);
+                        else
+                        {
+                            a[r] = _mm512_maskz_loadu_ps(mask, ap);
+                            if constexpr (HalfRNE)
+                                a[r] = _mm512_cvtph_ps(_mm512_cvtps_ph(a[r], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                        }
+                    }
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const __m512 w = load_gpu_aligned_expert_weight_avx512<WeightType>(
+                            weights,
+                            first_weight_row + static_cast<std::size_t>(c) * k_stride + static_cast<std::size_t>(tail_k),
+                            mask);
+#pragma GCC unroll 4
+                        for (int r = 0; r < 4; ++r)
+                            acc[r][c] = _mm512_fmadd_ps(a[r], w, acc[r][c]);
+                    }
+                }
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                    for (int c = 0; c < 4; ++c)
+                        _mm512_store_ps(partials[r][c] + lane_offset, acc[r][c]);
+            }
+
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    reduced[r][c] = reduce_gpu_aligned_expert_partials_avx512(partials[r][c]);
         }
 #endif
 
@@ -1684,18 +2100,13 @@ namespace llaminar2
                 }
             }
 #endif
-            auto work = [&]()
+            auto run_tile_col = [&](int row_tile, int column)
             {
-#pragma omp for collapse(2) schedule(static)
-                for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
-                {
-                    for (int column = 0; column < N; ++column)
-                    {
                         const auto span=selection ? selection->hostTileSpan(row_tile,kRowTile) :
                             ProjectionRowSpan{row_tile*kRowTile,std::min(M,(row_tile+1)*kRowTile)};
                         const int first_row=span.first;
                         const int tile_rows=span.size();
-                        if(tile_rows==0)continue;
+                        if(tile_rows==0)return;
                         std::array<float, kRowTile> reduced{};
 #if defined(__AVX512F__) && defined(__AVX512BW__)
                         if constexpr (ISA == ISALevel::AVX512)
@@ -1899,7 +2310,239 @@ namespace llaminar2
                                 C[output_index] = value;
                             }
                         }
+            };
+
+            // For large M (prefill) and wide N (e.g. 512-expert FP16 router), use exact 2D
+            // 16x16 per-lane_offset L1d-resident blocking: for each 16-lane slice of the
+            // 256-lane GPU tree, pack 16 rows of A (FP32->FP16RNE->FP32) and 16 cols of B
+            // (FP16->FP32) once into ~20 KiB of L1d stack panels, then compute all 16 4x4
+            // ZMM micro-tiles purely from L1d into L2-hot partials[16][16][256].
+            // Cuts both A and B bandwidth and conversions by 16x with zero heap allocation
+            // and 100% bit-identical 256-lane GPU tree arithmetic.
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            if constexpr (ISA == ISALevel::AVX512 && HalfRNE && !HalfStorage && WeightType == TensorType::FP16)
+            {
+                constexpr int kMaxStackRoundedK = 4096;
+                constexpr int kLanes = floating_expert_numerical_contract::kReductionLanes;
+                constexpr int kMaxKSteps = kMaxStackRoundedK / kLanes;
+                constexpr int kMTile = 16;
+                constexpr int kNTile = 16;
+                if (M >= kMTile && N >= 32 && K <= kMaxStackRoundedK && (K % kLanes) == 0 && !selection)
+                {
+                    const int m_tiles = M / kMTile;
+                    const int n_tiles = N / kNTile;
+                    const int total_tiles = m_tiles * n_tiles;
+                    const int k_steps = K / kLanes;
+                    const std::size_t k_stride = static_cast<std::size_t>(K);
+                    const auto *b_u16 = static_cast<const std::uint16_t *>(B);
+                    const int full_m = m_tiles * kMTile;
+                    const int full_n = n_tiles * kNTile;
+                    auto prefill_2d_work = [&]()
+                    {
+#pragma omp for schedule(static)
+                        for (int tile = 0; tile < total_tiles; ++tile)
+                        {
+                            const int mt = tile / n_tiles;
+                            const int nt = tile % n_tiles;
+                            const int row0 = mt * kMTile;
+                            const int col0 = nt * kNTile;
+
+                            alignas(64) float partials[kMTile][kNTile][kLanes];
+                            alignas(64) float a_lane[kMTile][kMaxKSteps][16];
+                            alignas(64) float b_lane[kNTile][kMaxKSteps][16];
+
+                            for (int lane_offset = 0; lane_offset < kLanes; lane_offset += 16)
+                            {
+                                // Pack 16 rows of A for this 16-lane slice (10 KiB for K=2560).
+                                for (int r = 0; r < kMTile; ++r)
+                                {
+                                    const float *ar = A + static_cast<std::size_t>(row0 + r) * k_stride +
+                                                      static_cast<std::size_t>(lane_offset);
+                                    for (int step = 0; step < k_steps; ++step)
+                                    {
+                                        const __m512 v = _mm512_loadu_ps(ar + static_cast<std::size_t>(step) * kLanes);
+                                        const __m512 rounded = _mm512_cvtph_ps(
+                                            _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                                        _mm512_store_ps(a_lane[r][step], rounded);
+                                    }
+                                }
+                                // Pack 16 cols of B for this 16-lane slice (10 KiB for K=2560).
+                                for (int c = 0; c < kNTile; ++c)
+                                {
+                                    const std::uint16_t *bc = b_u16 + static_cast<std::size_t>(col0 + c) * k_stride +
+                                                              static_cast<std::size_t>(lane_offset);
+                                    for (int step = 0; step < k_steps; ++step)
+                                    {
+                                        const __m512 w = _mm512_cvtph_ps(_mm256_loadu_si256(
+                                            reinterpret_cast<const __m256i *>(bc + static_cast<std::size_t>(step) * kLanes)));
+                                        _mm512_store_ps(b_lane[c][step], w);
+                                    }
+                                }
+
+                                // 4x4 grid of 4x4 ZMM micro-tiles purely from L1d (21 ZMMs, zero spills).
+                                for (int br = 0; br < kMTile; br += 4)
+                                {
+                                    for (int bc = 0; bc < kNTile; bc += 4)
+                                    {
+                                        __m512 acc[4][4];
+#pragma GCC unroll 4
+                                        for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                                            for (int c = 0; c < 4; ++c)
+                                                acc[r][c] = _mm512_setzero_ps();
+
+                                        for (int step = 0; step < k_steps; ++step)
+                                        {
+                                            const __m512 a0 = _mm512_load_ps(a_lane[br + 0][step]);
+                                            const __m512 a1 = _mm512_load_ps(a_lane[br + 1][step]);
+                                            const __m512 a2 = _mm512_load_ps(a_lane[br + 2][step]);
+                                            const __m512 a3 = _mm512_load_ps(a_lane[br + 3][step]);
+#pragma GCC unroll 4
+                                            for (int c = 0; c < 4; ++c)
+                                            {
+                                                const __m512 w = _mm512_load_ps(b_lane[bc + c][step]);
+                                                acc[0][c] = _mm512_fmadd_ps(a0, w, acc[0][c]);
+                                                acc[1][c] = _mm512_fmadd_ps(a1, w, acc[1][c]);
+                                                acc[2][c] = _mm512_fmadd_ps(a2, w, acc[2][c]);
+                                                acc[3][c] = _mm512_fmadd_ps(a3, w, acc[3][c]);
+                                            }
+                                        }
+#pragma GCC unroll 4
+                                        for (int r = 0; r < 4; ++r)
+#pragma GCC unroll 4
+                                            for (int c = 0; c < 4; ++c)
+                                                _mm512_store_ps(partials[br + r][bc + c] + lane_offset, acc[r][c]);
+                                    }
+                                }
+                            }
+
+                            for (int r = 0; r < kMTile; ++r)
+                            {
+                                const std::size_t row_out = static_cast<std::size_t>(row0 + r) * N;
+                                for (int c = 0; c < kNTile; ++c)
+                                {
+                                    const int cc = col0 + c;
+                                    const std::size_t out_idx = row_out + static_cast<std::size_t>(cc);
+                                    const float reduced =
+                                        reduce_gpu_aligned_expert_partials_avx512(partials[r][c]);
+                                    C[out_idx] = completeSkinnyMatmulValue(
+                                        reduced, alpha, beta, C + out_idx, bias ? bias + cc : nullptr);
+                                }
+                            }
+                        }
+
+                        // Tail rows (M % 16 != 0) across all N columns, and tail columns (N % 16 != 0) across full_m rows.
+                        const int full_rt = full_m / kRowTile;
+                        if (full_rt < row_tiles)
+                        {
+                            const int tail_rt_count = row_tiles - full_rt;
+                            const int tail_tasks = tail_rt_count * N;
+#pragma omp for schedule(static)
+                            for (int t = 0; t < tail_tasks; ++t)
+                                run_tile_col(full_rt + (t / N), t % N);
+                        }
+                        if (full_n < N)
+                        {
+                            const int tail_cols = N - full_n;
+                            const int tail_tasks = full_rt * tail_cols;
+#pragma omp for schedule(static)
+                            for (int t = 0; t < tail_tasks; ++t)
+                                run_tile_col(t / tail_cols, full_n + (t % tail_cols));
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(prefill_2d_work);
+                    return true;
+                }
+            }
+#endif
+            // General fallback for non-FP16 or small-M / selected-row invocations.
+            constexpr int kPrefillColBlock = 8;
+            const int workers = std::max(1, omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads());
+            const int col_blocks = (N + kPrefillColBlock - 1) / kPrefillColBlock;
+            const bool use_col_block_outer = (row_tiles >= 8 && col_blocks >= workers);
+
+            auto run_tile_col_range = [&](int row_tile, int col_begin, int col_end)
+            {
+                int column = col_begin;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                if constexpr (ISA == ISALevel::AVX512)
+                {
+                    const auto span = selection
+                        ? selection->hostTileSpan(row_tile, kRowTile)
+                        : ProjectionRowSpan{row_tile * kRowTile,
+                                            std::min(M, (row_tile + 1) * kRowTile)};
+                    if (span.size() == 4)
+                    {
+                        const int first_row = span.first;
+                        const auto *tile_activations = A + static_cast<std::size_t>(first_row) * K;
+                        for (; column + 4 <= col_end; column += 4)
+                        {
+                            float reduced4x4[4][4];
+                            dot_gpu_aligned_expert_4x4_avx512<WeightType, HalfRNE, HalfStorage>(
+                                tile_activations, B, static_cast<std::size_t>(column) * K, K, reduced4x4);
+                            for (int r = 0; r < 4; ++r)
+                            {
+                                const std::size_t row_out = static_cast<std::size_t>(first_row + r) * N;
+                                for (int c = 0; c < 4; ++c)
+                                {
+                                    const int col = column + c;
+                                    const std::size_t output_index = row_out + static_cast<std::size_t>(col);
+                                    if constexpr (HalfRNE)
+                                    {
+                                        C[output_index] = completeSkinnyMatmulValue(
+                                            reduced4x4[r][c], alpha, beta,
+                                            C + output_index, bias ? bias + col : nullptr);
+                                    }
+                                    else
+                                    {
+                                        float value = alpha * reduced4x4[r][c];
+                                        value += bias ? bias[col] : 0.0f;
+                                        if (beta != 0.0f) value += beta * C[output_index];
+                                        C[output_index] = value;
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+#endif
+                for (; column < col_end; ++column)
+                    run_tile_col(row_tile, column);
+            };
+
+            auto work = [&]()
+            {
+                if (use_col_block_outer)
+                {
+#pragma omp for schedule(static)
+                    for (int cb = 0; cb < col_blocks; ++cb)
+                    {
+                        const int col_begin = cb * kPrefillColBlock;
+                        const int col_end = std::min(col_begin + kPrefillColBlock, N);
+                        for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
+                            run_tile_col_range(row_tile, col_begin, col_end);
+                    }
+                }
+                else
+                {
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+                    if constexpr (ISA == ISALevel::AVX512)
+                    {
+                        const int col_tiles = (N + 3) / 4;
+                        if (row_tiles >= 4 && row_tiles * col_tiles >= workers)
+                        {
+#pragma omp for collapse(2) schedule(static)
+                            for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
+                                for (int ct = 0; ct < col_tiles; ++ct)
+                                    run_tile_col_range(row_tile, ct * 4, std::min(ct * 4 + 4, N));
+                            return;
+                        }
+                    }
+#endif
+#pragma omp for collapse(2) schedule(static)
+                    for (int row_tile = 0; row_tile < row_tiles; ++row_tile)
+                        for (int column = 0; column < N; ++column)
+                            run_tile_col(row_tile, column);
                 }
             };
             OMP_WORKSHARE_REGION(work);
@@ -2060,6 +2703,97 @@ namespace llaminar2
                 return run_gpu_aligned_expert_fp32_matmul_scalar<WeightType, HalfRNE, HalfStorage>(
                     A, B, C, M, N, K, alpha, beta, bias);
             }
+        }
+
+        /**
+         * @brief Round FP32 elements in `[start, end)` to exact binary16-RNE values held in FP32.
+         *
+         * Produces the exact same bit patterns as inline `HalfRNE` conversion inside
+         * @ref dot_gpu_aligned_expert_rows_avx512, @ref dot_gpu_aligned_expert_rows_avx2, and
+         * @ref roundFloatingOperandHalfRNE, allowing multi-column M=1 projections (router,
+         * GDN alpha/beta) to convert the shared activation row once instead of per column.
+         */
+        inline void round_fp32_to_fp16_rne_as_fp32_range(
+            const float *src,
+            float *dst,
+            int start,
+            int end,
+            ISALevel isa) noexcept
+        {
+            int i = start;
+#if defined(__AVX512F__)
+            if (isa >= ISALevel::AVX512)
+            {
+                for (; i + 16 <= end; i += 16)
+                {
+                    const __m512 v = _mm512_loadu_ps(src + i);
+                    _mm512_storeu_ps(
+                        dst + i,
+                        _mm512_cvtph_ps(_mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+                }
+            }
+#endif
+#if defined(__AVX2__) && defined(__F16C__)
+            if (isa >= ISALevel::AVX2)
+            {
+                for (; i + 8 <= end; i += 8)
+                {
+                    const __m256 v = _mm256_loadu_ps(src + i);
+                    _mm256_storeu_ps(
+                        dst + i,
+                        _mm256_cvtph_ps(_mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+                }
+            }
+#endif
+            (void)isa;
+            for (; i < end; ++i)
+                dst[i] = roundFloatingOperandHalfRNE(src[i]);
+        }
+
+        /**
+         * @brief Evaluate one M=1 column under the exact 256-lane GPU-aligned FP32 tree.
+         *
+         * Callers with `HalfRNE` contract pre-round @p a_fp32 once via
+         * @ref round_fp32_to_fp16_rne_as_fp32_range, keeping every FMA operand and tree edge
+         * bit-for-bit identical to @ref run_gpu_aligned_expert_fp32_matmul while eliminating
+         * per-column activation conversion overhead and OpenMP barrier overhead.
+         */
+        template <TensorType WeightType>
+        inline float dot_gpu_aligned_expert_one_row(
+            const float *a_fp32,
+            const void *weights,
+            std::size_t weight_row,
+            int k,
+            ISALevel isa) noexcept
+        {
+            float out = 0.0f;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            if (isa >= ISALevel::AVX512)
+            {
+                dot_gpu_aligned_expert_rows_avx512<WeightType, 1, false, false>(
+                    a_fp32, weights, weight_row, k, &out);
+                return out;
+            }
+#endif
+#if defined(__AVX2__)
+            if (isa >= ISALevel::AVX2)
+            {
+                dot_gpu_aligned_expert_rows_avx2<WeightType, 1, false, false>(
+                    a_fp32, weights, weight_row, k, &out);
+                return out;
+            }
+#endif
+            (void)isa;
+            std::array<float, 1> reduced{};
+            floating_expert_numerical_contract::dotRows<1>(
+                1, k,
+                [&](int, int idx) { return a_fp32[idx]; },
+                [&](int idx) {
+                    return load_gpu_aligned_expert_weight_scalar<WeightType>(
+                        weights, weight_row + static_cast<std::size_t>(idx));
+                },
+                reduced);
+            return reduced[0];
         }
 
         /**
@@ -4051,7 +4785,9 @@ namespace llaminar2
                                                  k,
                                                  /*transpose_B=*/true,
                                                  alpha,
-                                                 beta);
+                                                 beta,
+                                                 /*selection=*/nullptr,
+                                                 /*decode_equivalent=*/true);
                 }
 
                 if (!down_ok)
@@ -4713,7 +5449,8 @@ namespace llaminar2
                                               m,
                                               proj.n,
                                               k,
-                                              /*transpose_B=*/true,1.0f,0.0f,&selection))
+                                              /*transpose_B=*/true, 1.0f, 0.0f, &selection,
+                                              /*decode_equivalent=*/true))
                                  : run_bf16_skinny_matmul(
                                        input_bf16,
                                        weight_bf16->typed_data(),
@@ -5325,7 +6062,8 @@ namespace llaminar2
                 const auto *weight = dynamic_cast<const FP16Tensor *>(weight_tensor_);
                 if (!weight) return false;
                 // Disabled CPU statistics must not construct allocating tag maps.
-                if (PerfStatsCollector::isDomainEnabled("kernel"))
+                if ((!omp_in_parallel() || omp_get_thread_num() == 0) &&
+                    PerfStatsCollector::isDomainEnabled("kernel"))
                 {
                     PerfStatsCollector::addCounter("kernel", "cpu_fp16_operand_compute32_calls", 1.0, "gemm", "cpu",
                         {{"m",std::to_string(m)},{"n",std::to_string(n)},{"k",std::to_string(k)},

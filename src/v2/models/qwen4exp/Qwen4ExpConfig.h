@@ -98,18 +98,40 @@ namespace llaminar2
     {
         bool native_q8_pair = false;
         bool floating_controls = false;
+        bool paired_q8_fp32_controls = false;
 
         /**
          * @param arithmetic Immutable preparation arithmetic used by the weight owner.
-         * @return Whether both controls bind FP16RNE while QKV and Z stay native Q8.
+         * @return Whether both controls bind matched FP16RNE (floating sources) or FP32
+         *         (paired Q8_0 sources prepared via PreparedWeightRepresentationContract)
+         *         while QKV and Z stay native quantized.
          */
         [[nodiscard]] bool supports(GDNProjectionArithmetic arithmetic) const noexcept
         {
-            return native_q8_pair && floating_controls &&
-                (arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta ||
-                 arithmetic == GDNProjectionArithmetic::FP16AlphaBeta);
+            if (!native_q8_pair) return false;
+            if (floating_controls)
+                return arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta ||
+                       arithmetic == GDNProjectionArithmetic::FP16AlphaBeta;
+            return paired_q8_fp32_controls && arithmetic == GDNProjectionArithmetic::FP16MoEAlphaBeta;
         }
     };
+
+    /** @brief Return whether @p tensor_name matches any NativeQuantised GGUF codebook. */
+    template<class Lookup>
+    bool isQwen4ExpNativeQuantisedSource(const std::string &tensor_name, Lookup &&matches)
+    {
+        using Format = GGUFTensorType;
+        for (const Format fmt : {
+                 Format::Q4_0, Format::Q4_1, Format::Q5_0, Format::Q5_1, Format::Q8_0, Format::Q2_0,
+                 Format::Q2_K, Format::Q3_K, Format::Q4_K, Format::Q5_K, Format::Q6_K,
+                 Format::IQ4_NL, Format::IQ4_XS, Format::IQ3_S, Format::IQ3_XXS,
+                 Format::IQ2_S, Format::IQ2_XS, Format::IQ2_XXS, Format::IQ1_S, Format::IQ1_M})
+        {
+            if (matches(tensor_name, fmt))
+                return true;
+        }
+        return false;
+    }
 
     /**
      * @brief Classify the four original GDN projections in one recurrent layer.
@@ -127,9 +149,11 @@ namespace llaminar2
             return matches(source, Format::F16) || matches(source, Format::BF16) || matches(source, Format::F32);
         };
         return {
-            .native_q8_pair = matches(prefix + "attn_qkv.weight", Format::Q8_0) &&
-                matches(prefix + "attn_gate.weight", Format::Q8_0),
-            .floating_controls = floating("ssm_alpha.weight") && floating("ssm_beta.weight")};
+            .native_q8_pair = isQwen4ExpNativeQuantisedSource(prefix + "attn_qkv.weight", matches) &&
+                isQwen4ExpNativeQuantisedSource(prefix + "attn_gate.weight", matches),
+            .floating_controls = floating("ssm_alpha.weight") && floating("ssm_beta.weight"),
+            .paired_q8_fp32_controls = matches(prefix + "ssm_alpha.weight", Format::Q8_0) &&
+                matches(prefix + "ssm_beta.weight", Format::Q8_0)};
     }
 
     /**
@@ -144,18 +168,17 @@ namespace llaminar2
     {
         using Format = GGUFTensorType;
         const std::string prefix = "blk." + std::to_string(layer) + ".";
-        for (const auto *name : {"hc_ffn_down.weight", "hc_ffn_up.weight",
-                                 "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
-            if (!matches(prefix + name, Format::Q8_0))
+        // HC down/up projections support signed Q8_0 and nibble-LUT IQ4_NL per PersistentHCRead contract.
+        for (const auto *name : {"hc_ffn_down.weight", "hc_ffn_up.weight"})
+            if (!matches(prefix + name, Format::Q8_0) && !matches(prefix + name, Format::IQ4_NL))
                 return false;
 
-        const auto gate = prefix + "ffn_gate_exps.weight";
-        const auto up = prefix + "ffn_up_exps.weight";
-        const auto down = prefix + "ffn_down_exps.weight";
-        const bool down_q8 = matches(down, Format::Q8_0);
-        return (matches(gate, Format::Q4_K) && matches(up, Format::Q4_K) &&
-                    (down_q8 || matches(down, Format::Q5_1))) ||
-               (matches(gate, Format::Q5_K) && matches(up, Format::Q5_K) && down_q8);
+        // Shared and routed FFN experts may use ANY NativeQuantised GGUF codebook.
+        for (const auto *name : {"ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                                 "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+            if (!isQwen4ExpNativeQuantisedSource(prefix + name, matches))
+                return false;
+        return true;
     }
 
     /** @brief Per-layer mixer identity; predictor blocks always use sparse attention. */
@@ -201,6 +224,12 @@ namespace llaminar2
         { return retained_gdn_sources_.at(layer).supports(arithmetic); }
         /** @return Whether the original HC/read and routed/shared sources support retained M1. */
         bool hasRetainedM1HCFFNSources(std::size_t layer) const { return retained_m1_hc_ffn_sources_.at(layer); }
+        /** @return Whether the predictor block sources support retained M1 HC/FFN execution. */
+        bool hasRetainedM1HCFFNPredictorSources(std::size_t layer) const
+        {
+            return layer < retained_m1_hc_ffn_predictor_sources_.size() &&
+                   retained_m1_hc_ffn_predictor_sources_[layer];
+        }
         /** @brief Return the number of main decoder blocks, excluding predictor blocks. */
         uint32_t mainLayers() const noexcept { return main_layers_; }
         /** @brief Return the exported predictor count; zero means intentionally omitted. */
@@ -230,6 +259,7 @@ namespace llaminar2
         std::vector<Qwen4ExpMixer> mixers_;
         std::vector<Qwen4ExpRetainedGDNSources> retained_gdn_sources_; ///< Immutable GGUF source facts indexed by absolute layer.
         std::vector<bool> retained_m1_hc_ffn_sources_; ///< Original GGUF source tuples for main blocks.
+        std::vector<bool> retained_m1_hc_ffn_predictor_sources_; ///< Original GGUF source tuples for predictor blocks.
         uint32_t main_layers_ = 0;
         uint32_t predictor_layers_ = 0;
         uint32_t context_length_ = 0;

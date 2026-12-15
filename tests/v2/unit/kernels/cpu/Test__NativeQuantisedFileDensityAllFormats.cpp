@@ -46,6 +46,7 @@ namespace
         if (format == &IQ1_S) return sizeof(IQ1_SBlock) * (256 / IQ1_SBlock::BLOCK_SIZE);
         if (format == &IQ1_M) return sizeof(IQ1_MBlock) * (256 / IQ1_MBlock::BLOCK_SIZE);
         if (format == &MXFP4) return sizeof(MXFP4Block) * (256 / MXFP4Block::BLOCK_SIZE);
+        if (format == &Q2_0) return sizeof(Q2_0Block) * (256 / Q2_0Block::BLOCK_SIZE);
         return 0;
     }
 
@@ -56,6 +57,8 @@ namespace
         if (format == &Q8_1) return 8 * (2 + 32);
         // Q8_K's bsums are unused; projection already stages d as FP16 per 32 signed bytes.
         if (format == &Q8_K) return 8 * (2 + 32);
+        // Q2_0 splits each 64-element GGUF block into two K32 blocks (8B payload + 2B FP16 scale each).
+        if (format == &Q2_0) return 8 * (2 + 8);
         return gguf;
     }
 
@@ -63,7 +66,7 @@ namespace
     {
         constexpr unsigned k = 256; // One complete source superblock, or eight ordinary blocks.
         constexpr unsigned blocks = k / 32;
-        ASSERT_EQ(kAllSourceFormats.size(), 22u);
+        ASSERT_EQ(kAllSourceFormats.size(), 23u);
         std::cout << "format GGUF CPU CUDA_SourceNative CUDA_MigrationReusable (bytes per 32; excludes pad)\n";
         for (const auto &[name, format] : kAllSourceFormats)
         {
@@ -95,7 +98,7 @@ namespace
                     if (native_quantised_superblock::superblockCodePlaneBits(physical))
                         code_pad = native_quantised_superblock::kSuperblockCodePlanePadBytes;
                 }
-                EXPECT_LE(source.logicalBytes(), n * gguf + code_pad);
+                EXPECT_LE(source.logicalBytes(), n * (format == &Q2_0 ? cpuBytesPer256Limit(format, gguf) : gguf) + code_pad);
 
                 const auto allocation = gpuPreparedWeightPoolAllocation(*format, GPUPreparedWeightPoolLayout::MigrationReusable);
                 const bool migration_coded = gpuPreparedSuperblockCoded(
@@ -107,7 +110,7 @@ namespace
                 const NativeQuantisedPackedRegionSizes migration{
                     n * blocks * allocation.payload_bytes_per_block,
                     migration_planes.scales, migration_planes.secondary, migration_planes.emins};
-                if (migration_coded || format == &Q5_0 || format == &Q5_1 || format == &Q8_1 || format == &Q8_K)
+                if (migration_coded || format == &Q5_0 || format == &Q5_1 || format == &Q8_1 || format == &Q8_K || format == &Q2_0)
                     EXPECT_EQ(migration.logicalBytes(), n * cpuBytesPer256Limit(format, gguf) + migration_pad);
                 else
                     EXPECT_LE(migration.logicalBytes(), n * gguf);

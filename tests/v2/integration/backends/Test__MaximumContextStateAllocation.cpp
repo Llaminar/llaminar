@@ -86,6 +86,7 @@ TEST_P(MaximumContextStateAllocation, MaterializesEveryAdmittedPolicy) {
         0);
 
     HybridKVCacheConfig hybrid;
+    hybrid.retain_distinct_full_bank = false;
     hybrid.n_heads = profile.n_heads;
     hybrid.local_n_heads = profile.n_heads / shards;
     hybrid.gdn_conv_kernel_size = profile.gdn_conv_kernel_size;

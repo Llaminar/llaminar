@@ -236,6 +236,18 @@ namespace llaminar2
             int32_t *generated_token_counts_device = nullptr;
             int vocab_size = 0;
 
+            /**
+             * Optional device-resident H-14 prompt-suffix automaton binding.
+             *
+             * Valid only under `Authority::BoundedGeneration` (`request_count == 1`).
+             * All three fields are bound together or left null/zero; enabledness
+             * lives strictly inside `DevicePromptSuffixHeader::enabled` on device
+             * so toggling or request reset never alters captured graph identity.
+             */
+            void *prompt_suffix_storage_device = nullptr;
+            int32_t *prompt_suffix_draft_tokens_device = nullptr;
+            int prompt_suffix_draft_capacity = 0;
+
             std::vector<IComputeStage *> verifier_state_stages;
             bool require_captured_verifier_state = false;
 
@@ -366,6 +378,8 @@ namespace llaminar2
          * @return Whether the optional cadence transition was enqueued successfully.
          */
         [[nodiscard]] bool publishDynamicMoECommitBoundary(void *stream) const;
+        /** @brief Commit newly emitted response tokens to the device H-14 SAM and probe next tx. */
+        [[nodiscard]] bool publishPromptSuffixNextDraft(void *stream) const;
 
         Params params_;
     };

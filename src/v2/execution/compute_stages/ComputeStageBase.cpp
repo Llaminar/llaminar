@@ -313,6 +313,8 @@ namespace llaminar2
             return "MTP_STOCHASTIC_OUTCOME";
         case ComputeStageType::MTP_SPEC_STATE_PUBLICATION:
             return "MTP_SPEC_STATE_PUBLICATION";
+        case ComputeStageType::SHARD_LOCAL_ARGMAX:
+            return "SHARD_LOCAL_ARGMAX";
         default:
             return "UNKNOWN";
         }

@@ -153,7 +153,8 @@ namespace llaminar2
     std::vector<MoEOverlayParticipantLayerServiceMeasurement>
     MoEOverlayEconomyProfileComposer::normalizeServiceTotals(
         std::vector<MoEOverlayParticipantLayerServiceTotals> totals,
-        const ExpertHistogramProductionTopology &production_topology)
+        const ExpertHistogramProductionTopology &production_topology,
+        const MoEOverlayResidencySnapshot *snapshot)
     {
         if (totals.empty() || !production_topology.valid())
         {
@@ -170,6 +171,19 @@ namespace llaminar2
                 return left.layer < right.layer;
             });
 
+        const auto participant_active_on_layer =
+            [&](int participant_id, int layer) -> bool
+        {
+            if (!snapshot || !snapshot->placement_plan)
+                return true;
+            const auto *desc =
+                snapshot->placementOwnerMap().participantForId(participant_id);
+            if (!desc || desc->tier_idx < 0)
+                return true;
+            return snapshot->placement_plan->tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(desc->tier_idx), layer);
+        };
+
         std::vector<MoEOverlayParticipantLayerServiceMeasurement> result;
         result.reserve(totals.size());
         int previous_participant = -1;
@@ -185,6 +199,8 @@ namespace llaminar2
                     "ExpertOverlay service totals are invalid, overflowed, or duplicated");
             }
 
+            const bool active_on_layer =
+                participant_active_on_layer(raw.participant_id, raw.layer);
             MoEOverlayParticipantLayerServiceMeasurement normalized;
             normalized.participant_id = raw.participant_id;
             normalized.layer = raw.layer;
@@ -195,7 +211,8 @@ namespace llaminar2
                 const uint64_t duration = raw.total_nanoseconds[phase];
                 const uint64_t activations = raw.activation_count[phase];
                 const uint64_t samples = raw.sample_count[phase];
-                if (!production_topology.reachable(raw.layer, phase))
+                if (!production_topology.reachable(raw.layer, phase) ||
+                    !active_on_layer)
                 {
                     if (duration != 0 || activations != 0 || samples != 0)
                     {
@@ -237,8 +254,21 @@ namespace llaminar2
     MoEOverlayEconomyProfileComposer::normalizeEquivalentServiceTotals(
         std::vector<MoEOverlayParticipantLayerServiceTotals> totals,
         const ExpertHistogramProductionTopology &production_topology,
-        const MoEOverlayEconomyCalibrationLayerCatalog &catalog)
+        const MoEOverlayEconomyCalibrationLayerCatalog &catalog,
+        const MoEOverlayResidencySnapshot *snapshot)
     {
+        const auto participant_active_on_layer =
+            [&](int participant_id, int layer) -> bool
+        {
+            if (!snapshot || !snapshot->placement_plan)
+                return true;
+            const auto *desc =
+                snapshot->placementOwnerMap().participantForId(participant_id);
+            if (!desc || desc->tier_idx < 0)
+                return true;
+            return snapshot->placement_plan->tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(desc->tier_idx), layer);
+        };
         const std::size_t layer_count =
             catalog.completeExpertBytesPerLayer().size();
         if (totals.empty() || layer_count == 0 ||
@@ -342,6 +372,8 @@ namespace llaminar2
                 aggregate.participant_id = participant_id;
                 for (const int layer : group.member_layers)
                 {
+                    if (!participant_active_on_layer(participant_id, layer))
+                        continue;
                     const auto &raw =
                         totals[base + static_cast<std::size_t>(layer - catalog.firstModelLayer())];
                     for (std::size_t phase = 0;
@@ -380,10 +412,11 @@ namespace llaminar2
                     const bool class_phase_requires_evidence = std::any_of(
                         group.member_layers.begin(),
                         group.member_layers.end(),
-                        [&production_topology, phase](int layer)
+                        [&production_topology, &participant_active_on_layer, participant_id, phase](int layer)
                         {
-                            return production_topology
-                                .requiresServiceEvidence(layer, phase);
+                            return participant_active_on_layer(participant_id, layer) &&
+                                   production_topology
+                                       .requiresServiceEvidence(layer, phase);
                         });
                     const bool class_has_evidence =
                         aggregate.total_nanoseconds[phase] != 0 &&
@@ -405,11 +438,14 @@ namespace llaminar2
                 {
                     auto member = aggregate;
                     member.layer = layer;
+                    const bool active_on_layer =
+                        participant_active_on_layer(participant_id, layer);
                     for (std::size_t phase = 0;
                          phase < kExpertHistogramProductionSourceCount;
                          ++phase)
                     {
-                        if (production_topology.requiresServiceEvidence(
+                        if (active_on_layer &&
+                            production_topology.requiresServiceEvidence(
                                 layer, phase))
                             continue;
                         member.total_nanoseconds[phase] = 0u;
@@ -422,7 +458,7 @@ namespace llaminar2
             previous_participant = participant_id;
         }
         return normalizeServiceTotals(
-            std::move(pooled), production_topology);
+            std::move(pooled), production_topology, snapshot);
     }
 
     std::vector<MoEOverlayParticipantLayerMigrationCost>
@@ -729,6 +765,18 @@ namespace llaminar2
             if (!metadata.containsModelLayer(row.layer))
                 throw std::invalid_argument(
                     "ExpertOverlay service measurement belongs outside the owned layer interval");
+            if (row.participant_id < 0 ||
+                static_cast<std::size_t>(row.participant_id) >=
+                    participant_count)
+            {
+                throw std::invalid_argument(
+                    "ExpertOverlay service measurement has an invalid coordinate or evidence inconsistent with layer reachability");
+            }
+            const bool active_on_layer = plan.tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(
+                    participants[static_cast<std::size_t>(row.participant_id)]
+                        ->tier_idx),
+                row.layer);
             bool invalid_phase_evidence = false;
             for (std::size_t phase = 0;
                  phase < kExpertHistogramProductionSourceCount;
@@ -737,18 +785,17 @@ namespace llaminar2
                 const bool has_cost =
                     row.nanoseconds_per_activation[phase] != 0;
                 const bool has_samples = row.sample_count[phase] != 0;
-                const bool phase_valid =
+                const bool requires_evidence =
+                    active_on_layer &&
                     measurements.production_topology.requiresServiceEvidence(
-                        row.layer, phase)
-                                             ? has_cost && has_samples
-                                             : !has_cost && !has_samples;
+                        row.layer, phase);
+                const bool phase_valid =
+                    requires_evidence ? (has_cost && has_samples)
+                                      : (!has_cost && !has_samples);
                 invalid_phase_evidence =
                     invalid_phase_evidence || !phase_valid;
             }
-            if (row.participant_id < 0 ||
-                static_cast<std::size_t>(row.participant_id) >=
-                    participant_count ||
-                invalid_phase_evidence)
+            if (invalid_phase_evidence)
             {
                 throw std::invalid_argument(
                     "ExpertOverlay service measurement has an invalid coordinate or evidence inconsistent with layer reachability");
@@ -884,14 +931,53 @@ namespace llaminar2
             profileIdentity("service", service_hash);
         validateServiceProfileWithPlanner(plan, metadata, *service_profile);
 
-        const std::size_t directed_pair_count = checkedProduct(
+        const std::size_t square_participants = checkedProduct(
             participant_count,
-            participant_count > 0 ? participant_count - 1 : 0,
-            "directed participant geometry");
-        const std::size_t expected_migration_rows = checkedProduct(
-            directed_pair_count,
-            layer_count,
-            "directed migration geometry");
+            participant_count,
+            "migration lookup geometry");
+        std::vector<bool> migration_seen(
+            checkedProduct(
+                square_participants,
+                layer_count,
+                "migration lookup layers"),
+            false);
+        std::size_t expected_migration_rows = 0u;
+        for (std::size_t source = 0; source < participant_count; ++source)
+        {
+            const std::size_t src_tier =
+                static_cast<std::size_t>(participants[source]->tier_idx);
+            for (std::size_t destination = 0;
+                 destination < participant_count;
+                 ++destination)
+            {
+                if (source == destination)
+                    continue;
+                const std::size_t dst_tier = static_cast<std::size_t>(
+                    participants[destination]->tier_idx);
+                for (std::size_t layer = 0; layer < layer_count; ++layer)
+                {
+                    const int model_layer =
+                        metadata.first_model_layer + static_cast<int>(layer);
+                    const bool active_edge =
+                        plan.tierHasFrozenResidencyForLayer(
+                            src_tier, model_layer) &&
+                        plan.tierHasFrozenResidencyForLayer(
+                            dst_tier, model_layer);
+                    if (active_edge)
+                    {
+                        ++expected_migration_rows;
+                    }
+                    else
+                    {
+                        const std::size_t offset =
+                            (source * participant_count + destination) *
+                                layer_count +
+                            layer;
+                        migration_seen[offset] = true;
+                    }
+                }
+            }
+        }
         if (measurements.directed_migration.size() !=
             expected_migration_rows)
         {
@@ -913,17 +999,6 @@ namespace llaminar2
                 }
                 return lhs.layer < rhs.layer;
             });
-
-        const std::size_t square_participants = checkedProduct(
-            participant_count,
-            participant_count,
-            "migration lookup geometry");
-        std::vector<bool> migration_seen(
-            checkedProduct(
-                square_participants,
-                layer_count,
-                "migration lookup layers"),
-            false);
         for (const auto &row : measurements.directed_migration)
         {
             if (row.source_participant < 0 ||
@@ -1128,6 +1203,10 @@ namespace llaminar2
                 }
             }
             for(const auto& member:map.participants())if(!fragment_ids.contains(member.participant_id)) {
+                if(snapshot->placement_plan && member.tier_idx>=0 &&
+                    !snapshot->placement_plan->tierHasFrozenResidencyForLayer(
+                        static_cast<std::size_t>(member.tier_idx), layer))
+                    continue;
                 if(!member.world_rank_known || member.world_rank<0)
                     throw std::invalid_argument("Prepared service whole target has no original root rank");
                 // A declared joint tier cannot be silently projected as whole when
@@ -1294,7 +1373,9 @@ namespace llaminar2
                         aggregate.nanoseconds_per_activation[phase]=std::max(aggregate.nanoseconds_per_activation[phase],
                             price.nanoseconds_per_activation[phase]);
                 }
-                if(!found)throw std::invalid_argument("Prepared service omitted an original tier/layer execution target");
+                if(!found && (!plan->snapshot()->placement_plan ||
+                    plan->snapshot()->placement_plan->tierHasFrozenResidencyForLayer(tier, layer)))
+                    throw std::invalid_argument("Prepared service omitted an original tier/layer execution target");
                 // A cohort contributes exactly ONE already-complete price; max
                 // only aggregates alternative whole targets in the same tier.
                 result->costs.push_back(aggregate);

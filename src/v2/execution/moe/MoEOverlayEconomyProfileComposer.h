@@ -192,7 +192,8 @@ namespace llaminar2
             MoEOverlayParticipantLayerServiceMeasurement>
         normalizeServiceTotals(
             std::vector<MoEOverlayParticipantLayerServiceTotals> totals,
-            const ExpertHistogramProductionTopology &production_topology);
+            const ExpertHistogramProductionTopology &production_topology,
+            const MoEOverlayResidencySnapshot *snapshot = nullptr);
 
         /**
          * @brief Pool live service totals over exact layer-equivalence classes.
@@ -220,7 +221,8 @@ namespace llaminar2
         normalizeEquivalentServiceTotals(
             std::vector<MoEOverlayParticipantLayerServiceTotals> totals,
             const ExpertHistogramProductionTopology &production_topology,
-            const MoEOverlayEconomyCalibrationLayerCatalog &catalog);
+            const MoEOverlayEconomyCalibrationLayerCatalog &catalog,
+            const MoEOverlayResidencySnapshot *snapshot = nullptr);
 
         /**
          * @brief Reduce robust gate/up/down observations to optimizer costs.

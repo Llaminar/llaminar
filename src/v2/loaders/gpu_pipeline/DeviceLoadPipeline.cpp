@@ -716,6 +716,8 @@ namespace llaminar2
                 return "IQ1_M";
             case RepackFormat::MXFP4:
                 return "MXFP4";
+            case RepackFormat::Q2_0:
+                return "Q2_0";
             case RepackFormat::RAW_FP:
                 return "RAW_FP";
             default:

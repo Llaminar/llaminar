@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "utils/TestTensorFactory.h"
 
 namespace

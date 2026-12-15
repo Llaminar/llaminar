@@ -1058,7 +1058,7 @@ namespace llaminar2
         }
     }
 
-    void DeviceTransferBuffer::bind(IBackend *backend)
+    void DeviceTransferBuffer::bind(IBackend *backend, bool peer_coherent)
     {
         if (!backend)
         {
@@ -1072,8 +1072,11 @@ namespace llaminar2
             throw std::logic_error(
                 "DeviceTransferBuffer cannot change backend after binding");
         }
-        void *const allocation = backend->allocate(
-            bytes_, device_.gpu_ordinal());
+        void *const allocation = peer_coherent
+                                     ? backend->allocatePeerCoherent(
+                                           bytes_, device_.gpu_ordinal())
+                                     : backend->allocate(
+                                           bytes_, device_.gpu_ordinal());
         if (!allocation)
         {
             throw std::runtime_error(
@@ -1654,7 +1657,8 @@ namespace llaminar2
     std::shared_ptr<DeviceTransferBuffer>
     TransferEngine::allocateDeviceTransferBuffer(
         size_t bytes,
-        DeviceId device) const
+        DeviceId device,
+        bool peer_coherent) const
     {
         if (bytes == 0u || !device.is_gpu())
         {
@@ -1670,7 +1674,7 @@ namespace llaminar2
         }
         auto buffer = std::shared_ptr<DeviceTransferBuffer>(
             new DeviceTransferBuffer(bytes, device));
-        buffer->bind(backend);
+        buffer->bind(backend, peer_coherent);
         return buffer;
     }
 
@@ -2874,6 +2878,37 @@ namespace llaminar2
         return recordDeviceInputFork(DeviceTransferForkSources::single(*source), device, producer_stream, event);
     }
 
+    /** @copydoc TransferEngine::prepareDeviceToMappedHostCopy */
+    DeviceToMappedHostCopy TransferEngine::prepareDeviceToMappedHostCopy(
+        ITensor& source, const MappedHostTransferRegion& region,
+        std::size_t destination_offset, std::size_t bytes, DeviceId device) const
+    {
+        auto* owner = requireTransferStorageOwner(&source, "TransferEngine::prepareDeviceToMappedHostCopy");
+        std::lock_guard lock(owner->coherence_mutex_);
+        const auto* backend = resolveBackend(device);
+        if (!device.is_gpu() || !owner->gpu_data_ptr_ || owner->gpu_device_ != device ||
+            !region.isBound() || !backend || backend != region.backendFor(device))
+            throw std::invalid_argument("Captured mapped copy requires storage on the exact registered GPU");
+        if (bytes == 0 || bytes > source.size_bytes() || !region.contains(destination_offset, bytes))
+            throw std::out_of_range("Captured mapped copy exceeds the original source or destination storage");
+        return {device, owner->gpu_data_ptr_, region.mutableHostData(destination_offset),
+            region.deviceAlias(device, destination_offset), bytes};
+    }
+
+    /** @copydoc TransferEngine::prepareDeviceToMappedHostCopy */
+    DeviceToMappedHostCopy TransferEngine::prepareDeviceToMappedHostCopy(
+        const DeviceTransferBuffer& source, const MappedHostTransferRegion& region,
+        std::size_t destination_offset, std::size_t bytes) const
+    {
+        const auto device = source.device();
+        if (!source.isBound() || !region.isBound() || source.backend_ != region.backendFor(device))
+            throw std::invalid_argument("Captured mapped copy requires storage on the exact registered GPU");
+        if (bytes == 0 || !source.contains(0, bytes) || !region.contains(destination_offset, bytes))
+            throw std::out_of_range("Captured mapped copy exceeds the original source or destination storage");
+        return {device, source.deviceData(), region.mutableHostData(destination_offset),
+            region.deviceAlias(device, destination_offset), bytes};
+    }
+
     DeviceTransferInputFork TransferEngine::recordDeviceInputFork(
         const DeviceTransferForkSources &sources, DeviceId device, void *producer_stream, void *event) const
     {
@@ -3086,6 +3121,67 @@ namespace llaminar2
         {
             throw std::runtime_error(
                 "TransferEngine persistent H2D DMA enqueue failed");
+        }
+    }
+
+    void TransferEngine::enqueuePersistentDeviceRegionsToMappedHostAndPublishByKernel(
+        const MappedHostCopyBatchItem *items,
+        size_t item_count,
+        const MappedHostTransferRegion &destination,
+        const MappedHostTransferRegion &publication_region,
+        size_t publication_offset,
+        uint64_t publication_value,
+        DeviceId device,
+        void *stream) const
+    {
+        if (!items || item_count == 0u || item_count > 6u ||
+            !destination.isBound() || !publication_region.isBound() ||
+            !device.is_gpu() || !stream)
+        {
+            throw std::invalid_argument(
+                "TransferEngine fused mapped-host batch publish requires 1..6 bounded items, bound regions, GPU, and exact stream");
+        }
+        if (!publication_region.contains(publication_offset, sizeof(uint64_t)) ||
+            (publication_offset % alignof(uint64_t)) != 0u)
+        {
+            throw std::out_of_range(
+                "TransferEngine fused mapped-host batch publish signal exceeds or misaligns publication region");
+        }
+        IBackend *const backend = resolveBackend(device);
+        if (!backend || backend != destination.backendFor(device) ||
+            backend != publication_region.backendFor(device))
+        {
+            throw std::runtime_error(
+                "TransferEngine fused mapped-host batch publish backend identity mismatch");
+        }
+        IBackend::MappedHostCopySegment segments[6]{};
+        for (size_t i = 0u; i < item_count; ++i)
+        {
+            const auto &item = items[i];
+            if (!item.source || item.source_capacity == 0u || item.bytes == 0u)
+                throw std::invalid_argument("TransferEngine fused mapped-host batch item is empty");
+            if (item.source_offset > item.source_capacity ||
+                item.bytes > item.source_capacity - item.source_offset ||
+                !destination.contains(item.destination_offset, item.bytes))
+                throw std::out_of_range("TransferEngine fused mapped-host batch item exceeds region bounds");
+            segments[i] = IBackend::MappedHostCopySegment{
+                .dst = destination.deviceAlias(device, item.destination_offset),
+                .src = static_cast<const std::uint8_t *>(item.source) + item.source_offset,
+                .bytes = item.bytes,
+            };
+        }
+        auto *const signal = static_cast<uint64_t *>(
+            publication_region.deviceAlias(device, publication_offset));
+        if (!backend->copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+                segments,
+                item_count,
+                signal,
+                publication_value,
+                device.gpu_ordinal(),
+                stream))
+        {
+            throw std::runtime_error(
+                "TransferEngine fused mapped-host batch publish launch was rejected");
         }
     }
 

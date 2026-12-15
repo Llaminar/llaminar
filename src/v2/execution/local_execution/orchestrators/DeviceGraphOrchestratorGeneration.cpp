@@ -16,10 +16,11 @@
 #include "models/qwen4exp/Qwen4ExpReplicatedPLECohort.h"
 #include "interfaces/IModelContext.h"
 #include "execution/local_execution/graph/IRetainedGraphParticipants.h"
-#include "DeviceGraphOrchestrator.h"
+#include "DeviceGraphOrchestratorInternal.h"
 #include "models/qwen4exp/Qwen4ExpConfig.h"
 #include "PipelineForwardGraphEdges.h"
 #include "backends/BackendManager.h"
+#include "backends/GPUGraphComputeNodeBudget.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
@@ -556,7 +557,10 @@ OrdinaryForwardRetentionKind DeviceGraphOrchestrator::ordinaryForwardRetentionKi
     if (!graph_builder_)
         throw std::logic_error("Ordinary forward retention requires its admitted graph builder");
     const auto execution = deviceGenerationExecutionPolicy(DeviceGenerationLoopTopology::FixedDepth);
-    const bool boundary = hasHeterogeneousCollectiveExecutionDomain() ||
+    // Cross-stage inter-vendor pipeline edges are already captured inside the
+    // native forward graph and do not require hosted ExpertOverlay split replay
+    // on a stage-local homogeneous GPU-resident tail.
+    const bool boundary = hasStageLocalHeterogeneousCollectiveDomain() ||
         static_cast<bool>(moe_overlay_inference_transaction_coordinator_);
     OrdinaryForwardDomain domain = OrdinaryForwardDomain::ParticipantLocal;
     if (boundary && graph_builder_ && graph_builder_->config().moe.routed_expert_plan &&
@@ -582,7 +586,8 @@ OrdinaryForwardRetentionKind DeviceGraphOrchestrator::ordinaryForwardRetentionKi
 
 std::optional<DeviceGraphOrchestrator::OrdinaryGenerationForward>
 DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
-    const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error, OrdinaryForwardPurpose purpose)
+    const int32_t *condition, OrdinaryForwardRetentionKind retention, std::string *error,
+    OrdinaryForwardPurpose purpose, bool compact_shard_argmax)
 {
     const auto fail = [&](const std::string &reason) -> std::optional<OrdinaryGenerationForward> {
         if (error) *error = reason;
@@ -623,6 +628,9 @@ DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
     input.graph_submission_intent = ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
     if (pipeline_forward_edges_ && !pipeline_forward_edges_->hasDomainBoundary())
         input.pipeline_activation_ownership = ForwardPipelineActivationOwnership::NativeGenerationParent;
+    if (purpose == OrdinaryForwardPurpose::OutputGeneratingDecode &&
+        pipeline_forward_edges_ && pipeline_forward_edges_->supportsEarlySamplerNextTokenPublish())
+        input.skip_pipeline_next_token_producer = true;
     input.batch_size = input.seq_len = input.real_seq_len = 1;
     input.position_offset = input.token_offset = 1;
     input.device_state_publication_stream = stream;
@@ -630,6 +638,20 @@ DeviceGraphOrchestrator::materializeOrdinaryGenerationForward(
     input.kv_cache = state_.kv_cache.get();
     if (!bindShiftedMTPPrefillTransaction(input, 1) || !bindMTPMainTerminalHiddenTransaction(input, 1))
         return fail("Ordinary forward cannot bind the retained model-state producers");
+    if (compact_shard_argmax && purpose == OrdinaryForwardPurpose::OutputGeneratingDecode &&
+        argmax_partial_vals_dev_ && argmax_partial_idxs_dev_ &&
+        argmax_partial_capacity_ >= 1)
+    {
+        // Compact ordinary greedy TP decode reduces logits_local -> 8B (val, id) pairs into
+        // state_.logits without gathering full-vocabulary logits; clear the optional canonical
+        // full-logits marker so terminal observers match non-MTP ordinary decode semantics.
+        input.mtp_main_terminal_logits.reset();
+        input.ordinary_compact_shard_argmax = ForwardInput::OrdinaryCompactShardArgmaxBinding{
+            .argmax_partial_values_device = static_cast<float *>(argmax_partial_vals_dev_),
+            .argmax_partial_indices_device = static_cast<int32_t *>(argmax_partial_idxs_dev_),
+            .argmax_partial_capacity = argmax_partial_capacity_,
+        };
+    }
     setBuffers(state_.toModelBuffers());
     ensureForwardEngine();
     ForwardOutput output;
@@ -806,9 +828,20 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         return fail("Recurring remote lookup requires its original same-PMA hosted ExpertOverlay parent");
     if (!bindRetainedStorageSubmissionStream(loop.stream, error)) return false;
 
+    const bool use_compact_shard_argmax =
+        greedy && !law.has_penalties() && !pipeline_tail &&
+        state_.device_id.is_gpu() && graph_builder_ &&
+        graph_builder_->config().lm_head_column_parallel &&
+        graph_builder_->config().hasNativeLocalVocabularyGather() &&
+        !graph_builder_->config().mtpUsesMirroredTerminalHeadBinding() &&
+        argmax_partial_vals_dev_ != nullptr &&
+        argmax_partial_idxs_dev_ != nullptr &&
+        argmax_partial_capacity_ >= 1;
     const auto retention = (pipeline_tail || !expert_overlay)
         ? OrdinaryForwardRetentionKind::NativeComposable : ordinaryForwardRetentionKind();
-    const auto prepared = materializeOrdinaryGenerationForward(logical.next_condition_tokens_device, retention, error);
+    const auto prepared = materializeOrdinaryGenerationForward(
+        logical.next_condition_tokens_device, retention, error,
+        OrdinaryForwardPurpose::OutputGeneratingDecode, use_compact_shard_argmax);
     if (!prepared) return false;
     const auto &signature = prepared->signature;
     const auto *native_forward = prepared->native();
@@ -898,6 +931,43 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
             state_.vocab_size, 1}};
     params.penalties = law.has_penalties()
         ? static_cast<const MTPGreedyPenaltyPolicy *>(mtp_greedy_penalty_policy_dev_) : nullptr;
+    params.compact_shard_argmax_tp_size =
+        (use_compact_shard_argmax && graph_builder_->config().tp_ctx)
+            ? graph_builder_->config().tp_ctx->degree() : 0;
+
+    // Include pipeline_tail so this identity matches PipelineDeviceGeneration's
+    // hosted ticketPublisher binding and avoids false cache misses on ROCm PP
+    // continuations and request resets.
+    sampling_math::DeviceGenerationDispatchTicket *const
+        mapped_ticket_device_ptr =
+            (hosted && backend &&
+             backend->supportsMappedHostDispatchTicketPublication() &&
+             device_generation_dispatch_ticket_host_scratch_ &&
+             device_generation_dispatch_ticket_host_scratch_->canServe(1))
+                ? device_generation_dispatch_ticket_host_scratch_->device_alias
+                : nullptr;
+
+    const bool early_next_token_publish =
+        !pipeline_tail && pipeline_forward_edges_ &&
+        pipeline_forward_edges_->supportsEarlySamplerNextTokenPublish();
+    std::shared_ptr<const void> early_next_token_bindings;
+    uint64_t early_next_token_identity = 0;
+    if (early_next_token_publish)
+    {
+        try
+        {
+            early_next_token_bindings = pipeline_forward_edges_->prepareEarlySamplerNextTokenBindings(
+                logical.next_condition_tokens_device,
+                device_generation_storage_.control_device + kDeviceGenerationControlRequestComplete,
+                stream);
+            early_next_token_identity =
+                pipeline_forward_edges_->earlySamplerNextTokenCaptureIdentity(early_next_token_bindings);
+        }
+        catch (const std::exception &e)
+        {
+            return fail(std::string("Ordinary early next-token binding failed: ") + e.what());
+        }
+    }
 
     if (loop.valid && loop.workspace_generation == generation &&
         loop.ordinary_sampling_identity == params && loop.ordinary_forward_identity == signature &&
@@ -906,6 +976,8 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         loop.ordinary_native_cadence == native_cadence &&
         loop.ordinary_maintenance_capture == maintenance_capture &&
         loop.ordinary_maintenance_due == maintenance_due &&
+        loop.hosted_mapped_ticket_device_ptr == mapped_ticket_device_ptr &&
+        loop.ordinary_early_next_token_identity == early_next_token_identity &&
         (hosted_overlay
             ? (loop.source_fragments.empty() && loop.ordinary_hosted_forward == *hosted_forward)
             : (!loop.ordinary_hosted_forward && loop.source_fragments.size() == 1 &&
@@ -932,16 +1004,64 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
         auto binding = params;
         binding.publication.source = index == Plan::prefill_sampler
             ? OrdinaryGenerationSampleSource::PrefillLogits : OrdinaryGenerationSampleSource::DecodeLogits;
+        if (index == Plan::prefill_sampler)
+            binding.compact_shard_argmax_tp_size = 0;
         SamplerStage stage(binding);
         stage.setGPUStream(stream);
         bool recorded = false;
+        std::string early_error;
         {
             ScopedBackendGraphCapture recording(context, *child, "ordinary_generation_sampler");
             if (!recording.begin()) return fail("Ordinary sampler capture could not begin");
             recorded = stage.execute(getDeviceContext(state_.device_id));
+            if (recorded && early_next_token_bindings)
+            {
+                try
+                {
+                    pipeline_forward_edges_->enqueueEarlySamplerNextTokenPublish(
+                        early_next_token_bindings, /*conditional=*/true, stream);
+                }
+                catch (const std::exception &e)
+                {
+                    recorded = false;
+                    early_error = e.what();
+                }
+            }
             recording.finish();
         }
-        if (!recorded) return fail("Ordinary sampler could not record its exact policy");
+        if (!recorded)
+            return fail(early_error.empty()
+                ? "Ordinary sampler could not record its exact policy"
+                : ("Ordinary sampler early next-token capture failed: " + early_error));
+    }
+    if (early_next_token_bindings)
+    {
+        loop.ordinary_early_next_token_initial_send = context.createGraphCapture(stream);
+        if (!loop.ordinary_early_next_token_initial_send)
+            return fail("Ordinary initial early next-token send has no capture owner");
+        bool recorded = false;
+        std::string early_error;
+        {
+            ScopedBackendGraphCapture recording(
+                context, *loop.ordinary_early_next_token_initial_send, "ordinary_early_next_token_initial_send");
+            if (!recording.begin())
+                return fail("Ordinary initial early next-token send capture could not begin");
+            try
+            {
+                pipeline_forward_edges_->enqueueEarlySamplerNextTokenPublish(
+                    early_next_token_bindings, /*conditional=*/false, stream);
+                recorded = true;
+            }
+            catch (const std::exception &e)
+            {
+                early_error = e.what();
+            }
+            recording.finish();
+        }
+        if (!recorded || !loop.ordinary_early_next_token_initial_send->instantiate())
+            return fail(early_error.empty()
+                ? "Ordinary initial early next-token send could not instantiate"
+                : ("Ordinary initial early next-token send failed: " + early_error));
     }
     const DeviceGenerationGraphControl control{admission.depth_policy,
         device_generation_storage_.control_device, device_generation_storage_.control_stride, 1};
@@ -986,7 +1106,8 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
             !loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
             !loop.ordinary_children[Plan::decode_sampler]->instantiate() ||
             !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
-                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,retained_storage_boundary_.get()))
+                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,
+                retained_storage_boundary_.get(), mapped_ticket_device_ptr))
         {
             return fail("Ordinary ExpertOverlay hosted graph compilation failed: " +
                         (retained_error.empty() ? detail : retained_error));
@@ -1000,16 +1121,35 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     }
     else
     {
+        // Compile ticketPublisher first so ordinary_complete_transaction can
+        // embed it as its terminal child node when within the backend graph
+        // compute-node budget. This matches hosted MTP's unified branch and
+        // eliminates one separate graph launch per token on every tail GPU
+        // while keeping loop.capture executable for step-0 prefill sampling.
+        if (!loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
+            !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
+                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,
+                retained_storage_boundary_.get(), mapped_ticket_device_ptr))
+            return fail("Ordinary hosted graph compilation failed: " + detail);
+        const auto stepNodeCount = [](const IGPUGraphCapture *cap) -> size_t {
+            return cap->computeNodeCount() > 0u ? cap->computeNodeCount() : cap->nodeCount();
+        };
+        const bool fuse_ticket_publisher =
+            !owns_maintenance &&
+            (stepNodeCount(native_forward->capture) +
+             stepNodeCount(loop.ordinary_children[Plan::decode_sampler].get()) +
+             stepNodeCount(loop.capture.get()) <= kMaxRecordedGPUGraphComputeNodes);
         auto &transaction = loop.ordinary_children[Plan::hosted_transaction];
         transaction = context.createGraphCapture(stream);
         const GPUOrderedTimelineStep steps[] = {
             {.name = "ordinary_resident_forward", .capture = native_forward->capture},
-            {.name = "ordinary_decode_sample", .capture = loop.ordinary_children[Plan::decode_sampler].get()}};
-        if (!transaction || !transaction->buildOrderedTimelineTransaction(steps) || !transaction->instantiate() ||
-            !loop.ordinary_children[Plan::prefill_sampler]->instantiate() ||
-            !DeviceGenerationGraphProgram::ticketPublisher(*loop.capture, context, *backend, state_.device_id,
-                control, maintenance_due, device_generation_storage_.dispatch_tickets_device, detail,retained_storage_boundary_.get()))
+            {.name = "ordinary_decode_sample", .capture = loop.ordinary_children[Plan::decode_sampler].get()},
+            {.name = "ordinary_ticket_publisher", .capture = loop.capture.get()}};
+        const std::span<const GPUOrderedTimelineStep> step_span(
+            steps, fuse_ticket_publisher ? 3u : 2u);
+        if (!transaction || !transaction->buildOrderedTimelineTransaction(step_span) || !transaction->instantiate())
             return fail("Ordinary hosted graph compilation failed: " + detail);
+        loop.ordinary_hosted_transaction_includes_ticket_publisher = fuse_ticket_publisher;
         loop.hosted_fragments.push_back({.name = "ordinary_complete_transaction",
             .kind = HostedDeviceGenerationFragment::Kind::CapturedLocal, .capture = transaction.get()});
     }
@@ -1044,6 +1184,9 @@ bool DeviceGraphOrchestrator::materializeOrdinaryDeviceGenerationLoopGraph(
     loop.ordinary_native_cadence = native_cadence;
     loop.ordinary_maintenance_capture = maintenance_capture;
     loop.ordinary_maintenance_due = maintenance_due;
+    loop.hosted_mapped_ticket_device_ptr = mapped_ticket_device_ptr;
+    loop.ordinary_early_next_token_bindings = std::move(early_next_token_bindings);
+    loop.ordinary_early_next_token_identity = early_next_token_identity;
     loop.ordinary_leading = admission.initial_leading_row_disposition;
     loop.workspace_generation = generation;
     loop.request_count = 1;

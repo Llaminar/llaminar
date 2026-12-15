@@ -627,13 +627,5 @@ class QFNCorpusV2Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Original reset policy'):
             corpus._reset_comparison_frames(m,m['topologies'][0],document)
 
-    def test_legacy_v1_policy_still_owns_its_original_inventory(self):
-        from model_kld_canary import CANARIES,definition,evaluate_rows
-        self.assertEqual(set(CANARIES),{('dense','cuda'),('dense','rocm'),('moe','cuda'),('moe','rocm')})
-        p=definition('moe','rocm')
-        rows=[dict(consumed_tokens=p.prompt_tokens+i,kl_nats=0.) for i in range(129)]
-        self.assertTrue(evaluate_rows(rows,model='moe',backend='rocm')['passed'])
-        self.assertEqual(corpus.SCHEMA,'llaminar.model-kld-corpus.v2')
-
 
 if __name__=='__main__': unittest.main()

@@ -22,6 +22,7 @@
 #include "execution/moe/MoEProjectionArenaGeometry.h"
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "planning/PlanningModelMetadata.h"
+#include "planning/PlanningForwardWeightWork.h"
 #include "planning/RankHardwareOwnership.h"
 #include <algorithm>
 #include <map>
@@ -34,42 +35,71 @@
 
 namespace llaminar2
 {
+    std::vector<int> automaticPipelineLayerCountsWeighted(
+        int main_layers, std::span<const std::uint64_t> stage_weights)
+    {
+        if (main_layers <= 0 || stage_weights.empty() ||
+            stage_weights.size() > static_cast<std::size_t>(main_layers))
+            throw std::invalid_argument("Automatic PP requires positive main layers and nonempty stages");
+        unsigned __int128 total = 0;
+        for (const std::uint64_t weight : stage_weights)
+        {
+            if (weight == 0u)
+                throw std::invalid_argument("Automatic PP stage weight must be positive");
+            total += static_cast<unsigned __int128>(weight);
+        }
+        std::vector<int> counts(stage_weights.size()), floors(stage_weights.size());
+        std::vector<unsigned __int128> remainders(stage_weights.size());
+        std::int64_t assigned = 0;
+        for (std::size_t stage = 0; stage < stage_weights.size(); ++stage)
+        {
+            const unsigned __int128 numerator =
+                static_cast<unsigned __int128>(main_layers) * static_cast<unsigned __int128>(stage_weights[stage]);
+            floors[stage] = static_cast<int>(numerator / total);
+            remainders[stage] = numerator % total;
+            counts[stage] = std::max(1, floors[stage]);
+            assigned += counts[stage];
+        }
+        // Compare exact quota deficits as integer/fraction pairs without floating rounding.
+        while (assigned != main_layers)
+        {
+            std::size_t selected = stage_weights.size();
+            std::pair<std::int64_t, unsigned __int128> best{0, 0};
+            for (std::size_t stage = 0; stage < stage_weights.size(); ++stage)
+            {
+                if (assigned > main_layers && counts[stage] == 1) continue;
+                const auto score = assigned < main_layers
+                    ? std::pair{std::int64_t(floors[stage]) - counts[stage], remainders[stage]}
+                    : std::pair{std::int64_t(counts[stage]) - floors[stage], total - remainders[stage]};
+                if (selected == stage_weights.size() || score > best)
+                {
+                    selected = stage;
+                    best = score;
+                }
+            }
+            if (selected == stage_weights.size())
+                throw std::logic_error("Automatic PP cannot satisfy its positive layer partition");
+            if (assigned < main_layers) { ++counts[selected]; ++assigned; }
+            else { --counts[selected]; --assigned; }
+        }
+        return counts;
+    }
+
     std::vector<int> automaticPipelineLayerCounts(int main_layers,std::span<const int> widths)
     {
         if(main_layers<=0 || widths.empty() || widths.size()>static_cast<size_t>(main_layers))
             throw std::invalid_argument("Automatic PP requires positive main layers and nonempty stages");
         std::uint64_t total=0;
+        std::vector<std::uint64_t> weights;
+        weights.reserve(widths.size());
         for(const int width:widths) {
             if(width<=0)throw std::invalid_argument("Automatic PP stage cardinality must be positive");
             if(total>std::numeric_limits<std::uint64_t>::max()-static_cast<unsigned>(width))
                 throw std::overflow_error("Automatic PP stage cardinality sum overflow");
             total+=static_cast<unsigned>(width);
+            weights.push_back(static_cast<std::uint64_t>(width));
         }
-        std::vector<int> counts(widths.size()),floors(widths.size());
-        std::vector<std::uint64_t> remainders(widths.size());
-        std::int64_t assigned=0;
-        for(size_t stage=0;stage<widths.size();++stage) {
-            const auto numerator=std::uint64_t(main_layers)*static_cast<unsigned>(widths[stage]);
-            floors[stage]=static_cast<int>(numerator/total);remainders[stage]=numerator%total;
-            counts[stage]=std::max(1,floors[stage]);assigned+=counts[stage];
-        }
-        // Compare exact quota deficits as integer/fraction pairs. Products of
-        // count*total and floating rounding are unnecessary, even for wide groups.
-        while(assigned!=main_layers) {
-            size_t selected=widths.size();
-            std::pair<std::int64_t,std::uint64_t> best;
-            for(size_t stage=0;stage<widths.size();++stage) {
-                if(assigned>main_layers && counts[stage]==1)continue;
-                const auto score=assigned<main_layers
-                    ?std::pair{std::int64_t(floors[stage])-counts[stage],remainders[stage]}
-                    :std::pair{std::int64_t(counts[stage])-floors[stage],std::numeric_limits<std::uint64_t>::max()-remainders[stage]};
-                if(selected==widths.size() || score>best){selected=stage;best=score;}
-            }
-            if(selected==widths.size())throw std::logic_error("Automatic PP cannot satisfy its positive layer partition");
-            if(assigned<main_layers){++counts[selected];++assigned;}
-            else {--counts[selected];--assigned;}
-        }
-        return counts;
+        return automaticPipelineLayerCountsWeighted(main_layers,weights);
     }
 
     namespace
@@ -83,6 +113,287 @@ namespace llaminar2
             std::string physical_identity;
         };
         using Pool = std::vector<Endpoint>;
+
+        /** @return Observed per-endpoint available memory bytes, or zero when unobserved. */
+        std::uint64_t observedEndpointMemoryBytes(
+            const Endpoint &endpoint,
+            const ClusterInventory &inventory,
+            const OrchestrationConfig &request)
+        {
+            if (endpoint.rank < 0 || static_cast<std::size_t>(endpoint.rank) >= inventory.ranks.size())
+                return 0;
+            const auto &rank = inventory.ranks[endpoint.rank];
+            std::uint64_t avail = 0;
+            if (endpoint.address.isCPU())
+            {
+                if (endpoint.address.hasValidNuma())
+                {
+                    for (const auto &socket : rank.cpu_socket_info)
+                        if (socket.numa_node == endpoint.address.numa_node)
+                        {
+                            avail = socket.available_memory_bytes ? socket.available_memory_bytes : socket.memory_bytes;
+                            break;
+                        }
+                }
+                if (avail == 0)
+                    avail = rank.cpu.free_memory_bytes ? rank.cpu.free_memory_bytes
+                        : (rank.cpu.memory_bytes ? rank.cpu.memory_bytes : rank.cpu_memory_bytes);
+            }
+            else
+            {
+                for (const auto &gpu : rank.gpus)
+                    if (gpu.type == endpoint.address.device_type &&
+                        gpu.local_device_id == endpoint.address.device_ordinal)
+                    {
+                        avail = gpu.free_memory_bytes ? gpu.free_memory_bytes : gpu.memory_bytes;
+                        break;
+                    }
+            }
+            const std::uint64_t limit = request.memoryLimitBytes(endpoint.address.device_type).value_or(0);
+            if (limit > 0 && avail > limit) avail = limit;
+            return avail;
+        }
+
+        /**
+         * @brief Uniform-TP bottleneck memory capacity of one pipeline stage.
+         * @return stage.size() * min(available_i), or zero if any participant lacks memory evidence.
+         */
+        std::uint64_t observedStageBottleneckMemoryBytes(
+            const Pool &stage,
+            const ClusterInventory &inventory,
+            const OrchestrationConfig &request)
+        {
+            if (stage.empty()) return 0;
+            std::uint64_t min_avail = std::numeric_limits<std::uint64_t>::max();
+            for (const auto &endpoint : stage)
+            {
+                const std::uint64_t avail = observedEndpointMemoryBytes(endpoint, inventory, request);
+                if (avail == 0) return 0;
+                min_avail = std::min(min_avail, avail);
+            }
+            const std::uint64_t width = static_cast<std::uint64_t>(stage.size());
+            if (min_avail > std::numeric_limits<std::uint64_t>::max() / width)
+                return std::numeric_limits<std::uint64_t>::max();
+            return min_avail * width;
+        }
+
+        /** @return Observed hardware-class signature for heterogeneity detection, never vendor heuristics. */
+        struct StageHardwareClass
+        {
+            DeviceType backend = DeviceType::CPU;
+            std::string native_isa;
+            std::uint64_t per_device_total_bytes = 0;
+            int compute_units = 0;
+            bool operator==(const StageHardwareClass &) const = default;
+        };
+
+        StageHardwareClass observedStageHardwareClass(
+            const Pool &stage, const ClusterInventory &inventory)
+        {
+            StageHardwareClass result{};
+            if (stage.empty()) return result;
+            const auto &first = stage.front();
+            result.backend = first.address.device_type;
+            if (first.rank < 0 || static_cast<std::size_t>(first.rank) >= inventory.ranks.size())
+                return result;
+            const auto &rank = inventory.ranks[first.rank];
+            if (first.address.isCPU())
+            {
+                result.per_device_total_bytes = rank.cpu.memory_bytes ? rank.cpu.memory_bytes : rank.cpu_memory_bytes;
+                result.compute_units = rank.cpu_cores;
+                return result;
+            }
+            for (const auto &gpu : rank.gpus)
+                if (gpu.type == first.address.device_type &&
+                    gpu.local_device_id == first.address.device_ordinal)
+                {
+                    result.native_isa = gpu.native_isa;
+                    result.per_device_total_bytes = gpu.memory_bytes;
+                    result.compute_units = gpu.compute_units;
+                    break;
+                }
+            return result;
+        }
+
+        /** @return Whether pipeline stages differ in observed hardware class (backend, ISA, VRAM, or CUs). */
+        bool stagesAreHeterogeneous(const std::vector<Pool> &stages, const ClusterInventory &inventory)
+        {
+            if (stages.size() < 2) return false;
+            const auto first = observedStageHardwareClass(stages.front(), inventory);
+            for (std::size_t i = 1; i < stages.size(); ++i)
+                if (!(observedStageHardwareClass(stages[i], inventory) == first))
+                    return true;
+            return false;
+        }
+
+        /**
+         * @brief Native source bytes of fixed final-stage weights (terminal head + retained MTP predictors).
+         *
+         * Used only to propose a tail-headroom-adjusted layer partition candidate
+         * alongside cardinal and raw-memory splits; PhysicalMemoryAuthority
+         * remains the sole memory admission authority.
+         */
+        std::uint64_t estimatedTailFixedModelBytes(
+            const PlanningModelMetadata &model,
+            const OrchestrationConfig &request,
+            std::size_t tail_width)
+        {
+            const auto &profile = model.memoryProfile();
+            const int main_layers = model.mainLayerCount();
+            const bool retain_mtp = retainsMTPGraphCapacity(request.mtp) ||
+                (request.mtp_activation_policy == MTPActivationPolicy::Automatic && profile.mtp_layer_count > 0);
+            const bool full_head = !retain_mtp ||
+                request.mtp.terminal_head_policy == MTPTerminalHeadPolicy::MirroredFullVocabulary;
+            const bool replicated_sidecar_dense =
+                request.mtp.sidecar_dense_policy == MTPSidecarDensePolicy::ReplicatedPerParticipant;
+            const std::uint64_t width = static_cast<std::uint64_t>(std::max<std::size_t>(1u, tail_width));
+            std::uint64_t total = 0;
+            const auto add = [&](std::uint64_t bytes, std::uint64_t copies) {
+                if (bytes == 0 || copies == 0) return;
+                const std::uint64_t term = bytes > std::numeric_limits<std::uint64_t>::max() / copies
+                    ? std::numeric_limits<std::uint64_t>::max() : bytes * copies;
+                total = total > std::numeric_limits<std::uint64_t>::max() - term
+                    ? std::numeric_limits<std::uint64_t>::max() : total + term;
+            };
+            for (std::size_t i = 0; i < profile.tensors.size(); ++i)
+            {
+                const auto classified = model.classifiedTensor(i);
+                const auto &tensor = classified.tensor();
+                const auto role = classified.role();
+                if (tensor.layer_index < 0 && planningTerminalWeight(role, tensor.layer_index))
+                {
+                    const bool replicated = role != WeightRole::LMHead || full_head;
+                    add(tensor.native_bytes, replicated ? width : 1u);
+                }
+                else if (retain_mtp && role == WeightRole::Embedding)
+                {
+                    // Terminal MTP stages retain token embeddings locally (MemoryPlanner::retains_embedding_weights).
+                    add(tensor.native_bytes, width);
+                }
+                else if (retain_mtp && tensor.layer_index >= main_layers)
+                {
+                    const bool replicated = !isRoutedExpertRole(role) && replicated_sidecar_dense;
+                    add(tensor.native_bytes, replicated ? width : 1u);
+                }
+            }
+            return total;
+        }
+
+        /**
+         * @brief Build a bounded, deduplicated set of positive contiguous PP layer partitions.
+         *
+         * Preserves the exact cardinal partition when observed memory is absent
+         * (including synthetic topology tests). When observed per-stage memory
+         * is positive, also proposes observed available-memory-proportional and
+         * tail-fixed-weight-adjusted partitions (valid for arbitrary K >= 2
+         * stages), plus a bounded quartile refinement for heterogeneous 2-stage
+         * pipelines so measured compute/VRAM balance can be selected by the cost
+         * model and PhysicalMemoryAuthority.
+         */
+        std::vector<std::vector<int>> automaticPipelineLayerPartitions(
+            const PlanningModelMetadata &model,
+            const OrchestrationConfig &request,
+            const std::vector<Pool> &stages,
+            const ClusterInventory &inventory)
+        {
+            const int main_layers = model.mainLayerCount();
+            std::vector<int> cardinalities;
+            cardinalities.reserve(stages.size());
+            for (const auto &stage : stages) cardinalities.push_back(static_cast<int>(stage.size()));
+
+            std::vector<std::vector<int>> partitions;
+            const auto addPartition = [&](std::vector<int> counts) {
+                if (counts.size() != stages.size()) return;
+                int sum = 0;
+                for (const int count : counts)
+                {
+                    if (count <= 0) return;
+                    sum += count;
+                }
+                if (sum != main_layers) return;
+                if (std::find(partitions.begin(), partitions.end(), counts) == partitions.end())
+                    partitions.push_back(std::move(counts));
+            };
+
+            addPartition(automaticPipelineLayerCounts(main_layers, cardinalities));
+
+            std::vector<std::uint64_t> stage_memory;
+            stage_memory.reserve(stages.size());
+            bool all_memory_known = true;
+            for (const auto &stage : stages)
+            {
+                const std::uint64_t mem = observedStageBottleneckMemoryBytes(stage, inventory, request);
+                if (mem == 0) { all_memory_known = false; break; }
+                stage_memory.push_back(mem);
+            }
+            if (!all_memory_known) return partitions;
+
+            addPartition(automaticPipelineLayerCountsWeighted(main_layers, stage_memory));
+
+            const std::uint64_t tail_fixed =
+                estimatedTailFixedModelBytes(model, request, stages.back().size());
+            if (tail_fixed > 0 && stage_memory.back() > tail_fixed)
+            {
+                auto tail_adjusted = stage_memory;
+                tail_adjusted.back() -= tail_fixed;
+                addPartition(automaticPipelineLayerCountsWeighted(main_layers, tail_adjusted));
+            }
+
+            if (stages.size() == 2u && main_layers >= 8 && stagesAreHeterogeneous(stages, inventory))
+            {
+                // Bounded symmetric eighth ladder for heterogeneous 2-stage PP:
+                // lets cost/BOM admission shift layers toward either a faster or
+                // higher-capacity stage without hardcoding any hardware ratio.
+                for (const int num : {1, 2, 3, 4, 5, 6, 7})
+                {
+                    const int first = std::clamp((main_layers * num) / 8, 1, main_layers - 1);
+                    addPartition({first, main_layers - first});
+                }
+            }
+
+            if (stages.size() >= 2u && main_layers >= static_cast<int>(stages.size()) &&
+                stagesAreHeterogeneous(stages, inventory))
+            {
+                // Track 85: propose capacity-capped GPU-saturating greedy splits and
+                // rounded harmonic splits across arbitrary K >= 2 heterogeneous stages
+                // so a high-RAM CPU stage never starves faster GPUs (eliminating the
+                // memory-only 3.4x and eighth-ladder 1.63x failure modes).
+                std::uint64_t total_main_bytes = 0;
+                for (std::size_t i = 0; i < model.memoryProfile().tensors.size(); ++i)
+                {
+                    const auto &t = model.classifiedTensor(i).tensor();
+                    if (t.layer_index >= 0 && t.layer_index < main_layers)
+                        total_main_bytes += t.native_bytes;
+                }
+                const std::uint64_t per_layer_bytes =
+                    main_layers > 0 ? std::max<std::uint64_t>(1u, total_main_bytes / static_cast<std::uint64_t>(main_layers)) : 0u;
+                if (per_layer_bytes > 0)
+                {
+                    std::vector<PlanningPipelineStageProfile> gpu_first_profiles;
+                    gpu_first_profiles.reserve(stages.size());
+                    for (std::size_t i = 0; i < stages.size(); ++i)
+                    {
+                        const std::uint64_t avail = (i + 1u == stages.size() && stage_memory[i] > tail_fixed)
+                            ? (stage_memory[i] - tail_fixed) : stage_memory[i];
+                        // Conservative 85% headroom factor for KV/activation/scratch overhead;
+                        // PhysicalMemoryAuthority remains sole exact admission authority.
+                        const std::uint64_t usable = (avail / 100u) * 85u;
+                        const int cap = std::clamp(
+                            static_cast<int>(std::min<std::uint64_t>(static_cast<std::uint64_t>(main_layers),
+                                std::max<std::uint64_t>(1u, usable / per_layer_bytes))),
+                            1, main_layers);
+                        const bool is_cpu = stages[i].front().address.isCPU();
+                        const double slope = is_cpu ? 10.0 : (1.0 / static_cast<double>(std::max<std::size_t>(1u, stages[i].size())));
+                        gpu_first_profiles.push_back({cap, slope, slope, 0.0, 0.0});
+                    }
+                    if (const auto greedy = planningGreedyDecodePipelineSplit(main_layers, gpu_first_profiles))
+                        addPartition(*greedy);
+                    if (const auto harmonic = planningRoundedWaterFillingPipelineSplit(main_layers, gpu_first_profiles))
+                        addPartition(*harmonic);
+                }
+            }
+            return partitions;
+        }
 
         /**
          * @brief Apply cardinality to disjoint physical pools before compiling candidates.
@@ -742,14 +1053,43 @@ namespace llaminar2
         if (pipelines)
         {
             const auto& widths=policy->options().pipeline_stage_widths;
-            const std::size_t stage_count=widths?widths->size():2u;
+            std::vector<std::size_t> stage_counts;
+            if (widths)
+            {
+                stage_counts.push_back(widths->size());
+            }
+            else
+            {
+                stage_counts.push_back(2u);
+                // Track 85: when >= 3 distinct backend families (e.g., CUDA + ROCm + CPU) are
+                // present in the admissible pool set, also search 3-stage (and 4-stage when
+                // >= 4 distinct pools exist) heterogeneous pipelines so a two-stage limit
+                // cannot force CPU offload when combining two GPU tiers + CPU is strictly faster.
+                std::set<DeviceType> pool_backends;
+                for (const auto &pool : pools)
+                    if (!pool.empty()) pool_backends.insert(pool.front().address.device_type);
+                if (pool_backends.size() >= 3u)
+                {
+                    stage_counts.push_back(3u);
+                    if (pools.size() >= 4u)
+                        stage_counts.push_back(4u);
+                }
+            }
             // Main transformer layers are indivisible and every stage owns a
             // positive interval. An impossible constraint emits no replacement.
-            if(stage_count<=static_cast<std::size_t>(model.mainLayerCount()))
+            for (const std::size_t stage_count : stage_counts)
             {
+                if(stage_count>static_cast<std::size_t>(model.mainLayerCount())) continue;
+                const bool require_hetero_multi_stage = (!widths && stage_count >= 3u);
                 std::vector<Pool> stages;
                 const auto emit=[&] {
                     if(!permitsPools(*policy,OrchestrationStrategy::PipelineParallel,stages))return;
+                    if (require_hetero_multi_stage)
+                    {
+                        std::set<DeviceType> used_backends;
+                        for (const auto &st : stages) used_backends.insert(st.front().address.device_type);
+                        if (used_backends.size() < 3u) return;
+                    }
                     auto membership=membershipFor(stages,inventory);
                     auto config=explicitRequest(request);
                     for(std::size_t index=0;index<stages.size();++index)
@@ -776,9 +1116,55 @@ namespace llaminar2
                                 if (support->second)
                                     domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
                             }
+                            else if (domain.routed_compute_policy == RoutedExpertComputePolicy::Automatic &&
+                                supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, /*mapped_ticket=*/false) &&
+                                domain.scope == ExecutionDomainScope::RANK_LOCAL &&
+                                domain.participants.size() > 1 &&
+                                std::all_of(domain.participants.begin(), domain.participants.end(), [&](const auto &member) {
+                                    return member.isGPU() && member.device_type == domain.participants.front().device_type;
+                                }) &&
+                                (domain.routed_phase_policy == RoutedExpertPhasePolicy::Unspecified ||
+                                 domain.routed_phase_policy == RoutedExpertPhasePolicy::Uniform) &&
+                                resolveRoutedExpertAssignmentPolicy(domain.routed_decode_assignment_policy) ==
+                                    RoutedExpertAssignmentPolicy::StaticOwner &&
+                                resolveRoutedExpertAssignmentPolicy(domain.routed_prefill_assignment_policy) ==
+                                    RoutedExpertAssignmentPolicy::StaticOwner)
+                            {
+                                // Homogeneous rank-local GPU pipeline stages share the
+                                // same stationary TensorSharded megakernel path and
+                                // BoundedMegakernel admission as single-stage GPU TP.
+                                const auto key = std::pair{true, static_cast<int>(domain.participants.size())};
+                                auto [support, inserted] = source_degree_support.try_emplace(key, false);
+                                if (inserted)
+                                {
+                                    support->second = supportsOriginalRoutedIntermediateShardDegree(model, key.second, true);
+                                    if (support->second)
+                                    {
+                                        const auto shared_source = originalSharedExpertTPGeometry(model.memoryProfile(), request.mtp);
+                                        support->second = shared_source && shared_source->supportsDegree(key.second);
+                                    }
+                                }
+                                if (support->second)
+                                    domain.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+                            }
                             const auto compute=domain.resolveRoutedComputePolicy(1);
                             // These are necessary physical-mode constraints,
                             // not a backend/card-count capability advertisement.
+                            if (compute == RoutedExpertComputePolicy::TensorSharded)
+                            {
+                                const bool cpu = domain.participants.front().isCPU();
+                                const bool valid_scope = cpu
+                                    ? domain.scope == ExecutionDomainScope::NODE_LOCAL && domain.participants.size() > 1 &&
+                                        std::all_of(domain.participants.begin(), domain.participants.end(),
+                                            [](const auto &member) { return member.isCPU(); })
+                                    : domain.scope == ExecutionDomainScope::RANK_LOCAL && domain.participants.size() > 1 &&
+                                        std::all_of(domain.participants.begin(), domain.participants.end(), [&](const auto &device) {
+                                            return device.isGPU() && device.device_type == domain.participants.front().device_type;
+                                        }) &&
+                                        supportsGPUIntermediateShardMaintenance(request.moe_rebalance.mode, /*mapped_ticket=*/false);
+                                if (!valid_scope || !domain.supportsRoutedExpertTensorSharding())
+                                    return;
+                            }
                             if(compute==RoutedExpertComputePolicy::GateUpOwnedDownColumns &&
                                (domain.scope!=ExecutionDomainScope::RANK_LOCAL ||
                                 !std::all_of(domain.participants.begin(),domain.participants.end(),[&](const auto& device){
@@ -788,19 +1174,25 @@ namespace llaminar2
                         }
                         config.domain_definitions.push_back(DomainDefinition::fromExecutionDomainDefinition(domain));
                     }
-                    // Automatic PP fixes one cardinal contiguous partition.
-                    // Predictors remain the final stage's separate model-owned
-                    // family; manual Apply ranges never enter this policy.
-                    std::vector<int> cardinalities;
-                    for(const auto &stage:stages)cardinalities.push_back(static_cast<int>(stage.size()));
-                    const auto counts=automaticPipelineLayerCounts(model.mainLayerCount(),cardinalities);
-                    int first=0;
-                    for(size_t stage=0;stage<stages.size();++stage) {
-                        config.pp_stage_definitions.push_back({static_cast<int>(stage),config.domain_definitions[stage].name,
-                            first,first+counts[stage]-1});
-                        first+=counts[stage];
+                    // Emit the cardinal partition plus bounded capacity/heterogeneity-
+                    // aware partitions (when observed memory is available). Predictors
+                    // remain the final stage's separate model-owned family; manual
+                    // Apply ranges never enter this policy.
+                    const auto partitions =
+                        automaticPipelineLayerPartitions(model, request, stages, inventory);
+                    for (const auto &counts : partitions)
+                    {
+                        auto partition_config = config;
+                        int first = 0;
+                        for (size_t stage = 0; stage < stages.size(); ++stage)
+                        {
+                            partition_config.pp_stage_definitions.push_back(
+                                {static_cast<int>(stage), partition_config.domain_definitions[stage].name,
+                                 first, first + counts[stage] - 1});
+                            first += counts[stage];
+                        }
+                        publish({OrchestrationStrategy::PipelineParallel, membership, std::move(partition_config)});
                     }
-                    publish({OrchestrationStrategy::PipelineParallel,std::move(membership),std::move(config)});
                 };
                 const auto groups=[&](const auto& self,std::size_t stage)->void {
                     if(stage==stage_count){emit();return;}
@@ -808,6 +1200,10 @@ namespace llaminar2
                     {
                         if(widths && pool.size()!=static_cast<std::size_t>((*widths)[stage]))continue;
                         if(std::any_of(stages.begin(),stages.end(),[&](const auto& existing){return overlaps(existing,pool);}))continue;
+                        if(require_hetero_multi_stage && stage_count == 3u &&
+                           std::any_of(stages.begin(),stages.end(),[&](const auto& existing){
+                               return existing.front().address.device_type == pool.front().address.device_type;
+                           })) continue;
                         if(!preservesModelShardOwnership(model.memoryProfile(),pool,request.mtp,
                             DenseParallelPolicy::TensorParallel,false))continue;
                         stages.push_back(pool);self(self,stage+1);stages.pop_back();
@@ -937,5 +1333,241 @@ namespace llaminar2
         };
         visitDeeper(visitDeeper);
         rejectUnsliceableExactRequest();
+    }
+
+    namespace
+    {
+        bool validatePipelineProfiles(int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+        {
+            if (stages.size() < 2u || total_layers < static_cast<int>(stages.size()))
+                throw std::invalid_argument("Pipeline split requires K >= 2 stages and L >= K layers");
+            std::int64_t cap_sum = 0;
+            for (const auto &s : stages)
+            {
+                if (s.max_layers <= 0 || !std::isfinite(s.prefill_per_layer_s) || s.prefill_per_layer_s <= 0.0 ||
+                    !std::isfinite(s.decode_per_layer_s) || s.decode_per_layer_s <= 0.0 ||
+                    !std::isfinite(s.prefill_fixed_s) || s.prefill_fixed_s < 0.0 ||
+                    !std::isfinite(s.decode_fixed_s) || s.decode_fixed_s < 0.0)
+                    throw std::invalid_argument("Pipeline stage profile requires positive cap/slopes and non-negative fixed terms");
+                cap_sum += s.max_layers;
+            }
+            return cap_sum >= total_layers;
+        }
+    }
+
+    std::optional<std::vector<int>> planningGreedyDecodePipelineSplit(
+        int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+        const std::size_t K = stages.size();
+        std::vector<int> counts(K, 1);
+        int rem = total_layers - static_cast<int>(K);
+        std::vector<std::size_t> order(K);
+        for (std::size_t i = 0; i < K; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return stages[a].decode_per_layer_s < stages[b].decode_per_layer_s;
+        });
+        for (const std::size_t idx : order)
+        {
+            if (rem <= 0) break;
+            const int add = std::min(rem, stages[idx].max_layers - counts[idx]);
+            counts[idx] += add;
+            rem -= add;
+        }
+        if (rem != 0) return std::nullopt;
+        return counts;
+    }
+
+    std::optional<std::vector<int>> planningRoundedWaterFillingPipelineSplit(
+        int total_layers, std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+        const std::size_t K = stages.size();
+        double lo = 0.0, hi = 0.0;
+        for (const auto &s : stages)
+        {
+            lo = std::max(lo, s.prefill_per_layer_s + s.prefill_fixed_s);
+            hi = std::max(hi, s.prefill_per_layer_s * static_cast<double>(s.max_layers) + s.prefill_fixed_s);
+        }
+        // Binary search the continuous constrained water-filling peak t*: sum min(U_i, max(1, (t - b_i)/a_i)) == L.
+        for (int iter = 0; iter < 80; ++iter)
+        {
+            const double mid = 0.5 * (lo + hi);
+            double sum = 0.0;
+            for (const auto &s : stages)
+            {
+                const double q = (mid - s.prefill_fixed_s) / s.prefill_per_layer_s;
+                sum += std::clamp(q, 1.0, static_cast<double>(s.max_layers));
+            }
+            if (sum >= static_cast<double>(total_layers)) hi = mid;
+            else lo = mid;
+        }
+        const double t_star = hi;
+        std::vector<int> counts(K, 1);
+        int sum_floor = 0;
+        for (std::size_t i = 0; i < K; ++i)
+        {
+            const double q = std::clamp((t_star - stages[i].prefill_fixed_s) / stages[i].prefill_per_layer_s,
+                1.0, static_cast<double>(stages[i].max_layers));
+            counts[i] = std::clamp(static_cast<int>(std::floor(q)), 1, stages[i].max_layers);
+            sum_floor += counts[i];
+        }
+        // Distribute remaining layers one by one to whichever stage yields the smallest new prefill time.
+        while (sum_floor < total_layers)
+        {
+            std::size_t best_idx = K;
+            double best_next_time = std::numeric_limits<double>::infinity();
+            for (std::size_t i = 0; i < K; ++i)
+            {
+                if (counts[i] >= stages[i].max_layers) continue;
+                const double next_t = stages[i].prefill_per_layer_s * static_cast<double>(counts[i] + 1) +
+                                      stages[i].prefill_fixed_s;
+                if (next_t < best_next_time)
+                {
+                    best_next_time = next_t;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == K) return std::nullopt;
+            ++counts[best_idx];
+            ++sum_floor;
+        }
+        while (sum_floor > total_layers)
+        {
+            std::size_t best_idx = K;
+            double best_cur_time = -1.0;
+            for (std::size_t i = 0; i < K; ++i)
+            {
+                if (counts[i] <= 1) continue;
+                const double cur_t = stages[i].prefill_per_layer_s * static_cast<double>(counts[i]) +
+                                     stages[i].prefill_fixed_s;
+                if (cur_t > best_cur_time)
+                {
+                    best_cur_time = cur_t;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == K) return std::nullopt;
+            --counts[best_idx];
+            --sum_floor;
+        }
+        return counts;
+    }
+
+    std::optional<PlanningPipelineSplitResult> planningOptimalPipelineSplitDP(
+        int total_layers, int prefill_chunks, int generation_tokens, double boundary_seconds,
+        std::span<const PlanningPipelineStageProfile> stages)
+    {
+        if (prefill_chunks < 1 || generation_tokens < 0 || !std::isfinite(boundary_seconds) || boundary_seconds < 0.0)
+            throw std::invalid_argument("Pipeline DP requires C >= 1, N >= 0, and finite non-negative boundary time");
+        if (!validatePipelineProfiles(total_layers, stages))
+            return std::nullopt;
+
+        const std::size_t K = stages.size();
+        const int L = total_layers;
+        const double N = static_cast<double>(generation_tokens);
+        const double C_minus_1 = static_cast<double>(prefill_chunks - 1);
+
+        struct DPNode
+        {
+            double peak_p = 0.0;
+            double add_cost = 0.0;
+            int prev_layers = 0;
+            int prev_state = -1;
+            int assigned = 0;
+        };
+
+        // dp[stage][assigned_layers] holds Pareto-undominated (peak_p ascending, add_cost strictly descending) states.
+        std::vector<std::vector<std::vector<DPNode>>> dp(K, std::vector<std::vector<DPNode>>(static_cast<std::size_t>(L + 1)));
+
+        // Stage 0 initialization: assign x in [1, min(max_layers[0], L - (K - 1))].
+        const int max0 = std::min(stages[0].max_layers, L - static_cast<int>(K - 1u));
+        for (int x = 1; x <= max0; ++x)
+        {
+            const double p = stages[0].prefill_per_layer_s * static_cast<double>(x) + stages[0].prefill_fixed_s;
+            const double d = stages[0].decode_per_layer_s * static_cast<double>(x) + stages[0].decode_fixed_s;
+            dp[0][static_cast<std::size_t>(x)].push_back({p, p + N * d, 0, -1, x});
+        }
+
+        for (std::size_t s = 1; s < K; ++s)
+        {
+            const int min_prev = static_cast<int>(s);
+            const int rem_stages = static_cast<int>(K - 1u - s);
+            const int max_total = L - rem_stages;
+            for (int l = min_prev + 1; l <= max_total; ++l)
+            {
+                auto &bucket = dp[s][static_cast<std::size_t>(l)];
+                const int max_x = std::min(stages[s].max_layers, l - min_prev);
+                for (int x = 1; x <= max_x; ++x)
+                {
+                    const int prev_l = l - x;
+                    const auto &prev_states = dp[s - 1u][static_cast<std::size_t>(prev_l)];
+                    if (prev_states.empty()) continue;
+                    const double p = stages[s].prefill_per_layer_s * static_cast<double>(x) + stages[s].prefill_fixed_s;
+                    const double d = stages[s].decode_per_layer_s * static_cast<double>(x) + stages[s].decode_fixed_s;
+                    const double step_add = p + N * d;
+                    for (int pi = 0; pi < static_cast<int>(prev_states.size()); ++pi)
+                    {
+                        const auto &ps = prev_states[static_cast<std::size_t>(pi)];
+                        bucket.push_back({std::max(ps.peak_p, p), ps.add_cost + step_add, prev_l, pi, x});
+                    }
+                }
+                if (bucket.size() > 1u)
+                {
+                    std::sort(bucket.begin(), bucket.end(), [](const DPNode &a, const DPNode &b) {
+                        if (a.peak_p != b.peak_p) return a.peak_p < b.peak_p;
+                        if (a.add_cost != b.add_cost) return a.add_cost < b.add_cost;
+                        return a.assigned > b.assigned;
+                    });
+                    std::vector<DPNode> pruned;
+                    pruned.reserve(bucket.size());
+                    double best_add = std::numeric_limits<double>::infinity();
+                    for (const auto &node : bucket)
+                    {
+                        if (node.add_cost < best_add)
+                        {
+                            best_add = node.add_cost;
+                            pruned.push_back(node);
+                        }
+                    }
+                    bucket = std::move(pruned);
+                }
+            }
+        }
+
+        const auto &finals = dp[K - 1u][static_cast<std::size_t>(L)];
+        if (finals.empty()) return std::nullopt;
+
+        const double boundary_additive =
+            static_cast<double>(K - 1u) * (static_cast<double>(prefill_chunks) + N) * boundary_seconds;
+        int best_idx = -1;
+        double best_total = std::numeric_limits<double>::infinity();
+        double best_bn = 0.0;
+        for (int i = 0; i < static_cast<int>(finals.size()); ++i)
+        {
+            const double bn = finals[static_cast<std::size_t>(i)].peak_p;
+            const double total = finals[static_cast<std::size_t>(i)].add_cost + C_minus_1 * bn + boundary_additive;
+            if (total < best_total)
+            {
+                best_total = total;
+                best_bn = bn;
+                best_idx = i;
+            }
+        }
+        if (best_idx < 0) return std::nullopt;
+
+        std::vector<int> counts(K, 0);
+        int cur_l = L;
+        int cur_idx = best_idx;
+        for (int s = static_cast<int>(K) - 1; s >= 0; --s)
+        {
+            const auto &node = dp[static_cast<std::size_t>(s)][static_cast<std::size_t>(cur_l)][static_cast<std::size_t>(cur_idx)];
+            counts[static_cast<std::size_t>(s)] = node.assigned;
+            cur_l = node.prev_layers;
+            cur_idx = node.prev_state;
+        }
+        return PlanningPipelineSplitResult{std::move(counts), best_total, best_bn};
     }
 }

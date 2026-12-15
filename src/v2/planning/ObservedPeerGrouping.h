@@ -15,7 +15,9 @@
 #include "backends/PeerAccessCoverage.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <compare>
 #include <span>
@@ -92,6 +94,49 @@ public:
         if(count<=0 || count!=index || matrix.size()!=std::size_t(count)*std::size_t(count) || ai<0 || bi<0)
             return false;
         return matrix[std::size_t(ai)*count+bi] && matrix[std::size_t(bi)*count+ai];
+    }
+    /**
+     * @brief Query one directed same-domain peer access edge (`from -> to`) without assuming symmetry (Track 88).
+     */
+    bool directedAccessible(DeviceId from, DeviceId to) const {
+        const std::array pair{from, to};
+        if (from == to || !sameDomain(pair)) return false;
+        const auto& matrix = from.type == DeviceType::CUDA ? original_.p2p_cuda : original_.p2p_rocm;
+        const int count = from.type == DeviceType::CUDA ? original_.p2p_cuda_count : original_.p2p_rocm_count;
+        int fi = -1, ti = -1, index = 0;
+        for (const auto& gpu : original_.gpus) if (gpu.type == from.type) {
+            if (gpu.local_device_id == from.ordinal) fi = index;
+            if (gpu.local_device_id == to.ordinal) ti = index;
+            ++index;
+        }
+        if (count <= 0 || count != index || matrix.size() != std::size_t(count) * std::size_t(count) || fi < 0 || ti < 0)
+            return false;
+        return matrix[std::size_t(fi) * count + ti] != 0;
+    }
+    /**
+     * @brief Find a legal same-switch 1-hop relay `w` (`from -> w -> to`) when direct `from -> to` is blocked (Track 88).
+     * @return Deterministic first relay in immutable UUID order sharing the same nearest observed switch bridge,
+     *         or std::nullopt if `from -> to` is already direct or no same-switch directed relay exists.
+     */
+    std::optional<DeviceId> findLocalRelay(DeviceId from, DeviceId to, std::span<const DeviceId> group) const {
+        if (from == to || directedAccessible(from, to)) return std::nullopt;
+        const auto& from_up = device(from).pcie_upstream_bdfs;
+        const auto& to_up = device(to).pcie_upstream_bdfs;
+        if (from_up.empty() || to_up.empty() || from_up.front().empty() || from_up.front() != to_up.front())
+            return std::nullopt;
+        const std::string& local_switch = from_up.front();
+        std::optional<DeviceId> best;
+        for (const auto candidate : group) {
+            if (candidate == from || candidate == to) continue;
+            const auto& cand_up = device(candidate).pcie_upstream_bdfs;
+            if (cand_up.empty() || cand_up.front() != local_switch) continue;
+            if (!directedAccessible(from, candidate) || !directedAccessible(candidate, to)) continue;
+            if (!best || std::tie(device(candidate).uuid, candidate.type, candidate.ordinal) <
+                         std::tie(device(*best).uuid, best->type, best->ordinal)) {
+                best = candidate;
+            }
+        }
+        return best;
     }
     /**
      * @brief Classify the exact original directed peer matrix without a runtime probe.
@@ -240,6 +285,85 @@ public:
         };
         visit(visit,0,{});
         if(!found)return std::nullopt;
+        return std::optional{std::move(best)};
+    }
+    /**
+     * @brief Rank feasible same-domain partitions by caller-supplied workload phase cost first,
+     *        then ObservedPeerGroupQuality and immutable UUID tie order (Track 88).
+     */
+    std::optional<std::vector<std::vector<DeviceId>>> selectRanked(
+        std::span<const ObservedPeerStageRequest> request,
+        const std::function<double(std::span<const std::vector<DeviceId>>)> &phase_cost) const {
+        if (!phase_cost) throw std::invalid_argument("Ranked peer-group selection requires a phase cost evaluator");
+        if (request.empty()) throw std::invalid_argument("Empty peer-group request");
+        std::size_t required = 0;
+        std::vector<DeviceId> ordered;
+        for (const auto& stage : request) {
+            if (!stage.size || stage.size > std::numeric_limits<std::size_t>::max() - required)
+                throw std::invalid_argument("Invalid peer-group cardinality");
+            required += stage.size;
+            for (std::size_t i = 0; i < stage.eligible.size(); ++i) {
+                const auto id = stage.eligible[i]; const auto& gpu = device(id);
+                for (std::size_t j = 0; j < i; ++j)
+                    if (id == stage.eligible[j] || gpu.uuid == device(stage.eligible[j]).uuid)
+                        throw std::invalid_argument("Repeated original peer-group identity");
+                if (std::find(ordered.begin(), ordered.end(), id) == ordered.end()) ordered.push_back(id);
+            }
+        }
+        std::sort(ordered.begin(), ordered.end(), [&](auto a, auto b) {
+            return std::tie(device(a).uuid, a.type, a.ordinal) < std::tie(device(b).uuid, b.type, b.ordinal);
+        });
+        if (required > ordered.size()) return std::nullopt;
+        std::vector<std::vector<std::size_t>> candidates;
+        for (const auto& stage : request) {
+            if (stage.size > stage.eligible.size()) return std::nullopt;
+            std::vector<std::size_t> indices;
+            for (std::size_t index = 0; index < ordered.size(); ++index)
+                if (std::find(stage.eligible.begin(), stage.eligible.end(), ordered[index]) != stage.eligible.end())
+                    indices.push_back(index);
+            candidates.push_back(std::move(indices));
+        }
+        std::vector<bool> used(ordered.size());
+        std::vector<std::vector<DeviceId>> current, best;
+        double best_cost = std::numeric_limits<double>::infinity();
+        ObservedPeerGroupQuality best_quality{};
+        bool found = false;
+        const auto visit = [&](const auto& self, std::size_t stage, ObservedPeerGroupQuality total) -> void {
+            if (stage == request.size()) {
+                const double cost = phase_cost(current);
+                if (!std::isfinite(cost) || cost < 0.0)
+                    throw std::invalid_argument("Ranked peer-group phase cost must be finite and non-negative");
+                if (!found || cost < best_cost || (cost == best_cost && total > best_quality)) {
+                    found = true;
+                    best_cost = cost;
+                    best_quality = total;
+                    best = current;
+                }
+                return;
+            }
+            std::vector<DeviceId> group;
+            const auto& pool = candidates[stage];
+            const auto choose = [&](const auto& chooseSelf, std::size_t next) -> void {
+                if (group.size() == request[stage].size) {
+                    if (!sameDomain(group)) return;
+                    current.push_back(group);
+                    auto score = total; score += quality(group);
+                    self(self, stage + 1, score);
+                    current.pop_back();
+                    return;
+                }
+                const auto remaining = request[stage].size - group.size();
+                for (std::size_t i = next; i < pool.size() && pool.size() - i >= remaining; ++i) {
+                    const auto index = pool[i]; if (used[index]) continue;
+                    used[index] = true; group.push_back(ordered[index]);
+                    if (sameDomain(group)) chooseSelf(chooseSelf, i + 1);
+                    group.pop_back(); used[index] = false;
+                }
+            };
+            choose(choose, 0);
+        };
+        visit(visit, 0, {});
+        if (!found) return std::nullopt;
         return std::optional{std::move(best)};
     }
 private:

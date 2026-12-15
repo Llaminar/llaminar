@@ -49,7 +49,7 @@ class NativeDecoderImageTests(unittest.TestCase):
 
     def test_ambiguous_missing_and_mutable_decoder_identity_fail_before_mounts(self):
         for options in ({}, {'decoder': Path('/a'), 'image': 'sha256:' + 'a' * 64},
-                        {'image': 'ghcr.io/llaminar/llaminar:develop'},
+                        {'image': 'ghcr.io/llaminar/llaminar:master'},
                         {'image': 'sha256:' + 'a' * 63}, {'image': False}):
             with self.subTest(options=options), patch.object(docker_paths, 'mounts') as mount:
                 with self.assertRaises(ValueError):

@@ -21,9 +21,11 @@
 #include "ExpertSlabTypes.h"
 #include "WeightPlan.h"
 #include "kernels/common/OriginalOutputSlice.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include "../kernels/KernelFactory.h"
 #include "../kernels/common/PreparedEmbeddingWeights.h"
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -250,6 +252,26 @@ namespace llaminar2
             const PreparedWeightRef &up_ref) const;
 
         // =========================================================================
+        // Track 70 Certified M=1 LMHead Shadow Screen Storage (PMA-Owned)
+        // =========================================================================
+
+        /**
+         * @brief Materialize (cold, before graph capture) or borrow the PMA-owned Track 70 LMHead shadow slab.
+         *
+         * Claims `PhysicalMemoryOwner::AdditionalModelWeights` from the installed
+         * `PhysicalMemoryAuthority`, allocates one 256B-aligned device slab, and invokes
+         * `ILMHeadShadowProvider::buildLMHeadShadowWeights` on @p stream once per `(ref, device)`.
+         * Shared automatically between main M=1 decode and all sequential MTP draft steps.
+         */
+        std::optional<LMHeadShadowDeviceView> getOrBuildLMHeadShadow(
+            const PreparedWeightRef &ref,
+            void *stream);
+
+        /** @brief Lock-protected read-only lookup of an already-materialized LMHead shadow slab (capture-safe). */
+        std::optional<LMHeadShadowDeviceView> findLMHeadShadow(
+            const PreparedWeightRef &ref) const;
+
+        // =========================================================================
         // Embedding Preparation & Resolution
         // =========================================================================
 
@@ -436,6 +458,12 @@ namespace llaminar2
         /// Total number of populated expert engines across all slabs.
         size_t totalPopulatedExperts() const;
 
+        /// Monotonic lock-free epoch incremented on every entry/embedding mutation or clear.
+        [[nodiscard]] uint64_t mutationEpoch() const noexcept
+        {
+            return mutation_epoch_.load(std::memory_order_acquire);
+        }
+
     private:
         /**
          * @brief Device-scoped identity for a frozen model-weight binding.
@@ -574,6 +602,7 @@ namespace llaminar2
 
         ModelContextId model_id_;
         mutable std::mutex mutex_;
+        std::atomic<uint64_t> mutation_epoch_{1u};
         /** Sole admitted authority carried to graph-owned allocation sites. */
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority_;
         std::unordered_map<PreparedBindingKey, Entry, PreparedBindingKeyHash> entries_;
@@ -666,5 +695,9 @@ namespace llaminar2
         // Note: expert_slabs_ itself is protected by the existing mutex_ for insert/erase.
         // Per-slab reads/writes use slab_mutex inside ExpertSlabEntry.
         // shared_ptr ensures slab entries outlive concurrent readers even during erase.
+
+        struct LMHeadShadowEntry;
+        std::unordered_map<PreparedBindingKey, std::shared_ptr<LMHeadShadowEntry>, PreparedBindingKeyHash>
+            lm_head_shadows_;
     };
 }

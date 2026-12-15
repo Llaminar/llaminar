@@ -10,6 +10,7 @@
 
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/common/NativeCooperativeKernel.h"
+#include "kernels/common/NativeEmbeddingIQTables.h"
 #include "kernels/common/ResidentMoEFFNProgramEvidence.h"
 #include <optional>
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
@@ -80,7 +81,8 @@ class ResidentMoEFFNDecoderProgram final
 {
 public:
     static constexpr std::uint32_t affine_and_byte=(1u<<5)|(1u<<7)|(1u<<19);
-    static constexpr std::uint32_t linear_packed_and_subscale=(1u<<0)|(1u<<6)|(1u<<8)|(1u<<9)|(1u<<10);
+    static constexpr std::uint32_t linear_packed_and_subscale=(1u<<0)|(1u<<6)|(1u<<8)|(1u<<9)|(1u<<10)|
+        (1u<<kNativeQuantisedQ2_0Codebook);
     static constexpr std::uint32_t iq3_and_iq4_grid=(1u<<4)|(1u<<11)|(1u<<12)|
         (1u<<kNativeQuantisedIQ4XSSourceScaleCodebook)|(1u<<kNativeQuantisedMXFP4Codebook);
     static constexpr std::uint32_t iq1_and_iq2_grid=(1u<<13)|(1u<<14)|(1u<<15)|(1u<<16)|(1u<<17);
@@ -325,6 +327,8 @@ private:
         std::optional<NativeCooperativeKernelAdmission> cooperative);
     ResidentMoEFFNProgramEvidence evidence_;
     std::optional<NativeCooperativeKernelAdmission> cooperative_;
+    NativeEmbeddingIQTables iq_tables_{};
+    bool uses_fast_full_entry_=false;
 };
 /**
  * @param program Authenticated original execution envelope, including admitted future representations.

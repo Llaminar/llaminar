@@ -16,6 +16,7 @@
 #include "app/MPIBootstrapPhase.h"
 #include "backends/ComputeBackend.h"
 #include "backends/HardwareInventory.h"
+#include "config/ConfigValidator.h"
 #include <array>
 #include "utils/Logger.h"
 #include "utils/DebugEnv.h"
@@ -151,7 +152,26 @@ namespace llaminar2
         const DeviceManager &dm,
         const CPUTopology &cpu_topology)
     {
-        const auto &devices = dm.devices();
+        if (const auto *hardware = dm.hardware();
+            hardware && !hardware->cpu_numa_devices.empty())
+        {
+            std::vector<ComputeDevice> observed(dm.devices().begin(), dm.devices().end());
+            observed.reserve(observed.size() + hardware->cpu_numa_devices.size());
+            for (const auto &[node, cpu_device] : hardware->cpu_numa_devices)
+            {
+                (void)node;
+                observed.push_back(cpu_device);
+            }
+            return resolveInferenceNUMANodes(config, observed, cpu_topology);
+        }
+        return resolveInferenceNUMANodes(config, dm.devices(), cpu_topology);
+    }
+
+    std::set<int> MPIBootstrapPhase::resolveInferenceNUMANodes(
+        const OrchestrationConfig &config,
+        std::span<const ComputeDevice> devices,
+        const CPUTopology &cpu_topology)
+    {
         std::set<int> numa_nodes;
 
         auto device_numa = [&](const GlobalDeviceAddress &addr) -> int
@@ -241,6 +261,56 @@ namespace llaminar2
                     numa_nodes.insert(gpus[i]->numa_node);
             }
 
+            if (!numa_nodes.empty())
+                return numa_nodes;
+        }
+
+        // Automatic planning/serving discovery: launch one MPI rank per observed
+        // NUMA node owning an eligible requested compute backend (Rule 5: each rank
+        // owns GPUs/CPUs only on its local NUMA node). Single-backend filters stay
+        // confined to the NUMA node(s) carrying that backend; heterogeneous filters
+        // (e.g., cuda,rocm or cuda,cpu) discover every eligible NUMA partition
+        // without requiring manual --mpi-procs.
+        const bool has_explicit_placement =
+            detectDeviceSelectionMode(config) != DeviceSelectionMode::UNSPECIFIED ||
+            config.cpu_global_tp_all_local || config.pp_degree > 1 ||
+            config.cpu_layers > 0 || config.tp_local_degree > 1 ||
+            config.tp_global_degree > 1 || config.heterogeneous_mode ||
+            (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled);
+        const bool is_automatic_request =
+            config.planning_mode == OrchestrationPlanningMode::Automatic ||
+            (config.planning_mode == OrchestrationPlanningMode::InferFromPlacement &&
+             !has_explicit_placement && config.config_file_path.empty());
+        if (is_automatic_request)
+        {
+            const AutomaticOrchestrationRequest automatic(config.automatic_planning);
+            bool saw_observed_cpu_numa = false;
+            for (const auto &dev : devices)
+            {
+                if (dev.numa_node < 0)
+                    continue;
+                if (dev.type == ComputeBackendType::GPU_CUDA &&
+                    automatic.allows(DeviceType::CUDA))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                }
+                else if (dev.type == ComputeBackendType::GPU_ROCM &&
+                         automatic.allows(DeviceType::ROCm))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                }
+                else if (dev.type == ComputeBackendType::CPU &&
+                         automatic.allows(DeviceType::CPU))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                    saw_observed_cpu_numa = true;
+                }
+            }
+            if (automatic.allows(DeviceType::CPU) && !saw_observed_cpu_numa)
+            {
+                for (int n = 0; n < cpu_topology.numa_nodes; ++n)
+                    numa_nodes.insert(n);
+            }
             if (!numa_nodes.empty())
                 return numa_nodes;
         }

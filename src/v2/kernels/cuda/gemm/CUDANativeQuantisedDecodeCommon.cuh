@@ -46,6 +46,7 @@ namespace llaminar2::cuda_native_quantised
     extern __device__ uint64_t d_iq2xs_grid[512];
     extern __device__ uint64_t d_iq2xxs_grid[256];
     extern __device__ uint64_t d_iq1s_grid[2048];
+    extern __device__ uint16_t d_iq1s_ternary_grid[2048];
 
     template <typename T, size_t N>
     inline bool copyHostArrayToDeviceSymbol(T (&symbol)[N], const T *src, size_t count)
@@ -77,9 +78,13 @@ namespace llaminar2::cuda_native_quantised
             return false;
         if (!copyHostArrayToDeviceSymbol(d_iq1s_grid, iq1s_grid, std::size(iq1s_grid)))
             return false;
+        if (!copyHostArrayToDeviceSymbol(d_iq1s_ternary_grid, iq1s_ternary_grid, std::size(iq1s_ternary_grid)))
+            return false;
         return true;
     }
 
+#define LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID 1
 #include "kernels/common/DeviceNativeQuantisedDecodeBody.cuh"
+#undef LLAMINAR_CUDA_HAS_IQ1S_TERNARY_GRID
 
 }

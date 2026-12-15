@@ -54,7 +54,14 @@ std::vector<SharedVerifierCase> sharedVerifierTransactionCases()
 {
     std::vector<SharedVerifierCase> cases;
     for (const auto &format : llaminar2::test::quantizedVerifierFormats())
-        cases.push_back({std::string(format.label) + "_M16", format.label, format.label, 16, true});
+    {
+        // MXFP4 and Q2_0 have no gfx1100 shared-verifier measurement yet, so
+        // Automatic intentionally stays on ordered dot4 while forced WMMA paths
+        // still certify byte-exactness.
+        const bool qualified = format.tensor_type != llaminar2::TensorType::MXFP4 &&
+                               format.tensor_type != llaminar2::TensorType::Q2_0;
+        cases.push_back({std::string(format.label) + "_M16", format.label, format.label, 16, qualified});
+    }
     for (int rows : {8, 9, 16})
         cases.push_back({"IQ2S_IQ4XS_M" + std::to_string(rows), "IQ2_S", "IQ4_XS", rows, rows > 8});
     // Actual classifier exclusions: neighboring capacities and source aliases

@@ -16,9 +16,10 @@ TEST(NativeWindowPackingContract, SameCanonicalBytesAcrossAllFormats) {
   ASSERT_TRUE(packWeightsCPUNativeQuantised(source.get(),expected,1,66));
   initializeNativeWindowOutput(fmt,65,512,CPUWeightStoragePlacement::local(),actual);
   const auto scratchLayout=NativePackGroupScratch::checked(fmt);
-  AlignedVector<std::byte> scratch(size_t(65)*(fmt.is_superblock?2:16)*scratchLayout.bytes);
-  for(int row=0;row<65;++row) for(int block=0;block<16;block+=(fmt.is_superblock?8:1))
-   appendNativeWeightGroups(*native,fmt,512,row+1,block,1,fmt.is_superblock?8:1,row,block,
+  const int groupBlocks=static_cast<int>(nativeQuantisedSourceBlockElements(fmt)/32u);
+  AlignedVector<std::byte> scratch(size_t(65)*(16/groupBlocks)*scratchLayout.bytes);
+  for(int row=0;row<65;++row) for(int block=0;block<16;block+=groupBlocks)
+   appendNativeWeightGroups(*native,fmt,512,row+1,block,1,groupBlocks,row,block,
     std::span<std::byte>(scratch.data(),scratch.size()),actual);
   ASSERT_EQ(expected.native_interleaved.size(),actual.native_interleaved.size());
   EXPECT_EQ(0,std::memcmp(expected.native_interleaved.data(),actual.native_interleaved.data(),actual.native_interleaved.size()));
@@ -29,7 +30,7 @@ TEST(NativeWindowWriterContract, SameFinalNativeBytesAcrossAllFormats) {
   SCOPED_TRACE(std::string(entry.quant_type));
   auto source=createSourceTensor(entry.quant_type,{67,512});
   auto* codec=dynamic_cast<const IINT8Unpackable*>(source.get());const auto& fmt=*codec->vnniFormatInfo();
-  const size_t group=fmt.is_superblock?256:32;
+  const size_t group=nativeQuantisedSourceBlockElements(fmt);
   const size_t groupBytes=native_block_bytes_for_format(fmt.codebook_id,fmt.is_superblock);
   const size_t rowBytes=512/group*groupBytes;
   CPUPreparedWeightSource spec{.original={.original_shape={512,67},.original_type=source->native_type(),.native_group_elements=group,.native_group_bytes=groupBytes},
@@ -92,7 +93,7 @@ TEST(NativeWindowWriterContract, ExplicitFloatingConversionKeepsOriginalNativeDe
     for(const auto& entry:native_quantised_formats::kAllSourceFormats) {
         SCOPED_TRACE(std::string(entry.quant_type));
         const auto* format=native_quantised_formats::forQuantType(entry.quant_type);
-        const size_t k=format->is_superblock?256:32;
+        const size_t k=nativeQuantisedSourceBlockElements(*format);
         const size_t bytes=native_block_bytes_for_format(format->codebook_id,format->is_superblock);
         auto source=createSourceTensor(entry.quant_type,{3,k});
         std::vector<float> expected(3*k);source->to_fp32(expected.data());
@@ -215,7 +216,7 @@ TEST(NativeWindowWriterContract, NativeResidentParentsPreserveRankWithoutInventi
 {
     for(const auto& entry:native_quantised_formats::kAllSourceFormats) {
         SCOPED_TRACE(std::string(entry.quant_type));const auto* format=native_quantised_formats::forQuantType(entry.quant_type);
-        const size_t k=format->is_superblock?256:32;
+        const size_t k=nativeQuantisedSourceBlockElements(*format);
         const size_t bytes=native_block_bytes_for_format(format->codebook_id,format->is_superblock);
         for(const size_t outer:{size_t(1),size_t(2)}) {
             constexpr size_t n=2;
@@ -281,7 +282,7 @@ TEST(NativeWindowWriterContract, ModelHalfMatchesActualOriginalOverrideAcrossNat
     std::vector<std::shared_ptr<TensorBase>> sources;
     for(const auto& entry:native_quantised_formats::kAllSourceFormats) {
         const auto* format=native_quantised_formats::forQuantType(entry.quant_type);
-        sources.emplace_back(createSourceTensor(entry.quant_type,{2,format->is_superblock?256u:32u}));
+        sources.emplace_back(createSourceTensor(entry.quant_type,{2,nativeQuantisedSourceBlockElements(*format)}));
     }
     AlignedVector<float> floats(38);AlignedVector<uint16_t> bf16(38),half(38);
     for(size_t i=0;i<floats.size();++i) {
@@ -298,7 +299,7 @@ TEST(NativeWindowWriterContract, ModelHalfMatchesActualOriginalOverrideAcrossNat
         // native. Every actual override uses this exact source decoder oracle.
         auto expected=already_half?std::shared_ptr<FP16Tensor>{}:materializePreparedHalfWeights(*source);
         const auto* format=native_quantised_formats::forQuantType(tensorTypeName(source->native_type()));
-        const size_t group=format?(format->is_superblock?256:32):1;
+        const size_t group=format?nativeQuantisedSourceBlockElements(*format):1;
         const size_t group_bytes=format?native_block_bytes_for_format(format->codebook_id,format->is_superblock):
             source->native_type()==TensorType::FP32?sizeof(float):sizeof(uint16_t);
         for(const size_t width:{group,k}) {

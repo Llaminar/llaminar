@@ -9,6 +9,8 @@
  */
 #include "Qwen4ExpGraph.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "Qwen4ExpEarlyCurrentInput.h"
 #include "execution/qwen4exp/PooledImmutableSourceRootBinding.h"
 #include "execution/qwen4exp/PooledImmutableRetainedParticipants.h"
@@ -23,6 +25,8 @@
 #include "Qwen4ExpTrunkBinding.h"
 #include "Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
+#include "execution/compute_stages/ComputeStageFactory.h"
+#include "execution/compute_stages/stages/HiddenStateRowSelectStage.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPLEBuilder.h"
 #include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
@@ -33,9 +37,23 @@
 #include "../../tensors/Tensors.h"
 #include "../../transfer/TransferEngine.h"
 #include "../../utils/DebugEnv.h"
-#ifdef HAVE_ROCM
-#include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
+#include "execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedQSAAttentionStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.h"
+#endif
+#ifdef HAVE_CUDA
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.h"
+#include "execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.h"
 #endif
 #include <algorithm>
 #include <limits>
@@ -71,24 +89,427 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
 {
     if(!forward_input_construction_)return;
     const auto &input=*forward_input_construction_;
-    if(input.execution_phase!=ForwardExecutionPhase::Decode ||
-       input.execution_role!=ForwardExecutionRole::MainInference || input.seq_len!=1 || input.batch_size!=1)return;
-    const bool qualified_domain = config_.moe.routed_expert_plan &&
-        config_.moe.routed_expert_plan->usesQFNMI50TP4();
+    if (composition.device.is_gpu() &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        (input.execution_role == ForwardExecutionRole::MainInference ||
+         input.execution_role == ForwardExecutionRole::MTPCondition) &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
 #ifdef HAVE_ROCM
+        if (composition.device.is_rocm())
+        {
+            const bool reserve_rocm_prefill_coresidency = config_.moe.routed_expert_plan &&
+                ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+                  !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+                  !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+                 hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
+            const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+            const bool trimmed_terminal_m1 =
+                composition.layer == config_.n_layers - 1 &&
+                composition.attention_terminal == (layer_prefix + "hc_attn_write_trimmed");
+            bool terminal_qsa_applied = false;
+            const bool lowered_pre = isGDNLayer(composition.layer)
+                ? lowerRetainedROCmPrefillGDN(graph, layer_prefix + "gdn_proj",
+                                              composition.input_boundary,
+                                              reserve_rocm_prefill_coresidency)
+                : lowerRetainedROCmPrefillQSA(graph, layer_prefix,
+                                              composition.input_boundary,
+                                              trimmed_terminal_m1,
+                                              &terminal_qsa_applied,
+                                              reserve_rocm_prefill_coresidency);
+            if (terminal_qsa_applied)
+            {
+                if (auto *trim_attn_node = graph.getNode(layer_prefix + "trim_attn_stage"))
+                {
+                    HiddenStateRowSelectStage::Params p;
+                    p.device_id = composition.device;
+                    p.input = buffers_.layer_buffers.attn_proj;
+                    p.output = buffers_.layer_buffers.normalized;
+                    p.seq_len = 1;
+                    p.d_model = config_.d_model;
+                    p.selected_row_idx = 0;
+                    p.input_buffer_id = BufferId::ATTN_PROJ;
+                    p.output_buffer_id = BufferId::NORMALIZED;
+                    p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::FixedDeviceRow;
+                    trim_attn_node->stage = ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                }
+            }
+            bool lowered_post = false;
+            bool lowered_mapped_post = false;
+            if (trimmed_terminal_m1)
+            {
+                if (lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, composition.attention_terminal))
+                {
+                    (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+                    lowered_post = true;
+                    lowered_mapped_post = true;
+                }
+                else
+                {
+                    lowerRetainedM1HCFFNMainInference(graph, composition.attention_terminal);
+                    lowered_post = true;
+                }
+            }
+            else
+            {
+                lowered_post = lowerROCmRetainedPrefillHCFFN(graph, composition.attention_terminal);
+                if (!lowered_post)
+                {
+                    lowered_post = lowerROCmMappedRetainedPrefillHCFFN(graph, composition.attention_terminal);
+                    if (lowered_post)
+                    {
+                        lowered_mapped_post = true;
+                        (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+                    }
+                }
+            }
+            if (!lowered_pre)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+            if (!lowered_post)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+            if (lowered_pre && lowered_mapped_post)
+                graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+            return;
+        }
+#endif
+#ifdef HAVE_CUDA
+        if (composition.device.is_cuda())
+        {
+            const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+            const bool trimmed_terminal_m1 =
+                composition.layer == config_.n_layers - 1 &&
+                composition.attention_terminal == (layer_prefix + "hc_attn_write_trimmed");
+            bool terminal_qsa_applied = false;
+            const bool lowered_pre = isGDNLayer(composition.layer)
+                ? lowerRetainedCUDAPrefillGDN(graph, layer_prefix + "gdn_proj",
+                                              composition.input_boundary)
+                : lowerRetainedCUDAPrefillQSA(graph, layer_prefix,
+                                              composition.input_boundary,
+                                              trimmed_terminal_m1,
+                                              &terminal_qsa_applied);
+            if (terminal_qsa_applied)
+            {
+                if (auto *trim_attn_node = graph.getNode(layer_prefix + "trim_attn_stage"))
+                {
+                    HiddenStateRowSelectStage::Params p;
+                    p.device_id = composition.device;
+                    p.input = buffers_.layer_buffers.attn_proj;
+                    p.output = buffers_.layer_buffers.normalized;
+                    p.seq_len = 1;
+                    p.d_model = config_.d_model;
+                    p.selected_row_idx = 0;
+                    p.input_buffer_id = BufferId::ATTN_PROJ;
+                    p.output_buffer_id = BufferId::NORMALIZED;
+                    p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::FixedDeviceRow;
+                    trim_attn_node->stage = ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                }
+            }
+            bool lowered_post = false;
+            if (trimmed_terminal_m1)
+            {
+                lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+                if (!lowered_post &&
+                    !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                    config_.moe.routed_expert_plan &&
+                    hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan))
+                {
+                    lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+                    if (lowered_post)
+                        (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+                }
+            }
+            if (!lowered_post)
+                lowered_post = lowerCUDARetainedPrefillHCFFN(graph, composition.attention_terminal);
+            if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+            {
+                if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                    ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
+            if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+            {
+                if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                    bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
+            if (!lowered_pre)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+            if (!lowered_post)
+                (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+            if (lowered_pre && lowered_post &&
+                config_.moe.routed_expert_plan &&
+                (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) ||
+                 (!requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+                  hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan))))
+                graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+            return;
+        }
+#endif
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        return;
+    }
+#ifdef HAVE_ROCM
+    if (composition.device.is_rocm() &&
+        input.execution_phase == ForwardExecutionPhase::Decode &&
+        input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+        input.seq_len >= 1 && input.seq_len <= 16 && input.batch_size == 1)
+    {
+        bool lowered_pre = false;
+        if (isGDNLayer(composition.layer))
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierGDN(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                composition.input_boundary);
+        }
+        else
+        {
+            lowered_pre = lowerRetainedROCmGroupedVerifierQSA(
+                graph,
+                "layer" + std::to_string(composition.layer) + "_",
+                composition.input_boundary);
+        }
+        bool lowered_post = lowerROCmGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        bool lowered_mapped_post = false;
+        if (!lowered_post)
+        {
+            lowered_post = lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerROCmMappedOverlayReturnFoldGate(graph, "layer" + std::to_string(composition.layer) + "_");
+            }
+        }
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        if (lowered_pre && lowered_mapped_post)
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+        return;
+    }
+#endif
+#ifdef HAVE_CUDA
+    if (composition.device.is_cuda() &&
+        input.execution_phase == ForwardExecutionPhase::Decode &&
+        input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+        input.seq_len >= 1 && input.seq_len <= 16 && input.batch_size == 1)
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        const bool lowered_pre = isGDNLayer(composition.layer)
+            ? lowerRetainedCUDAGroupedVerifierGDN(graph, layer_prefix + "gdn_proj",
+                                                  composition.input_boundary)
+            : lowerRetainedCUDAGroupedVerifierQSA(graph, layer_prefix,
+                                                  composition.input_boundary);
+        const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
+        bool lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+        bool lowered_mapped_post = false;
+        if (!lowered_post && mapped_cuda_overlay)
+        {
+            lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, composition.attention_terminal);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+            }
+        }
+        if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+        {
+            if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (!lowered_pre)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
+        if (!lowered_post)
+            (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
+        if (lowered_pre && lowered_post &&
+            config_.moe.routed_expert_plan &&
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_post))
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+        return;
+    }
+#endif
+    if(input.execution_phase!=ForwardExecutionPhase::Decode ||
+       (input.execution_role!=ForwardExecutionRole::MainInference &&
+        input.execution_role!=ForwardExecutionRole::MTPCondition) ||
+       input.seq_len!=1 || input.batch_size!=1)return;
+    const bool qualified_mi50_gdn = config_.moe.routed_expert_plan &&
+        config_.moe.routed_expert_plan->usesGFX906MI50Kernels();
+    const bool qualified_mi50 = qualified_mi50_gdn &&
+        !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
+    const bool qualified_domain = qualified_mi50;
+    if (composition.device.is_cpu() &&
+        usesRetainedCPUMegakernels(
+            qfnRetainedCPUMegakernelsEnabled(true),
+            composition.device, input.execution_phase, input.execution_role,
+            input.seq_len, input.batch_size))
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        if (isGDNLayer(composition.layer))
+        {
+            lowerRetainedCPUGDN(graph, layer_prefix + "gdn_proj", composition.input_boundary);
+        }
+        else
+        {
+            lowerRetainedCPUQSAAttention(graph, layer_prefix, composition.input_boundary);
+        }
+        lowerRetainedCPUFFN(graph, layer_prefix, composition.attention_terminal);
+        return;
+    }
+#ifdef HAVE_ROCM
+    const bool reserve_rocm_coresidency = config_.moe.routed_expert_plan &&
+        ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+          !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+          !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+         hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
     if (isGDNLayer(composition.layer) && usesRetainedGDNPreAttention(
-            qfnRetainedGDNPreAttentionEnabled(qualified_domain &&
+            qfnRetainedGDNPreAttentionEnabled(qualified_mi50_gdn &&
                 config_.flash_next->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
             composition.device, config_.moe.routed_compute_policy, input.execution_phase,
             input.execution_role, input.seq_len, input.batch_size))
     {
         lowerRetainedQwenGDNPreAttention(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
-                                         composition.input_boundary);
+                                         composition.input_boundary, reserve_rocm_coresidency);
+    }
+    if (!isGDNLayer(composition.layer) && usesRetainedROCmQSAAttention(
+            qfnRetainedROCmQSAAttentionEnabled(qualified_mi50_gdn),
+            composition.device, input.execution_phase, input.execution_role,
+            input.seq_len, input.batch_size))
+    {
+        lowerRetainedROCmQSAAttention(graph, "layer" + std::to_string(composition.layer) + "_",
+                                      composition.input_boundary, reserve_rocm_coresidency);
+    }
+#endif
+#ifdef HAVE_CUDA
+    if (composition.device.is_cuda() && isGDNLayer(composition.layer) &&
+        usesRetainedCUDAGDN(
+            qfnRetainedCUDAGDNEnabled(
+                config_.flash_next->supportsRetainedGDN(composition.layer, debugEnv().gemm.gdn_projection_arithmetic)),
+            composition.device, input.execution_phase, input.execution_role,
+            input.seq_len, input.batch_size))
+    {
+        lowerRetainedCUDAGDN(graph, "layer" + std::to_string(composition.layer) + "_gdn_proj",
+                             composition.input_boundary);
+    }
+    if (composition.device.is_cuda() && !isGDNLayer(composition.layer) &&
+        usesRetainedCUDAQSAAttention(
+            qfnRetainedCUDAQSAAttentionEnabled(true),
+            composition.device, input.execution_phase, input.execution_role,
+            input.seq_len, input.batch_size))
+    {
+        lowerRetainedCUDAQSAAttention(graph, "layer" + std::to_string(composition.layer) + "_",
+                                      composition.input_boundary);
     }
 #endif
     const auto &internalBoundary = composition.attention_terminal;
     const auto *boundary=graph.getNode(internalBoundary);
+#ifdef HAVE_CUDA
+    if (composition.device.is_cuda())
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        const bool mapped_cuda_overlay = config_.moe.routed_expert_plan &&
+            hasCUDAMappedRetainedM1OverlayTopology(*config_.moe.routed_expert_plan);
+        const bool full_graph_mapped_overlay = mapped_cuda_overlay &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
+        if (mapped_cuda_overlay && !full_graph_mapped_overlay &&
+            qfnCUDAMappedRetainedM1HCFFNCandidate())
+        {
+            lowerCUDAMappedRetainedM1HCFFN(graph, internalBoundary);
+            return;
+        }
+        bool lowered_post = false;
+        bool lowered_mapped_post = false;
+        if (full_graph_mapped_overlay)
+        {
+            lowered_post = lowerCUDAMappedGroupedVerifierHCFFN(graph, internalBoundary);
+            if (lowered_post)
+            {
+                lowered_mapped_post = true;
+                (void)lowerCUDAMappedOverlayReturnFoldGate(graph, layer_prefix);
+            }
+        }
+        else
+        {
+            lowered_post = lowerCUDARetainedGroupedVerifierHCFFN(graph, internalBoundary);
+        }
+        if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph fused node-local shared-expert reduction was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (const auto *bcast_node = graph.getNode(layer_prefix + "moe_overlay_combined_broadcast"))
+        {
+            if (const auto *bcast_stage = dynamic_cast<const TPLocalRootedCollectiveStage *>(bcast_node->stage.get());
+                bcast_stage && bcast_stage->params().direct_p2p_overlapped_exchange != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph direct-P2P overlapped combined broadcast was not lowered for " +
+                    layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (lowered_post &&
+            config_.moe.routed_expert_plan &&
+            (hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) || lowered_mapped_post))
+            graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
+        return;
+    }
+#endif
+#ifdef HAVE_ROCM
+    if(composition.device.is_rocm() && config_.moe.routed_expert_plan &&
+        hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+        qualified_mi50_gdn && qfnROCmMappedRetainedM1HCFFNCandidate())
+    {
+        lowerROCmMappedRetainedM1HCFFN(graph,internalBoundary);
+        return;
+    }
+    if (composition.device.is_rocm() && config_.moe.routed_expert_plan &&
+        config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+        !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
+        !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+        !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
+    {
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        if (lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, internalBoundary))
+        {
+            (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+            return;
+        }
+    }
+#endif
     if(useQwen4ExpRetainedM1HCFFN(qfnRetainedM1HCFFNEnabled(qualified_domain &&
+        config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
         config_.flash_next->hasRetainedM1HCFFNSources(composition.layer)),
         input.execution_phase,input.execution_role,input.seq_len,input.batch_size)) {
         if(!boundary || !boundary->device.is_rocm())
@@ -100,6 +521,23 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
         lowerRetainedM1HCFFNMainInference(graph,internalBoundary);
         return;
     }
+#ifdef HAVE_ROCM
+    if (composition.device.is_rocm())
+    {
+        if (useQwen4ExpRetainedM1HCFFN(
+                true, input.execution_phase, input.execution_role, input.seq_len, input.batch_size) &&
+            lowerROCmGroupedVerifierHCFFN(graph, internalBoundary))
+        {
+            (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(
+                graph, composition.input_boundary);
+            return;
+        }
+        (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(
+            graph, composition.input_boundary);
+        (void)Qwen4ExpHyperconnectionBuilder::tryFusePreviousWriteIntoPersistentRead(
+            graph, internalBoundary);
+    }
+#endif
 }
 void Qwen4ExpGraph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMaterial &material) const
 {
@@ -340,6 +778,9 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
         if(config_.flash_next->mixers().at(layer)==Qwen4ExpMixer::SparseAttention)
         {
             const auto poolBytes=static_cast<std::size_t>(poolCapacity())*qwen4exp::QwenSparseIndexDim*sizeof(float);
+            const bool useQ8Screening=qwen4exp::usesQwenSparseQ8Screening(
+                config_.default_device.type,static_cast<std::size_t>(poolCapacity()));
+            const auto poolQ8Bytes=static_cast<std::size_t>(poolCapacity())*sizeof(qwen4exp::QwenSparsePoolQ8Record);
             for(int sequence=0;sequence<config_.max_request_count;++sequence)
             {
                 const auto bank=sparseIndex*config_.max_request_count+sequence;
@@ -356,7 +797,8 @@ Qwen4ExpAuxiliaryState &Qwen4ExpGraph::state(IKVCache &cache,void *publicationSt
                 params.sparseLayers.push_back({layer,cacheLayer,sequence,cache.max_seq_len(),
                     fp32(BufferId::QFN_QSA_POOLED_KEYS,bank*poolBytes),
                     fp32(BufferId::QFN_QSA_PARTIAL_KEYS,bank*qwen4exp::QwenSparsePool*qwen4exp::QwenSparseIndexDim*sizeof(float)),
-                    std::move(verifier)});
+                    std::move(verifier),
+                    useQ8Screening ? std::optional{integer(BufferId::QFN_QSA_POOLED_KEYS_Q8,bank*poolQ8Bytes)} : std::nullopt});
             }
             ++sparseIndex;
         }
@@ -536,7 +978,10 @@ Qwen4ExpPLEBuilder::LookupStorage Qwen4ExpGraph::pleLookupStorage(const ForwardI
 /** @brief Owned only by one generic builder's lexical stack; no model member retains the frame. */
 struct Qwen4ExpGraph::EarlyPrefix final : ModelInvocationPrefix {
     std::unique_ptr<Qwen4ExpEarlyLookupFrame> frame;
-    explicit EarlyPrefix(std::unique_ptr<Qwen4ExpEarlyLookupFrame> value):frame(std::move(value)){}
+    std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
+    explicit EarlyPrefix(std::unique_ptr<Qwen4ExpEarlyLookupFrame> value,
+        std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> snapshot={})
+        :frame(std::move(value)),prior(std::move(snapshot)){}
     std::string terminal() const override { return frame->producer(); }
     void requireConsumed() const override { frame->requireConsumed(); }
 };
@@ -594,14 +1039,72 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         return std::make_unique<ModelInvocationPrefix>();
     }
 
+    const bool explicitEarlyHosted = config_.ngram_lookup_schedule == GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate;
     if(selected==ImmutableLookupInvocationSchedule::ConsumerScheduled)
     {
         if(config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate)
+        {
             graph.setReadAheadPhasePolicy(input.execution_phase,selected);
-        return std::make_unique<ModelInvocationPrefix>();
+            return std::make_unique<ModelInvocationPrefix>();
+        }
+        // Participant-local GPU HostProvider graphs overlap ngram hash+publish at
+        // graph entry with embedding + Layer 0 compute before Layer 1 PLE consumes.
+        const bool groupedVerifierEarly =
+            config_.grouped_mtp_verifier &&
+            input.execution_role == ForwardExecutionRole::GroupedMTPVerifier &&
+            input.execution_phase == ForwardExecutionPhase::Decode &&
+            input.seq_len > 0;
+        const bool eligibleRole =
+            groupedVerifierEarly ||
+            (!config_.grouped_mtp_verifier && input.execution_role == ForwardExecutionRole::MainInference) ||
+            (!config_.grouped_mtp_verifier && config_.live_mtp_request_batch_condition &&
+             input.execution_role == ForwardExecutionRole::MTPCondition &&
+             input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1);
+        const bool eligiblePhase =
+            groupedVerifierEarly ||
+            (input.execution_phase == ForwardExecutionPhase::Decode && input.seq_len == 1) ||
+            (input.execution_phase == ForwardExecutionPhase::Prefill && input.seq_len > 0);
+        if (shape != ModelInvocationShape::FullLocal || config_.pipeline_config || !device.is_gpu() ||
+            input.batch_size != 1 || !eligibleRole || !eligiblePhase ||
+            !config_.ngram_table_placement || config_.ngram_table_placement->isGPUAdaptive() ||
+            config_.ngram_replicated_ple_cohort ||
+            config_.ngram_table_placement->lookupForConsumer(
+                {config_.ngram_table_placement->worldRank(), device}) != ImmutableRowLookupExecution::HostProvider ||
+            !model_ctx_ || !memory_ || !arena_ ||
+            !input.device_state_publication_stream ||
+            reinterpret_cast<std::uintptr_t>(input.device_state_publication_stream) <= 2 ||
+            !input.token_ids_device || !input.getKVCacheForDevice(device))
+        {
+            return std::make_unique<ModelInvocationPrefix>();
+        }
+        const auto prefix = "layer" + std::to_string(config_.flash_next->ngrams().decoder_layer) + "_ple_";
+        const auto context = pleContext(input, device, prefix);
+        if (!groupedVerifierEarly && input.execution_phase == ForwardExecutionPhase::Decode && context.rows.liveRows)
+            return std::make_unique<ModelInvocationPrefix>();
+        auto *cache = input.getKVCacheForDevice(device);
+        auto &owner = state(*cache, input.device_state_publication_stream);
+        const auto storage = pleLookupStorage(input, device, context.rows, owner);
+        const auto *whole = std::get_if<ImmutableLookupStage::Storage>(&storage);
+        const auto *hosted = whole ? std::get_if<ImmutableLookupStage::GPUStorage>(whole) : nullptr;
+        if (!hosted)
+            return std::make_unique<ModelInvocationPrefix>();
+        const Qwen4ExpIntInput tokens = Qwen4ExpNativeIntInput{
+            device, static_cast<const std::int32_t *>(input.token_ids_device), static_cast<std::size_t>(input.seq_len)};
+        std::optional<Qwen4ExpAuxiliaryState::PLEVerifierPrior> prior;
+        std::vector<std::string> hashDeps;
+        if (groupedVerifierEarly)
+        {
+            prior.emplace(owner.appendVerifierPLEPrior(
+                graph, prefix, 0, context.rows, tokens, fp32(BufferId::QFN_PLE_NORMALIZED), {}));
+            hashDeps.push_back(prior->snapshotProducer());
+        }
+        return std::make_unique<EarlyPrefix>(Qwen4ExpEarlyLookupFrame::publish(
+            graph, context, tokens, prior ? prior->tokens() : owner.ple(0).acceptedTokens,
+            integer(BufferId::QFN_NGRAM_ROW_IDS), fp32(BufferId::QFN_PLE_EMBEDDING), *hosted, hashDeps),
+            std::move(prior));
     }
     const bool residentCandidate=selected==ImmutableLookupInvocationSchedule::ResidentSideLane;
-    if(!residentCandidate && config_.ngram_lookup_schedule!=GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)
+    if(!residentCandidate && !explicitEarlyHosted)
         throw std::invalid_argument("Unknown typed ngram lookup construction policy");
     const bool verifier = resolveQwen4ExpEarlyCurrentHistory(config_, input) ==
         Qwen4ExpEarlyCurrentHistory::VerifierPrior;
@@ -614,12 +1117,14 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
         throw std::invalid_argument("MTP current read-ahead requires its original pooled retained transaction");
     if(!pooledCandidate && (config_.ngram_table_placement->isGPUAdaptive() || config_.ngram_replicated_ple_cohort))
         throw std::invalid_argument("Resident or whole-source read-ahead cannot adopt pooled/shared ownership");
+    const auto tier=config_.ngram_table_placement->lookupForConsumer({config_.ngram_table_placement->worldRank(),device});
+    const bool hostedParticipantLocal=!residentCandidate && !pooledCandidate && tier==ImmutableRowLookupExecution::HostProvider;
     if(pooledCandidate && config_.ngram_replicated_ple_cohort){
         const auto* local=dynamic_cast<const ILocalTPContext*>(config_.tp_ctx);
         if(!local || !local->isLocal() || local->degree()<2 || local->devices().size()!=static_cast<std::size_t>(local->degree()) ||
            &config_.ngram_replicated_ple_cohort->context()!=local)
             throw std::invalid_argument("Pooled read-ahead requires the same original addressed native shared reader communicator");
-    } else
+    } else if (!hostedParticipantLocal)
     {
         const ILocalTPContext* local=nullptr;
         if(config_.tp_ctx)
@@ -642,7 +1147,6 @@ std::unique_ptr<QwenGraphBase::ModelInvocationPrefix> Qwen4ExpGraph::addModelInv
            (config_.vocab_local>0 && config_.vocab_local!=config_.vocab_size))
             throw std::invalid_argument("Read-ahead continuation still owns a partial model assignment");
     }
-    const auto tier=config_.ngram_table_placement->lookupForConsumer({config_.ngram_table_placement->worldRank(),device});
     if(!residentCandidate && !pooledCandidate && immutableRowLookupUsesNativeDeviceStorage(tier))
         throw std::invalid_argument("Early current hosted lookup candidate does not implement resident/fixed-head GPU overlap");
     const auto prefix="layer"+std::to_string(config_.flash_next->ngrams().decoder_layer)+"_ple_";
@@ -708,8 +1212,16 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
     if((executable && config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate &&
         input.execution_phase==ForwardExecutionPhase::Decode)!=(residentEarly!=nullptr))
         throw std::invalid_argument("PLE consumer lost or forged its selected graph-local resident read-ahead frame");
-    if((executable && config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)!=((early!=nullptr)||(pooledEarly!=nullptr)))
+    if(config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentHostedCandidate)
+    {
+        if(executable!=((early!=nullptr)||(pooledEarly!=nullptr)))
+            throw std::invalid_argument("PLE consumer lost or forged its selected graph-local early lookup frame");
+    }
+    else if(pooledEarly!=nullptr || (!executable && early!=nullptr) ||
+            (config_.ngram_lookup_schedule==GraphConfig::NgramLookupSchedule::EarlyCurrentResidentDecodeGPUCandidate && early!=nullptr))
+    {
         throw std::invalid_argument("PLE consumer lost or forged its selected graph-local early lookup frame");
+    }
     const std::string prefix="layer"+std::to_string(layer)+"_ple_";
     const auto context=pleContext(input,device,prefix);
     auto *cache=input.getKVCacheForDevice(device);
@@ -734,6 +1246,9 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior->requireFor(graph,device,rows,prior->tokens(),prior->convolution());
             // The original trunk already descends from snapshot -> Hash ->
             // Publish. Keep its late response join; snapshot is not trunk work.
+        }else if(early && early->prior){
+            prior.emplace(std::move(*early->prior));early->prior.reset();
+            prior->requireFor(graph,device,rows,prior->tokens(),prior->convolution());
         }else{
             prior.emplace(owner.appendVerifierPLEPrior(graph,prefix,0,rows,tokenRows,normalized,dependencies));
             dependencies={prior->snapshotProducer()};
@@ -749,6 +1264,17 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
+    if (!prior && !residentEarly && device.is_rocm() &&
+        input.execution_phase == ForwardExecutionPhase::Prefill &&
+        input.seq_len > 1 && input.batch_size == 1)
+    {
+        const bool reserve_rocm_ple_coresidency = config_.moe.routed_expert_plan &&
+            ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+              !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
+              !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
+             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
+        (void)lowerRetainedROCmPrefillPLE(graph, prefix, reserve_rocm_ple_coresidency);
+    }
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});
     return owner.appendAcceptedPLECommit(graph,prefix,0,rows,{rows.liveRows,rows.capacity},tokenRows,
@@ -846,8 +1372,66 @@ std::optional<std::string> Qwen4ExpGraph::addModelAttentionConsumer(ComputeGraph
             pool.partialKeys,pool.pooledKeys,fp32(BufferId::QFN_QSA_PREPARED_QUERY),fp32(BufferId::QFN_QSA_SCORES),
             integer(BufferId::QFN_QSA_SELECTED),integer(BufferId::QFN_QSA_SELECTED_COUNT),rowParameters(binding.device),
             binding.device.is_gpu()?std::optional{integer(BufferId::QFN_QSA_PARTIALS)}:std::nullopt,
-            integer(BufferId::QFN_QSA_OBSERVATIONS),replayReady,ready,retained});
+            integer(BufferId::QFN_QSA_OBSERVATIONS),replayReady,ready,retained,
+            pool.pooledKeysQ8,
+            pool.pooledKeysQ8 ? std::optional{integer(BufferId::QFN_QSA_QUERY_Q8_META)} : std::nullopt});
     if(priorLease)std::move(*priorLease).retainForPublication(graph,binding.prefix+"qsa_retain_candidates");
     return terminal;
+}
+
+void Qwen4ExpGraph::postForwardGraphComposition(
+    ComputeGraph &graph,
+    const ForwardInput &input,
+    DeviceId device,
+    int first_layer,
+    int last_layer_exclusive)
+{
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
+    if (!device.is_gpu() ||
+        input.execution_phase != ForwardExecutionPhase::Prefill ||
+        (input.execution_role != ForwardExecutionRole::MainInference &&
+         input.execution_role != ForwardExecutionRole::MTPCondition) ||
+        input.batch_size != 1 || input.seq_len <= 1)
+    {
+        return;
+    }
+    auto *local_tp = dynamic_cast<ILocalTPContext *>(config_.tp_ctx);
+    if (!local_tp || local_tp->degree() < 2)
+        return;
+
+    auto *hidden_state = buffers_.current_hidden;
+    auto *hc_normalized = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+    auto *hc_read_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+    auto *hc_write_logits = buffers_.layer_buffers.get(BufferId::QFN_HC_WRITE_LOGITS);
+    if (!hidden_state || !hc_normalized || !hc_read_logits || !hc_write_logits)
+        return;
+
+    const SequenceParallelPrefillHCConfig sp_cfg{
+        .device = device,
+        .local_tp = local_tp,
+        .participant_index = config_.tp_device_idx,
+        .bucket_rows = input.seq_len,
+        .batch_size = input.batch_size,
+        .hidden = config_.d_model,
+        .n_layers = config_.n_layers,
+        .first_layer = first_layer,
+        .last_layer_exclusive = last_layer_exclusive,
+        .ple_layer = ownsPLE() ? static_cast<int>(config_.flash_next->ngrams().decoder_layer) : -1,
+        .high_bandwidth_p2p = false,
+        .hidden_state = hidden_state,
+        .hc_normalized = hc_normalized,
+        .hc_read_logits = hc_read_logits,
+        .hc_write_logits = hc_write_logits,
+        .live_rows_device = input.sequence_lengths_device,
+        .mpi_ctx = mpi_ctx_.get(),
+    };
+    (void)lowerSequenceParallelPrefillHC(graph, sp_cfg);
+#else
+    (void)graph;
+    (void)input;
+    (void)device;
+    (void)first_layer;
+    (void)last_layer_exclusive;
+#endif
 }
 } // namespace llaminar2

@@ -595,6 +595,8 @@ namespace llaminar2::test
         auto three = input.flowOracle();
         three.plan.routed_tiers[0].resolved_live_experts_per_layer.assign(3, 1);
         three.plan.routed_tiers[2].resolved_live_experts_per_layer.assign(3, 1);
+        for (auto &row : three.profile.costs)
+            if (row.tier_index == 2) row.nanoseconds_per_activation = {3, 9, 5};
         const auto full = three.solve();
         for (const auto &layer : full)
         {
@@ -624,10 +626,13 @@ namespace llaminar2::test
             auto overflow = input;
             overflow.window.expert_counts[0] = UINT64_MAX;
             overflow.window.source_expert_counts[0] = UINT64_MAX;
-            // Overflow belongs to a tier even when it has zero quota.
-            for (auto &row : overflow.profile.costs) row.nanoseconds_per_activation[0] = UINT64_MAX;
+            // Apply overflow only to active (positive-quota) tiers; frozen-zero tiers must keep zero costs.
+            for (auto &row : overflow.profile.costs)
+                if (overflow.plan.tierHasFrozenResidencyForLayer(static_cast<std::size_t>(row.tier_index), row.layer))
+                    row.nanoseconds_per_activation[0] = UINT64_MAX;
             EXPECT_THROW((void)overflow.solve(), std::overflow_error);
-            EXPECT_THROW((void)overflow.flowOracle().solve(), std::overflow_error);
+            auto overflow_oracle = overflow.flowOracle();
+            EXPECT_THROW((void)overflow_oracle.solve(), std::overflow_error);
             input.model.num_experts = 0;
             EXPECT_THROW((void)input.solve(), std::invalid_argument);
         }

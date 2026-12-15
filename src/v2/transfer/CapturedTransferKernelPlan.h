@@ -27,6 +27,35 @@ namespace llaminar2
     inline constexpr std::uint64_t kCapturedTransferSingleBlockBytes = 8 * 1024;
 
     /**
+     * @brief Minimum capture-frozen message capacity to enable striped D2H||H2D pipelining.
+     *
+     * Prefill activation buckets (>= 1 MiB, e.g., PF32..PF512 = 1.3..21 MiB) overlap
+     * producer D2H and consumer H2D across independent PCIe/NUMA links using
+     * kCapturedTransferStripeCount contiguous 16-byte-aligned stripes inside the exact
+     * same two-node (acquire + copy/publish) captured graph. Decode (40..640 KiB) and
+     * metadata packets remain on the low-latency unstriped path.
+     */
+    inline constexpr std::uint64_t kCapturedTransferStripedMinBytes = 1024 * 1024;
+
+    /** @brief Number of contiguous stripes used by striped pipelined transfers. */
+    inline constexpr unsigned int kCapturedTransferStripeCount = 16u;
+
+    /**
+     * @brief Select whether an individual captured channel uses striped D2H||H2D pipelining.
+     * @param maximum_bytes Capture-frozen maximum extent, never a host-read live count.
+     * @return True iff the individual message capacity meets the striping threshold.
+     */
+    [[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    __host__ __device__
+#endif
+    constexpr bool capturedTransferUsesStripedPipeline(
+        std::uint64_t maximum_bytes) noexcept
+    {
+        return maximum_bytes >= kCapturedTransferStripedMinBytes;
+    }
+
+    /**
      * @brief Select the complete lowering from capture-frozen message geometry.
      * @param maximum_bytes Positive exact size or counted-message maximum.
      * @return Single cooperative block or acquire followed by parallel copy.

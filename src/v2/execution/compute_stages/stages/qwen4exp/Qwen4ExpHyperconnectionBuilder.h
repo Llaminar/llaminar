@@ -29,6 +29,9 @@ class DeviceWorkspaceManager;
 class IDeviceContext;
 struct WorkspaceRequirements;
 namespace rocm { struct FullNativeHCFFNPrefixArgs; }
+#ifdef HAVE_CUDA
+namespace cuda::moe { struct RetainedHCPrefix; }
+#endif
 
 /** @brief Exact frozen matrix and prepared store identity validated before graph mutation. */
 class Qwen4ExpPreparedProjection final
@@ -174,6 +177,10 @@ public:
     virtual void invalidatePhaseBindings()=0;
     /** @return Exact original source kind, never inferred from nullable kernel operands. */
     virtual Qwen4ExpHCTrunkSource trunkSource() const noexcept { return Qwen4ExpHCTrunkSource::PreviousWrite; }
+#ifdef HAVE_CUDA
+    /** @return Original prepared CUDA prefix with its serial GEMV schedule and arena leases. */
+    virtual const cuda::moe::RetainedHCPrefix& cudaPrefixArguments() const=0;
+#endif
 };
 
 /** @brief Reusable graph composition with a single-use paired-write capability. */
@@ -234,6 +241,18 @@ public:
      */
     static bool lowerAdjacentWriteNorm(ComputeGraph &graph,const std::string &writeProducer);
     /**
+     * @brief Fuse an adjacent ResidualWrite and ordinary BranchRMSNorm (preserving optional SingleQ8).
+     * @return True when fused; false cleanly when the producer is not an eligible ResidualWrite/BranchRMSNorm pair.
+     */
+    static bool tryLowerAdjacentWriteNorm(ComputeGraph &graph,const std::string &writeProducer);
+    /**
+     * @brief Fuse an immediately preceding residual write into a ROCm persistent HC read stage.
+     * @param graph Cold participant-local graph after adjacent blocks are composed.
+     * @param writeProducer Original residual-write terminal whose sole consumer is a PersistentHCReadStage.
+     * @return True if fused into the successor persistent read; false if not eligible.
+     */
+    static bool tryFusePreviousWriteIntoPersistentRead(ComputeGraph &graph,const std::string &writeProducer);
+    /**
      * @brief Retain exact existing HC declarations for full-region composition only.
      * @param graph Original cold participant-local graph.
      * @param region Explicit write/norm/down/up/read/injection nodes and original context.
@@ -257,7 +276,8 @@ public:
      */
     static Qwen4ExpFullNativeHCRegion describeFullNativeReadRegion(
         ComputeGraph& graph,const std::string& previous_write,const std::string& read,
-        Qwen4ExpHCInjectionOwnership injection);
+        Qwen4ExpHCInjectionOwnership injection,
+        Qwen4ExpProjectionArithmetic arithmetic = Qwen4ExpProjectionArithmetic::Ordinary);
     /** @return Original preparation-only root preserving the exact source/row/workspace leases. */
     static std::shared_ptr<Qwen4ExpHCReadPhaseOwner> retainFullNativeReadPhase(
         ComputeGraph& graph,const Qwen4ExpFullNativeHCRegion& region);

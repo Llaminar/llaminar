@@ -167,8 +167,10 @@ TEST(Test__ShmemSpinBackend, RootedPublicationTransportPolicyHasExactBoundaries)
     constexpr size_t qwen36_top_k = 8u;
     constexpr size_t serial_decode_gather_bytes =
         qwen36_top_k * (qwen36_d_model + 1u) * sizeof(float);
-    constexpr size_t two_row_gather_bytes =
-        2u * serial_decode_gather_bytes;
+    constexpr size_t qfn_m8_verifier_gather_bytes =
+        8u * 10u * 2u * (2560u + 1u) * sizeof(float);
+    constexpr size_t over_chunk_gather_bytes =
+        Policy::kPackedGatherSharedMemoryMaxBytes + 4096u;
     EXPECT_EQ(
         Policy::select(
             Operation::PackedRecordGather,
@@ -177,7 +179,12 @@ TEST(Test__ShmemSpinBackend, RootedPublicationTransportPolicyHasExactBoundaries)
     EXPECT_EQ(
         Policy::select(
             Operation::PackedRecordGather,
-            two_row_gather_bytes),
+            qfn_m8_verifier_gather_bytes),
+        Transport::SharedMemoryLatency);
+    EXPECT_EQ(
+        Policy::select(
+            Operation::PackedRecordGather,
+            over_chunk_gather_bytes),
         Transport::MPIBandwidth);
 
     constexpr size_t four_row_broadcast_bytes =
@@ -283,6 +290,37 @@ TEST(Test__ShmemSpinBackend, ReplicatedPrefillCohortSelectionIsDegreeIndependent
                     ? Transport::SharedMemoryParallel : Transport::MPIBandwidth);
             }
         }
+}
+
+/** @test Replicated CPU joint-cohort transport selection derives strictly from live bytes, never asymmetric root/follower capacities. */
+TEST(Test__ShmemSpinBackend, ReplicatedCohortSelectionIgnoresAsymmetricCapacity)
+{
+    using Policy = CPURootedPublicationTransportPolicy;
+    using Transport = CPURootedPublicationTransport;
+    constexpr size_t kChunk = Policy::kReplicatedParallelGatherMinMemberBytes;
+    constexpr size_t kLatMax = Policy::kPackedGatherSharedMemoryMaxBytes;
+
+    // Empty, M=1 decode (~80 KiB), M=8 grouped verifier (~800 KiB), and exact boundary all stay on ShmemSpin.
+    for (size_t live : {size_t{0}, size_t{1}, size_t{80u * 1024u}, size_t{800u * 1024u}, kLatMax})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryLatency);
+    // Intermediate band between latency max and full parallel chunk selects MPIBandwidth identically on every rank.
+    for (size_t live : {kLatMax + 1u, kChunk - 1u})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::MPIBandwidth);
+    // Full prefill chunks (>= 4 MiB per member) select parallel ShmemSpin identically on every rank.
+    for (size_t live : {kChunk, kChunk + 1u, 10u * kChunk})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryParallel);
+
+    // Replay odd and power-of-two degrees where root allocates decode capacity and followers allocate prefill capacity.
+    for (int degree : {2, 3, 4, 8})
+    {
+        for (size_t live_routes : {size_t{0}, size_t{8}, size_t{80}, size_t{4000}})
+        {
+            const size_t per_member_bytes = live_routes * 2561u * sizeof(float);
+            const auto root_transport = Policy::selectReplicatedCohortGather(per_member_bytes);
+            for (int member = 1; member < degree; ++member)
+                EXPECT_EQ(Policy::selectReplicatedCohortGather(per_member_bytes), root_transport);
+        }
+    }
 }
 
 TEST(Test__ShmemSpinBackend, SharedMemoryPathDetectionIsSizeTotal)
@@ -1150,8 +1188,62 @@ TEST_F(ShmemSpinMPITest, RepeatedAllreduce)
         }
     }
 
-    // Each allreduce publishes both ready-to-read and read-complete epochs.
-    EXPECT_EQ(backend_->currentEpoch(), 200u);
+    // Double-buffered allreduce uses one cross-socket ready epoch per call (no trailing release barrier).
+    EXPECT_EQ(backend_->currentEpoch(), 100u);
+}
+
+TEST_F(ShmemSpinMPITest, DoubleBufferedAllreduceInterleavedWithAllgatherBroadcastGather)
+{
+    const size_t ar_count = 2560;
+    const size_t ag_count = 1024;
+    std::vector<float> ar_buf(ar_count);
+    std::vector<float> ag_send(ag_count);
+    std::vector<float> ag_recv(ag_count * static_cast<size_t>(size_), -1.0f);
+    std::vector<float> bcast_buf(ar_count);
+
+    for (int round = 0; round < 6; ++round)
+    {
+        // 3 consecutive single-barrier allreduces across alternating double-buffer slots
+        for (int k = 0; k < 3; ++k)
+        {
+            const float val = static_cast<float>(rank_ + 1) * static_cast<float>(round * 10 + k + 1);
+            std::fill(ar_buf.begin(), ar_buf.end(), val);
+            ASSERT_TRUE(backend_->allreduce(ar_buf.data(), ar_count,
+                                            CollectiveDataType::FLOAT32,
+                                            CollectiveOp::ALLREDUCE_SUM));
+            const float expected = rank_sum_ * static_cast<float>(round * 10 + k + 1);
+            EXPECT_FLOAT_EQ(ar_buf.front(), expected);
+            EXPECT_FLOAT_EQ(ar_buf.back(), expected);
+        }
+
+        // Native allgather must drain the deferred slot barrier cleanly before using the full arena.
+        for (size_t i = 0; i < ag_count; ++i)
+            ag_send[i] = static_cast<float>(rank_ * 1000 + round * 17) + static_cast<float>(i % 13);
+        ASSERT_TRUE(backend_->allgather(ag_send.data(), ag_recv.data(), ag_count,
+                                        CollectiveDataType::FLOAT32));
+        for (int r = 0; r < size_; ++r)
+        {
+            const float expected0 = static_cast<float>(r * 1000 + round * 17);
+            const float expected_last = expected0 + static_cast<float>((ag_count - 1) % 13);
+            EXPECT_FLOAT_EQ(ag_recv[static_cast<size_t>(r) * ag_count], expected0);
+            EXPECT_FLOAT_EQ(ag_recv[static_cast<size_t>(r) * ag_count + ag_count - 1], expected_last);
+        }
+
+        // Another allreduce followed immediately by native broadcast.
+        std::fill(ar_buf.begin(), ar_buf.end(), static_cast<float>(rank_ + 2));
+        ASSERT_TRUE(backend_->allreduce(ar_buf.data(), ar_count,
+                                        CollectiveDataType::FLOAT32,
+                                        CollectiveOp::ALLREDUCE_SUM));
+        EXPECT_FLOAT_EQ(ar_buf[0], rank_sum_ + static_cast<float>(size_));
+
+        const int root = round % size_;
+        std::fill(bcast_buf.begin(), bcast_buf.end(),
+                  rank_ == root ? static_cast<float>(77 + round) : -99.0f);
+        ASSERT_TRUE(backend_->broadcast(bcast_buf.data(), ar_count,
+                                        CollectiveDataType::FLOAT32, root));
+        EXPECT_FLOAT_EQ(bcast_buf.front(), static_cast<float>(77 + round));
+        EXPECT_FLOAT_EQ(bcast_buf.back(), static_cast<float>(77 + round));
+    }
 }
 
 /**
@@ -1642,7 +1734,7 @@ TEST_F(ShmemSpinMPITest, StressTest1000)
         EXPECT_FLOAT_EQ(data[count - 1], rank_sum_) << "Last element wrong at iter " << iter;
     }
 
-    EXPECT_EQ(backend_->currentEpoch(), 2000u);
+    EXPECT_EQ(backend_->currentEpoch(), 1000u);
 }
 
 TEST_F(ShmemSpinMPITest, NegativeAndZeroValues)

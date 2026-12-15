@@ -31,9 +31,224 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace llaminar2
 {
+    struct MoEExpertOverlayPreparationPlan::QueryIndex
+    {
+        struct ParticipantLayerKey
+        {
+            int layer = -1;
+            std::string domain_name;
+            int participant_index = -1;
+            int participant_world_rank = -1;
+            DeviceId device = DeviceId::invalid();
+            bool operator==(const ParticipantLayerKey &) const = default;
+        };
+        struct ParticipantLayerHash
+        {
+            std::size_t operator()(const ParticipantLayerKey &k) const noexcept
+            {
+                std::size_t h = std::hash<int>{}(k.layer);
+                h ^= std::hash<std::string>{}(k.domain_name) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.participant_index) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<int>{}(k.participant_world_rank) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= std::hash<DeviceId>{}(k.device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                return h;
+            }
+        };
+        struct ShardSourceEntry
+        {
+            std::shared_ptr<const ExpertShardSourceSelection> selected;
+            bool invalid = false;
+        };
+        struct OwnershipEntry
+        {
+            std::optional<MoEExpertProjectionOwnership> ownership;
+            bool invalid = false;
+        };
+        struct DeviceLayerExpertRoleKey
+        {
+            DeviceId device = DeviceId::invalid();
+            int layer = -1;
+            int expert_id = -1;
+            int role = 0;
+            bool operator==(const DeviceLayerExpertRoleKey &) const = default;
+        };
+        struct DeviceLayerExpertRoleHash
+        {
+            std::size_t operator()(const DeviceLayerExpertRoleKey &k) const noexcept
+            {
+                std::size_t h = std::hash<DeviceId>{}(k.device);
+                h ^= (static_cast<std::size_t>(k.layer) << 20) ^ (static_cast<std::size_t>(k.expert_id) << 3) ^
+                     static_cast<std::size_t>(k.role);
+                return h * 0x9e3779b97f4a7c15ULL;
+            }
+        };
+        struct ParticipantRequestKey
+        {
+            std::string domain_name;
+            DeviceId device = DeviceId::invalid();
+            int participant_world_rank = -1;
+            int participant_index = -1;
+            int layer = -1;
+            int expert_id = -1;
+            int role = 0;
+            bool operator==(const ParticipantRequestKey &) const = default;
+        };
+        struct ParticipantRequestHash
+        {
+            std::size_t operator()(const ParticipantRequestKey &k) const noexcept
+            {
+                std::size_t h = std::hash<std::string>{}(k.domain_name);
+                h ^= std::hash<DeviceId>{}(k.device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= (static_cast<std::size_t>(k.participant_world_rank) << 40) ^
+                     (static_cast<std::size_t>(k.participant_index) << 28) ^
+                     (static_cast<std::size_t>(k.layer) << 16) ^
+                     (static_cast<std::size_t>(k.expert_id) << 3) ^
+                     static_cast<std::size_t>(k.role);
+                return h;
+            }
+        };
+        struct DeviceLayerRoleKey
+        {
+            DeviceId device = DeviceId::invalid();
+            int layer = -1;
+            int role = 0;
+            bool operator==(const DeviceLayerRoleKey &) const = default;
+        };
+        struct DeviceLayerRoleHash
+        {
+            std::size_t operator()(const DeviceLayerRoleKey &k) const noexcept
+            {
+                std::size_t h = std::hash<DeviceId>{}(k.device);
+                h ^= (static_cast<std::size_t>(k.layer) << 3) ^ static_cast<std::size_t>(k.role);
+                return h * 0x9e3779b97f4a7c15ULL;
+            }
+        };
+        struct DeviceLayerRoleLists
+        {
+            std::vector<std::string> domains;
+            std::vector<int> experts;
+        };
+        struct DomainDeviceLayerRoleKey
+        {
+            std::string domain_name;
+            DeviceId device = DeviceId::invalid();
+            int layer = -1;
+            int role = 0;
+            bool operator==(const DomainDeviceLayerRoleKey &) const = default;
+        };
+        struct DomainDeviceLayerRoleHash
+        {
+            std::size_t operator()(const DomainDeviceLayerRoleKey &k) const noexcept
+            {
+                std::size_t h = std::hash<std::string>{}(k.domain_name);
+                h ^= std::hash<DeviceId>{}(k.device) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                h ^= (static_cast<std::size_t>(k.layer) << 3) ^ static_cast<std::size_t>(k.role);
+                return h;
+            }
+        };
+
+        std::unordered_map<ParticipantLayerKey, ShardSourceEntry, ParticipantLayerHash> shard_sources;
+        std::unordered_map<ParticipantLayerKey, OwnershipEntry, ParticipantLayerHash> projection_ownerships;
+        std::unordered_map<DeviceLayerExpertRoleKey, std::size_t, DeviceLayerExpertRoleHash> request_by_dler;
+        std::unordered_map<ParticipantRequestKey, std::size_t, ParticipantRequestHash> request_by_participant;
+        std::unordered_map<DeviceLayerRoleKey, DeviceLayerRoleLists, DeviceLayerRoleHash> lists_by_dlr;
+        std::unordered_map<DomainDeviceLayerRoleKey, std::vector<int>, DomainDeviceLayerRoleHash> experts_by_ddlr;
+        std::vector<DeviceId> accelerator_devices;
+        std::set<DeviceId> present_devices;
+        bool has_accelerator = false;
+        bool has_cpu = false;
+    };
+
+    void MoEExpertOverlayPreparationPlan::rebuildQueryIndex()
+    {
+        auto idx = std::make_shared<QueryIndex>();
+        idx->request_by_dler.reserve(requests_.size());
+        idx->request_by_participant.reserve(requests_.size());
+        std::set<DeviceId> accel_set;
+        for (std::size_t i = 0; i < requests_.size(); ++i)
+        {
+            const auto &req = requests_[i];
+            const int role_i = static_cast<int>(req.role);
+            idx->present_devices.insert(req.device);
+            if (req.device.is_gpu())
+            {
+                idx->has_accelerator = true;
+                accel_set.insert(req.device);
+            }
+            if (req.device.is_cpu())
+                idx->has_cpu = true;
+
+            QueryIndex::ParticipantLayerKey pl_key{
+                req.layer, req.domain_name, req.participant_index, req.participant_world_rank, req.device};
+            {
+                auto &entry = idx->shard_sources[pl_key];
+                if (!entry.invalid)
+                {
+                    if (!req.joint_source)
+                    {
+                        entry.invalid = true;
+                    }
+                    else if (!entry.selected)
+                    {
+                        entry.selected = req.joint_source;
+                    }
+                    else if (entry.selected != req.joint_source && *entry.selected != *req.joint_source)
+                    {
+                        entry.invalid = true;
+                    }
+                }
+            }
+            {
+                auto &entry = idx->projection_ownerships[pl_key];
+                if (!entry.invalid)
+                {
+                    if (!req.projection_ownership ||
+                        (req.projection_ownership->hasMovableProjectionSet() &&
+                         req.projection_ownership->movableProjections() != DeviceMoEProjectionSet::GateUp))
+                    {
+                        entry.invalid = true;
+                    }
+                    else if (!entry.ownership)
+                    {
+                        entry.ownership = req.projection_ownership;
+                    }
+                    else if (*entry.ownership != *req.projection_ownership)
+                    {
+                        entry.invalid = true;
+                    }
+                }
+            }
+            idx->request_by_dler.emplace(
+                QueryIndex::DeviceLayerExpertRoleKey{req.device, req.layer, req.expert_id, role_i}, i);
+            idx->request_by_participant.emplace(
+                QueryIndex::ParticipantRequestKey{
+                    req.domain_name, req.device, req.participant_world_rank,
+                    req.participant_index, req.layer, req.expert_id, role_i}, i);
+            auto &dlr = idx->lists_by_dlr[QueryIndex::DeviceLayerRoleKey{req.device, req.layer, role_i}];
+            dlr.domains.push_back(req.domain_name);
+            dlr.experts.push_back(req.expert_id);
+            idx->experts_by_ddlr[QueryIndex::DomainDeviceLayerRoleKey{
+                req.domain_name, req.device, req.layer, role_i}].push_back(req.expert_id);
+        }
+        for (auto &[_, lists] : idx->lists_by_dlr)
+        {
+            std::sort(lists.domains.begin(), lists.domains.end());
+            lists.domains.erase(std::unique(lists.domains.begin(), lists.domains.end()), lists.domains.end());
+            std::sort(lists.experts.begin(), lists.experts.end());
+            lists.experts.erase(std::unique(lists.experts.begin(), lists.experts.end()), lists.experts.end());
+        }
+        for (auto &[_, experts] : idx->experts_by_ddlr)
+        {
+            std::sort(experts.begin(), experts.end());
+            experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
+        }
+        idx->accelerator_devices.assign(accel_set.begin(), accel_set.end());
+        query_index_ = std::move(idx);
+    }
     GPUPreparedWeightPoolLayout MoEExpertOverlayPreparationRequest::gpuPoolLayout() const
     {
         switch (residency_policy)
@@ -431,25 +646,18 @@ namespace llaminar2
     {
         if (layer < 0 || !participant.device.is_gpu() || participant.domain_participant_index < 0)
             throw std::invalid_argument("Projection layout requires an exact GPU participant/layer");
-        std::optional<MoEExpertProjectionOwnership> ownership;
         const int rank = participant.world_rank_known ? participant.world_rank : -1;
-        for (const auto &request : requests_)
+        if (query_index_)
         {
-            if (request.layer != layer || request.device != participant.device ||
-                request.domain_name != participant.domain_name ||
-                request.participant_index != participant.domain_participant_index ||
-                request.participant_world_rank != rank)
-                continue;
-            if (!request.projection_ownership ||
-                (request.projection_ownership->hasMovableProjectionSet() &&
-                 request.projection_ownership->movableProjections() != DeviceMoEProjectionSet::GateUp) ||
-                (ownership && *ownership != *request.projection_ownership))
+            const auto it = query_index_->projection_ownerships.find(QueryIndex::ParticipantLayerKey{
+                layer, participant.domain_name, participant.domain_participant_index, rank, participant.device});
+            if (it == query_index_->projection_ownerships.end())
+                throw std::invalid_argument("Projection preparation has no request for the exact participant/layer");
+            if (it->second.invalid || !it->second.ownership)
                 throw std::invalid_argument("Participant preparation does not declare one exact projection layout");
-            ownership = request.projection_ownership;
+            return *it->second.ownership;
         }
-        if (!ownership)
-            throw std::invalid_argument("Projection preparation has no request for the exact participant/layer");
-        return *ownership;
+        throw std::invalid_argument("Projection preparation has no request for the exact participant/layer");
     }
 
     MoEExpertOverlayPreparationPlan MoEExpertOverlayPreparationPlan::forOriginalSource(
@@ -808,6 +1016,7 @@ namespace llaminar2
         }
 
         sortDiagnostics(result.diagnostics_);
+        result.rebuildQueryIndex();
         return result;
     }
 
@@ -930,14 +1139,18 @@ namespace llaminar2
         int layer,const MoEExpertOwnerParticipant& participant) const
     {
         std::shared_ptr<const ExpertShardSourceSelection> selected;
-        for(const auto& request:requests_) {
-            if(request.layer!=layer || request.domain_name!=participant.domain_name ||
-               request.participant_index!=participant.domain_participant_index ||
-               request.participant_world_rank!=participant.world_rank || request.device!=participant.device)continue;
-            if(!request.joint_source || request.joint_source->participant()!=participant ||
-               (selected && *selected!=*request.joint_source))
-                throw std::invalid_argument("Joint preparation changed its original source selection");
-            selected=request.joint_source;
+        if (query_index_)
+        {
+            const auto it = query_index_->shard_sources.find(QueryIndex::ParticipantLayerKey{
+                layer, participant.domain_name, participant.domain_participant_index,
+                participant.world_rank, participant.device});
+            if (it != query_index_->shard_sources.end())
+            {
+                if (it->second.invalid || !it->second.selected ||
+                    it->second.selected->participant() != participant)
+                    throw std::invalid_argument("Joint preparation changed its original source selection");
+                selected = it->second.selected;
+            }
         }
         if(!selected) {
             // No projection request is necessary for an initially empty tier.
@@ -956,34 +1169,22 @@ namespace llaminar2
 
     bool MoEExpertOverlayPreparationPlan::hasRequestsForDevice(DeviceId device) const
     {
-        return std::any_of(requests_.begin(), requests_.end(),
-                           [&](const auto &request)
-                           { return request.device == device; });
+        return query_index_ && query_index_->present_devices.contains(device);
     }
 
     bool MoEExpertOverlayPreparationPlan::hasAcceleratorRequests() const
     {
-        return std::any_of(requests_.begin(), requests_.end(),
-                           [](const auto &request)
-                           { return request.device.is_gpu(); });
+        return query_index_ && query_index_->has_accelerator;
     }
 
     bool MoEExpertOverlayPreparationPlan::hasCpuRoutedAssignments() const
     {
-        return std::any_of(requests_.begin(), requests_.end(),
-                           [](const auto &request)
-                           { return request.device.is_cpu(); });
+        return query_index_ && query_index_->has_cpu;
     }
 
     std::vector<DeviceId> MoEExpertOverlayPreparationPlan::acceleratorDevices() const
     {
-        std::set<DeviceId> devices;
-        for (const auto &request : requests_)
-        {
-            if (request.device.is_gpu())
-                devices.insert(request.device);
-        }
-        return {devices.begin(), devices.end()};
+        return query_index_ ? query_index_->accelerator_devices : std::vector<DeviceId>{};
     }
 
     MoEExpertOverlayPreparationPlan MoEExpertOverlayPreparationPlan::filteredForRank(
@@ -992,6 +1193,7 @@ namespace llaminar2
         MoEExpertOverlayPreparationPlan filtered;
         filtered.original_source_plan_=original_source_plan_;
         filtered.joint_owners_=joint_owners_;
+        filtered.requests_.reserve(requests_.size());
         std::set<std::tuple<std::string, DeviceId, int, int, WeightResidencyCategory, int, int>> counted_experts;
 
         for (const auto &request : requests_)
@@ -1020,6 +1222,7 @@ namespace llaminar2
         }
 
         sortDiagnostics(filtered.diagnostics_);
+        filtered.rebuildQueryIndex();
         return filtered;
     }
 
@@ -1052,6 +1255,7 @@ namespace llaminar2
         MoEExpertOverlayPreparationPlan filtered;
         filtered.original_source_plan_=original_source_plan_;
         filtered.joint_owners_=joint_owners_;
+        filtered.requests_.reserve(requests_.size());
         std::set<std::tuple<std::string, DeviceId, int, int, WeightResidencyCategory, int, int>> counted_experts;
 
         for (const auto &request : requests_)
@@ -1077,6 +1281,7 @@ namespace llaminar2
         }
 
         sortDiagnostics(filtered.diagnostics_);
+        filtered.rebuildQueryIndex();
         return filtered;
     }
 
@@ -1087,6 +1292,7 @@ namespace llaminar2
         MoEExpertOverlayPreparationPlan filtered;
         filtered.original_source_plan_=original_source_plan_;
         filtered.joint_owners_=joint_owners_;
+        filtered.requests_.reserve(requests_.size());
         std::set<std::tuple<std::string, DeviceId, int, int, WeightResidencyCategory, int, int>> counted_experts;
 
         for (const auto &request : requests_)
@@ -1114,6 +1320,7 @@ namespace llaminar2
         }
 
         sortDiagnostics(filtered.diagnostics_);
+        filtered.rebuildQueryIndex();
         return filtered;
     }
 
@@ -1132,15 +1339,10 @@ namespace llaminar2
         int expert_id,
         ExpertGemmRegistry::WeightRole role) const
     {
-        auto it = std::find_if(requests_.begin(), requests_.end(),
-                               [&](const auto &request)
-                               {
-                                   return request.device == device &&
-                                          request.layer == layer &&
-                                          request.expert_id == expert_id &&
-                                          request.role == role;
-                               });
-        return it == requests_.end() ? nullptr : &(*it);
+        if (!query_index_) return nullptr;
+        const auto it = query_index_->request_by_dler.find(
+            QueryIndex::DeviceLayerExpertRoleKey{device, layer, expert_id, static_cast<int>(role)});
+        return it == query_index_->request_by_dler.end() ? nullptr : &requests_[it->second];
     }
 
     const MoEExpertOverlayPreparationRequest *MoEExpertOverlayPreparationPlan::requestForParticipant(
@@ -1152,18 +1354,12 @@ namespace llaminar2
         int expert_id,
         ExpertGemmRegistry::WeightRole role) const
     {
-        auto it = std::find_if(requests_.begin(), requests_.end(),
-                               [&](const auto &request)
-                               {
-                                   return request.domain_name == domain_name &&
-                                          request.device == device &&
-                                          request.participant_world_rank == participant_world_rank &&
-                                          request.participant_index == participant_index &&
-                                          request.layer == layer &&
-                                          request.expert_id == expert_id &&
-                                          request.role == role;
-                               });
-        return it == requests_.end() ? nullptr : &(*it);
+        if (!query_index_) return nullptr;
+        const auto it = query_index_->request_by_participant.find(
+            QueryIndex::ParticipantRequestKey{
+                domain_name, device, participant_world_rank, participant_index,
+                layer, expert_id, static_cast<int>(role)});
+        return it == query_index_->request_by_participant.end() ? nullptr : &requests_[it->second];
     }
 
     bool MoEExpertOverlayPreparationPlan::hasAnyRequestForDeviceLayerRole(
@@ -1171,13 +1367,9 @@ namespace llaminar2
         int layer,
         ExpertGemmRegistry::WeightRole role) const
     {
-        return std::any_of(requests_.begin(), requests_.end(),
-                           [&](const auto &request)
-                           {
-                               return request.device == device &&
-                                      request.layer == layer &&
-                                      request.role == role;
-                           });
+        if (!query_index_) return false;
+        return query_index_->lists_by_dlr.contains(
+            QueryIndex::DeviceLayerRoleKey{device, layer, static_cast<int>(role)});
     }
 
     std::vector<std::string> MoEExpertOverlayPreparationPlan::domainsForDeviceLayerRole(
@@ -1185,19 +1377,10 @@ namespace llaminar2
         int layer,
         ExpertGemmRegistry::WeightRole role) const
     {
-        std::vector<std::string> domains;
-        for (const auto &request : requests_)
-        {
-            if (request.device == device &&
-                request.layer == layer &&
-                request.role == role)
-            {
-                domains.push_back(request.domain_name);
-            }
-        }
-        std::sort(domains.begin(), domains.end());
-        domains.erase(std::unique(domains.begin(), domains.end()), domains.end());
-        return domains;
+        if (!query_index_) return {};
+        const auto it = query_index_->lists_by_dlr.find(
+            QueryIndex::DeviceLayerRoleKey{device, layer, static_cast<int>(role)});
+        return it == query_index_->lists_by_dlr.end() ? std::vector<std::string>{} : it->second.domains;
     }
 
     std::vector<int> MoEExpertOverlayPreparationPlan::expertsForDeviceLayerRole(
@@ -1205,19 +1388,10 @@ namespace llaminar2
         int layer,
         ExpertGemmRegistry::WeightRole role) const
     {
-        std::vector<int> experts;
-        for (const auto &request : requests_)
-        {
-            if (request.device == device &&
-                request.layer == layer &&
-                request.role == role)
-            {
-                experts.push_back(request.expert_id);
-            }
-        }
-        std::sort(experts.begin(), experts.end());
-        experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
-        return experts;
+        if (!query_index_) return {};
+        const auto it = query_index_->lists_by_dlr.find(
+            QueryIndex::DeviceLayerRoleKey{device, layer, static_cast<int>(role)});
+        return it == query_index_->lists_by_dlr.end() ? std::vector<int>{} : it->second.experts;
     }
 
     std::vector<int> MoEExpertOverlayPreparationPlan::expertsForDomainDeviceLayerRole(
@@ -1226,20 +1400,10 @@ namespace llaminar2
         int layer,
         ExpertGemmRegistry::WeightRole role) const
     {
-        std::vector<int> experts;
-        for (const auto &request : requests_)
-        {
-            if (request.domain_name == domain_name &&
-                request.device == device &&
-                request.layer == layer &&
-                request.role == role)
-            {
-                experts.push_back(request.expert_id);
-            }
-        }
-        std::sort(experts.begin(), experts.end());
-        experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
-        return experts;
+        if (!query_index_) return {};
+        const auto it = query_index_->experts_by_ddlr.find(
+            QueryIndex::DomainDeviceLayerRoleKey{domain_name, device, layer, static_cast<int>(role)});
+        return it == query_index_->experts_by_ddlr.end() ? std::vector<int>{} : it->second;
     }
 
 } // namespace llaminar2

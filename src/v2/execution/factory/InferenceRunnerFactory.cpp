@@ -24,6 +24,7 @@
 
 #include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
 #include "execution/moe/MoEGraphOwnerProjection.h"
+#include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "InferenceRunnerFactory.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
@@ -1519,8 +1520,14 @@ namespace llaminar2
 
         if (plan->placements.empty())
         {
+            MoERoutedExpertPlacementPlan planning_input = *plan;
+            (void)applyMoERoutedExpertStartupSeeding(
+                planning_input,
+                metadata,
+                model_ctx.path(),
+                config.moe_startup_seeding);
             auto planner_result = MoERoutedExpertPlacementPlanner::plan(
-                *plan,
+                planning_input,
                 metadata);
             auto resolved = std::make_shared<MoERoutedExpertPlacementPlan>(
                 std::move(planner_result.planned_plan));
@@ -3292,7 +3299,9 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         LOG_DEBUG("[InferenceRunner] KV cache scale: K=" << graph_config.kv_cache_scale_k
@@ -4309,7 +4318,9 @@ namespace llaminar2
         graph_config.ngram_table_placement = config.ngram_table_placement;
         graph_config.retained_host_services = config.retained_host_services;
         graph_config.ngram_replicated_ple_cohort = config.ngram_replicated_ple_cohort;
+        graph_config.lm_head_shadow_screen_policy = config.lm_head_shadow_screen_policy;
         graph_config.mtp = config.mtp;
+        graph_config.mtp_draft_diet = config.mtp_draft_diet;
         graph_config.cpu_serial_expert_storage = config.cpu_serial_expert_storage;
 
         // TurboQuant context for TQ4/TQ KV cache

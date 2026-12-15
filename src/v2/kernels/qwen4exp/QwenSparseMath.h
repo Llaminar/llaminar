@@ -319,5 +319,255 @@ QWEN_SPARSE_HD float readKeyAs(const QwenSparseKV &kv, int physical, int logical
     native.keys.codec = Codec;
     return readKey(native, physical, logical, head, coordinate, position_origin);
 }
+
+/**
+ * @brief Running-anchor FP16 weight conversion modes for certified cold-tile skipping.
+ * @note ONLY valid on running-anchor attention loops where `expf(z - runningMax)` is
+ * evaluated at the running anchor before FP16 conversion. NEVER apply whole-tile gap
+ * cutoffs to tile-local-max FA2 (disproved: `-41` yields normal `0x1ee6a405`).
+ */
+enum class RunningAnchorFP16Mode : std::uint8_t
+{
+    GradualUnscaled,   ///< IEEE FP16 RN-even gradual underflow: `gap <= -17.33f` (`< -25 ln 2`).
+    GradualClassic2m7, ///< Classic `2^-7`-scaled FP16 packing: `gap <= -12.48f` (`< -18 ln 2`).
+    PostRoundFTZ       ///< Flush FP16 subnormals after RN: `gap < -9.71f` (`< ln(2^-14 - 2^-25)`; NEVER `-14 ln 2`).
+};
+
+/** @brief Certified exact skip decision for one cold tile on a running-anchor loop. */
+enum class RunningAnchorTileSkip : std::uint8_t
+{
+    None,     ///< Execute both FP32 denominator accumulation and PV.
+    SkipPV,   ///< All FP16 P weights are certified 0; still accumulate FP32 denominator, skip V/PV.
+    SkipFull  ///< Both FP16 P weights == 0 AND n<=64 FP32 mass is absorbed into L>=1; skip Z and PV.
+};
+
+/// Conservative gap threshold `< -31 ln 2 = -21.48756` (2x cushion for n<=64, 1 exp + 6 sum levels).
+inline constexpr float kRunningAnchorFullSkipGapN64 = -21.5f;
+/// Conservative gap threshold `< -25 ln 2 = -17.32868` for unscaled gradual FP16 RN-even underflow.
+inline constexpr float kRunningAnchorPvSkipGradualGap = -17.33f;
+/// Conservative gap threshold `< -18 ln 2 = -12.47665` for classic `2^-7`-scaled FP16 packing.
+inline constexpr float kRunningAnchorPvSkipClassicGap = -12.48f;
+/// Conservative strict gap threshold `< ln(2^-14 - 2^-25) = -9.70455` for post-RN FP16 FTZ (rejects `-9.7042 -> 0x0400`).
+inline constexpr float kRunningAnchorPvSkipPostRoundFtzGap = -9.71f;
+
+/** @brief Host/device-portable finiteness predicate (works on GCC, Clang, HIP, and CUDA). */
+QWEN_SPARSE_HD bool qsaIsFinite(float x)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+QWEN_SPARSE_HD bool qsaIsFinite(double x)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return ::isfinite(x);
+#else
+    return std::isfinite(x);
+#endif
+}
+
+/**
+ * @brief Classify one tile on a running-anchor loop using formally proven IEEE-754 thresholds.
+ * @param tileMax Maximum logit in this tile.
+ * @param runningMax Current finite running anchor `m_old`.
+ * @param runningDenominator Current finite FP32 denominator `L` (must be `>= 1.0f` for absorption).
+ * @param tileTokens Number of valid tokens in this tile (`1..64`).
+ * @param mode Exact FP16 conversion/scaling/FTZ mode of the running-anchor kernel.
+ * @return Certified `None`, `SkipPV`, or `SkipFull` decision (0 differing bits).
+ */
+QWEN_SPARSE_HD RunningAnchorTileSkip classifyRunningAnchorTileSkip(
+    float tileMax, float runningMax, float runningDenominator, int tileTokens, RunningAnchorFP16Mode mode)
+{
+    if (!qsaIsFinite(tileMax) || !qsaIsFinite(runningMax) || !qsaIsFinite(runningDenominator) ||
+        runningDenominator < 1.0f || tileTokens <= 0 || tileTokens > 64)
+        return RunningAnchorTileSkip::None;
+    const float gap = tileMax - runningMax;
+    if (gap <= kRunningAnchorFullSkipGapN64)
+        return RunningAnchorTileSkip::SkipFull;
+    switch (mode)
+    {
+    case RunningAnchorFP16Mode::GradualUnscaled:
+        return gap <= kRunningAnchorPvSkipGradualGap ? RunningAnchorTileSkip::SkipPV : RunningAnchorTileSkip::None;
+    case RunningAnchorFP16Mode::GradualClassic2m7:
+        return gap <= kRunningAnchorPvSkipClassicGap ? RunningAnchorTileSkip::SkipPV : RunningAnchorTileSkip::None;
+    case RunningAnchorFP16Mode::PostRoundFTZ:
+        // -9.71f is strictly below the exact FTZ threshold ln(2^-14 - 2^-25) = -9.70455.
+        return gap <= kRunningAnchorPvSkipPostRoundFtzGap ? RunningAnchorTileSkip::SkipPV : RunningAnchorTileSkip::None;
+    }
+    return RunningAnchorTileSkip::None;
+}
+
+/** @brief Encode BF16 with IEEE round-to-nearest-even; preserves signed zero and nonfinite classes. */
+QWEN_SPARSE_HD std::uint16_t encodeBF16(float value)
+{
+    std::uint32_t bits = floatBits(value);
+    if ((bits & 0x7fffffffu) > 0x7f800000u)
+        return static_cast<std::uint16_t>(((bits & 0xffff0000u) | 0x00400000u) >> 16);
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<std::uint16_t>(bits >> 16);
+}
+
+/** @brief Decode one IEEE BF16 bit pattern to FP32. */
+QWEN_SPARSE_HD float decodeBF16(std::uint16_t bits)
+{
+    return bitsFloat(static_cast<std::uint32_t>(bits) << 16);
+}
+
+/** @brief Exact distance from @p x to the nearer BF16 rounding midpoint (0 if nonfinite or on midpoint). */
+QWEN_SPARSE_HD double openCellMarginBF16(float x)
+{
+    if (!qsaIsFinite(x)) return 0.0;
+    const std::uint16_t b = encodeBF16(x);
+    if ((b & 0x7fffu) >= 0x7f80u) return 0.0;
+    // Order-preserving signed integer index for finite BF16 values (mapping -0 and +0 to 0).
+    auto toOrdered = [](std::uint16_t u) -> std::int32_t {
+        if ((u & 0x7fffu) == 0u) return 0;
+        return (u & 0x8000u) ? -static_cast<std::int32_t>(u & 0x7fffu) : static_cast<std::int32_t>(u);
+    };
+    auto fromOrdered = [](std::int32_t o) -> std::uint16_t {
+        if (o == 0) return 0u;
+        return o < 0 ? static_cast<std::uint16_t>(0x8000u | static_cast<std::uint16_t>(-o))
+                     : static_cast<std::uint16_t>(o);
+    };
+    const std::int32_t ord = toOrdered(b);
+    if (ord <= -0x7f7f || ord >= 0x7f7f) return 0.0;
+    const double c = static_cast<double>(decodeBF16(b));
+    const double lo = static_cast<double>(decodeBF16(fromOrdered(ord - 1)));
+    const double hi = static_cast<double>(decodeBF16(fromOrdered(ord + 1)));
+    const double loMid = 0.5 * (lo + c);
+    const double hiMid = 0.5 * (c + hi);
+    const double xd = static_cast<double>(x);
+    if (xd <= loMid || xd >= hiMid) return 0.0;
+    const double dl = xd - loMid, dh = hiMid - xd;
+    return dl < dh ? dl : dh;
+}
+
+/** @brief Exact distance from @p x to the nearer FP16 rounding midpoint (0 if nonfinite or on midpoint). */
+QWEN_SPARSE_HD double openCellMarginFP16(float x)
+{
+    if (!qsaIsFinite(x)) return 0.0;
+    const std::uint16_t h = encodeHalf(x);
+    if ((h & 0x7fffu) >= 0x7c00u) return 0.0;
+    auto toOrdered = [](std::uint16_t u) -> std::int32_t {
+        if ((u & 0x7fffu) == 0u) return 0;
+        return (u & 0x8000u) ? -static_cast<std::int32_t>(u & 0x7fffu) : static_cast<std::int32_t>(u);
+    };
+    auto fromOrdered = [](std::int32_t o) -> std::uint16_t {
+        if (o == 0) return 0u;
+        return o < 0 ? static_cast<std::uint16_t>(0x8000u | static_cast<std::uint16_t>(-o))
+                     : static_cast<std::uint16_t>(o);
+    };
+    const std::int32_t ord = toOrdered(h);
+    if (ord <= -0x7bff || ord >= 0x7bff) return 0.0;
+    const double c = static_cast<double>(decodeHalf(h));
+    const double lo = static_cast<double>(decodeHalf(fromOrdered(ord - 1)));
+    const double hi = static_cast<double>(decodeHalf(fromOrdered(ord + 1)));
+    const double loMid = 0.5 * (lo + c);
+    const double hiMid = 0.5 * (c + hi);
+    const double xd = static_cast<double>(x);
+    if (xd <= loMid || xd >= hiMid) return 0.0;
+    const double dl = xd - loMid, dh = hiMid - xd;
+    return dl < dh ? dl : dh;
+}
+
+/**
+ * @brief Contractive-gate (`1/4`-Lipschitz) joint multi-tile omission error radius.
+ * @details For fixed gate `g`, retained mass `Z_R > 0`, omitted mass upper bound `W >= 0`,
+ * and centered deviation bound `M_d >= 0`, returns `sigma(g) * (W / (Z_R + W)) * M_d`.
+ */
+QWEN_SPARSE_HD double gatedMultiTileOmissionRadius(
+    double gate, double retainedDenom, double omittedMassUpper, double maxAbsDev)
+{
+    if (!qsaIsFinite(gate) || !qsaIsFinite(retainedDenom) || !qsaIsFinite(omittedMassUpper) || !qsaIsFinite(maxAbsDev) ||
+        retainedDenom <= 0.0 || omittedMassUpper < 0.0 || maxAbsDev < 0.0)
+        return static_cast<double>(INFINITY);
+    const double sigma = 1.0 / (1.0 + ::exp(-gate));
+    return sigma * (omittedMassUpper / (retainedDenom + omittedMassUpper)) * maxAbsDev;
+}
+
+/**
+ * @brief Dual open rounding-cell certificate for a 32-coordinate SingleQ8 output group.
+ * @details Preserves BOTH (1) the exact 32-bit FP32 scale word `amax * (1.0f / 127.0f)`
+ * AND (2) all 32 signed int8 codes `clamp(rintf(x[i] * (127.0f / amax)), -127, 127)`
+ * across every coordinate perturbation `|x'[i] - x[i]| <= delta[i]`.
+ * Never assumes an FP32 cell implies a SingleQ8 cell.
+ */
+QWEN_SPARSE_HD bool certifySingleQ8Group32(const float x[32], const float delta[32])
+{
+    double amax = 0.0;
+    double amaxLoD = 0.0;
+    double amaxHiD = 0.0;
+    for (int i = 0; i < 32; ++i)
+    {
+        if (!qsaIsFinite(x[i]) || !qsaIsFinite(delta[i]) || delta[i] < 0.0f) return false;
+        const double ax = ::fabs(static_cast<double>(x[i]));
+        const double d = static_cast<double>(delta[i]);
+        if (ax > amax) amax = ax;
+        const double lo_i = ax > d ? (ax - d) : 0.0;
+        const double hi_i = ax + d;
+        if (lo_i > amaxLoD) amaxLoD = lo_i;
+        if (hi_i > amaxHiD) amaxHiD = hi_i;
+    }
+    if (amax == 0.0) return amaxHiD == 0.0;
+    if (amaxLoD <= 0.0 || !qsaIsFinite(amaxHiD)) return false;
+
+    const float amaxF = static_cast<float>(amax);
+    // Certificate 1: 32-bit FP32 scale word invariance (`amax * (1.0f / 127.0f)`).
+    // Check that the real interval `[amaxLoD, amaxHiD]` maps every real `amax'` (after FP32
+    // rounding of the gated coordinate) to the identical 32-bit FP32 scale word.
+    constexpr float kInv127 = 1.0f / 127.0f;
+    const std::uint32_t refScaleBits = floatBits(amaxF * kInv127);
+    const float amaxLoF = static_cast<float>(amaxLoD);
+    const float amaxHiF = static_cast<float>(amaxHiD);
+    if (amaxLoF <= 0.0f || !qsaIsFinite(amaxHiF)) return false;
+    // Strict interior guard against exact FP32 rounding midpoints at the scale word boundary.
+    const double loScaleReal = amaxLoD * static_cast<double>(kInv127);
+    const double hiScaleReal = amaxHiD * static_cast<double>(kInv127);
+    const float refScale = amaxF * kInv127;
+    const double scaleLoMid = 0.5 * (static_cast<double>(::nextafterf(refScale, 0.0f)) + static_cast<double>(refScale));
+    const double scaleHiMid = 0.5 * (static_cast<double>(refScale) + static_cast<double>(::nextafterf(refScale, INFINITY)));
+    if (floatBits(amaxLoF * kInv127) != refScaleBits ||
+        floatBits(amaxHiF * kInv127) != refScaleBits ||
+        !(loScaleReal > scaleLoMid && hiScaleReal < scaleHiMid))
+        return false;
+
+    // Certificate 2: All 32 signed int8 codes remain strictly inside their open integer cells.
+    const float refInvScale = 127.0f / amaxF;
+    const double invLo = 127.0 / amaxHiD;
+    const double invHi = 127.0 / amaxLoD;
+    if (invLo <= 0.0 || !qsaIsFinite(invHi)) return false;
+
+    for (int i = 0; i < 32; ++i)
+    {
+        float scaledRef = x[i] * refInvScale;
+        if (scaledRef > 127.0f) scaledRef = 127.0f;
+        if (scaledRef < -127.0f) scaledRef = -127.0f;
+        const int k = static_cast<int>(::rintf(scaledRef));
+        const double xLo = static_cast<double>(x[i]) - static_cast<double>(delta[i]);
+        const double xHi = static_cast<double>(x[i]) + static_cast<double>(delta[i]);
+        const double c0 = xLo * invLo, c1 = xLo * invHi, c2 = xHi * invLo, c3 = xHi * invHi;
+        const double zLo = ::fmin(::fmin(c0, c1), ::fmin(c2, c3));
+        const double zHi = ::fmax(::fmax(c0, c1), ::fmax(c2, c3));
+        // Outward guard of 2e-6 on normalized [-127, 127] accounts for FP32 product rounding.
+        constexpr double kMargin = 2.0e-6;
+        if (k >= 127)
+        {
+            if (!(zLo > 126.5 + kMargin)) return false;
+        }
+        else if (k <= -127)
+        {
+            if (!(zHi < -126.5 - kMargin)) return false;
+        }
+        else
+        {
+            const double loBound = static_cast<double>(k) - 0.5 + kMargin;
+            const double hiBound = static_cast<double>(k) + 0.5 - kMargin;
+            if (!(zLo > loBound && zHi < hiBound)) return false;
+        }
+    }
+    return true;
+}
 } // namespace llaminar2::qwen4exp::detail
 #undef QWEN_SPARSE_HD

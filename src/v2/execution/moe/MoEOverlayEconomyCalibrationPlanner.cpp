@@ -392,7 +392,8 @@ namespace llaminar2
     MoEOverlayEconomyCalibrationLayerCatalog::serviceEvidenceGaps(
         const std::vector<MoEOverlayParticipantLayerServiceTotals> &rows,
         const std::vector<int> &participant_ids,
-        const ExpertHistogramProductionTopology &topology) const
+        const ExpertHistogramProductionTopology &topology,
+        const MoEOverlayResidencySnapshot *snapshot) const
     {
         if (!topology.valid() || topology.layerCount() != layerCount() ||
             topology.firstModelLayer() != firstModelLayer() ||
@@ -439,6 +440,19 @@ namespace llaminar2
             }
         }
 
+        const auto participant_active_on_layer =
+            [&](int participant_id, int layer) -> bool
+        {
+            if (!snapshot || !snapshot->placement_plan)
+                return true;
+            const auto *desc =
+                snapshot->placementOwnerMap().participantForId(participant_id);
+            if (!desc || desc->tier_idx < 0)
+                return true;
+            return snapshot->placement_plan->tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(desc->tier_idx), layer);
+        };
+
         constexpr std::array sources{
             ExpertHistogramSource::DecodeToken,
             ExpertHistogramSource::PrefillChunk,
@@ -461,7 +475,9 @@ namespace llaminar2
                     bool observed = false;
                     for (const int layer : group.member_layers)
                     {
-                        if (!topology.requiresServiceEvidence(layer, phase))
+                        if (!topology.requiresServiceEvidence(layer, phase) ||
+                            !participant_active_on_layer(
+                                participant_ids[participant], layer))
                             continue;
                         gap.eligible_layers.push_back(layer);
                         observed |= rows[base + storageIndexForModelLayer(layer)]
@@ -527,9 +543,8 @@ namespace llaminar2
             snapshot->firstModelLayer() != firstModelLayer() ||
             snapshot->layerCount() != static_cast<int>(layerCount()))
             throw std::invalid_argument("Target expansion requires the original sealed cohort source and exact layer interval");
-        if (snapshot->ownershipKind() != MoEOverlayResidencyOwnershipKind::JointFragments)
-            return expandOriginalMeasurements(measurements, {});
-        if (!snapshot->originalProjectionPreparation())
+        if (snapshot->ownershipKind() == MoEOverlayResidencyOwnershipKind::JointFragments &&
+            !snapshot->originalProjectionPreparation())
             throw std::invalid_argument("Target expansion lost its original cohort source preparation");
         return expandOriginalMeasurements(measurements, std::move(snapshot));
     }
@@ -542,10 +557,14 @@ namespace llaminar2
         if (!measurements.valid() || groups_.empty() || identity_.empty())
             throw std::invalid_argument("Calibration expansion requires valid original measurements and catalog");
 
+        const bool joint_snapshot =
+            snapshot &&
+            snapshot->ownershipKind() ==
+                MoEOverlayResidencyOwnershipKind::JointFragments;
         using Coordinate = MoEOverlayMigrationTargetCoordinate;
         std::map<Coordinate, std::shared_ptr<const MoEOverlayMigrationMeasurementGeometry>> original_geometry;
         std::vector<Coordinate> required;
-        if (snapshot)
+        if (joint_snapshot)
         {
             // The existing planner and fabric geometry builder remain the ONLY
             // target/intersection authorities. buildShardPlacement uses one
@@ -577,6 +596,12 @@ namespace llaminar2
             for (const auto &declaration : planner.requiredTargetMeasurements(manifests))
                 original_geometry.emplace(declaration.coordinate, declaration.geometry);
         }
+        else if (snapshot)
+        {
+            MoEOverlayEconomyCalibrationPlanner planner({.live_snapshot = snapshot,
+                .complete_expert_bytes_per_layer = complete_expert_bytes_per_layer_});
+            required = planner.requiredTargetCoordinates();
+        }
 
         std::map<Coordinate, const MoEOverlayTargetLayerMigrationMeasurement *> observed;
         std::set<std::pair<int, int>> directed_pairs;
@@ -588,7 +613,7 @@ namespace llaminar2
             (void)storageIndexForModelLayer(row.coordinate.layer);
             if (!std::binary_search(representative_layers_.begin(), representative_layers_.end(), row.coordinate.layer))
                 throw std::invalid_argument("Calibration expansion requires physically measured catalog representatives");
-            if (snapshot)
+            if (joint_snapshot)
             {
                 const auto expected = original_geometry.find(row.coordinate);
                 if (expected == original_geometry.end() || !row.geometry ||
@@ -621,7 +646,7 @@ namespace llaminar2
                 coordinate.destination_target, group->representative_layer});
             if (sample == observed.end())
                 throw std::invalid_argument("Calibration expansion is missing an original directed-pair/layer-class measurement");
-            if (snapshot && !sample->second->geometry->sameIdentity(*original_geometry.at(coordinate)))
+            if (joint_snapshot && !sample->second->geometry->sameIdentity(*original_geometry.at(coordinate)))
                 throw std::invalid_argument("Changed original target cuts are not admitted by representative calibration");
 
             auto copy = *sample->second;
@@ -637,7 +662,7 @@ namespace llaminar2
         std::uint64_t hash = kFNV1a64OffsetBasis;
         hashString(hash, measurements.identity);
         hashString(hash, identity_);
-        if (snapshot)
+        if (joint_snapshot)
         {
             for (const auto &row : expanded.rows)
             {
@@ -648,8 +673,8 @@ namespace llaminar2
                     ? row.measured_coordinate->layer : row.coordinate.layer));
             }
         }
-        expanded.identity = std::string(snapshot ? "expert-overlay-expanded-migration-v2/"
-                                                 : "expert-overlay-expanded-migration-v1/") +
+        expanded.identity = std::string(joint_snapshot ? "expert-overlay-expanded-migration-v2/"
+                                                       : "expert-overlay-expanded-migration-v1/") +
             catalogIdentity(hash).substr(std::string("expert-overlay-calibration-layer-catalog-v1/").size());
         if (!expanded.valid())
             throw std::logic_error("Calibration expansion produced an invalid full-layer corpus");
@@ -691,6 +716,7 @@ namespace llaminar2
                        int64_t(layer) >= int64_t(snapshot.firstModelLayer()) + layers; }))
             throw std::invalid_argument("Calibration layers must be unique original model coordinates");
         const auto &map = snapshot.placementOwnerMap();
+        const auto *plan = snapshot.placement_plan.get();
         for (const int layer : calibration_layers_)
         {
             std::map<int32_t, MoEExpertPlacementTarget> targets;
@@ -706,13 +732,40 @@ namespace llaminar2
                 for (size_t member = 0; member < target.participantCount(); ++member)
                     covered_participants.insert(target.participantId(member));
             }
-            // A zero-quota/empty endpoint cannot be invented as a calibration
-            // source. Cohort members are covered by their one complete target.
+            // A frozen zero-quota tier cannot own or receive experts on this
+            // layer. Require a resident source at every participant whose tier
+            // has positive frozen quota for this layer.
             for (const auto &participant : map.participants())
+            {
+                if (plan && participant.tier_idx >= 0 &&
+                    !plan->tierHasFrozenResidencyForLayer(
+                        static_cast<std::size_t>(participant.tier_idx), layer))
+                {
+                    if (covered_participants.contains(participant.participant_id))
+                        throw std::invalid_argument("Calibration found a resident expert on a frozen-zero tier/layer");
+                    continue;
+                }
                 if (!covered_participants.contains(participant.participant_id))
                     throw std::invalid_argument("Calibration requires a resident source at every admitted target/layer");
+            }
             if (targets.size() < 2)
+            {
+                // A layer pinned 100% to one resident target (every other tier
+                // has frozen quota zero) has zero cross-target mobility and
+                // therefore emits no migration calibration coordinates.
+                if (targets.size() == 1 && plan != nullptr)
+                {
+                    std::size_t active_tier_count = 0;
+                    for (std::size_t t = 0; t < plan->routed_tiers.size(); ++t)
+                    {
+                        if (plan->tierHasFrozenResidencyForLayer(t, layer))
+                            ++active_tier_count;
+                    }
+                    if (active_tier_count == 1)
+                        continue;
+                }
                 throw std::invalid_argument("Calibration requires at least two complete resident targets");
+            }
             for (const auto &[source, source_definition] : targets)
                 for (const auto &[destination, destination_definition] : targets)
                 {
@@ -722,6 +775,8 @@ namespace llaminar2
                             MoEOverlayRouteTarget::fromWord(destination), layer});
                 }
         }
+        if (required_target_coordinates_.empty())
+            throw std::invalid_argument("Calibration requires at least two complete resident targets");
         std::sort(required_target_coordinates_.begin(), required_target_coordinates_.end());
     }
 

@@ -624,7 +624,7 @@ TEST(CPUNativeQuantisedFusedCompletion, OrderedNibbleSplitDotBoundaryLifecycle)
             }
         }
     }
-    EXPECT_EQ(nibble_sources, 6); // Q4_0/Q4_1/Q4_K/IQ4_NL/IQ4_XS + MXFP4 (codebook 25, PR #38).
+    EXPECT_EQ(nibble_sources, 7); // Q4_0/Q4_1/Q4_K/IQ4_NL/IQ4_XS + MXFP4 (25) + Q2_0 (26).
 }
 #endif // !defined(__aarch64__)
 

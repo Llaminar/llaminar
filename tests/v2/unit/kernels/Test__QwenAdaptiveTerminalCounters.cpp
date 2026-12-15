@@ -34,7 +34,7 @@ struct Row
 TEST(QwenAdaptiveTerminalCounters, ExactTupleOverflowFailsBeforeAnyWordChanges)
 {
     static_assert(kDeviceGenerationControlAdaptiveCallsLow == 72);
-    static_assert(kDeviceGenerationControlCount == 108);
+    static_assert(kDeviceGenerationControlCount == 132);
     Row r;
     r.words.front() = 123;
     r.words.back() = 456;
@@ -186,8 +186,9 @@ TEST(QwenAdaptiveTerminalCounters, ReportingExtentPreservesImmutableScopeAndReje
                   kDeviceGenerationControlLearnedScopeWidthPolicy);
     static_assert(kDeviceGenerationControlLearnedScopeComputeCapabilityMinor + 1 ==
                   kDeviceGenerationControlDepthUtilityPhase);
-    static_assert(kDeviceGenerationControlDepthUtilityReturns + 1 == kDeviceGenerationControlCount);
-    static_assert(kDeviceGenerationControlCount == 108);
+    static_assert(kDeviceGenerationControlDepthUtilityReturns + 1 == kDeviceGenerationControlMtp2PrefixHist0);
+    static_assert(kDeviceGenerationControlMtp2ReservedPad + 1 == kDeviceGenerationControlCount);
+    static_assert(kDeviceGenerationControlCount == 132);
     Row row;
     for (std::size_t word = 0; word < row.words.size(); ++word)
         if (word < kDeviceGenerationControlAdaptiveCallsLow || word > kDeviceGenerationControlAdaptiveFailedFramesHigh)

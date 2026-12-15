@@ -13,6 +13,7 @@
 
 #include "backends/HostMemoryCapacity.h"
 #include "backends/HardwareInventory.h"
+#include "utils/NUMATopology.h"
 
 #include <cstddef>
 #include <string>
@@ -174,16 +175,26 @@ namespace llaminar2::test
         adoptIntegratedAcceleratorPoolCapacity(dedicated);
         EXPECT_EQ(dedicated.free_memory_bytes, 3ull << 30);
 
+        const int valid_pool_node = NUMATopology::observedNodeCount() > 1 ? 0 : -1;
         ComputeDevice pooled = dedicated;
         pooled.memory_backing = PhysicalMemoryBacking::RankHostPool;
+        pooled.numa_node = valid_pool_node;
         pooled.total_memory_bytes = std::size_t{1} << 50; // bound by the live pool, not the device
         pooled.free_memory_bytes = 1u;
         adoptIntegratedAcceleratorPoolCapacity(pooled);
-        const auto live = observeIntegratedAcceleratorPool(-1);
+        const auto live = observeIntegratedAcceleratorPool(valid_pool_node);
         ASSERT_TRUE(live.valid());
         // A live observation moves between samples; it must be the pool's
         // order of magnitude, never the 1-byte driver figure.
         EXPECT_GT(pooled.free_memory_bytes, 1u);
         EXPECT_LE(pooled.free_memory_bytes, live.total_bytes);
+
+        if (NUMATopology::observedNodeCount() > 1)
+        {
+            ComputeDevice nodeless = dedicated;
+            nodeless.memory_backing = PhysicalMemoryBacking::RankHostPool;
+            nodeless.numa_node = -1;
+            EXPECT_THROW(adoptIntegratedAcceleratorPoolCapacity(nodeless), std::runtime_error);
+        }
     }
 } // namespace llaminar2::test

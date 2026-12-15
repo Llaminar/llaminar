@@ -23,6 +23,7 @@
 namespace llaminar2
 {
     class TensorBase;
+    class IEarlyPacketPublication;
 
     /**
      * @brief Graph-capturable publisher for a fixed-capacity overlay ticket.
@@ -84,7 +85,12 @@ namespace llaminar2
 
         const Params &params() const noexcept { return params_; }
 
+        /** @brief Bind the original GPU router export before native capture. */
+        void bindEarlyRoutePublication(std::shared_ptr<IEarlyPacketPublication> publication, const int32_t* live_rows);
+
     private:
+        /** @brief Record the original ticket against the currently selected native frontier. */
+        bool executePacket(IDeviceContext *ctx);
         /**
          * @brief Validate immutable geometry and pinned-ticket identity only.
          *
@@ -99,6 +105,7 @@ namespace llaminar2
         bool hasFixedTicketContract() const noexcept;
 
         Params params_;
+        std::shared_ptr<IEarlyPacketPublication> early_route_publication_;
     };
 
 } // namespace llaminar2

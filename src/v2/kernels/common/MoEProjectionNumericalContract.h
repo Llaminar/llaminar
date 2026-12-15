@@ -18,6 +18,13 @@
 
 namespace llaminar2
 {
+    /** @brief The owner of the original router multiply for a published route. */
+    enum class MoEExpertRouteWeighting : std::uint8_t
+    {
+        LocalProjection, ///< Complete expert or original local fold applies its own factor.
+        CompletedCohort, ///< Publish raw shard rows. The joint owner applies the factor after summation.
+    };
+
     /**
      * @brief Select arithmetic for the reusable CPU projection implementation.
      *
@@ -97,7 +104,8 @@ namespace llaminar2
                     arithmetic_policy_codebook <= 17u) ||
                    (arithmetic_policy_codebook >= 19u &&
                     arithmetic_policy_codebook <= 21u) ||
-                   arithmetic_policy_codebook == kNativeQuantisedMXFP4Codebook;
+                   arithmetic_policy_codebook == kNativeQuantisedMXFP4Codebook ||
+                   arithmetic_policy_codebook == kNativeQuantisedQ2_0Codebook;
         }
 
         /**

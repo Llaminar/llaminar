@@ -49,9 +49,16 @@ public:
          down_(std::move(down)),up_(std::move(up)),inject_(std::move(inject)),buffers_(buffers),
          injection_(injection),terminal_(std::move(terminal)),previous_write_(std::move(previous_write)),trunk_source_(trunk_source),workspace_requirements_(std::move(workspace_requirements))
     {
-        check(device().is_rocm()&&context_.rows.capacity==1&&context_.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary&&
+        check(supportsBackend(device().is_cuda() ? ComputeBackendType::GPU_CUDA : ComputeBackendType::GPU_ROCM)&&
+            device().is_gpu()&&context_.rows.capacity==1&&
+            (context_.arithmetic==Qwen4ExpProjectionArithmetic::Ordinary||
+             context_.arithmetic==Qwen4ExpProjectionArithmetic::DecodeEquivalentVerifier)&&
             up_.quantized_operand_precision==QuantizedActivationOperandPrecision::TwoTermQ8,
-            "Persistent HC requires the explicit original ROCm ordinary M1 two-term operation");
+            "Persistent HC requires the explicit original ordinary GPU M1 two-term operation");
+        if (device().is_cuda())
+            check((previous_write_ || trunk_source_ == Qwen4ExpHCTrunkSource::PublishedTrunk) &&
+                  context_.readExecution == Qwen4ExpHCReadExecution::Staged,
+                "CUDA retained HC requires staged ordinary previous-write or published-trunk bindings");
         if(trunk_source_==Qwen4ExpHCTrunkSource::PublishedTrunk)
             check(!previous_write_&&!inject_&&!ctaOwned(),"Published HC trunk requires its original standalone input and injection");
         check(inject_.has_value()==injection_.has_value(),"Original HC injection source and output must be present together");
@@ -107,8 +114,8 @@ public:
                     input.tensor==write.gateLogits.tensor&&input.buffer==write.gateLogits.buffer&&
                     input.tensor==injection_->tensor&&input.buffer==injection_->buffer&&
                     input.byteOffset==injection_->byteOffset&&input.byteOffset==0&&
-                    input.tensor->native_type()==TensorType::FP32&&input.tensor->numel()==4&&
-                    input.tensor->size_bytes()==4*sizeof(float);
+                    input.tensor->native_type()==TensorType::FP32&&input.tensor->cols()==4&&
+                    input.tensor->rows()>=1&&input.tensor->size_bytes()>=4*sizeof(float);
                 check(!exists||(input.tensor==write.residual.tensor&&input.tensor==buffers_.trunk.tensor&&input.buffer==buffers_.trunk.buffer)||
                     gate_injection_reuse,
                     "Full HC write input aliases an unrelated original public value or gain");
@@ -141,6 +148,13 @@ public:
             static_cast<const float*>(w.block.tensor->gpu_data_ptr()),static_cast<const float*>(w.gateLogits.tensor->gpu_data_ptr()),
             static_cast<float*>(w.output.tensor->gpu_data_ptr())},nullptr,output_demand_};
     }
+#ifdef HAVE_CUDA
+    /** @copydoc Qwen4ExpHCReadPhaseOwner::cudaPrefixArguments */
+    const cuda::moe::RetainedHCPrefix& cudaPrefixArguments() const override {
+        check(cuda_args_.has_value(),"Full CUDA HC arguments require original prepared read bindings");
+        return *cuda_args_;
+    }
+#endif
     /** @copydoc Qwen4ExpHCReadPhaseOwner::trunkSource */
     Qwen4ExpHCTrunkSource trunkSource() const noexcept override {return trunk_source_;}
     /** @return Original inputs for this declaration's numerical boundary. */
@@ -158,8 +172,9 @@ public:
     void sealFullOutputDemand(FullNativeHCFFNOutputDemand demand) override {
         check(previous_write_.has_value()||trunk_source_==Qwen4ExpHCTrunkSource::PublishedTrunk,
             "Only a complete full-region owner may narrow HC publications");
-        check(!args_||demand==output_demand_,"Prepared HC output demand cannot change");
+        check(!bound()||demand==output_demand_,"Prepared HC output demand cannot change");
         output_demand_=demand;
+        cached_signature_=0;
     }
     /** @copydoc Qwen4ExpHCReadPhaseOwner::optionalPhaseOutputs */
     std::array<Qwen4ExpFloatBinding,2> optionalPhaseOutputs() const override
@@ -171,7 +186,18 @@ public:
     /** @return The retained original read frontier name. */
     std::string name() const override {return terminal_;}
     /** @return Only the explicitly implemented native participant. */
-    bool supportsBackend(ComputeBackendType backend) const override {return backend==ComputeBackendType::GPU_ROCM;}
+    bool supportsBackend(ComputeBackendType backend) const override {
+        switch (backend)
+        {
+#ifdef HAVE_CUDA
+            case ComputeBackendType::GPU_CUDA: return device().is_cuda();
+#endif
+#ifdef HAVE_ROCM
+            case ComputeBackendType::GPU_ROCM: return device().is_rocm();
+#endif
+            default: return false;
+        }
+    }
     /** @return Capture requires completed exact native program preparation. */
     bool isGraphCapturable() const override {return prepared();}
     /** @return Cold preparation needs no eager forward. */
@@ -210,12 +236,12 @@ public:
     }
     /** @brief Borrow only the executor's already-admitted workspace. @param workspace Original named-bank owner. */
     void bindWorkspace(DeviceWorkspaceManager* workspace) override {
-        if(args_&&workspace_!=workspace)throw std::logic_error("Prepared persistent HC cannot rebind workspace");
+        if(bound()&&workspace_!=workspace)throw std::logic_error("Prepared persistent HC cannot rebind workspace");
         workspace_=workspace;
     }
     /** @brief Withdraw the borrow only after all native program borrowers retire. */
     void unbindWorkspace() override {
-        if(args_)throw std::logic_error("Persistent HC program must retire before workspace release");workspace_=nullptr;
+        if(bound())throw std::logic_error("Persistent HC program must retire before workspace release");workspace_=nullptr;
     }
     /** @return Whether canonical workspace ownership has been supplied. */
     bool hasWorkspace() const override {return workspace_!=nullptr;}
@@ -227,11 +253,18 @@ public:
      * @return True after complete native admission; no warmup or alternate program is executed.
      */
     bool prepareGraphLaunch(IDeviceContext* ctx,void* stream) override {
+#ifdef HAVE_ROCM
+        check(device().is_rocm(), "CUDA HC bindings require their enclosing resident program");
         prepareBindings(ctx,stream);
         if(prepared())return true;
         if(ctaOwned())ordinary_=rocm::prepareCTAOwnedHCRead(device(),*args_,workspace_id_);
         else admission_=rocm::preparePersistentHCRead(device(),*args_,workspace_id_);
         validateStorage(stream);return true;
+#else
+        (void)ctx;
+        (void)stream;
+        throw std::logic_error("CUDA HC bindings require their enclosing resident program");
+#endif
     }
     /**
      * @brief Prepare the one original binding owner without function admission.
@@ -242,15 +275,19 @@ public:
         if(!ctx||ctx->deviceId()!=device()||!workspace_||workspace_->device()!=device()||
             !workspace_->isAllocated()||reinterpret_cast<std::uintptr_t>(stream)<=2||isGraphCaptureActive())
             throw std::logic_error("Persistent HC requires exact cold context/workspace/stream");
-        if(args_){validateStorage(stream);return true;}
+        if(bound()){validateStorage(stream);return true;}
         validateDeclaredRoots();
         const auto requirements=getWorkspaceRequirements(1);
         std::vector<BankSeal> banks;
         for(const auto& requirement:requirements.buffers) {
             auto* pointer=workspace_->getBuffer(requirement.name);
-            const auto bytes=workspace_->getBufferSize(requirement.name);
-            check(pointer&&bytes>=requirement.size_bytes,"Persistent HC canonical workspace quote was not materialized");
-            banks.push_back({requirement.name,pointer,bytes,workspace_->retainBuffer(requirement.name,0,bytes)});
+            const auto capacity=workspace_->getBufferSize(requirement.name);
+            check(pointer&&capacity>=requirement.size_bytes,"Persistent HC canonical workspace quote was not materialized");
+            // Serial-family planning may overlay another name into the unused tail of a
+            // larger prefill buffer beyond this stage's declared live extent; retain and
+            // validate this stage's exact declared live span.
+            const auto live_bytes=requirement.size_bytes ? requirement.size_bytes : capacity;
+            banks.push_back({requirement.name,pointer,live_bytes,workspace_->retainBuffer(requirement.name,0,live_bytes)});
         }
         for(auto& root:roots_) {
             if(!requiresStorage(root.tensor)){root.pointer=nullptr;root.lease.reset();continue;}
@@ -262,35 +299,26 @@ public:
             const auto& gate=previous_write_->gateLogits;
             check(gate.buffer==injection_->buffer&&gate.byteOffset==0&&injection_->byteOffset==0&&
                 gate.tensor->current_device()==device()&&gate.tensor->gpu_data_ptr()==injection_->tensor->gpu_data_ptr()&&
-                gate.tensor->native_type()==TensorType::FP32&&gate.tensor->numel()==4&&gate.tensor->size_bytes()==4*sizeof(float),
+                gate.tensor->native_type()==TensorType::FP32&&gate.tensor->cols()==4&&
+                gate.tensor->rows()>=1&&gate.tensor->size_bytes()>=4*sizeof(float),
                 "Full HC gate/injection reuse lost its exact original native allocation/range");
         }
         validatePhysicalIntervals(banks);
         const auto bank=[&](const std::string& name){return workspace_->getBuffer(name);};
-        const auto rows=upRows();
-        rocm::PersistentHCReadArgs args{
-            .norm={.extent={1,normRows()},.hidden=context_.hidden,.epsilon=context_.epsilon,
-                .input=static_cast<const float*>(buffers_.trunk.tensor->gpu_data_ptr()),
-                .gain=static_cast<const float*>(norm_.gain.tensor->gpu_data_ptr()),
-                .output=static_cast<float*>(buffers_.normalized.tensor->gpu_data_ptr())},
-            .down_weights={},.input_codes=static_cast<std::int8_t*>(bank(GemmWorkspaceBuffers::QUANT_A)),
-            .input_scales=static_cast<float*>(bank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)),
-            .down_partials=static_cast<float*>(bank(GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL)),
-            .raw_down=static_cast<float*>(buffers_.down.tensor->gpu_data_ptr()),
-            .publication={rows,context_.lowRank,
-                output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)?static_cast<float*>(buffers_.activatedDown.tensor->gpu_data_ptr()):nullptr,
-                static_cast<signed char*>(bank(kGPUProjectionPrimaryQ8)),static_cast<signed char*>(bank(kGPUProjectionResidualQ8)),
-                static_cast<float*>(bank(kGPUProjectionPrimaryQ8Scales)),static_cast<float*>(bank(kGPUProjectionResidualQ8Scales))},
-            .up={{},rows,Q8ResidualQuantizerPolicy::ROCmFiniteHalfNativeReciprocal,
-                output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)?static_cast<const float*>(buffers_.activatedDown.tensor->gpu_data_ptr()):nullptr,
-                output_demand_.contains(FullNativeHCFFNOutputRole::HCUp)?static_cast<float*>(buffers_.readLogits.tensor->gpu_data_ptr()):nullptr,
-                static_cast<signed char*>(bank(kGPUProjectionPrimaryQ8)),static_cast<signed char*>(bank(kGPUProjectionResidualQ8)),
-                static_cast<float*>(bank(kGPUProjectionPrimaryQ8Scales)),static_cast<float*>(bank(kGPUProjectionResidualQ8Scales))},
-            .mixed=static_cast<float*>(buffers_.mixed.tensor->gpu_data_ptr()),
-            .injection={nullptr,inject_?static_cast<float*>(injection_->tensor->gpu_data_ptr()):nullptr,projectionRows(),8},
-            .partitions=0,.grid_policy=context_.persistentGrid==Qwen4ExpHCPersistentGrid::OnePerProcessor?
-                rocm::PersistentHCGridPolicy::OnePerProcessor:rocm::PersistentHCGridPolicy::MaximumResident};
-        rocm::resolvePersistentHCReadSources(args,engine(down_),engine(up_),inject_?&engine(*inject_):nullptr);
+        const qwen4exp::BranchRMSNormArgs norm{.extent={1,normRows()},.hidden=context_.hidden,.epsilon=context_.epsilon,
+            .input=static_cast<const float*>(buffers_.trunk.tensor->gpu_data_ptr()),
+            .gain=static_cast<const float*>(norm_.gain.tensor->gpu_data_ptr()),
+            .output=static_cast<float*>(buffers_.normalized.tensor->gpu_data_ptr())};
+        const GPUHCDownOutputView publication{upRows(),context_.lowRank,
+            output_demand_.contains(FullNativeHCFFNOutputRole::HCActivated)?static_cast<float*>(buffers_.activatedDown.tensor->gpu_data_ptr()):nullptr,
+            static_cast<signed char*>(bank(kGPUProjectionPrimaryQ8)),static_cast<signed char*>(bank(kGPUProjectionResidualQ8)),
+            static_cast<float*>(bank(kGPUProjectionPrimaryQ8Scales)),static_cast<float*>(bank(kGPUProjectionResidualQ8Scales))};
+        auto* codes=static_cast<std::int8_t*>(bank(GemmWorkspaceBuffers::QUANT_A));
+        auto* scales=static_cast<float*>(bank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+        auto* raw_down=static_cast<float*>(buffers_.down.tensor->gpu_data_ptr());
+        auto* mixed=static_cast<float*>(buffers_.mixed.tensor->gpu_data_ptr());
+        auto* logits=output_demand_.contains(FullNativeHCFFNOutputRole::HCUp)
+            ? static_cast<float*>(buffers_.readLogits.tensor->gpu_data_ptr()) : nullptr;
         const auto generation=workspace_->id();
         auto* backend=getBackendFor(device());const auto runtime=backend?backend->deviceRuntimeGeneration(device().ordinal):0;
         check(runtime!=0,"Persistent HC has no original native runtime generation");
@@ -302,26 +330,88 @@ public:
             if(!count||std::any_of(counts.begin(),counts.end(),[&](const auto& item){return item.pointer==count;}))continue;
             counts.push_back({count,backend->retainNativeAllocation(count,sizeof(std::int32_t),device().ordinal)});
         }
+        if (device().is_cuda())
+        {
+#ifdef HAVE_CUDA
+            cuda_args_=bindCudaPrefix(norm,publication,codes,scales,raw_down,mixed,logits);
+#endif
+        }
+        else
+        {
+#ifdef HAVE_ROCM
+            rocm::PersistentHCReadArgs args{
+                .norm=norm,.down_weights={},.input_codes=codes,.input_scales=scales,
+                .down_partials=static_cast<float*>(bank(GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL)),
+                .raw_down=raw_down,.publication=publication,
+                .up={{},publication.rows,Q8ResidualQuantizerPolicy::ROCmFiniteHalfNativeReciprocal,
+                    publication.activated,logits,publication.primary,publication.residual,
+                    publication.primaryScales,publication.residualScales},
+                .mixed=mixed,
+                .injection={nullptr,inject_?static_cast<float*>(injection_->tensor->gpu_data_ptr()):nullptr,projectionRows(),8},
+                .partitions=0,.grid_policy=context_.persistentGrid==Qwen4ExpHCPersistentGrid::OnePerProcessor?
+                    rocm::PersistentHCGridPolicy::OnePerProcessor:rocm::PersistentHCGridPolicy::MaximumResident};
+            rocm::resolvePersistentHCReadSources(args,engine(down_),engine(up_),inject_?&engine(*inject_):nullptr);
+            args_=args;
+            barrier_state_=context_.readExecution==Qwen4ExpHCReadExecution::PersistentOriginalPhases
+                ? static_cast<std::uint32_t*>(bank(GemmWorkspaceBuffers::ROCM_PERSISTENT_HC_BARRIER))
+                : nullptr;
+#endif
+        }
         counts_=std::move(counts);
         banks_=std::move(banks);workspace_id_=generation;runtime_generation_=runtime;backend_=backend;
-        args_=args;setGPUStream(stream);prepared_stream_=stream;
-        validateStorage(stream);return true;
+        same_prepared_store_=(up_.prepared_store==down_.prepared_store && (!inject_ || inject_->prepared_store==down_.prepared_store));
+        validated_store_epoch_=0;
+        setGPUStream(stream);prepared_stream_=stream;
+        validateStorage(stream);
+        if(same_prepared_store_)validated_store_epoch_=down_.prepared_store->mutationEpoch();
+        return true;
+    }
+    /** @brief Return whether this standalone ROCm persistent read can absorb an immediately preceding write. */
+    bool canAbsorbPreviousWrite(const Qwen4ExpPrimitiveStage::ResidualWrite& write) const noexcept {
+        return device().is_rocm() && !ctaOwned() && !previous_write_.has_value() && !bound() &&
+            write.hidden == context_.hidden &&
+            write.output.tensor == buffers_.trunk.tensor &&
+            write.output.buffer == buffers_.trunk.buffer &&
+            write.output.byteOffset == 0;
+    }
+    /** @brief Build a cold replacement stage that fuses @p write into this persistent HC read. */
+    std::unique_ptr<PersistentHCReadStage> cloneWithPreviousWrite(
+        const Qwen4ExpPrimitiveStage::ResidualWrite& write) const {
+        return std::make_unique<PersistentHCReadStage>(
+            context_, norm_, down_, up_, inject_, buffers_, injection_, terminal_,
+            workspace_requirements_, write, Qwen4ExpHCTrunkSource::PreviousWrite);
     }
     /** @brief Submit only the sealed native program and publish every original public output. @param ctx Exact worker. */
     bool execute(IDeviceContext* ctx) override {
+#ifdef HAVE_ROCM
         if(!ctx||ctx->deviceId()!=device())throw std::logic_error("Persistent HC has a foreign worker");
+        check(device().is_rocm() && prepared(),"CUDA or unprepared HC requires its enclosing resident program");
         const auto execution=gpuExecution();validateStorage(execution.nativeStream());
-        execution.requirePreparedInput(ctaOwned()?buffers_.normalized.tensor:buffers_.trunk.tensor);
+        for(const auto& input:phaseInputs())execution.requirePreparedInput(input.tensor);
         if(!ctaOwned())execution.requirePreparedInput(const_cast<TensorBase*>(norm_.gain.tensor));
-        forEachOutput([&](const auto& output){execution.requirePreparedOutput(output.tensor);});
+        for(const auto& output:phaseOutputs())execution.requirePreparedOutput(output.tensor);
+        rocm::PersistentHCWriteInput write_input{};
+        if(previous_write_) {
+            write_input={
+                static_cast<const float*>(previous_write_->residual.tensor->gpu_data_ptr()),
+                static_cast<const float*>(previous_write_->block.tensor->gpu_data_ptr()),
+                static_cast<const float*>(previous_write_->gateLogits.tensor->gpu_data_ptr()),
+                static_cast<float*>(previous_write_->output.tensor->gpu_data_ptr())};
+        }
         if(ctaOwned())rocm::launchCTAOwnedHCRead(*ordinary_,*args_,execution.nativeStream(),workspace_id_);
-        else rocm::launchPersistentHCRead(*admission_,*args_,execution.nativeStream(),workspace_id_);
-        forEachOutput([&](const auto& output){execution.publish(output.tensor);});
+        else rocm::launchPersistentHCRead(*admission_,*args_,barrier_state_,execution.nativeStream(),workspace_id_,write_input);
+        for(const auto& output:phaseOutputs())execution.publish(output.tensor);
         return true;
+#else
+        (void)ctx;
+        throw std::logic_error("CUDA HC bindings require their enclosing resident program");
+#endif
     }
     /** @return Complete declaration identity, stable across cold physical materialization. */
     std::uint64_t graphCaptureVariantSignature() const override {
-        validateDeclaredRoots();if(args_)validateStorage(prepared_stream_);
+        if(bound())validateStorage(prepared_stream_);
+        else validateDeclaredRoots(true);
+        if(cached_signature_!=0)return cached_signature_;
         auto hash=kFNV1a64OffsetBasis;const auto mix=[&](std::uint64_t value){hash=(hash^value)*kFNV1a64Prime;};
         mix(bool(inject_));mix(bool(previous_write_));mix(output_demand_.bits());mix(static_cast<unsigned>(trunk_source_));
         if(previous_write_)for(const auto& v:std::array{previous_write_->residual,previous_write_->block,previous_write_->gateLogits,previous_write_->output}) {mix(reinterpret_cast<std::uintptr_t>(v.tensor));mix(static_cast<unsigned>(v.buffer));mix(v.byteOffset);}
@@ -338,10 +428,18 @@ public:
         for(const auto& root:roots_){mix(reinterpret_cast<std::uintptr_t>(root.tensor));mix(root.bytes);mix(static_cast<unsigned>(root.type));for(auto size:root.shape)mix(size);}
         for(const auto* p:projections()){mix(reinterpret_cast<std::uintptr_t>(p->prepared_store));mix(p->prepared_ref->binding_id);mix(reinterpret_cast<std::uintptr_t>(p->B));}
         for(const auto& source:sources_){mix(reinterpret_cast<std::uintptr_t>(source.tensor));mix(source.bytes);mix(static_cast<unsigned>(source.type));for(auto size:source.shape)mix(size);}
-        return hash?hash:1;
+        cached_signature_=hash?hash:1;
+        return cached_signature_;
     }
     /** @brief Retire the program before physical leases and workspace borrows. */
-    void invalidateKernelDynamicState() override {admission_.reset();ordinary_.reset();args_.reset();counts_.clear();banks_.clear();for(auto& root:roots_)root.lease.reset();}
+    void invalidateKernelDynamicState() override {
+        admission_.reset();ordinary_.reset();args_.reset();barrier_state_=nullptr;
+#ifdef HAVE_CUDA
+        cuda_args_.reset();
+#endif
+        validated_store_epoch_=0;
+        counts_.clear();banks_.clear();for(auto& root:roots_)root.lease.reset();
+    }
     /** @return Inputs remain unchanged; the exact submitted stream authors public outputs. */
     CoherencePolicy coherencePolicy() const override {return CoherencePolicy::OUTPUT;}
 protected:
@@ -372,6 +470,96 @@ protected:
         return dump;
     }
 private:
+    /** @return Whether an enclosing program already owns the phase's physical bindings. */
+    bool bound() const noexcept
+    {
+#ifdef HAVE_CUDA
+        if (cuda_args_) return true;
+#endif
+        return args_.has_value();
+    }
+#ifdef HAVE_CUDA
+    /**
+     * @brief Seal the original CUDA HC projections and serial reduction before capture.
+     * @param norm Existing branch normalization arguments and row owner.
+     * @param publication Original activated output and both Q8 terms.
+     * @param codes Existing single-term Down activation bytes.
+     * @param scales Existing single-term Down activation scales.
+     * @param raw_down Original raw Down output.
+     * @param mixed Original public HC read output.
+     * @param logits Original Up output when observed.
+     * @return A view of the same prepared sources and named arena banks.
+     */
+    cuda::moe::RetainedHCPrefix bindCudaPrefix(const qwen4exp::BranchRMSNormArgs& norm,
+        const GPUHCDownOutputView& publication, std::int8_t* codes, float* scales,
+        float* raw_down, float* mixed, float* logits) const
+    {
+        DeviceNativeQuantisedMatrixDesc down{}, up{};
+        check(engine(down_).inspectPreparedNativeQuantisedMatrixDesc(down) &&
+            engine(up_).inspectPreparedNativeQuantisedMatrixDesc(up),
+            "CUDA retained HC requires its originally prepared native projections");
+        (void)requireQ8ResidualNativeMatrix(down,1,context_.lowRank,4*context_.hidden);
+        (void)requireQ8ResidualNativeMatrix(up,1,4*context_.hidden,context_.lowRank);
+        int ordered = 0, partitions = 0;
+        const auto& hardware = cudaHardwareMetadata().at(device().ordinal);
+        check(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(down.source_codebook_id,
+                down.n, down.k, hardware.sm_count, &ordered, &partitions) &&
+                partitions > 0 && partitions <= down.k / 32 && (ordered || partitions == 1),
+            "CUDA retained HC has no original serial Down schedule");
+        auto* partials = ordered ? static_cast<float*>(workspace_->getBuffer(GemmWorkspaceBuffers::GEMV_KPAR_PARTIALS)) : nullptr;
+        if (ordered)
+            check(partials && workspace_->getBufferSize(GemmWorkspaceBuffers::GEMV_KPAR_PARTIALS) >=
+                static_cast<std::size_t>(partitions) * down.n * sizeof(float),
+                "CUDA retained HC requires its original serial GEMV partition bank");
+        check(codes && scales && raw_down && mixed && publication.primary && publication.residual &&
+            publication.primaryScales && publication.residualScales &&
+            publication.rows.countOwner() == norm.extent.liveRows,
+            "CUDA retained HC requires matching row authority and original activation banks");
+        const void* injection_weights = nullptr;
+        float* injection_output = nullptr;
+        cuda::moe::RetainedHCInjectionType injection_type = cuda::moe::RetainedHCInjectionType::FP32;
+        if (inject_)
+        {
+            ContiguousFloatingPointWeightDescriptor injection{};
+            check(engine(*inject_).exportContiguousFloatingPointWeights(injection) &&
+                  injection.valid() &&
+                  (injection.type == TensorType::FP32 || injection.type == TensorType::FP16 ||
+                   injection.type == TensorType::BF16) &&
+                  injection.n == 4 && injection.k == 4 * context_.hidden,
+                "CUDA retained HC injection requires original contiguous FP32/FP16/BF16 [4, 4H] weights");
+            injection_weights = injection.data;
+            injection_output = static_cast<float*>(injection_->tensor->gpu_data_ptr());
+            injection_type = (injection.type == TensorType::BF16)
+                ? cuda::moe::RetainedHCInjectionType::BF16
+                : (injection.type == TensorType::FP16)
+                    ? cuda::moe::RetainedHCInjectionType::FP16
+                    : cuda::moe::RetainedHCInjectionType::FP32;
+        }
+        qwen4exp::ResidualWriteArgs write_args{.extent=norm.extent,.hidden=norm.hidden};
+        if (previous_write_)
+        {
+            const auto& w = *previous_write_;
+            write_args = {norm.extent, norm.hidden,
+                static_cast<const float*>(w.residual.tensor->gpu_data_ptr()),
+                static_cast<const float*>(w.block.tensor->gpu_data_ptr()),
+                static_cast<const float*>(w.gateLogits.tensor->gpu_data_ptr()),
+                static_cast<float*>(w.output.tensor->gpu_data_ptr())};
+        }
+        return {
+            .write=write_args,
+            .norm=norm,.down=down,.down_partitions={partitions,(down.k/32+partitions-1)/partitions},
+            .down_fold=ordered ? cuda::moe::HCDownFold::OrderedPartitions : cuda::moe::HCDownFold::Direct,
+            .norm_codes=codes,.norm_scales=scales,.down_partials=partials,.raw_down=raw_down,
+            .down_publication=publication,
+            .up={up,publication.rows,Q8ResidualQuantizerPolicy::CUDAFloatScaleNativeReciprocal,raw_down,logits,
+                publication.primary,publication.residual,publication.primaryScales,publication.residualScales},
+            .mixed=mixed,
+            .injection_weights=injection_weights,
+            .injection_output=injection_output,
+            .injection_type=injection_type,
+            .has_previous_write=previous_write_.has_value()};
+    }
+#endif
     /** @return Whether this declaration retains original norm/injection graph nodes. */
     bool ctaOwned() const {return context_.readExecution==Qwen4ExpHCReadExecution::CTAOwnedOriginalTail;}
     /** @return Exactly one admitted native implementation, never an automatic alternative. */
@@ -434,15 +622,17 @@ private:
         check(result!=nullptr,"Persistent HC source has no original prepared engine");return *result;
     }
     /** @brief Reject same-byte shape/type/view substitution before signature queries and launch. */
-    void validateDeclaredRoots() const {
+    void validateDeclaredRoots(bool check_store = true) const {
         for(const auto& root:roots_)check(root.tensor&&root.tensor->shape()==root.shape&&root.tensor->size_bytes()==root.bytes&&root.tensor->native_type()==root.type,
             "Persistent HC original tensor declaration changed");
-        std::size_t source=0;
-        for(const auto* p:projections()) {
-            const auto& saved=sources_[source++];
-            check(p->B==saved.tensor&&p->B->shape()==saved.shape&&p->B->size_bytes()==saved.bytes&&
-                p->B->native_type()==saved.type && &engine(*p)==saved.engine,
-                "Persistent HC original prepared source declaration or owner changed");
+        if(check_store) {
+            std::size_t source=0;
+            for(const auto* p:projections()) {
+                const auto& saved=sources_[source++];
+                check(p->B==saved.tensor&&p->B->shape()==saved.shape&&p->B->size_bytes()==saved.bytes&&
+                    p->B->native_type()==saved.type && &engine(*p)==saved.engine,
+                    "Persistent HC original prepared source declaration or owner changed");
+            }
         }
         for(std::size_t i=0;i<roots_.size();++i)for(std::size_t j=0;j<i;++j)
             if(roots_[i].tensor==roots_[j].tensor)
@@ -468,17 +658,23 @@ private:
         for(std::size_t i=0;i<banks.size();++i){
             for(const auto& root:roots_)if(requiresStorage(root.tensor))
                 check(!overlaps(banks[i].pointer,banks[i].bytes,root.pointer,root.bytes),"Persistent HC scratch aliases a public root");
-            for(std::size_t j=0;j<i;++j)check(!overlaps(banks[i].pointer,banks[i].bytes,banks[j].pointer,banks[j].bytes),"Persistent HC named scratch banks overlap");
+            for(std::size_t j=0;j<i;++j)
+                if(overlaps(banks[i].pointer,banks[i].bytes,banks[j].pointer,banks[j].bytes))
+                    throw std::logic_error("Persistent HC named scratch banks overlap: "+banks[i].name+" and "+banks[j].name);
         }
     }
     /** @brief Validate exact original storage/runtime/workspace/source identity without device queries or data transfers. @param stream Original prepared stream. */
     void validateStorage(void* stream) const {
-        validateDeclaredRoots();
-        if(!args_||!workspace_||workspace_->id()!=workspace_id_||!workspace_->isAllocated()||
+        const bool store_unchanged = same_prepared_store_ && validated_store_epoch_ != 0 &&
+            down_.prepared_store->mutationEpoch() == validated_store_epoch_;
+        validateDeclaredRoots(!store_unchanged);
+        if(!bound()||!workspace_||workspace_->id()!=workspace_id_||!workspace_->isAllocated()||
             stream!=prepared_stream_||requireGPUStream()!=prepared_stream_||reinterpret_cast<std::uintptr_t>(stream)<=2||getBackendFor(device())!=backend_||
             backend_->deviceRuntimeGeneration(device().ordinal)!=runtime_generation_)
             throw std::logic_error("Persistent HC lost prepared workspace/runtime/stream identity");
+#ifdef HAVE_ROCM
         if(ordinary_)ordinary_->requireBinding(device(),*args_,workspace_id_);
+#endif
         for(const auto& root:roots_){
             if(!requiresStorage(root.tensor)) {
                 check(!root.pointer&&!root.lease,"Omitted HC materialization retained an unexpected storage lease");
@@ -487,20 +683,44 @@ private:
             if(root.tensor->gpu_data_ptr()!=root.pointer)throw std::logic_error("Persistent HC public pointer changed");
             TransferEngine{}.requireCapturedDeviceStorage(*root.lease,*root.tensor,device(),root.bytes);
         }
-        for(const auto& bank:banks_)if(workspace_->getBuffer(bank.name)!=bank.pointer||workspace_->getBufferSize(bank.name)!=bank.bytes||bank.lease->data()!=bank.pointer)
+        for(const auto& bank:banks_)if(!bank.lease||bank.lease->data()!=bank.pointer||bank.lease->sizeBytes()!=bank.bytes)
             throw std::logic_error("Persistent HC named scratch binding changed");
-        for(const auto& count:counts_)if(!count.lease.sameStorage(backend_->retainNativeAllocation(count.pointer,sizeof(std::int32_t),device().ordinal)))
+        // Each retained NativeAllocationCaptureLease pins its allocator record
+        // under the backend lifecycle lock; re-calling retainNativeAllocation()
+        // on every replay repeats a contended global registry scan per layer.
+        for(const auto& count:counts_)if(!count.lease.valid())
             throw std::logic_error("Persistent HC original row control allocation changed");
+        if(store_unchanged)return;
         DeviceNativeQuantisedMatrixDesc down{},up{};
-        if(!engine(down_).inspectPreparedNativeQuantisedMatrixDesc(down)||!engine(up_).inspectPreparedNativeQuantisedMatrixDesc(up)||
-            std::memcmp(&down,&args_->down_weights,sizeof(down))||std::memcmp(&up,&args_->up.weights,sizeof(up)))
+        if(!engine(down_).inspectPreparedNativeQuantisedMatrixDesc(down)||!engine(up_).inspectPreparedNativeQuantisedMatrixDesc(up))
             throw std::logic_error("Persistent HC original prepared descriptors changed");
+        const auto descriptorsMatch = [&](const auto& originalDown,const auto& originalUp) {
+            return std::memcmp(&down,&originalDown,sizeof(down)) == 0 && std::memcmp(&up,&originalUp,sizeof(up)) == 0;
+        };
+#ifdef HAVE_CUDA
+        if (cuda_args_) {
+            check(descriptorsMatch(cuda_args_->down,cuda_args_->up.weights),"Persistent CUDA HC original prepared descriptors changed");
+            if (inject_) {
+                ContiguousFloatingPointWeightDescriptor injection{};
+                if (!engine(*inject_).exportContiguousFloatingPointWeights(injection) || !injection.valid() ||
+                    (injection.type != TensorType::FP32 && injection.type != TensorType::FP16 &&
+                     injection.type != TensorType::BF16) ||
+                    injection.n != 4 || injection.k != 4 * context_.hidden ||
+                    injection.data != cuda_args_->injection_weights)
+                    throw std::logic_error("Persistent CUDA HC original injection source changed");
+            }
+            if(same_prepared_store_)validated_store_epoch_=down_.prepared_store->mutationEpoch();
+            return;
+        }
+#endif
+        check(descriptorsMatch(args_->down_weights,args_->up.weights),"Persistent ROCm HC original prepared descriptors changed");
         if(inject_) {
             ContiguousFloatingPointWeightDescriptor injection{};
             if(!engine(*inject_).exportContiguousFloatingPointWeights(injection)||!injection.valid()||
                 injection.type!=TensorType::FP32||injection.n!=4||injection.k!=4*context_.hidden||injection.data!=args_->injection.weights)
                 throw std::logic_error("Persistent HC original injection source changed");
         }
+        if(same_prepared_store_)validated_store_epoch_=down_.prepared_store->mutationEpoch();
     }
     const Qwen4ExpHyperconnectionContext context_;
     const Qwen4ExpPrimitiveStage::BranchRMSNorm norm_;
@@ -518,10 +738,17 @@ private:
     std::vector<CountSeal> counts_;
     std::vector<BankSeal> banks_;
     DeviceWorkspaceManager* workspace_=nullptr;
+#ifdef HAVE_CUDA
+    std::optional<cuda::moe::RetainedHCPrefix> cuda_args_;
+#endif
     std::optional<rocm::PersistentHCReadArgs> args_;
+    std::uint32_t* barrier_state_=nullptr;
     std::optional<NativeCooperativeKernelAdmission> admission_;
     std::optional<rocm::CTAOwnedHCReadProgram> ordinary_;
     std::uint64_t workspace_id_=0,runtime_generation_=0;
+    bool same_prepared_store_=false;
+    mutable std::uint64_t validated_store_epoch_=0;
+    mutable std::uint64_t cached_signature_=0;
     IBackend* backend_=nullptr;
     void* prepared_stream_=nullptr;
 };

@@ -112,13 +112,16 @@ namespace llaminar2
          * @param assignment_participants Assignment degree only for BalancedReplicaAssignment;
          *        other policies require one because their eligible population is already local.
          */
-        PlanningExpertExecutionShare(PlanningExpertExecution execution, int experts, int assignment_participants = 1);
+        PlanningExpertExecutionShare(PlanningExpertExecution execution, int experts,
+            int assignment_participants = 1, int tier_index = -1);
         /** @return Graph-phase semantics, including whether balance is only an assumption. */
         PlanningExpertExecution execution() const noexcept { return execution_; }
         /** @return Eligible complete experts, not tensor elements or physical byte capacity. */
         int experts() const noexcept { return experts_; }
         /** @return Explicit assignment divisor; replicated decode always returns one. */
         int assignmentParticipants() const noexcept { return assignment_participants_; }
+        /** @return Original logical tier coordinate (-1 when unbound to a multi-tier overlay). */
+        int tierIndex() const noexcept { return tier_index_; }
         /**
          * @brief Expected complete expert rows/calls under a declared uniform top-k model.
          * @param model_experts Positive total router population E.
@@ -134,6 +137,7 @@ namespace llaminar2
     private:
         PlanningExpertExecution execution_;
         int experts_, assignment_participants_;
+        int tier_index_ = -1;
     };
 
     /** @brief A physical participant in an original logical expert shard cohort. */
@@ -212,4 +216,21 @@ namespace llaminar2
     std::vector<PlanningParticipantWeightWork> compilePlanningForwardWeightWork(
         const PlanningModelMetadata &model, const AdmittedOrchestrationCandidate &candidate,
         PlanningMainForwardPhase phase);
+
+    /**
+     * @brief Compile one M=1 MTP draft-hop weight work inventory on tail-stage participants.
+     * @param model Same immutable model descriptor used for candidate admission.
+     * @param candidate Successfully admitted compiler output carrying MTP sidecar policy.
+     * @return One entry per admitted device plan in candidate order; non-tail
+     *         participants carry empty ordinary and routed operand lists.
+     * @throws std::exception for missing matrix geometry, incomplete expert triplets
+     *         or inconsistent compiled predictor ownership.
+     *
+     * Kept separate from @ref compilePlanningForwardWeightWork so main-forward
+     * accounting never conflates retained sidecar weights with main-model layers.
+     * Honors exact admitted @ref MTPSidecarDensePolicy, terminal head sharding,
+     * and routed-expert tier ownership (including cross-tier overlays).
+     */
+    std::vector<PlanningParticipantWeightWork> compilePlanningMTPDraftHopWork(
+        const PlanningModelMetadata &model, const AdmittedOrchestrationCandidate &candidate);
 }

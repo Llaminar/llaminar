@@ -122,6 +122,10 @@ namespace llaminar2
             nullptr;
         /** Device leader writes committed movement generations only. */
         std::uint64_t *economy_last_moved = nullptr;
+        /** Leader-owned `[layer][(num_experts + 3) / 4]` packed 2-bit admission filter. */
+        std::uint8_t *admission_filter = nullptr;
+        /** Leader-owned `[layer]` observed-wave counters driving filter decay. */
+        std::uint32_t *admission_wave_counters = nullptr;
         MoEOverlayDeviceControllerGroupRecord *local_group = nullptr;
         /** Physical readiness written by the group-local transport worker. */
         MoEOverlayDeviceControllerTransportRecord *local_transport = nullptr;

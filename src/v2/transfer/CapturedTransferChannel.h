@@ -270,6 +270,8 @@ namespace llaminar2
             swap(device_bytes_, other.device_bytes_); swap(offset_, other.offset_);
             swap(extent_storage_, other.extent_storage_); swap(extent_offset_, other.extent_offset_);
             swap(extent_capture_, other.extent_capture_); swap(source_capture_, other.source_capture_);
+            swap(skip_word_storage_, other.skip_word_storage_); swap(skip_word_offset_, other.skip_word_offset_);
+            swap(skip_word_capture_, other.skip_word_capture_);
             return *this;
         }
         /**
@@ -284,6 +286,8 @@ namespace llaminar2
         [[nodiscard]] CapturedTransferExtentSource extentSource() const noexcept { return native_.extent_source; }
         /** @return Whether this original endpoint carries a capture-frozen source slice descriptor. */
         [[nodiscard]] bool hasSourceSlice() const noexcept { return native_.source_slice != nullptr; }
+        /** @return Whether this small fixed producer carries a device-word skip guard. */
+        [[nodiscard]] bool hasSkipPredicate() const noexcept { return native_.skip_if_device_word_nonzero != nullptr; }
         /** @return Physical device which must execute this endpoint. */
         [[nodiscard]] DeviceId device() const noexcept { return device_; }
         /** @return Producer or consumer, without consulting mutable GPU state. */
@@ -305,5 +309,8 @@ namespace llaminar2
         size_t extent_offset_ = 0; ///< Aligned uint64 within that retained device region.
         std::shared_ptr<const CapturedDeviceStorageLease> extent_capture_; ///< Original tensor allocation borrow; retires before its strong tensor owner.
         std::shared_ptr<const CapturedDeviceStorageLease> source_capture_; ///< Optional sliced Tensor source borrow, distinct from descriptor authority.
+        std::shared_ptr<TensorBase> skip_word_storage_; ///< Optional retained INT32 predicate tensor owner; outlives its capture borrow.
+        size_t skip_word_offset_ = 0; ///< Aligned INT32 offset within that retained predicate tensor.
+        std::shared_ptr<const CapturedDeviceStorageLease> skip_word_capture_; ///< Original predicate allocation borrow; retires before skip_word_storage_.
     };
 }

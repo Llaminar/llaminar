@@ -34,10 +34,15 @@
 #include "../../collective/BackendRouter.h"
 #include "../../execution/compute_stages/stages/TPAllreduceStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
+#include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/compute_stages/stages/LocalPPTransferStage.h"
 #include "../../execution/compute_stages/stages/FusedResidualNormStage.h"
 #include "../../execution/compute_stages/stages/QKNormStage.h"
 #include "../../execution/moe/MoERebalanceController.h"
+#include "../../execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "../../execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "../qwen4exp/Qwen4ExpConfig.h"
+#include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/mtp/MTPSpecDecodeMetadata.h"
 #include "../../execution/mtp/MTPTerminalGatherGeometry.h"
 #include "../../kernels/IHybridKVCache.h"
@@ -933,6 +938,8 @@ namespace llaminar2
             params.local_input = request.local_logits;
             params.full_output = request.full_logits;
             params.mpi_ctx = mpi_ctx_.get();
+            if (request.device.is_cpu() && config_.tp_ctx && config_.tp_ctx->degree() > 1)
+                params.tp_ctx = config_.tp_ctx;
             params.actual_seq_len = request.rows.capacity();
             params.domain = nullptr;
             params.input_buffer_id = request.input_id;
@@ -960,6 +967,11 @@ namespace llaminar2
             params.participant = config_.tp_device_idx;
             params.input_id = request.input_id;
             params.output_id = request.output_id;
+            params.payload_mode = request.compact_shard_argmax
+                ? (request.compact_shard_argmax_top2
+                       ? NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxTop2Quads
+                       : NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs)
+                : NativeVocabularyAllGatherStage::PayloadMode::FullVocabulary;
             params.stage_name = request.stage_name;
             graph.addNode(request.stage_name, std::make_unique<NativeVocabularyAllGatherStage>(params), request.device);
             break;
@@ -1936,6 +1948,13 @@ namespace llaminar2
             .ownership_policy = config_.mtp_verifier_outcome_ownership,
             .participant_full_vocabulary =
                 participant_full_vocabulary,
+            .shard_argmax_participants =
+                (native_gather &&
+                 native_gather->params().payload_mode ==
+                     NativeVocabularyAllGatherStage::PayloadMode::ShardArgmaxPairs &&
+                 native_gather->params().tp_ctx)
+                    ? native_gather->params().tp_ctx->degree()
+                    : 0,
             .stage_name = "mtp_verifier_outcome",
         };
         graph.addNode(
@@ -2375,6 +2394,61 @@ namespace llaminar2
             throw std::runtime_error("QwenStandardGraph layer weight accessor not initialized");
         }
 
+        // Track 9: When ordinary single-request QFN prefill discards all non-terminal
+        // token logits AND blk.48 MTP shifted prefill does not consume Layer-last rows
+        // 0..seq_len-2, trim the terminal layer's HC attention write, FFN/MoE, HC FFN
+        // write, Terminal HC read, and FinalRMSNorm to ONLY the final live token row.
+        // CRITICAL GUARD: never trim when compute_all_position_logits, row-indexed
+        // logits, MTP, or any terminal-hidden consumer is active.
+        const int terminal_layer_idx = config_.n_layers - 1;
+        const bool terminal_layer_m1_rocm_qualified =
+            device.is_rocm() &&
+            input.sequence_lengths_device != nullptr &&
+            config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            config_.moe.routed_expert_plan &&
+            config_.moe.routed_expert_plan->usesGFX906MI50Kernels() &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            config_.flash_next &&
+            config_.flash_next->hasRetainedM1HCFFNSources(terminal_layer_idx) &&
+            qfnRetainedM1HCFFNEnabled(true) &&
+            !config_.qfn_hc_norm_q8_candidate &&
+            !config_.qfn_hc_short_k_read_candidate &&
+            !config_.qfn_hc_down_publish_candidate &&
+            !config_.qfn_hidden_q8_reuse_candidate;
+        const bool terminal_layer_m1_cuda_qualified =
+            device.is_cuda() &&
+            input.sequence_lengths_device != nullptr &&
+            config_.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+            config_.moe.routed_expert_plan &&
+            hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
+            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+            config_.flash_next &&
+            !config_.qfn_hc_norm_q8_candidate &&
+            !config_.qfn_hc_short_k_read_candidate &&
+            !config_.qfn_hc_down_publish_candidate &&
+            !config_.qfn_hidden_q8_reuse_candidate;
+        const bool can_trim_terminal_layer_prefill =
+            terminal_layer_idx >= 0 &&
+            static_cast<bool>(config_.flash_next) &&
+            input.execution_phase == ForwardExecutionPhase::Prefill &&
+            (input.execution_role == ForwardExecutionRole::MainInference ||
+             input.execution_role == ForwardExecutionRole::MTPCondition) &&
+            input.seq_len > 1 &&
+            input.batch_size == 1 &&
+            !config_.compute_all_position_logits &&
+            !config_.compute_row_indexed_logits &&
+            !config_.live_mtp_request_batch_condition &&
+            !config_.mtp.enabled &&
+            !input.shifted_mtp_prefill.has_value() &&
+            !input.mtp_main_terminal_hidden.has_value() &&
+            !input.mtp_main_terminal_logits.has_value() &&
+            !config_.isHybridQ16() &&
+            buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED) != nullptr &&
+            buffers_.layer_buffers.normalized != nullptr &&
+            buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
+            (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
+        bool terminal_layer_trimmed = false;
+
         // Build complete graphs for each layer
         for (int layer = 0; layer < config_.n_layers; ++layer)
         {
@@ -2407,13 +2481,160 @@ namespace llaminar2
             setup_timing.end(3, category_started);
             category_started = setup_timing.begin();
 
+            std::string ffn_boundary = attn_last;
+            bool trimmed_this_layer = false;
+            if (can_trim_terminal_layer_prefill && layer == terminal_layer_idx)
+            {
+                const auto *write_node = graph.getNode(attn_last);
+                const auto *write_stage =
+                    write_node ? dynamic_cast<const Qwen4ExpPrimitiveStage *>(write_node->stage.get()) : nullptr;
+                const auto *write_op =
+                    write_stage ? std::get_if<Qwen4ExpPrimitiveStage::ResidualWrite>(&write_stage->getParams().operation)
+                                : nullptr;
+                if (write_op &&
+                    write_op->residual.tensor && write_op->block.tensor &&
+                    write_op->gateLogits.tensor && write_op->output.tensor &&
+                    write_op->residual.byteOffset == 0 && write_op->block.byteOffset == 0 &&
+                    write_op->gateLogits.byteOffset == 0 && write_op->output.byteOffset == 0)
+                {
+                    const auto saved_write_op = *write_op;
+                    const std::string layer_prefix = "layer" + std::to_string(layer) + "_";
+                    auto *scratch_trunk = buffers_.layer_buffers.get(BufferId::QFN_HC_NORMALIZED);
+                    auto *scratch_attn = buffers_.layer_buffers.normalized;
+                    auto *scratch_gates = buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS);
+                    const int initial_row =
+                        std::max(0, std::min(total_tokens, input.real_seq_len > 0 ? input.real_seq_len : total_tokens) - 1);
+
+                    auto makeLiveRowSelect = [&](TensorBase *src, BufferId src_id,
+                                                 TensorBase *dst, BufferId dst_id,
+                                                 int cols) {
+                        HiddenStateRowSelectStage::Params p;
+                        p.device_id = device;
+                        p.input = src;
+                        p.output = dst;
+                        p.seq_len = total_tokens;
+                        p.d_model = cols;
+                        p.selected_row_idx = initial_row;
+                        p.input_buffer_id = src_id;
+                        p.output_buffer_id = dst_id;
+                        p.selection_policy =
+                            HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
+                        p.request_sequence_length_device = input.sequence_lengths_device;
+                        return ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                    };
+                    auto makeRow0Commit = [&](TensorBase *src, BufferId src_id,
+                                              TensorBase *dst, BufferId dst_id,
+                                              int cols) {
+                        HiddenStateRowSelectStage::Params p;
+                        p.device_id = device;
+                        p.input = src;
+                        p.output = dst;
+                        p.seq_len = 1;
+                        p.d_model = cols;
+                        p.selected_row_idx = 0;
+                        p.input_buffer_id = src_id;
+                        p.output_buffer_id = dst_id;
+                        p.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::FixedDeviceRow;
+                        return ComputeStageFactory::createHiddenStateRowSelect(std::move(p));
+                    };
+
+                    // Replace the 512-row terminal hc_attn_write stage in place (preserving its
+                    // exact node name and upstream edges from attn_allreduce & hc_attn_inject
+                    // so RetainedROCmPrefillQSA still exports hc_attn_inject cleanly).
+                    auto *mutable_write_node = graph.getNode(attn_last);
+                    mutable_write_node->stage =
+                        makeLiveRowSelect(saved_write_op.residual.tensor, saved_write_op.residual.buffer,
+                                          scratch_trunk, BufferId::QFN_HC_NORMALIZED, config_.residualWidth());
+
+                    const std::string hidden_commit = layer_prefix + "trim_hidden_commit";
+                    const std::string attn_stage = layer_prefix + "trim_attn_stage";
+                    const std::string attn_commit = layer_prefix + "trim_attn_commit";
+                    const std::string gates_stage = layer_prefix + "trim_gates_stage";
+                    const std::string gates_commit = layer_prefix + "trim_gates_commit";
+                    const std::string trimmed_write = layer_prefix + "hc_attn_write_trimmed";
+
+                    graph.addNode(hidden_commit,
+                                  makeRow0Commit(scratch_trunk, BufferId::QFN_HC_NORMALIZED,
+                                                 saved_write_op.residual.tensor, saved_write_op.residual.buffer,
+                                                 config_.residualWidth()),
+                                  device);
+                    graph.addDependency(hidden_commit, attn_last);
+
+                    graph.addNode(attn_stage,
+                                  makeLiveRowSelect(saved_write_op.block.tensor, saved_write_op.block.buffer,
+                                                    scratch_attn, BufferId::NORMALIZED, config_.d_model),
+                                  device);
+                    graph.addDependency(attn_stage, hidden_commit);
+
+                    graph.addNode(attn_commit,
+                                  makeRow0Commit(scratch_attn, BufferId::NORMALIZED,
+                                                 saved_write_op.block.tensor, saved_write_op.block.buffer,
+                                                 config_.d_model),
+                                  device);
+                    graph.addDependency(attn_commit, attn_stage);
+
+                    graph.addNode(gates_stage,
+                                  makeLiveRowSelect(saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer,
+                                                    scratch_gates, BufferId::QFN_HC_READ_LOGITS, 4),
+                                  device);
+                    graph.addDependency(gates_stage, attn_commit);
+
+                    graph.addNode(gates_commit,
+                                  makeRow0Commit(scratch_gates, BufferId::QFN_HC_READ_LOGITS,
+                                                 saved_write_op.gateLogits.tensor, saved_write_op.gateLogits.buffer, 4),
+                                  device);
+                    graph.addDependency(gates_commit, gates_stage);
+
+                    graph.addNode(trimmed_write,
+                                  std::make_unique<Qwen4ExpPrimitiveStage>(Qwen4ExpPrimitiveStage::Params{
+                                      .device_id = device,
+                                      .mpi_ctx = mpi_ctx_.get(),
+                                      .rows = Qwen4ExpStageRows{1, std::nullopt},
+                                      .operation = saved_write_op}),
+                                  device);
+                    graph.addDependency(trimmed_write, gates_commit);
+
+                    ffn_boundary = trimmed_write;
+                    trimmed_this_layer = true;
+                    terminal_layer_trimmed = true;
+                }
+            }
+
             // Build FFN graph for this layer
-            ComputeGraph ffn_graph = buildFFNGraph(
-                layer_weights, buffers_.layer_buffers, layer, input.seq_len,
-                input.batch_size, device,
-                input.device_state_publication_stream,
-                input.sequence_lengths_device,
-                static_cast<const int32_t *>(input.position_ids_device));
+            ComputeGraph ffn_graph;
+            if (trimmed_this_layer)
+            {
+                ForwardInput trimmed_input = input;
+                trimmed_input.seq_len = 1;
+                trimmed_input.real_seq_len = 1;
+                trimmed_input.bucket_seq_len = 0;
+                trimmed_input.sequence_lengths = nullptr;
+                trimmed_input.sequence_lengths_device = nullptr;
+                trimmed_input.position_ids = nullptr;
+                trimmed_input.position_ids_device = nullptr;
+                trimmed_input.device_prefill_chunk.reset();
+                trimmed_input.device_request_query.reset();
+                trimmed_input.execution_phase = ForwardExecutionPhase::Decode;
+
+                ForwardInputConstructionScope trimmed_input_scope(*this, trimmed_input);
+                PrefillCollectiveRowsScope trimmed_collective_scope(*this, trimmed_input);
+                ForwardExecutionPhaseScope trimmed_phase_scope(*this, ForwardExecutionPhase::Decode);
+                ffn_graph = buildFFNGraph(
+                    layer_weights, buffers_.layer_buffers, layer, /*seq_len=*/1,
+                    /*batch_size=*/1, device,
+                    input.device_state_publication_stream,
+                    /*sequence_lengths_device=*/nullptr,
+                    /*position_ids_device=*/nullptr);
+            }
+            else
+            {
+                ffn_graph = buildFFNGraph(
+                    layer_weights, buffers_.layer_buffers, layer, input.seq_len,
+                    input.batch_size, device,
+                    input.device_state_publication_stream,
+                    input.sequence_lengths_device,
+                    static_cast<const int32_t *>(input.position_ids_device));
+            }
 
             setup_timing.end(2, category_started);
             category_started = setup_timing.begin();
@@ -2421,11 +2642,11 @@ namespace llaminar2
             // Get the terminal node of FFN sub-graph
             std::string ffn_last = ffn_graph.terminalNode();
             if (ffn_last.empty())
-                ffn_last = attn_last;
+                ffn_last = ffn_boundary;
 
-            // Merge FFN graph, connecting to attention terminal
-            graph.merge(std::move(ffn_graph), attn_last);
-            postLayerComposition(graph, {layer, device, prev_node, attn_last});
+            // Merge FFN graph, connecting to attention terminal (or trimmed 1-row write)
+            graph.merge(std::move(ffn_graph), ffn_boundary);
+            postLayerComposition(graph, {layer, device, prev_node, ffn_boundary});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
@@ -2449,28 +2670,60 @@ namespace llaminar2
                 ? BufferId::RESIDUAL
                 : BufferId::HIDDEN_STATE;
 
-        prev_node = addFinalNormToGraph(
-            graph,
-            final_norm_input,
-            buffers_.layer_buffers.normalized,
-            prev_node,
-            total_tokens,
-            device,
-            final_norm_input_id,
-            input.sequence_lengths_device);
+        if (terminal_layer_trimmed)
+        {
+            ForwardInput trimmed_input = input;
+            trimmed_input.seq_len = 1;
+            trimmed_input.real_seq_len = 1;
+            trimmed_input.bucket_seq_len = 0;
+            trimmed_input.sequence_lengths = nullptr;
+            trimmed_input.sequence_lengths_device = nullptr;
+            trimmed_input.position_ids = nullptr;
+            trimmed_input.position_ids_device = nullptr;
+            trimmed_input.device_prefill_chunk.reset();
+            trimmed_input.device_request_query.reset();
+            trimmed_input.execution_phase = ForwardExecutionPhase::Decode;
+
+            ForwardInputConstructionScope trimmed_input_scope(*this, trimmed_input);
+            PrefillCollectiveRowsScope trimmed_collective_scope(*this, trimmed_input);
+            ForwardExecutionPhaseScope trimmed_phase_scope(*this, ForwardExecutionPhase::Decode);
+            prev_node = addFinalNormToGraph(
+                graph,
+                final_norm_input,
+                buffers_.layer_buffers.normalized,
+                prev_node,
+                /*total_tokens=*/1,
+                device,
+                final_norm_input_id,
+                /*sequence_lengths_device=*/nullptr);
+        }
+        else
+        {
+            prev_node = addFinalNormToGraph(
+                graph,
+                final_norm_input,
+                buffers_.layer_buffers.normalized,
+                prev_node,
+                total_tokens,
+                device,
+                final_norm_input_id,
+                input.sequence_lengths_device);
+        }
 
         std::string lm_head_dependency = prev_node;
-        TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-            graph,
-            prev_node,
-            buffers_.layer_buffers.normalized,
-            total_tokens,
-            input.real_seq_len,
-            input.bucket_seq_len,
-            device,
-            lm_head_dependency,
-            input.sequence_lengths_device,
-            input.seq_len);
+        TensorBase *lm_head_input = terminal_layer_trimmed
+                                        ? buffers_.layer_buffers.normalized
+                                        : maybeAddLMHeadRowSelect(
+                                              graph,
+                                              prev_node,
+                                              buffers_.layer_buffers.normalized,
+                                              total_tokens,
+                                              input.real_seq_len,
+                                              input.bucket_seq_len,
+                                              device,
+                                              lm_head_dependency,
+                                              input.sequence_lengths_device,
+                                              input.seq_len);
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)
@@ -2490,8 +2743,15 @@ namespace llaminar2
         LOG_DEBUG("[QwenGraphBase] LM head in buildFullForwardGraph: use_column_parallel="
                   << use_column_parallel << " lm_head_vocab_size=" << lm_head_vocab_size);
 
-        const LMHeadInputLayout lm_layout =
-            describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
+        const LMHeadInputLayout lm_layout = terminal_layer_trimmed
+            ? LMHeadInputLayout{
+                .seq_len = 1,
+                .input_buffer_id = BufferId::NORMALIZED,
+                .compute_all_positions = false,
+                .use_prefill_replay_row_offset = false,
+                .verifier_rows = std::nullopt,
+              }
+            : describeLMHeadInputLayout(config_, buffers_.layer_buffers, lm_head_input, total_tokens,
                 projectionVerifierRows(device, input.seq_len, input.batch_size, input.sequence_lengths_device));
 
         LMHeadStage::Params lm_params;
@@ -2524,24 +2784,148 @@ namespace llaminar2
                 device,
                 lm_layout);
 
-        graph.addNode("lm_head",
-                      ComputeStageFactory::createLMHead(lm_params),
-                      device);
-        graph.addDependency("lm_head", lm_head_dependency);
+        // Phase 5: Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier or ordinary M=1
+        const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
+        const auto lm_gather_rows = lm_layout.compute_all_positions
+            ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
+            : DeviceRowRange::fullyActive(1);
+        const bool use_verifier_shard_argmax =
+            device.is_gpu() &&
+            lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+            config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&
+            config_.mtp_verifier_outcome_graph_binding.validForGreedy() &&
+            lm_layout.compute_all_positions &&
+            lm_layout.seq_len == config_.row_indexed_logits_row_count &&
+            !input.mtp_main_terminal_logits &&
+            input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+        const bool use_ordinary_shard_argmax =
+            device.is_gpu() &&
+            lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+            input.ordinary_compact_shard_argmax &&
+            input.ordinary_compact_shard_argmax->valid() &&
+            lm_layout.seq_len == 1 &&
+            !input.mtp_main_terminal_logits &&
+            input.execution_role == ForwardExecutionRole::MainInference;
+        if (input.ordinary_compact_shard_argmax && input.ordinary_compact_shard_argmax->valid() &&
+            !use_ordinary_shard_argmax)
+        {
+            throw std::logic_error(
+                "Ordinary compact shard-argmax requested but graph terminal layout is ineligible");
+        }
+        lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
+        const bool use_fused_ordinary_lm_head_argmax =
+            use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
+        if (use_fused_ordinary_lm_head_argmax)
+        {
+            const auto &binding = *input.ordinary_compact_shard_argmax;
+            lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+                .pairs_output = buffers_.logits,
+                .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                .argmax_partial_values_device = binding.argmax_partial_values_device,
+                .argmax_partial_indices_device = binding.argmax_partial_indices_device,
+                .argmax_partial_capacity = binding.argmax_partial_capacity,
+                .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+            };
+        }
+
+        const bool use_ordinary_shadow_screen =
+            use_fused_ordinary_lm_head_argmax &&
+            (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+            config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+            LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+                config_.lm_head_shadow_screen_policy,
+                prepared_weight_store_,
+                lm_params.prepared_ref,
+                lm_params.serial_equivalent_partition_width,
+                lm_params.bias_tensor);
+        if (use_ordinary_shadow_screen)
+        {
+            auto screen_params = lm_params;
+            screen_params.fused_shard_local_argmax->shadow_phase =
+                LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+            graph.addNode("lm_head_shadow_screen",
+                          ComputeStageFactory::createLMHead(screen_params),
+                          device);
+            graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
+            const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                .collective = lm_terminal_collective,
+                .local_logits = buffers_.logits_local,
+                .full_logits = buffers_.logits,
+                .rows = lm_gather_rows,
+                .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                .device = device,
+                .stage_name = "lm_head_shadow_seed_allgather",
+                .compact_shard_argmax = true,
+            });
+            lm_params.fused_shard_local_argmax->shadow_phase =
+                LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+            lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
+            lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
+                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+            graph.addNode("lm_head",
+                          ComputeStageFactory::createLMHead(lm_params),
+                          device);
+            graph.addDependency("lm_head", seed_gathered);
+        }
+        else
+        {
+            graph.addNode("lm_head",
+                          ComputeStageFactory::createLMHead(lm_params),
+                          device);
+            graph.addDependency("lm_head", lm_head_dependency);
+        }
         prev_node = "lm_head";
 
-        // Phase 5: AllGather stage for column-parallel LM head
+        const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
+        if (use_shard_argmax && !use_fused_ordinary_lm_head_argmax)
+        {
+            const std::string shard_stage_name = "lm_head_shard_argmax";
+            ShardLocalArgmaxStage::Params shard_params;
+            shard_params.device_id = device;
+            shard_params.local_logits = buffers_.logits_local;
+            shard_params.pairs_output = buffers_.logits;
+            shard_params.rows = lm_gather_rows;
+            shard_params.local_vocabulary = config_.vocab_local;
+            shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+            if (use_verifier_shard_argmax)
+            {
+                const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+                shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+                shard_params.penalty_policy_device = binding.penalty_policy_device;
+                shard_params.active_rows_device = binding.active_verifier_row_count_device;
+                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            }
+            else
+            {
+                const auto &binding = *input.ordinary_compact_shard_argmax;
+                shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+            }
+            shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
+            shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
+            shard_params.stage_name = shard_stage_name;
+            graph.addNode(shard_stage_name,
+                          std::make_unique<ShardLocalArgmaxStage>(std::move(shard_params)),
+                          device);
+            graph.addDependency(shard_stage_name, prev_node);
+            prev_node = shard_stage_name;
+        }
         prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-            .collective = terminalLogitsCollective(use_column_parallel),
+            .collective = lm_terminal_collective,
             .local_logits = buffers_.logits_local,
             .full_logits = buffers_.logits,
-            .rows = lm_layout.compute_all_positions
-                ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
-                : DeviceRowRange::fullyActive(1),
+            .rows = lm_gather_rows,
             .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
             .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
             .device = device,
             .stage_name = "lm_head_allgather",
+            .compact_shard_argmax = use_shard_argmax,
         });
 
         prev_node = addMTPVerifierOutcomeToGraph(
@@ -2563,6 +2947,7 @@ namespace llaminar2
             device);
         prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
             device, use_column_parallel, lm_layout.compute_all_positions);
+        postForwardGraphComposition(graph, input, device, 0, config_.n_layers);
         sealInferenceTransactionGraph(graph, prev_node);
 
         // Preserve original graph semantic output for immediate scalar/batch sampling.
@@ -2874,24 +3259,148 @@ namespace llaminar2
                     device,
                     lm_layout);
 
-            graph.addNode("lm_head",
-                          ComputeStageFactory::createLMHead(lm_params),
-                          device);
-            graph.addDependency("lm_head", lm_head_dependency);
+            // Compact shard-local argmax + 8B/row AllGather for greedy MTP verifier or ordinary M=1
+            const auto lm_terminal_collective = terminalLogitsCollective(use_column_parallel);
+            const auto lm_gather_rows = lm_layout.compute_all_positions
+                ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
+                : DeviceRowRange::fullyActive(1);
+            const bool use_verifier_shard_argmax =
+                device.is_gpu() &&
+                lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+                config_.mtp_verifier_outcome_graph_mode == MTPVerifierOutcomeGraphMode::Greedy &&
+                config_.mtp_verifier_outcome_ownership == MTPVerifierOutcomeOwnershipPolicy::ParticipantLocal &&
+                config_.mtp_verifier_outcome_graph_binding.validForGreedy() &&
+                lm_layout.compute_all_positions &&
+                lm_layout.seq_len == config_.row_indexed_logits_row_count &&
+                !input.mtp_main_terminal_logits &&
+                input.execution_role == ForwardExecutionRole::GroupedMTPVerifier;
+            const bool use_ordinary_shard_argmax =
+                device.is_gpu() &&
+                lm_terminal_collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
+                input.ordinary_compact_shard_argmax &&
+                input.ordinary_compact_shard_argmax->valid() &&
+                lm_layout.seq_len == 1 &&
+                !input.mtp_main_terminal_logits &&
+                input.execution_role == ForwardExecutionRole::MainInference;
+            if (input.ordinary_compact_shard_argmax && input.ordinary_compact_shard_argmax->valid() &&
+                !use_ordinary_shard_argmax)
+            {
+                throw std::logic_error(
+                    "Ordinary compact shard-argmax requested but partial graph terminal layout is ineligible");
+            }
+            lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
+            const bool use_fused_ordinary_lm_head_argmax =
+                use_ordinary_shard_argmax && !lm_layout.compute_all_positions;
+            if (use_fused_ordinary_lm_head_argmax)
+            {
+                const auto &binding = *input.ordinary_compact_shard_argmax;
+                lm_params.fused_shard_local_argmax = LMHeadStage::FusedShardLocalArgmax{
+                    .pairs_output = buffers_.logits,
+                    .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                    .argmax_partial_values_device = binding.argmax_partial_values_device,
+                    .argmax_partial_indices_device = binding.argmax_partial_indices_device,
+                    .argmax_partial_capacity = binding.argmax_partial_capacity,
+                    .pairs_output_buffer_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                };
+            }
+
+            const bool use_ordinary_shadow_screen =
+                use_fused_ordinary_lm_head_argmax &&
+                (!lm_layout.verifier_rows.has_value() || !lm_layout.verifier_rows->countOwner()) &&
+                config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+                LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+                    config_.lm_head_shadow_screen_policy,
+                    prepared_weight_store_,
+                    lm_params.prepared_ref,
+                    lm_params.serial_equivalent_partition_width,
+                    lm_params.bias_tensor);
+            if (use_ordinary_shadow_screen)
+            {
+                auto screen_params = lm_params;
+                screen_params.fused_shard_local_argmax->shadow_phase =
+                    LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+                graph.addNode("lm_head_shadow_screen",
+                              ComputeStageFactory::createLMHead(screen_params),
+                              device);
+                graph.addDependency("lm_head_shadow_screen", lm_head_dependency);
+                const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(graph, "lm_head_shadow_screen", {
+                    .collective = lm_terminal_collective,
+                    .local_logits = buffers_.logits_local,
+                    .full_logits = buffers_.logits,
+                    .rows = lm_gather_rows,
+                    .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
+                    .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
+                    .device = device,
+                    .stage_name = "lm_head_shadow_seed_allgather",
+                    .compact_shard_argmax = true,
+                });
+                lm_params.fused_shard_local_argmax->shadow_phase =
+                    LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+                lm_params.fused_shard_local_argmax->shadow_seed_participants = config_.tp_ctx->degree();
+                lm_params.fused_shard_local_argmax->shadow_gather_offset_floats = static_cast<int>(
+                    NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(lm_gather_rows.capacity()));
+                graph.addNode("lm_head",
+                              ComputeStageFactory::createLMHead(lm_params),
+                              device);
+                graph.addDependency("lm_head", seed_gathered);
+            }
+            else
+            {
+                graph.addNode("lm_head",
+                              ComputeStageFactory::createLMHead(lm_params),
+                              device);
+                graph.addDependency("lm_head", lm_head_dependency);
+            }
             prev_node = "lm_head";
 
-            // AllGather stage for column-parallel LM head
+            const bool use_shard_argmax = use_verifier_shard_argmax || use_ordinary_shard_argmax;
+            if (use_shard_argmax && !use_fused_ordinary_lm_head_argmax)
+            {
+                const std::string shard_stage_name = "lm_head_shard_argmax";
+                ShardLocalArgmaxStage::Params shard_params;
+                shard_params.device_id = device;
+                shard_params.local_logits = buffers_.logits_local;
+                shard_params.pairs_output = buffers_.logits;
+                shard_params.rows = lm_gather_rows;
+                shard_params.local_vocabulary = config_.vocab_local;
+                shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+                if (use_verifier_shard_argmax)
+                {
+                    const auto &binding = config_.mtp_verifier_outcome_graph_binding;
+                    shard_params.verifier_input_tokens_device = binding.verifier_input_tokens_device;
+                    shard_params.generated_token_counts_device = binding.generated_token_counts_device;
+                    shard_params.penalty_policy_device = binding.penalty_policy_device;
+                    shard_params.active_rows_device = binding.active_verifier_row_count_device;
+                    shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                    shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                    shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                }
+                else
+                {
+                    const auto &binding = *input.ordinary_compact_shard_argmax;
+                    shard_params.argmax_partial_values_device = binding.argmax_partial_values_device;
+                    shard_params.argmax_partial_indices_device = binding.argmax_partial_indices_device;
+                    shard_params.argmax_partial_capacity = binding.argmax_partial_capacity;
+                }
+                shard_params.input_id = logitsBufferId(true, lm_layout.compute_all_positions);
+                shard_params.output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions);
+                shard_params.stage_name = shard_stage_name;
+                graph.addNode(shard_stage_name,
+                              std::make_unique<ShardLocalArgmaxStage>(std::move(shard_params)),
+                              device);
+                graph.addDependency(shard_stage_name, prev_node);
+                prev_node = shard_stage_name;
+            }
             prev_node = addTerminalLogitsCollectiveToGraph(graph, prev_node, {
-                .collective = terminalLogitsCollective(use_column_parallel),
+                .collective = lm_terminal_collective,
                 .local_logits = buffers_.logits_local,
                 .full_logits = buffers_.logits,
-                .rows = lm_layout.compute_all_positions
-                    ? lm_layout.verifier_rows.value_or(DeviceRowRange::fullyActive(lm_layout.seq_len))
-                    : DeviceRowRange::fullyActive(1),
+                .rows = lm_gather_rows,
                 .input_id = logitsBufferId(true, lm_layout.compute_all_positions),
                 .output_id = gatheredLogitsBufferId(lm_layout.compute_all_positions),
                 .device = device,
                 .stage_name = "lm_head_allgather",
+                .compact_shard_argmax = use_shard_argmax,
             });
 
             prev_node = addMTPVerifierOutcomeToGraph(
@@ -2901,12 +3410,29 @@ namespace llaminar2
                 lm_layout.seq_len,
                 device);
 
+            prev_node = maybeAddShiftedMTPPrefillTransaction(
+                graph,
+                input,
+                prev_node,
+                device);
+            prev_node = maybeAddMTPMainTerminalHiddenPublication(
+                graph,
+                input,
+                prev_node,
+                device);
             prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
                 device, use_column_parallel, lm_layout.compute_all_positions);
             output.logits = graphLMHeadOutput(use_column_parallel);
         }
         else
         {
+            if (input.shifted_mtp_prefill.has_value() ||
+                input.mtp_main_terminal_hidden.has_value() ||
+                input.mtp_main_terminal_logits.has_value())
+            {
+                throw std::invalid_argument(
+                    "Non-terminal PP stage cannot bind shifted MTP prefill or terminal MTP publication");
+            }
             // Non-final PP stage: output hidden states directly
             // The residual buffer contains the hidden states after the last layer
             output.hidden = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
@@ -2918,6 +3444,11 @@ namespace llaminar2
         LOG_DEBUG("[QwenGraphBase] Built partial forward graph with "
                   << graph.size() << " nodes for layers [" << first_layer << ", " << last_layer << ")");
 
+        postForwardGraphComposition(graph, input, device, first_layer, last_layer);
+        if (has_lm_head)
+        {
+            sealInferenceTransactionGraph(graph, prev_node);
+        }
         invocation_prefix->requireConsumed();
         return graph;
     }
@@ -3284,6 +3815,7 @@ namespace llaminar2
                         config_,
                         stage_device,
                         lm_layout);
+                lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
 
                 graph.addNode("lm_head",
                               ComputeStageFactory::createLMHead(lm_params),
@@ -3305,12 +3837,39 @@ namespace llaminar2
                     .stage_name = "lm_head_allgather",
                 });
 
+                prev_node = addMTPVerifierOutcomeToGraph(
+                    graph,
+                    prev_node,
+                    graphLMHeadOutput(use_column_parallel),
+                    lm_layout.seq_len,
+                    stage_device);
+
+                prev_node = maybeAddShiftedMTPPrefillTransaction(
+                    graph,
+                    input,
+                    prev_node,
+                    stage_device);
+                prev_node = maybeAddMTPMainTerminalHiddenPublication(
+                    graph,
+                    input,
+                    prev_node,
+                    stage_device);
                 prev_node = maybeAddMTPMainTerminalLogitsPublication(graph, input, prev_node,
                     stage_device, use_column_parallel, lm_layout.compute_all_positions);
                 output.logits = graphLMHeadOutput(use_column_parallel);
+                sealInferenceTransactionGraph(graph, prev_node);
 
                 LOG_DEBUG("[QwenGraphBase] Added LM head stage on device " << stage_device.to_string());
             }
+        }
+
+        if (!output.logits &&
+            (input.shifted_mtp_prefill.has_value() ||
+             input.mtp_main_terminal_hidden.has_value() ||
+             input.mtp_main_terminal_logits.has_value()))
+        {
+            throw std::invalid_argument(
+                "Unified pipeline graph without a terminal LM-head stage cannot bind shifted MTP prefill or terminal MTP publication");
         }
 
         LOG_DEBUG("[QwenGraphBase] Built unified pipeline graph with " << graph.size()
@@ -3697,6 +4256,7 @@ namespace llaminar2
                 config_,
                 device,
                 lm_layout);
+        lm_params.lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy;
 
         graph.addNode("lm_head",
                       ComputeStageFactory::createLMHead(lm_params),
@@ -3870,6 +4430,8 @@ namespace llaminar2
                     force_decode_equivalent_ffn_verifier_prefill,
                 .verifier_row_range = projectionVerifierRows(
                     device, seq_len, batch_size, sequence_lengths_device),
+                .prefill_live_rows = (!force_decode_equivalent_ffn_verifier_prefill && total_tokens > 1)
+                    ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                 .prepared_ref = preparedRefForGraphWeight(down_proj_binding, device),
                 .prepared_store = prepared_weight_store_};
 
@@ -3891,7 +4453,7 @@ namespace llaminar2
                 graph.addDependency(prefix + "down_proj", prefix + "gate_up_proj");
             }
 
-            bool down_is_row_sharded = isRowParallelSharded(layer.down_proj);
+            bool down_is_row_sharded = isRowParallelSharded(layer.down_proj, down_proj_binding);
             bool needs_allreduce = (down_is_row_sharded || config_.ffn_column_parallel);
 
             if (needs_allreduce && needsTPAllreduce() && denseTPAllreduceEnabledForCurrentGraph())
@@ -3938,7 +4500,7 @@ namespace llaminar2
 
             if (has_down_proj)
             {
-                bool down_is_row_sharded = isRowParallelSharded(layer.down_proj);
+                bool down_is_row_sharded = isRowParallelSharded(layer.down_proj, down_proj_binding);
                 bool needs_allreduce = (down_is_row_sharded || config_.ffn_column_parallel);
 
                 if (needs_allreduce && needsTPAllreduce() && denseTPAllreduceEnabledForCurrentGraph())
@@ -4915,7 +5477,7 @@ namespace llaminar2
         int first_seq_idx,
         const Qwen4ExpPredictorProjectionLayout *predictor_layout)
     {
-        if (predictor_layout && (!kv_cache || kv_cache->n_kv_heads()!=predictor_layout->kvHeads() ||
+        if (predictor_layout && (!kv_cache || kv_cache->local_n_kv_heads()!=predictor_layout->kvHeads() ||
             kv_cache->kv_head_start()!=predictor_layout->kvHeadStart() || device!=predictor_layout->device()))
             throw std::invalid_argument("Predictor append must preserve its authenticated native cache projection/head/device layout");
         int total_tokens = batch_size * seq_len;
@@ -5175,7 +5737,7 @@ namespace llaminar2
             .kvHeadStart=kv_cache ? kv_cache->kv_head_start() : 0,
             .keyPolicy=execution_policy.key_cache,
             .projectionInputReady=prefix+"attn_norm",.preparedQueryReady=rope_dependency,
-            .nativeCacheReady={}};
+            .nativeCacheReady={},.kvRotation=config_.kv_rotation};
         consumer.requireLayerIdentity();
         const auto model_preparation=addModelAttentionPreparation(graph,consumer);
         auto append_dependencies=cache_source_dependencies;
@@ -5427,6 +5989,8 @@ namespace llaminar2
                           .c_buffer_id = buffers.idFor(BufferId::ATTN_PROJ),
                           .force_decode_equivalent_verifier_prefill = force_decode_equivalent_wo_verifier_prefill,
                           .verifier_row_range = verifier_rows,
+                          .prefill_live_rows = (!verifier_rows && !force_decode_equivalent_wo_verifier_prefill && total_tokens > 1)
+                              ? prefillCollectiveRows(device, total_tokens) : std::nullopt,
                           .prepared_ref = preparedRefForGraphWeight(wo_binding, device),
                           .prepared_store = prepared_weight_store_,
                           .quantized_operand_precision = activation_precision,
@@ -5441,6 +6005,7 @@ namespace llaminar2
         const std::string &prefix,
         ActivationBuffers &buffers,
         TensorBase *wo_weight,
+        const WeightBinding *wo_binding,
         int total_tokens,
         int layer_idx,
         DeviceId device,
@@ -5450,7 +6015,7 @@ namespace llaminar2
         std::optional<DeviceRowRange> predictor_rows)
     {
         if (!wo_weight ||
-            !isRowParallelSharded(wo_weight) ||
+            !isRowParallelSharded(wo_weight, wo_binding) ||
             !needsTPAllreduce() ||
             !(predictor_layout ? predictor_layout->attentionNeedsReduction()
                                : attentionTPAllreduceEnabledForCurrentGraph()))

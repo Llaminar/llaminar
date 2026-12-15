@@ -1514,7 +1514,7 @@ namespace
                     default_kernel_->compute_tensor(&query, &keys, &values, &output,
                         1, current_query_rows_, kv_capacity_, geometry_.n_heads,
                         geometry_.n_kv_heads, geometry_.head_dim, true, -1, nullptr, nullptr,
-                        nullptr, 0, geometry_.head_start, geometry_.n_heads, geometry_.n_kv_heads,
+                        nullptr, device_, geometry_.head_start, geometry_.n_heads, geometry_.n_kv_heads,
                         geometry_.replicated_gqa_n_rep, automatic);
         }
 

@@ -1250,6 +1250,72 @@ namespace llaminar2::test
         EXPECT_EQ(second_target->completeCount(), 1u);
     }
 
+    /** @test Local-only MTP draft sidecars skip remote follower tickets and reject stray MTPDraft entries. */
+    TEST(Test__MoEOverlayInferenceTransaction,
+         LocalOnlyMTPDraftSkipsRemoteFollowerTicketsAndRejectsStrayDraft)
+    {
+        auto target = std::make_shared<RecordingPublisher>(2);
+        auto coordinator =
+            std::make_shared<MoEOverlayInferenceTransactionCoordinator>(
+                MoEOverlayInferenceTransactionCoordinator::Config{
+                    .publishers = {target},
+                    .graph_plan = coordinatorGraphPlan(2, {2}),
+                    .continuation_participant_count = 2,
+                    .ticket_authority_participant_index = 0,
+                    .participant_completion_boundaries = {
+                        MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                        MoEOverlayInferenceCompletionBoundaryKind::HostSynchronous,
+                    },
+                    .max_transactions_per_command = 4,
+                    .max_mtp_draft_depth = 3,
+                });
+        EXPECT_TRUE(coordinator->mtpDraftRequiresRemoteFollower());
+        std::string error;
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(false, &error)) << error;
+        ASSERT_TRUE(coordinator->bindMTPDraftRemoteParticipation(false, &error)) << error;
+        EXPECT_FALSE(coordinator->mtpDraftRequiresRemoteFollower());
+        EXPECT_FALSE(coordinator->bindMTPDraftRemoteParticipation(true, &error));
+
+        ASSERT_TRUE(coordinator->beginRootCommand(0, command()));
+        EXPECT_FALSE(coordinator->bindMTPDraftRemoteParticipation(false, &error));
+        ASSERT_TRUE(coordinator->beginGraphSequence(3));
+
+        const MoEOverlayInferenceExecutionDescriptor verifier{
+            .graph_role = MoEOverlayInferenceGraphRole::MTPGroupedVerifier,
+            .placement_epoch = 41,
+            .request_count = 1,
+            .logical_rows_per_request = 4,
+            .physical_rows_per_request = 4,
+            .draft_depth = 3,
+        };
+        auto first = coordinator->beginParticipantGraph(verifier, 0);
+        auto second = coordinator->beginParticipantGraph(verifier, 1);
+        ASSERT_TRUE(first.ok) << first.error;
+        ASSERT_TRUE(second.ok) << second.error;
+        EXPECT_EQ(first.sequence_graph_ordinal, 0);
+        EXPECT_EQ(first.sequence_graph_count, 1);
+        EXPECT_TRUE(first.beginsSequence());
+        EXPECT_TRUE(first.endsSequence());
+        ASSERT_TRUE(coordinator->armParticipantGraph(first));
+        EXPECT_EQ(target->publishCount(), 1u)
+            << "Only the grouped verifier publishes a remote follower ticket when MTPDraft is 100% local";
+        ASSERT_TRUE(coordinator->finishParticipantGraph(first, true));
+        ASSERT_TRUE(coordinator->finishParticipantGraph(second, true));
+        ASSERT_TRUE(coordinator->retireCompletedGraphSequence(&error)) << error;
+
+        // A stray MTPDraft entry must be fatally rejected when local-only binding is active.
+        ASSERT_TRUE(coordinator->beginGraphSequence(3));
+        const MoEOverlayInferenceExecutionDescriptor stray_draft{
+            .graph_role = MoEOverlayInferenceGraphRole::MTPDraft,
+            .placement_epoch = 41,
+            .request_count = 1,
+            .logical_rows_per_request = 1,
+            .physical_rows_per_request = 1,
+        };
+        auto rejected = coordinator->beginParticipantGraph(stray_draft, 0);
+        EXPECT_FALSE(rejected.ok);
+    }
+
     TEST(Test__MoEOverlayInferenceTransaction,
          RankCoordinatorPublishesOnceAcrossSymmetricParticipantsAndTargets)
     {

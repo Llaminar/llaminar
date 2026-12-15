@@ -445,7 +445,8 @@ namespace llaminar2
                 const IMPIContext *mpi_ctx = nullptr,
                 int device_idx = -1,
                 int head_start = 0,
-                int gqa_n_rep = 0) override;
+                int gqa_n_rep = 0,
+                const attention::AttentionExecutionPolicy &execution_policy = {}) override;
 
             // =========================================================================
             // IWorkspaceConsumer Interface

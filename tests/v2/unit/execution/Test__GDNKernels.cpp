@@ -22,6 +22,7 @@
 #include "../../utils/CPUPreparedStoreTestAdmission.h"
 
 #include "../../fixtures/CPUGDNStateTestUtils.h"
+#include "kernels/gdn/GDNPlanarRecurrence.h"
 #include <gtest/gtest.h>
 #include "transfer/TransferEngine.h"
 #include <gmock/gmock.h>
@@ -794,8 +795,9 @@ TEST(Test__GDNKernels, Recurrence_WorkspaceRequirementSharesMergedQKVScratch)
     const auto *scratch = reqs.find(GDNRecurrenceStage::WS_DEINTERLEAVE_SCRATCH);
     ASSERT_NE(scratch, nullptr);
     const size_t row_floats = static_cast<size_t>(32) * static_cast<size_t>((2 * 128) + 128);
+    const size_t wy_floats = gdn::gdnWYPrefillWorkspaceFloats(1536, 32, 128, 128);
     EXPECT_EQ(scratch->size_bytes,
-              static_cast<size_t>(1536) * row_floats * sizeof(float));
+              (static_cast<size_t>(1536) * row_floats + wy_floats) * sizeof(float));
     EXPECT_TRUE(scratch->required);
 }
 

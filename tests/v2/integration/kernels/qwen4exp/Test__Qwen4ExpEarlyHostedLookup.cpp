@@ -122,18 +122,18 @@ void proveEarlyHostedLookup(DeviceId device)
     auto &worker=*session->permit(device).worker();
     auto cpu = llaminar::v2::kernels::KernelFactory::createQwen4Exp(DeviceId::cpu());
     worker.submitAndWait([&] {
-        constexpr int capacity = 17, hidden = Source::width;
-        constexpr std::size_t maxIds = capacity * 16;
+        constexpr int hidden = Source::width;
+        constexpr std::array<int, 3> capacities{17, 4, 1};
+        constexpr std::size_t largestMaxIds = 17 * 16;
         constexpr float poison = -12345.f;
         constexpr auto idPoison = std::bit_cast<std::int64_t>(std::uint64_t{0xa5a5a5a5a5a5a5a5});
-        const std::array<int, 10> liveSequence{capacity, 1, 0, 15, 2, capacity, 0, 3, 16, 1};
         Source source;
         const auto host=session->resource(DeviceId::cpu());
         const auto gpu=session->resource(device);
         const auto io=RetainedHostServiceProgram::original(RetainedHostServiceRole::ImmutableLookupIO);
         const auto caseBudget=[&](ImmutableRowStorage tier) {
             const auto policy=ImmutableRowTableStoragePolicy::forStorage(tier,4096,2);
-            const auto layout = ImmutableLookupLayout::create(maxIds, Source::rowBytes);
+            const auto layout = ImmutableLookupLayout::create(largestMaxIds, Source::rowBytes);
 
 
             PhysicalMemoryPlanBuilder plan;
@@ -143,21 +143,29 @@ void proveEarlyHostedLookup(DeviceId device)
             return plan.build();
         };
         const std::array cases{caseBudget(ImmutableRowStorage::RAM),caseBudget(ImmutableRowStorage::MemoryMapped)};
+        const std::size_t totalCases = capacities.size() * cases.size();
         PhysicalMemoryPlanBuilder joint;
         joint.addMutuallyExclusive(cases);
         // Each boundary instance retains its own certified native backing;
         // serialized CPU table/channel storage alone shares the envelope.
         const auto ordering=NativeOrderingEventGroup::bom(NativeOrderingEventProgram::lookupSubmissionRetirement(),host,gpu);
-        for(std::size_t i=0;i<cases.size();++i)
+        for(std::size_t i=0;i<totalCases;++i)
             for(const auto& bom:ordering.resources())joint.add(bom);
         const auto ioBOM=io.bom(host);
         for(const auto& row:ioBOM.resources())joint.add(row.resource(),PhysicalMemoryOwner::RetainedHostServiceStorage,row.bytes(PhysicalMemoryOwner::RetainedHostServiceStorage));
-        for(std::size_t i=0;i<cases.size();++i)for(const auto& row:ioBOM.resources())joint.add(row.resource(),PhysicalMemoryOwner::RetainedHostServiceRuntime,row.bytes(PhysicalMemoryOwner::RetainedHostServiceRuntime));
+        for(std::size_t i=0;i<totalCases;++i)for(const auto& row:ioBOM.resources())joint.add(row.resource(),PhysicalMemoryOwner::RetainedHostServiceRuntime,row.bytes(PhysicalMemoryOwner::RetainedHostServiceRuntime));
         session->admit(joint.build());
         const auto memory=session->memory();
         std::uint64_t ioOrdinal=0;
-        for (const auto tier : {ImmutableRowStorage::RAM, ImmutableRowStorage::MemoryMapped}) {
-            SCOPED_TRACE(::testing::Message() << device.toString() << " tier=" << static_cast<int>(tier));
+        for (const int capacity : capacities) {
+            const std::size_t maxIds = static_cast<std::size_t>(capacity) * 16;
+            const std::array<int, 10> liveSequence = (capacity == 17)
+                ? std::array<int, 10>{17, 1, 0, 15, 2, 17, 0, 3, 16, 1}
+                : std::array<int, 10>{capacity, 1, 0, std::min(capacity, 3), std::min(capacity, 2),
+                                      capacity, 0, 1, std::min(capacity, 2), capacity};
+            for (const auto tier : {ImmutableRowStorage::RAM, ImmutableRowStorage::MemoryMapped}) {
+                SCOPED_TRACE(::testing::Message() << device.toString() << " capacity=" << capacity
+                    << " tier=" << static_cast<int>(tier));
             const auto layout=ImmutableLookupLayout::create(maxIds,Source::rowBytes);
             const auto policy=ImmutableRowTableStoragePolicy::forStorage(tier,4096,2);
             {
@@ -177,7 +185,7 @@ void proveEarlyHostedLookup(DeviceId device)
             };
             const auto floating = [&](BufferId role, std::size_t width) {
                 return arena.createPersistentTensor<FP32Tensor>(role,
-                    std::vector<std::size_t>{capacity, width});
+                    std::vector<std::size_t>{static_cast<std::size_t>(capacity), width});
             };
             auto *tokens = integer(BufferId::REQUEST_TOKEN_IDS, capacity);
             auto *prior = integer(BufferId::QFN_PLE_PRIOR_TOKEN_HISTORY, 2);
@@ -354,6 +362,7 @@ void proveEarlyHostedLookup(DeviceId device)
                 PhysicalMemoryMaterializationKind::NewAllocation), 0u);
             EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ImmutableTableStorage,
                 PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+            }
         }
     });
     session->requirePayloadRetired();
@@ -363,10 +372,10 @@ void proveEarlyHostedLookup(DeviceId device)
 } // namespace
 
 #ifdef HAVE_CUDA
-/** @test CUDA retains exact current lookups across RAM/mmap and changing request epochs. */
+/** @test CUDA retains exact current lookups across RAM/mmap, fused/multi-CTA envelopes, and changing request epochs. */
 TEST(Qwen4ExpEarlyHostedLookup, CUDAReplay) { proveEarlyHostedLookup(DeviceId::cuda(0)); }
 #endif
 #ifdef HAVE_ROCM
-/** @test HIP retains exact current lookups across RAM/mmap and changing request epochs. */
+/** @test HIP retains exact current lookups across RAM/mmap, fused/multi-CTA envelopes, and changing request epochs. */
 TEST(Qwen4ExpEarlyHostedLookup, ROCmReplay) { proveEarlyHostedLookup(DeviceId::rocm(0)); }
 #endif

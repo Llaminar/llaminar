@@ -60,10 +60,16 @@ TEST(CPUExpertShardAccounting, OriginalFormatsSlicesAndSocketIdentity){
  }
  for(const auto& registered:test::quantizedVerifierFormats()){
   const auto source_format=ExpertWeightFormat::nativeQuantised({registered.source_codebook_id,registered.source_is_superblock,true});
+  const auto* native_info=native_quantised_formats::forSourceIdentity(registered.source_codebook_id,registered.source_is_superblock);
+  ASSERT_NE(native_info,nullptr);
+  const auto cut_unit=static_cast<int>(nativeQuantisedPreparedCutElements(*native_info));
   const auto native_layout=NativeEmbeddingLayout::forSource(registered.tensor_type,1,768);
   const auto block=static_cast<int>(native_layout.block_elements);
+  const int total_units=(3*block)/cut_unit;
+  const int first_width=((total_units+1)/2)*cut_unit;
+  const int second_width=(total_units/2)*cut_unit;
   const auto cuts=MoEExpertShardCohort::balancedIntervals(cpuShardSource(source_format,3,3*block),2);
-  EXPECT_EQ(cuts,(std::vector<MoEExpertShardCohort::Interval>{{0,2*block},{2*block,block}}));
+  EXPECT_EQ(cuts,(std::vector<MoEExpertShardCohort::Interval>{{0,first_width},{first_width,second_width}}));
  }
  const auto native=cpuShardSource(ExpertWeightFormat::nativeQuantised({native_quantised_formats::Q4_K.codebook_id,true,true}));
  EXPECT_THROW(MoEExpertShardCohort::checked(native,6,cpuShardMembers(),{{0,128},{128,384}}),std::invalid_argument);

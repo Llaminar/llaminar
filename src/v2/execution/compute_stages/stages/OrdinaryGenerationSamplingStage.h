@@ -75,6 +75,7 @@ public:
         Workspace workspace;
         sampling_math::OrdinaryGenerationPublication publication;
         const MTPGreedyPenaltyPolicy *penalties = nullptr; ///< Optional shared request policy; null explicitly admits no penalty transform.
+        int compact_shard_argmax_tp_size = 0; ///< When >0 (greedy penalty-free TP decode), `logits` holds gathered `[tp_size, 1, 2]` `(val, id)` pairs.
         /** @return Complete pointer, geometry and sampling-law identity. */
         bool operator==(const Params &) const = default;
     };

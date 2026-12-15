@@ -48,6 +48,7 @@ copy of one source loop) does not multiply again. Geometries: 64 columns; K in {
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import itertools
 import math
@@ -442,17 +443,32 @@ def prove_assignment(program: str, loops: list[dict], result: dict[int, dict], c
                          f"have no machine loop")
 
 
+_TRIP_GLOBALS = {"__builtins__": {}, "ceil": math.ceil}
+
+
+@functools.lru_cache(maxsize=4096)
+def _eval_trip(expression: str, columns: int, k: int, partitions: int, strips: int,
+               rows: int, policy: int, encoding: int, extra_items: tuple) -> float:
+    values = {"C": columns, "K": k, "P": partitions, "S": strips, "R": rows, "G": policy, "E": encoding}
+    if extra_items:
+        values.update(extra_items)
+    return float(eval(_compile_trip(expression), _TRIP_GLOBALS, values))
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_trip(expression: str):
+    return compile(expression, "<trip>", "eval")
+
+
 def trip(role: dict, geometry: dict, rows: int, strips: int, policy: int = 0, encoding: int = 0,
          extra: dict | None = None) -> float:
     """Iterations of one source loop per iteration of its enclosing loops, from the role map's trip expression
     over C (columns), K (blocks), P (partitions), S (panel strips), R (rows), G (1 for the GPU-aligned policy),
     E (the program key's encoding; 3 for a coded runCoded program or a compact program), for a compact program W
     (lanes) and T (1 for the ordered partition tree), and ceil()."""
-    expression = role["trip"]
-    values = {"C": geometry["columns"], "K": geometry["k"], "P": geometry["partitions"], "S": strips, "R": rows,
-              "G": policy, "E": encoding}
-    values.update({name: (extra or {})[name] for name in COMPACT_TRIP_VARIABLES if name in (extra or {})})
-    return float(eval(expression, {"__builtins__": {}, "ceil": math.ceil}, values))  # Expressions come from the hashed role map.
+    extra_items = tuple((name, extra[name]) for name in COMPACT_TRIP_VARIABLES if name in extra) if extra else ()
+    return _eval_trip(role["trip"], geometry["columns"], geometry["k"], geometry["partitions"],
+                      strips, rows, policy, encoding, extra_items)
 
 
 def panel_strips(rule: list[dict], key: str) -> int:
@@ -499,14 +515,16 @@ def subtree_static(loops: list[dict], counts: dict[str, int], root: int) -> int:
 
 
 def dynamic_count(loops: list[dict], roles: dict[int, dict], counts: dict[str, int], geometry: dict, rows: int,
-                  strips: int, side: str, policy: int = 0, encoding: int = 0, extra: dict | None = None) -> float:
+                  strips: int, side: str, policy: int = 0, encoding: int = 0, extra: dict | None = None,
+                  children: dict[int, list[int]] | None = None) -> float:
     """Per-call executions of one class: static count x product of the distinct source loops' trips on the loop
     chain (a nested copy of an ancestor's source loop is not multiplied again on the baseline side; on the
     candidate side only when copy_justified - its own latch names the for header directly - else it is), summed over the loop tree, except that
     sibling copies of one source loop (sibling_groups) are combined per parent iteration by the side's rule:
     baseline = minimum over the copies, candidate = maximum (strict: only false failures, never false passes)."""
     combine = SIDES[side]
-    children = children_of(loops)
+    if children is None:
+        children = children_of(loops)
 
     def total(node: int, multiplier: float, used: frozenset) -> float:
         if node:
@@ -519,12 +537,18 @@ def dynamic_count(loops: list[dict], roles: dict[int, dict], counts: dict[str, i
                 # its own latch names that for's header directly; otherwise the candidate pays its full trip.
                 multiplier *= trip(role, geometry, rows, strips, policy, encoding, extra)
         result = counts.get(str(node), 0) * multiplier
+        child_list = children.get(node)
+        if not child_list:
+            return result
         lines: dict[int, list[int]] = {}
-        for child in children.get(node, []):
+        for child in child_list:
             line = roles[child]["line"]
             lines.setdefault(line if line is not None else ("empty", child), []).append(child)
         for copies in lines.values():
-            result += combine(total(child, multiplier, used) for child in copies)
+            if len(copies) == 1:
+                result += total(copies[0], multiplier, used)
+            else:
+                result += combine(total(child, multiplier, used) for child in copies)
         return result
 
     return total(0, 1.0, frozenset())
@@ -921,11 +945,14 @@ def check(result: dict) -> None:
                     raise ValueError(f"{key}: an alternative names an unmapped for statement {line}")
                 other[int(identity)] = {"line": line, **mapped, "copy_justified": justified}
             alternatives.append(other)
+        program_children = children_of(program["loops"])
         for label, counts in program["dynamic"].items():
+            geometry = geometries[label]
             for cls in CLASSES:
                 expected = round(SIDES[result["sibling_rule"]](
-                    dynamic_count(program["loops"], alternative, program["per_loop"][cls], geometries[label], rows,
-                                  program["panel_strips"], result["sibling_rule"], policy, encoding, context)
+                    dynamic_count(program["loops"], alternative, program["per_loop"][cls], geometry, rows,
+                                  program["panel_strips"], result["sibling_rule"], policy, encoding, context,
+                                  children=program_children)
                     for alternative in alternatives), 6)
                 if counts[cls] != expected:
                     raise ValueError(f"{key}: dynamic {label} {cls} {counts[cls]} != recomputed {expected}")

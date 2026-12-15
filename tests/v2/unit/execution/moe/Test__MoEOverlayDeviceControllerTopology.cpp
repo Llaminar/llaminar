@@ -615,7 +615,8 @@ namespace llaminar2::test
                 binding.local_group, binding.local_transport,
                 binding.group_participant_records, binding.local_participant_record,
                 binding.group_collected_state, binding.participant_collected_state,
-                binding.service_telemetry_publication);
+                binding.service_telemetry_publication,
+                binding.admission_filter, binding.admission_wave_counters);
             ASSERT_TRUE(binding.valid());
             const auto captured = binding.deviceBinding();
             EXPECT_EQ(captured.mapped_base, binding.mapped_base_device);

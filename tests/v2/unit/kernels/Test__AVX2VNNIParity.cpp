@@ -1309,6 +1309,7 @@ CHUNK_PARITY_TEST(Q5_K, createQ5_KRandom, 64, 256)
 CHUNK_PARITY_TEST(Q4_K, createQ4_KRandom, 64, 256)
 CHUNK_PARITY_TEST(Q3_K, createQ3_KRandom, 64, 256)
 CHUNK_PARITY_TEST(Q2_K, createQ2_KRandom, 64, 256)
+CHUNK_PARITY_TEST(Q2_0, createQ2_0Random, 64, 256)
 
 // IQ formats (INT8 pre-decoded, 256-element superblocks)
 CHUNK_PARITY_TEST(IQ3_S, createIQ3_SRandom, 64, 256)
@@ -1371,6 +1372,8 @@ FULL_GEMV_PARITY_TEST(MXFP4, createMXFP4Random, 200, 512, 55)
 // Additional nibble-LUT formats
 FULL_GEMV_PARITY_TEST(Q4_1, createQ4_1Random, 512, 512, 80)
 FULL_GEMV_PARITY_TEST(IQ4_XS, createIQ4_XSRandom, 512, 512, 81)
+FULL_GEMV_PARITY_TEST(Q2_0, createQ2_0Random, 512, 512, 181)
+FULL_GEMV_PARITY_TEST(Q2_0, createQ2_0Random, 200, 512, 182)
 
 // K-quant formats (256-element superblocks, INT8 pre-decoded)
 FULL_GEMV_PARITY_TEST(Q6_K, createQ6_KRandom, 512, 512, 82)
@@ -1480,6 +1483,7 @@ FULL_GEMM_PARITY_TEST(Q5_K, createQ5_KRandom, 2, 512, 512, 103)
 FULL_GEMM_PARITY_TEST(Q4_K, createQ4_KRandom, 2, 512, 512, 104)
 FULL_GEMM_PARITY_TEST(Q3_K, createQ3_KRandom, 2, 512, 512, 105)
 FULL_GEMM_PARITY_TEST(Q2_K, createQ2_KRandom, 2, 512, 512, 106)
+FULL_GEMM_PARITY_TEST(Q2_0, createQ2_0Random, 2, 512, 512, 183)
 
 // IQ formats (M=2)
 FULL_GEMM_PARITY_TEST(IQ3_S, createIQ3_SRandom, 2, 512, 512, 107)
@@ -1500,6 +1504,7 @@ FULL_GEMM_PARITY_TEST(Q6_K, createQ6_KRandom, 8, 512, 512, 117)
 FULL_GEMM_PARITY_TEST(Q4_1, createQ4_1Random, 8, 512, 512, 118)
 FULL_GEMM_PARITY_TEST(IQ4_XS, createIQ4_XSRandom, 8, 512, 512, 119)
 FULL_GEMM_PARITY_TEST(Q2_K, createQ2_KRandom, 8, 512, 512, 120)
+FULL_GEMM_PARITY_TEST(Q2_0, createQ2_0Random, 8, 512, 512, 184)
 FULL_GEMM_PARITY_TEST(IQ1_S, createIQ1_SRandom, 8, 512, 512, 121)
 
 #undef FULL_GEMM_PARITY_TEST

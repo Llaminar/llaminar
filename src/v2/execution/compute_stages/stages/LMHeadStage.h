@@ -6,6 +6,10 @@
 #pragma once
 
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
+#ifdef HAVE_ROCM
+#include "collective/PeerPushReduction.h"
+#endif
 #include "tensors/TensorKernels.h"
 
 #include "../IComputeStage.h"
@@ -14,6 +18,7 @@
 #include "../../../memory/BufferId.h"
 #include "../../../loaders/WeightPlan.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -43,6 +48,63 @@ namespace llaminar2
     class LMHeadStage : public IComputeStage, public IWorkspaceConsumerStage
     {
     public:
+        /** @brief Track 70 Certified Q4_0_L2opt shadow screen execution phase for M=1 greedy shard argmax. */
+        enum class ShadowScreenPhase : std::uint8_t
+        {
+            Disabled = 0,                    ///< Standard 1-pass fused/general shard-local argmax.
+            SingleStageFull = 1,             ///< TP==1 single-stage: Phase A (Screen+Seed) immediately followed by Phase B (Compact+Refine).
+            ScreenAndSeed = 2,               ///< TP>1 Phase A: Q4_0_L2opt Pass 1 ub + Seed1 exact pair -> pairs_output[0..1].
+            CompactAndRefine = 3,            ///< TP>1 Phase B: Compact(ub >= max_r tau_r) + Row-Major Native Pass 2 (0-ULP) -> pairs_output[0..1].
+            DraftScreenAndSeedUnrefined = 4, ///< Track 77 Lever A: unrefined Q4_0_L2opt draft screen + 1-row native Seed1 (skips Phase B & extra AllGather).
+            DraftShortlistScreenAndSeed = 5, ///< Track 77 Lever B: 32K+special+prompt-active shortlisted Q4_0_L2opt draft screen + 1-row native Seed1.
+        };
+
+        /**
+         * @brief Optional participant-local M=1 shard argmax fusion contract.
+         *
+         * When bound on a column-parallel GPU LM head (M=1), writes the winning
+         * `(best_val, __int_as_float(vocab_offset + best_local_idx))` pair directly
+         * into @p pairs_output. On eligible ROCm wide-N Q8_0 shards this executes
+         * as a single fused slab kernel without materializing or rereading `[1, N]`
+         * local logits; all other codebooks and shapes execute the exact general
+         * two-stage GEMM + shard-local argmax sequence inside the same stage.
+         */
+        struct FusedShardLocalArgmax
+        {
+            ITensor *pairs_output = nullptr;                 ///< Admitted FP32 bank receiving `[1, 2]` `(val, global_id)` at offset 0.
+            int vocab_offset = 0;                            ///< Participant's global vocabulary offset.
+            float *argmax_partial_values_device = nullptr;   ///< Admitted device partial-value scratch.
+            int32_t *argmax_partial_indices_device = nullptr;///< Admitted device partial-index scratch.
+            int argmax_partial_capacity = 0;                 ///< Capacity in entries of the partial scratch arrays.
+            BufferId pairs_output_buffer_id = BufferId::MTP_LOGITS_GATHERED;
+            ShadowScreenPhase shadow_phase = ShadowScreenPhase::Disabled; ///< Track 70/77 shadow screen selector.
+            int shadow_seed_participants = 1;                ///< TP participant count gathered before CompactAndRefine.
+            int shadow_gather_offset_floats = 0;             ///< FP32 offset in pairs_output where gathered seed pairs start.
+            int draft_shortlist_prefix_cols = 0;             ///< Track 77 Lever B contiguous [0, prefix_cols) local rows.
+            int draft_shortlist_min_extra = 0;               ///< Track 77 Lever B guaranteed offline special rows >= prefix_cols.
+#ifdef HAVE_ROCM
+            bool rocm_fused_peer_push_allgather = false;     ///< Inline P==4 Wave1 PeerPush pair AllGather in retiring CTA wave 0.
+            PeerPushBinding rocm_peer_push_binding{};        ///< Admitted immutable P==4 PeerPush binding for fused pair AllGather.
+            int rocm_fused_allgather_offset_floats = 0;      ///< FP32 offset in pairs_output receiving the 4 gathered (val, id) pairs.
+#endif
+            /** Dynamic MTP 2.0: pack shard runner-up logit into pairs_output[2] (16-byte quad). */
+            bool pack_shard_top2_confidence = false;
+        };
+
+        /**
+         * @brief Query whether a prepared LM-head weight is eligible for Track 70 shadow screening.
+         *
+         * Single authority shared by graph builders and `getWorkspaceRequirements` so
+         * `WorkspaceDeclaration` preflight and live graph capture always emit identical
+         * `SerialGraphFamily` workspace schemas without fallbacks.
+         */
+        [[nodiscard]] static bool isPreparedWeightEligibleForShadowScreen(
+            LMHeadShadowScreenPolicy policy,
+            PreparedWeightStore *store,
+            const std::optional<PreparedWeightRef> &ref,
+            int serial_equivalent_partition_width,
+            const TensorBase *bias_tensor);
+
         struct Params
         {
             STAGE_PARAMS_COMMON_FIELDS;
@@ -87,6 +149,12 @@ namespace llaminar2
             // Optional bias tensor [vocab_size] - passed to GEMM for fused addition
             const TensorBase *bias_tensor = nullptr;
 
+            /// Optional single-row compact shard-local argmax fusion contract.
+            std::optional<FusedShardLocalArgmax> fused_shard_local_argmax;
+
+            /// PMA-sealed Track 70 shadow-screen admission policy (aligned across preflight & capture).
+            LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
+
             // Optional BufferIds for contract-based coherence
             std::optional<BufferId> input_buffer_id;
             std::optional<BufferId> output_buffer_id;
@@ -99,6 +167,7 @@ namespace llaminar2
         };
 
         explicit LMHeadStage(Params params);
+        ~LMHeadStage() override;
 
         /**
          * @return Exact source/prepared owner and arithmetic declaration for terminal composition.
@@ -109,8 +178,18 @@ namespace llaminar2
 
 
         bool execute(IDeviceContext *ctx) override;
+        CPURetainedTeamMode cpuRetainedTeamMode() const noexcept override;
+        void prepareForRetainedTeam(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::LM_HEAD; }
+#ifdef HAVE_ROCM
+        bool isCollectiveStage() const override
+        {
+            return params_.fused_shard_local_argmax.has_value() &&
+                   params_.fused_shard_local_argmax->rocm_fused_peer_push_allgather;
+        }
+        bool requiresAllreduce() const override { return isCollectiveStage(); }
+#endif
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;
         bool supportsBackend(ComputeBackendType backend) const override;
@@ -118,6 +197,10 @@ namespace llaminar2
         StageBufferRequirements getBufferRequirements() const override;
         StageBufferContract bufferContract() const override;
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override;
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
+        uint64_t graphCaptureVariantSignature() const override;
+        void unbindWorkspace() override;
 
         bool hasPrefillReplayParams() const override { return params_.use_prefill_replay_row_offset; }
         void updatePrefillReplayParams(const PrefillReplayParams &replay) override
@@ -199,6 +282,11 @@ namespace llaminar2
             TensorBase *logits,
             ITensorGemm *lm_gemm,
             int lm_m);
+
+        struct RetainedCPUSingleRowState;
+        std::unique_ptr<RetainedCPUSingleRowState> retained_cpu_state_;
+        struct FusedCompletionState;
+        std::unique_ptr<FusedCompletionState> fused_completion_state_;
     };
 
 } // namespace llaminar2

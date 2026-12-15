@@ -45,6 +45,8 @@ namespace llaminar2
         /** Execute when the validated transaction selector is at least the fragment threshold. */
         IfDeviceSelectorAtLeast,
         IfDeviceWordZero, ///< Execute only when the bound device word is zero.
+        /** Execute when BOTH the bound device word is non-zero AND selector >= minimum_selector. */
+        IfDeviceWordNonZeroAndSelectorAtLeast,
     };
 
     /** @return Whether a fragment reads one exact device-owned scalar. */
@@ -53,6 +55,14 @@ namespace llaminar2
     {
         return execution == DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero ||
                execution == DeviceControlledLoopFragmentExecution::IfDeviceWordZero;
+    }
+
+    /** @return Whether a fragment is gated by a dynamic selector threshold. */
+    [[nodiscard]] constexpr bool isSelectorThresholdConditional(
+        DeviceControlledLoopFragmentExecution execution) noexcept
+    {
+        return execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast ||
+               execution == DeviceControlledLoopFragmentExecution::IfDeviceWordNonZeroAndSelectorAtLeast;
     }
 
     /// Result of an in-place graph executable update
@@ -241,6 +251,11 @@ namespace llaminar2
                 condition_binding_valid = condition_word_device == nullptr &&
                                           minimum_selector >= 0;
                 break;
+            case DeviceControlledLoopFragmentExecution::
+                IfDeviceWordNonZeroAndSelectorAtLeast:
+                condition_binding_valid = condition_word_device != nullptr &&
+                                          minimum_selector >= 0;
+                break;
             }
             return name != nullptr && name[0] != '\0' && capture != nullptr &&
                    condition_binding_valid;
@@ -326,6 +341,7 @@ namespace llaminar2
         bool next_iteration_admitted = false; ///< Device admission for the next body.
         bool completed_iteration_word_nonzero = false; ///< Prior body's tail predicate.
         int selector = -1; ///< Device-selected depth for the next body.
+        bool suffix_active = false; ///< Device-published H-14 prompt-suffix active flag for next body.
 
         /** @brief Identify a tail governed by the completed iteration's word. */
         template <typename Fragment>
@@ -346,6 +362,11 @@ namespace llaminar2
         [[nodiscard]] constexpr bool selects(
             const Fragment &fragment) const noexcept
         {
+            if constexpr (requires { fragment.skip_when_suffix_active; })
+            {
+                if (suffix_active && fragment.skip_when_suffix_active)
+                    return false;
+            }
             switch (fragment.execution)
             {
             case DeviceControlledLoopFragmentExecution::Always:
@@ -357,6 +378,10 @@ namespace llaminar2
             case DeviceControlledLoopFragmentExecution::
                 IfDeviceSelectorAtLeast:
                 return next_iteration_admitted && selector >= fragment.minimum_selector;
+            case DeviceControlledLoopFragmentExecution::
+                IfDeviceWordNonZeroAndSelectorAtLeast:
+                return next_iteration_admitted && !suffix_active &&
+                       selector >= fragment.minimum_selector;
             }
             return false;
         }
@@ -959,6 +984,16 @@ namespace llaminar2
         virtual size_t nodeCount() const = 0;
 
         /**
+         * @brief Return the peak compute (kernel) node count across scopes in the
+         *        last captured/composed graph (0 if no capture done).
+         *
+         * Non-compute plumbing nodes (events, empty barriers, memcpy/memset) are
+         * excluded; unconditional child graphs and worst-case IF/SWITCH branches
+         * are accumulated, and independent WHILE bodies report their peak scope.
+         */
+        [[nodiscard]] virtual std::size_t computeNodeCount() const { return 0u; }
+
+        /**
          * @brief Enforce the admission class against immutable native metadata.
          * @param executable_class Shape class declared by the graph owner/BOM.
          * @param error Receives a precise mismatch diagnostic; cleared on success.
@@ -971,17 +1006,22 @@ namespace llaminar2
         {
             if (error)
                 error->clear();
-            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+            const std::size_t max_nodes =
+                GPUGraphMemoryContract::maxNodeCountForClass(executable_class);
+            if (max_nodes == 0u)
                 return true;
-            if (nodeCount() == 0u ||
-                nodeCount() > GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes)
+            if (nodeCount() == 0u || nodeCount() > max_nodes)
             {
                 if (error)
-                    *error = "Bounded flat helper exceeds its native-node contract: nodes=" +
+                    *error = (GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class)
+                                  ? "Bounded flat helper exceeds its native-node contract: nodes="
+                                  : "Bounded megakernel exceeds its native-node contract: nodes=") +
                              std::to_string(nodeCount()) + " limit=" +
-                             std::to_string(GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes);
+                             std::to_string(max_nodes);
                 return false;
             }
+            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+                return true;
             return validateFlatHelperNodeKinds(error);
         }
 

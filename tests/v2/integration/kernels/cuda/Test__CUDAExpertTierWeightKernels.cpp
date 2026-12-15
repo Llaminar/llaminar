@@ -892,7 +892,7 @@ namespace llaminar2
                 else ++qualified_single_scale;
             }
             EXPECT_EQ(qualified_coded, 13u);
-            EXPECT_EQ(qualified_single_scale, 9u);
+            EXPECT_EQ(qualified_single_scale, 10u);
         }
 
         /** @test Original GPU K origins determine real shadow-slot capacity and both conversion directions. */
@@ -1647,7 +1647,7 @@ namespace llaminar2
             constexpr int N = 70;
             constexpr int K = 256;
             constexpr std::uint32_t units_per_chunk = 4;
-            ASSERT_EQ(test::quantizedVerifierFormats().size(), 22u);
+            ASSERT_EQ(test::quantizedVerifierFormats().size(), 23u);
 
             TestCUDAStream stream;
             for (std::size_t format_index = 0;

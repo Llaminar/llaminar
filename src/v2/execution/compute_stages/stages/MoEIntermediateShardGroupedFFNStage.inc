@@ -171,6 +171,12 @@ public:
 
     /** @return Original local grouped FFN schedule role. */
     ComputeStageType type()const override {return ComputeStageType::MOE_PROJECTION_PHASE;}
+    /** @return Read-only grouped verifier lowering accessors. */
+    const std::shared_ptr<Binding>& binding()const noexcept {return binding_;}
+    const SharedExpertFFNStage::Params& sharedParams()const noexcept {return shared_;}
+    TensorBase* sharedInputGate()const noexcept {return publication_.sharedInputGate;}
+    TensorBase* combinedOutput()const noexcept {return publication_.combined;}
+    BufferId combinedBufferId()const noexcept {return combined_id_;}
     /** @return Preserved public graph sink. */
     std::string name()const override {return name_;}
     /** @return The original qualified ROCm participant. */

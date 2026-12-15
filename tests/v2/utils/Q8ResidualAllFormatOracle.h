@@ -253,13 +253,19 @@ cpuWeights(const cpu::native_quantised::CPUNativeQuantisedPackedWeights &p) {
             if (!p.is_asymmetric)
               value -= 16;
           } else if (p.usesNibbleLUT()) {
-            const auto byte =
-                p.interleavedB(chunk, b, (i % 16) / 4, z)[lane * 4 + i % 4];
-            const int q = (byte >> (i < 16 ? 0 : 4)) & 15;
-            value = p.codebook_id == 0   ? q - 8
-                    : p.codebook_id == 5 ? q
-                    : p.codebook_id == kNativeQuantisedMXFP4Codebook ? mxfp4::kValues[q]
-                                         : kvalues_iq4nl[q];
+            if (p.codebook_id == kNativeQuantisedQ2_0Codebook) {
+              const auto byte =
+                  p.interleavedB(chunk, b, i / 16, z)[lane * 4 + (i / 4) % 4];
+              value = ((byte >> (2 * (i % 4))) & 3) - 1;
+            } else {
+              const auto byte =
+                  p.interleavedB(chunk, b, (i % 16) / 4, z)[lane * 4 + i % 4];
+              const int q = (byte >> (i < 16 ? 0 : 4)) & 15;
+              value = p.codebook_id == 0   ? q - 8
+                      : p.codebook_id == 5 ? q
+                      : p.codebook_id == kNativeQuantisedMXFP4Codebook ? mxfp4::kValues[q]
+                                           : kvalues_iq4nl[q];
+            }
           } else
             value =
                 int8_t(p.interleavedB(chunk, b, i / 4, z)[lane * 4 + i % 4]);

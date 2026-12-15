@@ -118,6 +118,7 @@ TEST(CPUNativeBlockDecode, AllSourceFormatsRetainTheirPreparedEncodingIdentity)
         Encoding::Q5NativeSingleScale};
     EXPECT_EQ(encodings, expected);
     EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_NL), Encoding::NibbleLUT);
+    EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::Q2_0), Encoding::NibbleLUT);
     EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ4_XS), Encoding::NibbleLUTSourceScale);
     EXPECT_EQ(preparedEncodingForSource(native_quantised_formats::IQ3_S), Encoding::CompactMultiScale);
 }

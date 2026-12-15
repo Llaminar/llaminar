@@ -13,6 +13,7 @@
  * Mixed-format transactions cycle the entire codebook registry through each
  * projection role: a GGUF file label must never imply uniform FFN weights.
  */
+#include "execution/moe/CanonicalMoERouteRecord.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "utils/NativeQuantisedTestPartialStorage.h"
 #include "utils/IQ2SFusedMoESourceWitness.h"
@@ -31,6 +32,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -255,17 +257,21 @@ enum class ExpertFormatLayout
 /**
  * @brief Prove FFN/router bytes and audit warmed execution when diagnostics are off.
  * @param layout Select uniform or independent per-projection source formats.
+ * @param indexed_down Bind Down to its interleaved original packed route slots.
  */
-void proveExpertTransaction(ExpertFormatLayout layout = ExpertFormatLayout::Uniform)
+void proveExpertTransaction(ExpertFormatLayout layout = ExpertFormatLayout::Uniform, bool indexed_down = false)
 {
     VerifierWorkerScope restore;
     constexpr int width = 256, max_rows = 31;
     constexpr int blocks = width / Q8_1Block::BLOCK_SIZE;
+    constexpr int packed_stride = width + 1, bank_rows = max_rows * 2 + 1;
+    constexpr float untouched = -23456.0f;
     constexpr auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
     using Desc = CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
     auto input = TestTensorFactory::createFP32Random({max_rows, width}, -0.75f, 0.75f, 7103);
     std::vector<Q8_1Block> q8(max_rows * blocks), actual_q8(q8.size()), expected_q8(q8.size());
     std::vector<float> gate(max_rows * width), up(gate.size()), down(gate.size());
+    std::vector<float> route_bank(bank_rows * packed_stride, untouched);
     std::vector<float> expected_gate(gate.size()), expected_up(gate.size()), expected_down(gate.size());
     std::array<float, width> activated{};
 
@@ -324,18 +330,58 @@ void proveExpertTransaction(ExpertFormatLayout layout = ExpertFormatLayout::Unif
                 {.kernel=&down_kernel, .input_q8=actual_q8.data(), .output=down.data(), .rows=1, .n=width, .ldc=width},
                 {.kernel=&down_kernel, .input_q8=actual_q8.data()+blocks, .output=down.data()+width, .rows=rows-1, .n=width, .ldc=width},
             }};
+            std::array<int, max_rows> destination{};
+            std::array<int, max_rows> local_to_expert{};
+            std::array<int, bank_rows> destination_to_local{};
+            std::optional<CPUNativeQuantisedGemmKernel::GroupedDownRouteOrder> route_order;
+            const bool packed_indices = rows % 2 == 0;
+            if (indexed_down)
+            {
+                std::fill(route_bank.begin(), route_bank.end(), untouched);
+                destination[0] = packed_indices ? rows - 1 : rows;
+                for (int row = 1; row < rows; ++row)
+                    destination[row] = packed_indices ? row - 1 : row * 2;
+                for (std::size_t member = 0; member < down_desc.size(); ++member)
+                {
+                    auto &desc = down_desc[member];
+                    desc.output = route_bank.data();
+                    desc.ldc = packed_stride;
+                    desc.output_rows = CPUProjectionOutputRows::indexed(route_bank, packed_stride, width,
+                        {destination.data() + member, static_cast<std::size_t>(desc.rows)});
+                }
+            }
             NativeQuantisedTestPartialStorage partials(std::max(
                 NativeQuantisedTestPartialStorage::bundleFloats(gate_up.data(), gate_up.size(), 1),
                 NativeQuantisedTestPartialStorage::bundleFloats(down_desc.data(), down_desc.size(), 1)));
             const auto run = [&] {
                 return CPUNativeQuantisedGemmKernel::execute_moe_grouped_ffn_transaction_preq_decode_equivalent(
                     gate_up.data(), gate_up.size(), width, gate.data(), up.data(), actual_q8.data(),
-                    rows, width, blocks, down_desc.data(), down_desc.size(), partials.span());
+                    rows, width, blocks, down_desc.data(), down_desc.size(), partials.span(),
+                    FusedOutputJobOwnership::Auto, FusedOutputJobOwnership::Auto, route_order);
             };
             const auto verify = [&] {
                 EXPECT_EQ(std::memcmp(gate.data(), expected_gate.data(), rows * width * sizeof(float)), 0);
                 EXPECT_EQ(std::memcmp(up.data(), expected_up.data(), rows * width * sizeof(float)), 0);
-                EXPECT_EQ(std::memcmp(down.data(), expected_down.data(), rows * width * sizeof(float)), 0);
+                if (indexed_down)
+                {
+                    std::array<bool, bank_rows> live{};
+                    for (int row = 0; row < rows; ++row)
+                    {
+                        const int slot = destination[row];
+                        live[slot] = true;
+                        EXPECT_EQ(std::memcmp(route_bank.data() + slot * packed_stride,
+                            expected_down.data() + row * width, width * sizeof(float)), 0);
+                    }
+                    for (int slot = 0; slot < bank_rows; ++slot)
+                    {
+                        const auto *record = route_bank.data() + slot * packed_stride;
+                        EXPECT_EQ(record[width], untouched);
+                        if (!live[slot])
+                            EXPECT_TRUE(std::all_of(record, record + width, [=](float v) { return v == untouched; }));
+                    }
+                }
+                else
+                    EXPECT_EQ(std::memcmp(down.data(), expected_down.data(), rows * width * sizeof(float)), 0);
                 EXPECT_EQ(std::memcmp(actual_q8.data(), expected_q8.data(), rows * blocks * sizeof(Q8_1Block)), 0);
             };
             std::fill(gate.begin(), gate.end(), -12345.0f);
@@ -343,7 +389,41 @@ void proveExpertTransaction(ExpertFormatLayout layout = ExpertFormatLayout::Unif
             down_desc.back().ldc = width - 1;
             EXPECT_FALSE(run());
             EXPECT_TRUE(std::all_of(gate.begin(), gate.end(), [](float x) { return x == -12345.0f; }));
-            down_desc.back().ldc = width;
+            down_desc.back().ldc = indexed_down ? packed_stride : width;
+            if (indexed_down)
+            {
+                const auto valid = down_desc.front();
+                down_desc.front().output_rows = CPUProjectionOutputRows::indexed(route_bank, packed_stride,
+                    width, {destination.data() + 1, 1u});
+                EXPECT_THROW(run(), std::invalid_argument);
+                EXPECT_TRUE(std::all_of(gate.begin(), gate.end(), [](float x) { return x == -12345.0f; }));
+
+                // The first column of an affine row still conflicts with the
+                // last live column of the other projection's indexed row.
+                down_desc.front().output_rows = {};
+                down_desc.front().output = route_bank.data() + destination[1] * packed_stride + width - 1;
+                EXPECT_THROW(run(), std::invalid_argument);
+                EXPECT_TRUE(std::all_of(gate.begin(), gate.end(), [](float x) { return x == -12345.0f; }));
+                down_desc.front() = valid;
+
+                destination_to_local.fill(-1);
+                for (int row = 0; row < rows; ++row)
+                {
+                    const int local_slot = packed_indices ? destination[row] : rows - 1 - row;
+                    destination_to_local[destination[row]] = local_slot;
+                    local_to_expert[local_slot] = row;
+                }
+                route_order = CPUNativeQuantisedGemmKernel::GroupedDownRouteOrder{
+                    .expert_major_destinations = std::span(destination).first(rows),
+                    .local_to_expert = std::span(local_to_expert).first(rows),
+                    .destination_to_local = packed_indices ? std::span<const int>{}
+                        : std::span<const int>{destination_to_local},
+                };
+                std::swap(local_to_expert[0], local_to_expert[1]);
+                EXPECT_THROW(run(), std::invalid_argument);
+                EXPECT_TRUE(std::all_of(gate.begin(), gate.end(), [](float x) { return x == -12345.0f; }));
+                std::swap(local_to_expert[0], local_to_expert[1]);
+            }
             PerfStatsCollector::reset();
             ASSERT_TRUE(run());
             verify();
@@ -394,6 +474,133 @@ void proveExpertTransaction(ExpertFormatLayout layout = ExpertFormatLayout::Unif
     }
 }
 
+/** @test Standalone preparation preserves every original QFN source and exact output boundaries. */
+TEST(CPUNativeQuantisedVerifierWorkers, PreparedStandaloneSingleRowFFNContract)
+{
+    VerifierWorkerScope restore;
+    constexpr auto policy = CPUProjectionNumericalPolicy::GPUAlignedExpert;
+    using Kernel = CPUNativeQuantisedGemmKernel;
+    using Desc = Kernel::BatchedPrequantizedProjectionDesc;
+    constexpr int hidden = 2560, width = 320, capacity = 7;
+    constexpr int input_blocks = hidden / Q8_1Block::BLOCK_SIZE;
+    constexpr int middle_blocks = width / Q8_1Block::BLOCK_SIZE;
+    constexpr float untouched = -12345.f;
+    const auto inputs = TestTensorFactory::createFP32Random({capacity, hidden}, -0.75f, 0.75f, 8409);
+    std::vector<float> bounded_inputs(capacity * hidden);
+    std::vector<Q8_1Block> input_q8(capacity * input_blocks), expected_q8(capacity * middle_blocks);
+    std::vector<Q8_1Block> actual_q8(expected_q8.size());
+    constexpr int packed_pitch = hidden + 1;
+    std::vector<float> gate(capacity * width), up(gate.size()), down(capacity * packed_pitch + 1);
+    std::vector<float> expected_gate(gate.size()), expected_up(up.size()), expected_down(capacity * hidden);
+    std::array<float, width> activated{};
+    const auto &formats = quantizedMoEVerifierFormats();
+    std::vector<const QuantizedVerifierFormatCase *> down_formats;
+    for (const auto &format : formats)
+        if (!format.source_is_superblock)
+            down_formats.push_back(&format);
+    ASSERT_FALSE(down_formats.empty());
+
+    for (size_t index = 0; index < formats.size(); ++index)
+    {
+        const auto &format = formats[index];
+        const auto &down_format = *down_formats[index % down_formats.size()];
+        requireQuantizedVerifierSourceShape(down_format, hidden, width);
+        SCOPED_TRACE(std::string(format.label) + '/' + down_format.label);
+        omp_set_num_threads(1);
+        auto wg = format.create({width, hidden}, 8411);
+        auto wu = format.create({width, hidden}, 8419);
+        auto wd = down_format.create({hidden, width}, 8423);
+        const float multiplier = composedMoEVerifierInputMultiplier(*wg, *wu, 0.75f);
+        std::transform(inputs->data(), inputs->data() + bounded_inputs.size(), bounded_inputs.begin(),
+            [multiplier](float value) { return value * multiplier; });
+        Kernel gate_kernel(wg.get(), 0, -1, policy), up_kernel(wu.get(), 0, -1, policy),
+            down_kernel(wd.get(), 0, -1, policy);
+        ASSERT_TRUE(gate_kernel.isValid() && up_kernel.isValid() && down_kernel.isValid());
+        quantize_activations_to_q8_1(bounded_inputs.data(), input_q8.data(), capacity, hidden, input_blocks, policy);
+        NativeQuantisedTestPartialStorage gate_partials(gate_kernel.packedWeights(), 1);
+        NativeQuantisedTestPartialStorage up_partials(up_kernel.packedWeights(), 1);
+        NativeQuantisedTestPartialStorage down_partials(down_kernel.packedWeights(), 1);
+        std::array<Desc, 2 * capacity> gate_up{};
+        std::array<Desc, capacity> down_members{};
+        for (int row = 0; row < capacity; ++row)
+        {
+            const auto *activation = input_q8.data() + row * input_blocks;
+            auto *serial_gate = expected_gate.data() + row * width;
+            auto *serial_up = expected_up.data() + row * width;
+            auto *serial_q8 = expected_q8.data() + row * middle_blocks;
+            gemv_native_quantised_preq(gate_kernel.packedWeights(), activation, serial_gate, gate_partials.span());
+            gemv_native_quantised_preq(up_kernel.packedWeights(), activation, serial_up, up_partials.span());
+            primitives::compute_swiglu_gpu_aligned_expert_serial(serial_gate, serial_up, activated.data(), width);
+            quantize_activations_to_q8_1(activated.data(), serial_q8, 1, width, middle_blocks, policy);
+            gemv_native_quantised_preq(down_kernel.packedWeights(), serial_q8,
+                expected_down.data() + row * hidden, down_partials.span());
+            gate_up[2 * row] = {.kernel = &gate_kernel, .input_q8 = activation,
+                .output = gate.data() + row * width, .rows = 1, .n = width, .ldc = width};
+            gate_up[2 * row + 1] = {.kernel = &up_kernel, .input_q8 = activation,
+                .output = up.data() + row * width, .rows = 1, .n = width, .ldc = width};
+            down_members[row] = {.kernel = &down_kernel, .input_q8 = actual_q8.data() + row * middle_blocks,
+                .output = down.data() + row * packed_pitch, .rows = 1, .n = hidden, .ldc = hidden};
+        }
+
+        for (int workers : {1, 3, 7})
+        {
+            omp_set_num_threads(workers);
+            NativeQuantisedTestPartialStorage partials(std::max(
+                NativeQuantisedTestPartialStorage::bundleFloats(gate_up.data(), gate_up.size(), 1),
+                NativeQuantisedTestPartialStorage::bundleFloats(down_members.data(), down_members.size(), 1)));
+            for (int routes : {capacity, 1, 3, capacity})
+            {
+                SCOPED_TRACE("workers=" + std::to_string(workers) + " routes=" + std::to_string(routes));
+                std::fill(gate.begin(), gate.end(), untouched);
+                std::fill(up.begin(), up.end(), untouched);
+                std::fill(down.begin(), down.end(), untouched);
+                for (int row = 0; row < routes; ++row)
+                    ASSERT_TRUE(canonical_moe_route_record::writeFlatRouteSlot(
+                        canonical_moe_route_record::record(down.data(), row, hidden), hidden, 2 * row));
+                std::memset(actual_q8.data(), 0xa5, actual_q8.size() * sizeof(Q8_1Block));
+                PerfStatsCollector::reset();
+                const auto prepared = Kernel::tryExecuteStandaloneMoEOneRow(
+                    std::span(gate_up).first(2 * routes), std::span(down_members).first(routes),
+                    std::span(actual_q8).first(routes * middle_blocks), hidden, width);
+                if (prepared.has_value())
+                    ASSERT_TRUE(*prepared);
+                else
+                {
+                    ASSERT_TRUE(Kernel::execute_moe_grouped_ffn_transaction_preq_decode_equivalent(
+                        gate_up.data(), 2 * routes, hidden, gate.data(), up.data(), actual_q8.data(),
+                        routes, width, middle_blocks, down_members.data(), routes, partials.span()));
+                }
+                EXPECT_EQ(std::memcmp(gate.data(), expected_gate.data(), routes * width * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(up.data(), expected_up.data(), routes * width * sizeof(float)), 0);
+                for (int row = 0; row < routes; ++row)
+                {
+                    EXPECT_EQ(std::memcmp(down.data() + row * packed_pitch,
+                        expected_down.data() + row * hidden, hidden * sizeof(float)), 0);
+                    EXPECT_EQ(canonical_moe_route_record::readFlatRouteSlot(
+                        canonical_moe_route_record::record(down.data(), row, hidden), hidden), 2u * row);
+                }
+                EXPECT_EQ(std::memcmp(actual_q8.data(), expected_q8.data(),
+                    routes * middle_blocks * sizeof(Q8_1Block)), 0);
+                EXPECT_TRUE(std::all_of(gate.begin() + routes * width, gate.end(), [](float v) { return v == untouched; }));
+                EXPECT_TRUE(std::all_of(up.begin() + routes * width, up.end(), [](float v) { return v == untouched; }));
+                EXPECT_TRUE(std::all_of(down.begin() + routes * packed_pitch, down.end(), [](float v) { return v == untouched; }));
+                const auto middle_tail = std::as_bytes(std::span(actual_q8).subspan(routes * middle_blocks));
+                EXPECT_TRUE(std::ranges::all_of(middle_tail, [](std::byte value) { return value == std::byte{0xa5}; }));
+#if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
+                if (activeISALevel() >= ISALevel::AVX512 && PerfStatsCollector::isRecordFamilyEnabled(
+                        "kernel", "cpu_native_quantised_moe_prepared_phase_plans"))
+                {
+                    ASSERT_TRUE(prepared.has_value());
+                    const auto records = PerfStatsCollector::snapshot({"kernel.cpu_native_quantised_moe_prepared_phase_plans"});
+                    ASSERT_EQ(records.size(), 1u);
+                    EXPECT_EQ(records.front().value, 2.0);
+                }
+#endif
+            }
+        }
+    }
+}
+
 /** @test Enabled production diagnostics preserve every intermediate output byte. */
 TEST(CPUNativeQuantisedVerifierWorkers, ExpertTransactionPreservesAllFormats)
 {
@@ -406,6 +613,12 @@ TEST(CPUNativeQuantisedVerifierWorkers, MixedFormatExpertTransactionPreservesEve
 {
     ASSERT_FALSE(PerfStatsCollector::isDomainEnabled("kernel"));
     proveExpertTransaction(ExpertFormatLayout::Mixed);
+}
+
+/** @test Grouped Down writes every codebook directly to its final packed route coordinates. */
+TEST(CPUNativeQuantisedVerifierWorkers, IndexedGroupedDownPublishesOnlyItsFinalRouteRows)
+{
+    proveExpertTransaction(ExpertFormatLayout::Mixed, true);
 }
 
 /** @test Disabled collection must not allocate before the collector rejects a record. */

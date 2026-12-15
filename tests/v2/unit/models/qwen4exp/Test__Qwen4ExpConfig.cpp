@@ -55,16 +55,26 @@ namespace llaminar2::test
         add(6, "attn_gate.weight", Format::Q8_0);
         add(6, "ssm_alpha.weight", Format::F16);
         source(8, Format::Q8_0, Format::Q8_0, Format::BF16, Format::BF16);
+        source(9, Format::Q8_0, Format::Q8_0, Format::Q8_0, Format::Q8_0);
         const Qwen4ExpConfig config(model);
         for (const auto policy : {Arithmetic::FP16MoEAlphaBeta, Arithmetic::FP16AlphaBeta})
         {
-            EXPECT_TRUE(config.supportsRetainedGDN(0, policy));
-            EXPECT_TRUE(config.supportsRetainedGDN(8, policy));
-            for (const int layer : {1, 2, 3, 4, 5, 6})
+            // All NativeQuantised QKV/Z codebooks with floating alpha/beta controls on GDN layers are supported.
+            for (const int layer : {0, 1, 2, 8})
+                EXPECT_TRUE(config.supportsRetainedGDN(layer, policy)) << layer;
+            // SparseAttention layers (layer 3) and mixed or missing alpha/beta controls remain rejected.
+            for (const int layer : {3, 4, 5, 6})
                 EXPECT_FALSE(config.supportsRetainedGDN(layer, policy)) << layer;
         }
+        // Paired Q8_0 alpha/beta controls (prepared as contiguous FP32 under FP16MoEAlphaBeta, e.g. IQ4_NL)
+        // are supported under FP16MoEAlphaBeta and rejected under strict FP16AlphaBeta.
+        EXPECT_TRUE(config.supportsRetainedGDN(9, Arithmetic::FP16MoEAlphaBeta));
+        EXPECT_FALSE(config.supportsRetainedGDN(9, Arithmetic::FP16AlphaBeta));
         for (const auto policy : {Arithmetic::Native, Arithmetic::FP32, Arithmetic::FP16})
+        {
             EXPECT_FALSE(config.supportsRetainedGDN(0, policy));
+            EXPECT_FALSE(config.supportsRetainedGDN(9, policy));
+        }
     }
 
     /** @test Retained HC/FFN selects only complete original measured source tuples in main blocks. */
@@ -77,8 +87,9 @@ namespace llaminar2::test
                 .dimensions = {128, 2560}, .type = format});
         };
         const auto complete_layer = [&](int layer, Format gate, Format up, Format down,
-                                         Format shared_down = Format::Q8_0, Format hc_up = Format::Q8_0) {
-            add(layer, "hc_ffn_down.weight", Format::Q8_0);
+                                         Format shared_down = Format::Q8_0, Format hc_up = Format::Q8_0,
+                                         Format hc_down = Format::Q8_0) {
+            add(layer, "hc_ffn_down.weight", hc_down);
             add(layer, "hc_ffn_up.weight", hc_up);
             add(layer, "ffn_gate_shexp.weight", Format::Q8_0);
             add(layer, "ffn_up_shexp.weight", Format::Q8_0);
@@ -95,12 +106,15 @@ namespace llaminar2::test
         complete_layer(5, Format::Q5_K, Format::Q5_K, Format::Q5_1);
         complete_layer(6, Format::Q4_K, Format::Q4_K, Format::Q5_1, Format::Q6_K);
         complete_layer(7, Format::Q4_K, Format::Q4_K, Format::Q5_1, Format::Q8_0, Format::Q6_K);
+        complete_layer(8, Format::IQ4_NL, Format::IQ4_NL, Format::IQ4_NL, Format::Q8_0, Format::IQ4_NL, Format::IQ4_NL);
         complete_layer(48, Format::Q4_K, Format::Q4_K, Format::Q5_1);
         const Qwen4ExpConfig config(model);
-        for (int layer = 0; layer < 9; ++layer)
+        for (int layer = 0; layer < 10; ++layer)
         {
             SCOPED_TRACE(layer);
-            EXPECT_EQ(config.hasRetainedM1HCFFNSources(layer), layer < 3);
+            // Layers 0..6 (Q8_0 HC) and layer 8 (IQ4_NL HC down/up + IQ4_NL experts) are admitted;
+            // layer 7 has unsupported Q6_K HC up, layer 9 has no weights, and layer 48 is a predictor block.
+            EXPECT_EQ(config.hasRetainedM1HCFFNSources(layer), layer < 7 || layer == 8);
         }
         EXPECT_FALSE(config.hasRetainedM1HCFFNSources(48));
     }

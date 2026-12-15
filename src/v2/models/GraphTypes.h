@@ -22,6 +22,7 @@
  */
 
 #pragma once
+#include "../execution/mtp/MTPDraftDietConfig.h"
 #include "../execution/mtp/MTPShiftedCacheOrigin.h"
 #include "../execution/mtp/MTPSidecarCaptureLayout.h"
 #include "../execution/local_execution/graph/ForwardGraphSubmissionIntent.h"
@@ -300,9 +301,13 @@ namespace llaminar2
         /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
         std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
         std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Actual Rank-owned fixed-head producer composition; no live state.
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         /**
          * @brief Resolve the participant-local MTP terminal-logits ownership.
@@ -387,7 +392,7 @@ namespace llaminar2
          * sparse execution remain authoritative in the ExpertOverlay plan even
          * when the compact predictor block is replicated.
          */
-        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const noexcept
+        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const
         {
             const int participant_count =
                 tp_config ? tp_config->worldSize() : 1;
@@ -1275,6 +1280,13 @@ namespace llaminar2
         DeviceId device = DeviceId::cpu();
         BufferId terminal_hidden_buffer_id = BufferId::PREFIX_TERMINAL_HIDDEN;
         bool kv_cache_only = false;
+        /** When true on ROCm native local-TP sidecars, reduce local shard to 8B (val, id) pair before AllGather. */
+        bool compact_shard_argmax = false;
+        float *argmax_partial_values_device = nullptr;
+        int32_t *argmax_partial_indices_device = nullptr;
+        int argmax_partial_capacity = 0;
+        /** Track 77 Lever B: guaranteed offline special-token rows on this shard outside prefix_cols. */
+        int draft_shortlist_min_extra = 0;
         /** Original construction purpose; declarations never acquire execution authority. */
         ForwardGraphSubmissionIntent graph_submission_intent =
             ForwardGraphSubmissionIntent::Execute;

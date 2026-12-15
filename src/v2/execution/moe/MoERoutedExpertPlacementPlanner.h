@@ -302,6 +302,54 @@ namespace llaminar2
         MoERoutedTierRebalanceDiagnostics rebalance_diagnostics;
     };
 
+    /**
+     * @brief Multi-domain startup residency seeding policy (Track 72).
+     *
+     * Produces deterministic per-layer `RoutedExpertInitialLayerOrder` overrides
+     * from multiple domain histograms without modifying `StaticById`, `Ordinal`,
+     * or `Random` defaults when no overrides are configured.
+     */
+    enum class MoERoutedExpertStartupSeedingPolicy
+    {
+        /**
+         * Rank experts by normalized weighted mixture
+         * `q_bar(e) = sum_d w_d * q^(d)(e)` with ascending expert-ID tie-break.
+         */
+        PooledWeightedMixture,
+        /**
+         * Minimax balanced domain union: guarantees the top-C prefix contains
+         * `union_d top-(floor(C / D))(q^(d))` (proving `H_d(S) >= floor(C/D)/C * H_opt^(d)`
+         * for every domain `d`), ordered and filled with any overlap slack by
+         * descending pooled mixture `q_bar(e)` and ascending expert ID.
+         */
+        BalancedDomainUnion,
+    };
+
+    /** @brief Per-domain routing frequency/probability evidence for startup seeding. */
+    struct MoERoutedExpertDomainSeedEvidence
+    {
+        std::string name;
+        /** Positive finite domain mixture weight (normalized across domains). */
+        double weight = 1.0;
+        /** Row-major `[num_layers][num_experts]` non-negative routing weights/counts. */
+        std::vector<double> layer_expert_scores;
+    };
+
+    /** @brief Geometry and policy for Track 72 multi-domain startup seeding. */
+    struct MoERoutedExpertStartupSeedingOptions
+    {
+        MoERoutedExpertStartupSeedingPolicy policy =
+            MoERoutedExpertStartupSeedingPolicy::PooledWeightedMixture;
+        int first_model_layer = 0;
+        int num_layers = 0;
+        int num_experts = 0;
+        /**
+         * Target hot-tier capacity `C_l` per compact layer (required for
+         * `BalancedDomainUnion`; optional for `PooledWeightedMixture`).
+         */
+        std::vector<int> hot_tier_capacity_per_layer;
+    };
+
     class MoERoutedExpertPlacementPlanner
     {
     public:
@@ -311,6 +359,33 @@ namespace llaminar2
             const MoERoutedExpertPlacementPlan &plan,
             const MoERoutedExpertModelMetadata &metadata,
             const MoERoutedExpertPlacementPlannerOptions &options = {});
+
+        /**
+         * @brief Build deterministic multi-domain startup initial-order overrides.
+         *
+         * Each returned `RoutedExpertInitialLayerOrder` is a validated exact
+         * permutation of `[0, num_experts)` ready to assign to
+         * `MoERoutedExpertPlacementPlan::initial_layer_order_overrides`.
+         *
+         * @throws std::invalid_argument For empty domains, non-positive/non-finite
+         *         weights, malformed scores, or invalid layer/expert/capacity bounds.
+         */
+        [[nodiscard]] static std::vector<RoutedExpertInitialLayerOrder>
+        buildMultiDomainStartupLayerOrderOverrides(
+            const std::vector<MoERoutedExpertDomainSeedEvidence> &domains,
+            const MoERoutedExpertStartupSeedingOptions &options);
+
+        /**
+         * @brief Evaluate expected hot-tier hit fraction `H_d(S)` for one layer.
+         * @param domain_layer_scores Non-negative scores of length `E`.
+         * @param expert_order Permutation of `[0, E)`; first `hot_capacity` are resident.
+         * @param hot_capacity Number of experts resident in the hot tier (`0..E`).
+         * @return Normalized hit fraction in `[0.0, 1.0]` (0.0 if scores sum to 0).
+         */
+        [[nodiscard]] static double expectedLayerHitRate(
+            std::span<const double> domain_layer_scores,
+            std::span<const int> expert_order,
+            int hot_capacity);
 
         static size_t estimateRoutedExpertBytesPerExpert(const MoERoutedExpertModelMetadata &metadata);
         static size_t estimateSharedExpertBytesPerLayer(const MoERoutedExpertModelMetadata &metadata);

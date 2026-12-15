@@ -872,6 +872,10 @@ bool launchROCmDenseCompactAcceptedPrefix(const GDNDenseCompactAcceptedPrefixInp
 /** @brief Submit accepted state with a cold-declared MI50 default on its actual published stream. */
 bool launchROCmDenseCompactAcceptedPrefixWithPolicy(const GDNDenseCompactAcceptedPrefixInput &input,
     void *stream,bool qualified_default);
+/** @brief Submit a batch of same-geometry ROCm accepted GDN state restorations in minimal kernel launches. */
+bool launchROCmDenseCompactAcceptedPrefixBatched(
+    const GDNDenseCompactAcceptedPrefixInput *inputs, std::size_t count,
+    void *stream, bool qualified_default);
 static_assert(sizeof(float) == sizeof(std::uint32_t));
 static_assert(std::is_trivially_copyable_v<GDNDenseCompactTerminalOutput>);
 static_assert(std::is_standard_layout_v<GDNDenseCompactTerminalOutput>);

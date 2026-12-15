@@ -9,41 +9,10 @@
  * paths are never synthesized. Timing uses only independent-input final reads
  * before the original collective; middle/aliased replay remains correctness-only.
  */
+#include "../../fixtures/qwen4exp/FullNativeHCFFNFamilyCases.h"
+
 namespace llaminar2::test {
 namespace {
-/** @brief Immutable test source recipe, never a production decoder override. */
-struct FullNativeHCFFNFamilyCase {
-    unsigned groups; ///< Expected smallest source-authenticated union.
-    const char* name; ///< Stable gtest/receipt identity.
-    const char* gate; ///< Same original gate/up source codebook.
-    const char* down; ///< Independent original routed-down source codebook.
-    const char* shared; ///< Original shared gate/up source and default shared down.
-    const char* shared_down = nullptr; ///< Independently encoded original shared down projection when it differs.
-};
-/** @return Genuine source recipes covering each compiled union without padding K. */
-std::array<FullNativeHCFFNFamilyCase, 18> fullNativeHCFFNFamilyCases() {
-    return {{
-        {1,"G01_Q4_K_DownQ5_1_SharedQ8_0","Q4_K","Q5_1","Q8_0"},
-        {2,"G02_Q4_0","Q4_0","Q4_0","Q4_0"},
-        {3,"G03_Q4_0_SharedQ8_0","Q4_0","Q4_0","Q8_0"},
-        {4,"G04_IQ4_NL","IQ4_NL","IQ4_NL","IQ4_NL"},
-        {4,"G04_MXFP4","MXFP4","MXFP4","MXFP4"},
-        {5,"G05_IQ4_NL_SharedQ8_0","IQ4_NL","IQ4_NL","Q8_0"},
-        {5,"G05_MXFP4_SharedQ8_0","MXFP4","MXFP4","Q8_0"},
-        {6,"G06_IQ4_NL_DownQ4_0_SharedQ4_0","IQ4_NL","Q4_0","Q4_0"},
-        {7,"G07_IQ4_NL_DownQ4_0_SharedQ8_0","IQ4_NL","Q4_0","Q8_0"},
-        {8,"G08_IQ2_S","IQ2_S","IQ2_S","IQ2_S"},
-        {9,"G09_IQ2_S_SharedQ8_0","IQ2_S","IQ2_S","Q8_0"},
-        {10,"G10_IQ2_S_DownQ4_0_SharedQ4_0","IQ2_S","Q4_0","Q4_0"},
-        {11,"G11_IQ2_S_DownQ6_K_SharedQ8_0","IQ2_S","Q6_K","Q8_0"},
-        {12,"G12_IQ3_S_DownIQ2_S_SharedIQ4_NL","IQ3_S","IQ2_S","IQ4_NL"},
-        {13,"G13_IQ3_XXS_DownQ5_1_SharedIQ2_S","IQ3_XXS","Q5_1","IQ2_S"},
-        {14,"G14_IQ3_S_DownQ6_K_SharedIQ2_S","IQ3_S","Q6_K","IQ2_S"},
-        // Family 14 omits MXFP4, so these groups with MXFP4 compile as the complete union.
-        {15,"G15_MXFP4_DownQ6_K_SharedIQ2_S","MXFP4","Q6_K","IQ2_S"},
-        {15,"G15_IQ3_XXS_DownQ6_K_SharedIQ2_S_DownQ8_0","IQ3_XXS","Q6_K","IQ2_S","Q8_0"}
-    }};
-}
 /**
  * @brief Resolve a recipe through the original iterable format/source contracts.
  * @param recipe Exact semantic gate/down/shared sources.
@@ -171,5 +140,98 @@ TEST_P(FullNativeHCFFNFamily,DISABLED_Events) {
 }
 INSTANTIATE_TEST_SUITE_P(OriginalSources,FullNativeHCFFNFamily,::testing::ValuesIn(fullNativeHCFFNFamilyCases()),
     [](const ::testing::TestParamInfo<FullNativeHCFFNFamilyCase>& info){return info.param.name;});
+
+/**
+ * @brief Shared CompactFastPath=true Unsloth QFN mixed decode replay runner.
+ */
+struct CompactUnslothCase {
+    FullNativeHCFFNFamilyCase recipe;
+    int routed_width;
+    const char* hc_format = nullptr;
+    bool also_check_observed_all = false;
+};
+
+void runCompactUnslothCases(std::span<const CompactUnslothCase> cases) {
+    for (const auto& entry : cases) {
+        const auto& recipe = entry.recipe;
+        const OriginalFFNFixtureGeometry compact_shape{
+            .hidden=2560, .routed=entry.routed_width, .shared=160, .experts=512, .top_k=10,
+            .router_source=OriginalFFNRouterSource::Dense,
+        };
+        const auto& gate = quantizedVerifierFormat(recipe.gate);
+        const auto& down = quantizedVerifierFormat(recipe.down);
+        const auto& shared = quantizedVerifierFormat(recipe.shared);
+        const auto& shared_down = recipe.shared_down ? quantizedVerifierFormat(recipe.shared_down) : shared;
+        const QuantizedVerifierFormatCase* hc_fmt = entry.hc_format ? &quantizedVerifierFormat(entry.hc_format) : nullptr;
+        requireQuantizedVerifierSourceShape(shared_down, compact_shape.hidden, compact_shape.shared);
+        requireQuantizedVerifierSourceShape(gate, compact_shape.routed, compact_shape.hidden);
+        requireQuantizedVerifierSourceShape(down, compact_shape.hidden, compact_shape.routed);
+        requireQuantizedVerifierSourceShape(shared, compact_shape.shared, compact_shape.hidden);
+        const auto sources = sourceFormats(OriginalSourceQualification::ResidentFFN);
+        const auto original = std::find_if(sources.begin(), sources.end(),
+            [&](const auto& s) { return s.type == gate.tensor_type; });
+        require(original != sources.end(), "compact Unsloth recipe retains original source factory");
+        auto source = *original;
+        source.name = recipe.name;
+        source.down_quantized = &down;
+        source.shared_quantized = &shared;
+        if (recipe.shared_down) source.shared_down_quantized = &shared_down;
+        source.hc_quantized = hc_fmt;
+        source.expected_native_layout_groups = 0;
+
+        rocm::ResidentMoEFFNExecutionMasks exec{};
+        exec.routed_gate = std::uint32_t{1} << gate.device_execution_codebook_id;
+        exec.routed_down = std::uint32_t{1} << down.device_execution_codebook_id;
+        exec.shared_gate = std::uint32_t{1} << shared.device_execution_codebook_id;
+        exec.shared_down = std::uint32_t{1} << shared_down.device_execution_codebook_id;
+        require(rocm::fastFullNativeHCFFNSpecializedCompactFunction(exec) != nullptr &&
+                !rocm::isFastFullNativeHCFFNCompatFunction(rocm::fastFullNativeHCFFNKernelFunction(exec)),
+                "compact Unsloth recipe must resolve to a specialized non-compat compact kernel");
+
+        const char* requested = std::getenv("LLAMINAR_TEST_RETAINED_HC_FFN_PCI");
+        const std::array<std::string_view, 1> addresses{requested ? requested : ""};
+        originalRankLocalReplay(DeviceType::ROCm, 1, [&](const auto& devices) {
+            proveOriginalFinalization(devices, false, OriginalSourceQualification::FullNativeHCFFNFinal, &source,
+                LocalFFNProgram::Original, compact_shape, CastagnaPhaseObservation::Disabled,
+                FullProductionHCProbe::Disabled, FullProductionHCStorageReuse::Distinct, false,
+                FullProductionHCObservation::DemandedOnly);
+            if (entry.also_check_observed_all) {
+                proveOriginalFinalization(devices, false, OriginalSourceQualification::FullNativeHCFFNFinal, &source,
+                    LocalFFNProgram::Original, compact_shape, CastagnaPhaseObservation::Disabled,
+                    FullProductionHCProbe::Disabled, FullProductionHCStorageReuse::Distinct, false,
+                    FullProductionHCObservation::ObservedAll);
+            }
+        }, "gfx906", addresses.front().empty() ? std::span<const std::string_view>{} : std::span<const std::string_view>{addresses});
+    }
+}
+
+/**
+ * @test Specialized CompactFastPath=true Unsloth IQ-family mixed decode shards keep
+ *       exact bit-identical parity against canonical staged execution within the 120s budget.
+ */
+TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeIQReplay) {
+    const std::array<CompactUnslothCase, 5> cases{{
+        {{0, "Compact_IQ3_XXS_DownQ5_0_SharedQ6_K_DownQ8_0", "IQ3_XXS", "Q5_0", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ4_XS_DownIQ4_NL_SharedQ6_K_DownQ8_0", "IQ4_XS", "IQ4_NL", "Q6_K", "Q8_0"}, 160},
+        {{0, "Compact_IQ2_S_DownQ2_0_SharedQ6_K_DownQ8_0", "IQ2_S", "Q2_0", "Q6_K", "Q8_0"}, 128},
+        {{0, "Compact_IQ2_XXS_DownQ2_0_SharedQ8_0", "IQ2_XXS", "Q2_0", "Q8_0", nullptr}, 128},
+        {{0, "Compact_IQ4_NL_HC_IQ4_NL_DownIQ4_NL_SharedQ8_0", "IQ4_NL", "IQ4_NL", "Q8_0", nullptr}, 160, "IQ4_NL", true},
+    }};
+    runCompactUnslothCases(cases);
+}
+
+/**
+ * @test Specialized CompactFastPath=true Unsloth Q-family mixed decode shards keep
+ *       exact bit-identical parity against canonical staged execution within the 120s budget.
+ */
+TEST(FullNativeHCFFN, ROCmCompactUnslothDecodeQReplay) {
+    const std::array<CompactUnslothCase, 4> cases{{
+        {{0, "Compact_Q5_K_DownQ8_0_SharedQ8_0", "Q5_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ5_1_SharedQ8_0", "Q4_K", "Q5_1", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ8_0_SharedQ8_0", "Q4_K", "Q8_0", "Q8_0", nullptr}, 160},
+        {{0, "Compact_Q4_K_DownQ4_1_SharedQ8_0", "Q4_K", "Q4_1", "Q8_0", nullptr}, 160},
+    }};
+    runCompactUnslothCases(cases);
+}
 } // namespace
 } // namespace llaminar2::test

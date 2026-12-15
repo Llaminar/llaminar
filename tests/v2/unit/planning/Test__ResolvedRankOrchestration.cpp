@@ -17,6 +17,9 @@
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "execution/global/GlobalStageTPValidation.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "execution/moe/MoEExpertShardCohort.h"
+#include "execution/moe/MoEExpertOverlayAuthorityPlan.h"
+#include "execution/moe/MoEOverlayNoPeerResidency.h"
 #include "../../mocks/MockModelContext.h"
 #include "execution/runner/OrchestrationRunner.h"
 #include "execution/runner/PreparedWeightAuthorityIdentity.h"
@@ -24,6 +27,7 @@
 #include "config/OrchestrationConfigParser.h"
 #include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
 #include <functional>
@@ -359,7 +363,7 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     };
 
     EXPECT_EQ(select(), Policy::QFNMI50TP4);
-    EXPECT_EQ(select(false), Policy::Generic);
+    EXPECT_EQ(select(false), Policy::GFX906MI50);
     plan.domains.front().world_ranks = {0, 0, 0, 0};
     EXPECT_EQ(select(), Policy::Generic);
     plan.domains.front().world_ranks.clear();
@@ -369,7 +373,7 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     EXPECT_EQ(selectLocalGPUExpertKernelPolicy(plan, source, hardware, true,
                   Compute::Automatic), Policy::QFNMI50TP4);
     EXPECT_EQ(selectLocalGPUExpertKernelPolicy(plan, source, hardware, true,
-                  Compute::GateUpOwnedDownColumns), Policy::Generic);
+                  Compute::GateUpOwnedDownColumns), Policy::GFX906MI50);
     plan.domains.front().routed_compute_policy = Compute::TensorSharded;
 
     hardware.ranks[0].gpus.back().native_isa = "gfx1100";
@@ -381,13 +385,13 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
     EXPECT_EQ(select(), Policy::QFNMI50TP4);
 
     plan.domains.front().participants.pop_back();
-    EXPECT_EQ(select(), Policy::Generic);
+    EXPECT_EQ(select(), Policy::GFX906MI50);
     plan.domains.front().participants = cohort.participants;
     plan.shared_expert_domain = "remote";
-    EXPECT_EQ(select(), Policy::Generic);
+    EXPECT_EQ(select(), Policy::GFX906MI50);
     plan.shared_expert_domain = "tp";
     source.flash_next.reset();
-    EXPECT_EQ(select(), Policy::Generic);
+    EXPECT_EQ(select(), Policy::GFX906MI50);
 
     // Bind the actual named, stationary single-tier authority before admission.
     source.flash_next.emplace();
@@ -452,8 +456,7 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
         EXPECT_EQ(sealed.usesQFNMI50TP4(), intent != Compute::GateUpOwnedDownColumns);
         EXPECT_EQ(sealed.domains.front().routed_compute_policy, intent == Compute::Automatic ? Compute::TensorSharded : intent);
         const char *override = std::getenv("LLAMINAR_GPU_EXPERT_BALANCE_NATIVE_TILES");
-        const bool expected_balanced = override ? std::string_view(override) == "1"
-                                                : intent != Compute::GateUpOwnedDownColumns;
+        const bool expected_balanced = override ? std::string_view(override) == "1" : true;
         EXPECT_EQ(sealed.gpu_expert_intermediate_tiling, expected_balanced
             ? GPUExpertIntermediateTiling::BalancedNativeK32 : GPUExpertIntermediateTiling::Coarse128);
     }
@@ -515,6 +518,84 @@ TEST(ResolvedRankOrchestration, QFNMI50LocalTPRequiresCompleteMeasuredDomain)
         }
         EXPECT_EQ(coarse.at((layer + 3) % 4).columns, 256);
         EXPECT_EQ(first, 640);
+    }
+}
+
+/** @test Eligible CPU and GPU tiers keep the same ordered native Down cuts across movement. */
+TEST(ResolvedRankOrchestration, MixedExpertTiersShareExactNativeDownGeometry)
+{
+    for (int degree : {2, 3, 5, 8})
+    {
+        SCOPED_TRACE(degree);
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan.continuation_domain = plan.shared_expert_domain = "gpu";
+        plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+
+        RoutedExpertDomain gpu;
+        gpu.name = "gpu";
+        gpu.scope = ExecutionDomainScope::RANK_LOCAL;
+        gpu.owner_rank = 0;
+        gpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        RoutedExpertDomain cpu;
+        cpu.name = "cpu";
+        cpu.scope = ExecutionDomainScope::NODE_LOCAL;
+        cpu.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        for (int member = 0; member < degree; ++member)
+        {
+            gpu.participants.push_back(GlobalDeviceAddress::cuda(member, 0));
+            cpu.participants.push_back(GlobalDeviceAddress::cpu(member));
+            cpu.world_ranks.push_back(member);
+        }
+        plan.domains = {gpu, cpu};
+        plan.routed_tiers.emplace_back().domain = gpu.name;
+        plan.routed_tiers.emplace_back().domain = cpu.name;
+
+        ModelMemoryProfile model;
+        const auto width = static_cast<std::size_t>(320 * degree);
+        model.tensors = {
+            {.name = "blk.0.ffn_down_exps.weight", .quant_type = "Q5_1", .K = width, .layer_index = 0},
+            {.name = "blk.1.ffn_down_exps.weight", .quant_type = "Q8_0", .K = width, .layer_index = 1},
+        };
+        const auto tiling = selectGPUExpertIntermediateTiling(plan, model);
+        ASSERT_EQ(tiling, GPUExpertIntermediateTiling::BalancedNativeK32);
+        for (const auto& tensor : model.tensors)
+        {
+            const auto* metadata = native_quantised_formats::forQuantType(tensor.quant_type);
+            ASSERT_NE(metadata, nullptr);
+            const auto format = ExpertWeightFormat::nativeQuantised(
+                {metadata->codebook_id, metadata->is_superblock, true});
+            const auto intermediate = static_cast<int>(tensor.K);
+            constexpr int hidden = 2560;
+            const MoEOverlayLayerWeightManifest layer{
+                tensor.layer_index,
+                {{{ExpertTierWeightProjection::Gate, intermediate, hidden, format},
+                  {ExpertTierWeightProjection::Up, intermediate, hidden, format},
+                  {ExpertTierWeightProjection::Down, hidden, intermediate, format}}}};
+            const auto cpu_intervals = MoEExpertShardCohort::balancedIntervals(layer, degree);
+            const auto gpu_intervals = MoEExpertShardCohort::gpuIntervals(
+                layer, degree, tensor.layer_index, preferredIntermediateGrain(tiling));
+            EXPECT_EQ(cpu_intervals, gpu_intervals);
+            ASSERT_EQ(gpu_intervals.size(), static_cast<std::size_t>(degree));
+            for (int member = 0; member < degree; ++member)
+            {
+                EXPECT_EQ(gpu_intervals[member].first_column, member * 320);
+                EXPECT_EQ(gpu_intervals[member].columns, 320);
+            }
+            if (degree == 2)
+                EXPECT_NE(cpu_intervals, MoEExpertShardCohort::gpuIntervals(layer, degree, tensor.layer_index, 128));
+        }
+
+        // The predictor's original format must participate in the same proof.
+        // 320-channel fragments cannot retain complete Q4_K source blocks.
+        model.tensors.back().quant_type = "Q4_K";
+        const auto expected = qfnGPUExpertPreferredIntermediateGrain(128) == 32
+            ? GPUExpertIntermediateTiling::BalancedNativeK32 : GPUExpertIntermediateTiling::Coarse128;
+        EXPECT_EQ(selectGPUExpertIntermediateTiling(plan, model), expected);
+        model.tensors.back().quant_type = "Q8_0";
+        plan.domains.back().participants.pop_back();
+        EXPECT_EQ(selectGPUExpertIntermediateTiling(plan, model), expected);
     }
 }
 
@@ -1490,4 +1571,286 @@ TEST(ResolvedRankOrchestration, CPUPipelineStageOriginalTPValidationUsesDeclared
             }
         }
     }
+}
+
+/**
+ * @test Arbitrary valid participant counts (singleton, odd, 2/4/8x GPU, 1/2/3x CPU, mixed CUDA+ROCm+CPU)
+ *       admit cleanly without hardcoded device-count assumptions.
+ */
+TEST(ResolvedRankOrchestration, FlexibleMultiBackendTopologyCountsAdmissionContract)
+{
+    using Policy = LocalGPUExpertKernelPolicy;
+    ModelMemoryProfile profile;
+    profile.flash_next.emplace();
+    profile.d_model = 2560;
+    profile.expert_count = 512;
+    profile.expert_used_count = 10;
+    profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 640;
+
+    // 1. Flexible ROCm MI50 counts (1, 2, 3 odd, 4, 8): only exact whole-model 4-card uses QFNMI50TP4;
+    //    all other positive MI50 counts (including odd and >4) receive GFX906MI50 without falling back.
+    for (int rocm_count : {1, 2, 3, 4, 8})
+    {
+        std::vector<DeviceInfo> gpus;
+        RoutedExpertDomain dom;
+        dom.name = "rocm_tp";
+        dom.scope = ExecutionDomainScope::RANK_LOCAL;
+        dom.owner_rank = 0;
+        dom.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        for (int i = 0; i < rocm_count; ++i)
+        {
+            auto gpu = card(DeviceType::ROCm, i, 0);
+            gpu.native_isa = "gfx906";
+            gpu.compute_units = 60;
+            gpus.push_back(gpu);
+            dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::rocm(i), "node", 0));
+        }
+        const auto hw = inventory(1, gpus);
+        MoERoutedExpertPlacementPlan plan;
+        plan.continuation_domain = plan.base_model_domain = plan.shared_expert_domain = "rocm_tp";
+        plan.domains = {dom};
+        plan.routed_tiers.emplace_back().domain = "rocm_tp";
+        const auto selected = selectLocalGPUExpertKernelPolicy(plan, profile, hw, /*whole_model=*/true);
+        EXPECT_EQ(selected, rocm_count == 4 ? Policy::QFNMI50TP4 : Policy::GFX906MI50) << "rocm_count=" << rocm_count;
+    }
+
+    // 2. Flexible heterogeneous CUDA+ROCm counts: 2xCUDA+2xROCm, 2xCUDA+4xROCm, 2xCUDA+8xROCm, 1xCUDA+3xROCm (odd!).
+    for (const auto [cuda_count, rocm_count] : {std::pair{2, 2}, std::pair{2, 4}, std::pair{2, 8}, std::pair{1, 3}})
+    {
+        SCOPED_TRACE(::testing::Message() << cuda_count << "xCUDA+" << rocm_count << "xROCm");
+        ClusterInventory hw;
+        hw.world_size = 2;
+        hw.ranks.resize(2);
+        hw.ranks[0].rank = hw.ranks[0].local_rank = 0; hw.ranks[0].node_id = 0; hw.ranks[0].hostname = "node"; hw.ranks[0].numa_nodes = 2; hw.ranks[0].cpu.numa_node = 0; hw.ranks[0].cpu_cores = hw.ranks[0].cpu_worker_threads = 8;
+        hw.ranks[1].rank = hw.ranks[1].local_rank = 1; hw.ranks[1].node_id = 0; hw.ranks[1].hostname = "node"; hw.ranks[1].numa_nodes = 2; hw.ranks[1].cpu.numa_node = 1; hw.ranks[1].cpu_cores = hw.ranks[1].cpu_worker_threads = 8;
+        RoutedExpertDomain cuda_dom;
+        cuda_dom.name = "cuda_hot"; cuda_dom.scope = ExecutionDomainScope::RANK_LOCAL; cuda_dom.owner_rank = 0;
+        cuda_dom.backend = CollectiveBackendType::NCCL;
+        cuda_dom.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        for (int i = 0; i < cuda_count; ++i)
+        {
+            auto g = card(DeviceType::CUDA, i, 0);
+            g.native_isa = "sm_86";
+            hw.ranks[0].gpus.push_back(g);
+            cuda_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::cuda(i), "node", 0));
+        }
+        RoutedExpertDomain rocm_dom;
+        rocm_dom.name = "rocm_warm"; rocm_dom.scope = ExecutionDomainScope::RANK_LOCAL; rocm_dom.owner_rank = 1;
+        rocm_dom.backend = CollectiveBackendType::RCCL;
+        rocm_dom.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        for (int i = 0; i < rocm_count; ++i)
+        {
+            auto g = card(DeviceType::ROCm, i, 1);
+            g.native_isa = "gfx906"; g.compute_units = 60;
+            hw.ranks[1].gpus.push_back(g);
+            rocm_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::rocm(i), "node", 1));
+        }
+        declareNoPeerTopology(hw);
+        hw.buildNodeAggregations();
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan.continuation_domain = plan.base_model_domain = plan.shared_expert_domain = "cuda_hot";
+        plan.domains = {cuda_dom, rocm_dom};
+        plan.routed_tiers.push_back({.name = "hot", .domain = "cuda_hot", .priority = 0, .max_experts_per_layer = 192});
+        plan.routed_tiers.push_back({.name = "warm", .domain = "rocm_warm", .priority = 1, .max_experts_per_layer = 0, .fallback = true});
+        const auto bound = bindMoEExpertOverlayPlanToClusterInventory(plan, hw);
+        ASSERT_NE(bound, nullptr);
+        EXPECT_EQ(bound->domains[0].participants.size(), static_cast<std::size_t>(cuda_count));
+        EXPECT_EQ(bound->domains[1].participants.size(), static_cast<std::size_t>(rocm_count));
+        EXPECT_EQ(selectLocalGPUExpertKernelPolicy(*bound, profile, hw, true), Policy::Generic);
+    }
+
+    // 3. Flexible pure-CPU counts: 1xCPU (singleton), 2xCPU (TP2 sharded), 3xCPU (odd TP3 sharded).
+    for (int cpu_ranks : {1, 2, 3})
+    {
+        SCOPED_TRACE(::testing::Message() << cpu_ranks << "xCPU");
+        ClusterInventory hw;
+        hw.world_size = cpu_ranks;
+        hw.ranks.resize(static_cast<std::size_t>(cpu_ranks));
+        RoutedExpertDomain cpu_dom;
+        cpu_dom.name = "cpu_tp";
+        cpu_dom.scope = cpu_ranks == 1 ? ExecutionDomainScope::SINGLE : ExecutionDomainScope::NODE_LOCAL;
+        cpu_dom.owner_rank = 0;
+        cpu_dom.backend = cpu_ranks == 1 ? CollectiveBackendType::HOST : CollectiveBackendType::UPI;
+        cpu_dom.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+        for (int r = 0; r < cpu_ranks; ++r)
+        {
+            auto &rk = hw.ranks[static_cast<std::size_t>(r)];
+            rk.rank = rk.local_rank = r;
+            rk.node_id = 0;
+            rk.hostname = "node";
+            rk.numa_nodes = cpu_ranks;
+            rk.cpu.numa_node = r;
+            rk.cpu_cores = rk.cpu_worker_threads = 8;
+            cpu_dom.participants.push_back(GlobalDeviceAddress::cpu(r, "node"));
+            if (cpu_ranks > 1) cpu_dom.world_ranks.push_back(r);
+        }
+        declareNoPeerTopology(hw);
+        hw.buildNodeAggregations();
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan.continuation_domain = plan.base_model_domain = plan.shared_expert_domain = "cpu_tp";
+        plan.domains = {cpu_dom};
+        plan.routed_tiers.push_back({.name = "cpu_all", .domain = "cpu_tp", .priority = 0, .max_experts_per_layer = 0, .fallback = true});
+        const auto bound = bindMoEExpertOverlayPlanToClusterInventory(plan, hw);
+        ASSERT_NE(bound, nullptr);
+        EXPECT_EQ(bound->domains[0].participants.size(), static_cast<std::size_t>(cpu_ranks));
+        EXPECT_EQ(selectLocalGPUExpertKernelPolicy(*bound, profile, hw, true), Policy::Generic);
+    }
+}
+
+/**
+ * @test Pipeline-stage normalizer admits homogeneous multi-GPU TensorSharded stages
+ *       with all-phase TensorParallel dense policy, and fails closed on invalid shapes.
+ */
+TEST(ResolvedRankOrchestration, MoEGlobalPipelineHomogeneousGPUStageTensorShardedAuthority)
+{
+    const FactoryPPStageConfig stage_scope{
+        .first_layer = 32, .last_layer = 48,
+        .has_embedding = false, .has_lm_head = true,
+        .generation_domain = DeviceGenerationExecutionDomain::HostedBoundary};
+
+    // Valid homogeneous 2xCUDA rank-local pipeline stage -> stationary TensorSharded + TensorParallel.
+    const auto cuda_plan = normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true,
+        .world_rank = 1,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)},
+        .local_tp_backend = CollectiveBackendType::NCCL,
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope);
+    ASSERT_NE(cuda_plan, nullptr);
+    EXPECT_EQ(cuda_plan->first_model_layer, 32);
+    EXPECT_TRUE(hasStationaryTensorShardTopology(*cuda_plan));
+    EXPECT_EQ(cuda_plan->domains.front().routed_compute_policy, RoutedExpertComputePolicy::TensorSharded);
+    EXPECT_EQ(cuda_plan->continuation_domain_spec.effectiveDensePolicy(), DenseParallelPolicy::TensorParallel);
+
+    // Invalid pipeline TensorSharded shapes fail closed: singleton GPU, CPU rank-local, mixed vendor, non-static assignment.
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cpu(0), GlobalDeviceAddress::cpu(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::rocm(0)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }, stage_scope), std::invalid_argument);
+    EXPECT_THROW((void)normalizeMoEExpertOverlayPipelineStagePlan({
+        .model_has_routed_experts = true, .world_rank = 0,
+        .local_tp_participants = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+        .routed_assignment_policy = {RoutedExpertAssignmentPolicy::StaticOwner,
+                                     RoutedExpertAssignmentPolicy::LeastLoadedResident},
+    }, stage_scope), std::invalid_argument);
+
+    // Non-pipeline simple-TP synthesis remains closed to implicit TensorSharded.
+    EXPECT_THROW((void)normalizeMoEExpertOverlayAuthorityPlan({
+        .model_has_routed_experts = true,
+        .local_tp_participants = {GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)},
+        .routed_compute_policy = RoutedExpertComputePolicy::TensorSharded,
+    }), std::invalid_argument);
+}
+
+/**
+ * @test Multi-tier TieredOverlay with a 4xMI50 (gfx906) continuation domain and
+ *       Automatic/Dynamic policy must preserve Apportioned ownership and
+ *       MappedSparse transport across plan serialization and re-binding
+ *       (regression for Q8_0 Dynamic immutable-transport-policy startup failure).
+ */
+TEST(ResolvedRankOrchestrationTest, MultiTierGFX906ContinuationPreservesApportionedTransportAcrossRebind)
+{
+    ClusterInventory hw;
+    hw.world_size = 2;
+    hw.ranks.resize(2);
+    hw.ranks[0].rank = hw.ranks[0].local_rank = 0;
+    hw.ranks[0].node_id = 0;
+    hw.ranks[0].hostname = "node";
+    hw.ranks[0].numa_nodes = 2;
+    hw.ranks[0].cpu.numa_node = 0;
+    hw.ranks[0].cpu_cores = hw.ranks[0].cpu_worker_threads = 8;
+    for (int i = 0; i < 4; ++i)
+    {
+        auto g = card(DeviceType::ROCm, i, 0);
+        g.native_isa = "gfx906";
+        g.compute_units = 60;
+        hw.ranks[0].gpus.push_back(g);
+    }
+    hw.ranks[0].p2p_rocm_count = 4;
+    hw.ranks[0].p2p_rocm.assign(16, true);
+
+    hw.ranks[1].rank = hw.ranks[1].local_rank = 1;
+    hw.ranks[1].node_id = 0;
+    hw.ranks[1].hostname = "node";
+    hw.ranks[1].numa_nodes = 2;
+    hw.ranks[1].cpu.numa_node = 1;
+    hw.ranks[1].cpu_cores = hw.ranks[1].cpu_worker_threads = 8;
+    for (int i = 0; i < 2; ++i)
+    {
+        auto g = card(DeviceType::CUDA, i, 1);
+        g.native_isa = "sm_86";
+        hw.ranks[1].gpus.push_back(g);
+    }
+    hw.ranks[1].p2p_cuda_count = 2;
+    hw.ranks[1].p2p_cuda = {true, false, false, true};
+    hw.buildNodeAggregations();
+
+    RoutedExpertDomain rocm_dom;
+    rocm_dom.name = "domain_0";
+    rocm_dom.scope = ExecutionDomainScope::RANK_LOCAL;
+    rocm_dom.owner_rank = 0;
+    rocm_dom.backend = CollectiveBackendType::RCCL;
+    rocm_dom.routed_compute_policy = RoutedExpertComputePolicy::Automatic;
+    for (int i = 0; i < 4; ++i)
+        rocm_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::rocm(i), "node", 0));
+
+    RoutedExpertDomain cuda_dom;
+    cuda_dom.name = "domain_1";
+    cuda_dom.scope = ExecutionDomainScope::RANK_LOCAL;
+    cuda_dom.owner_rank = 1;
+    cuda_dom.backend = CollectiveBackendType::NCCL;
+    cuda_dom.routed_compute_policy = RoutedExpertComputePolicy::Automatic;
+    for (int i = 0; i < 2; ++i)
+        cuda_dom.participants.push_back(GlobalDeviceAddress::fromLocalDeviceId(DeviceId::cuda(i), "node", 1));
+
+    auto overlay = std::make_shared<MoERoutedExpertPlacementPlan>();
+    overlay->enabled = true;
+    overlay->topology = RoutedExpertPlacementTopology::TieredOverlay;
+    overlay->residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+    overlay->authority_execution = MoEOverlayAuthorityExecutionKind::DeviceResident;
+    overlay->continuation_domain = overlay->shared_expert_domain = "domain_0";
+    overlay->continuation_dense_policy_intent = MoEContinuationDensePolicyIntent::Resolved;
+    overlay->continuation_domain_spec.setDensePolicy(DenseParallelPolicy::TensorParallel);
+    overlay->domains = {rocm_dom, cuda_dom};
+    overlay->dense_domains = {rocm_dom.toExecutionDomainDefinition()};
+    overlay->routed_tiers.push_back({.name = "tier_0", .domain = "domain_0", .priority = 0, .fallback = false});
+    overlay->routed_tiers.push_back({.name = "tier_1", .domain = "domain_1", .priority = 1, .fallback = true});
+
+    OrchestrationConfig cfg;
+    cfg.routed_expert_compute_policy = RoutedExpertComputePolicy::Automatic;
+    cfg.moe_rebalance.mode = MoERebalanceRuntimeMode::Dynamic;
+    cfg.moe_routed_expert_plan = overlay;
+
+    const auto first = resolve(cfg, hw, 0, true);
+    ASSERT_TRUE(first.config().moe_routed_expert_plan);
+    const auto &bound = *first.config().moe_routed_expert_plan;
+    EXPECT_EQ(bound.domains.front().routed_compute_policy, RoutedExpertComputePolicy::Apportioned);
+    ASSERT_TRUE(bound.observed_route_transport.has_value());
+    EXPECT_EQ(bound.observed_route_transport->ordinary_prefill, MoEOverlayNodeLocalRouteTransport::MappedSparse);
+    EXPECT_EQ(bound.observed_route_transport->decode, MoEOverlayNodeLocalRouteTransport::MappedSparse);
+
+    // Re-binding the resolved plan (matching `llaminar2 benchmark --config plan_dynamic.json`)
+    // must preserve the immutable transport policy with zero error.
+    EXPECT_NO_THROW({
+        const auto rebound = resolve(first.config(), hw, 0, true);
+        ASSERT_TRUE(rebound.config().moe_routed_expert_plan);
+        EXPECT_EQ(rebound.config().moe_routed_expert_plan->domains.front().routed_compute_policy,
+                  RoutedExpertComputePolicy::Apportioned);
+    });
 }

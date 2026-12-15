@@ -13,8 +13,6 @@
  * Physical emitted outputs retain their independent publication authority.
  */
 #include "MTPDepthController.h"
-#include "MTPDepthLearnedPolicy.h"
-#include "MTPSurvivalDepthSelector.h"
 
 #include <algorithm>
 #include <optional>
@@ -25,107 +23,8 @@ namespace llaminar2
 {
     namespace
     {
-        /** @brief Host diagnostic projection of the shared learned match. */
-        struct MTPGeneratedDepthPolicyMatch
-        {
-            int target_depth = 1;
-            MTPDepthDecisionReason reason = MTPDepthDecisionReason::Hold;
-        };
-
         /**
-         * @brief Project the single actual cost-policy proposal into the trial gate.
-         * @param decision Result of the shared survival-score selector.
-         * @return Typed evidence for a real trial, or an explicit hold.
-         */
-        MTPDepthProposalOrigin proposalOrigin(const MTPDepthDecision &decision)
-        {
-            switch (decision.reason)
-            {
-            case MTPDepthDecisionReason::SurvivalSupportedProbe:
-                return MTPDepthProposalOrigin::SupportedScore;
-            case MTPDepthDecisionReason::SurvivalUnresolvedProbe:
-                return MTPDepthProposalOrigin::UnresolvedScore;
-            default:
-                return MTPDepthProposalOrigin::Hold;
-            }
-        }
-
-        /**
-         * @brief Rank every admitted depth using one actual eligible window.
-         * @param config Admitted bounds, without a second cadence authority.
-         * @param depth Sole current selector used by every observation in window.
-         * @param window Existing R/A/Z/F whose publication contract was checked.
-         * @param state Sole trial/rejection owner; pending trials bypass selection.
-         * @param costs Immutable costs for this complete measured execution scope.
-         * @return A proposal, never a prediction of end-to-end speed.
-         * @throws std::invalid_argument For malformed/overflowing observations.
-         */
-        MTPSurvivalDepthProposal survivalProposal(
-            const MTPDepthPolicyConfig &config, int depth, const MTPDepthWindow &window,
-            const MTPReversibleProposalState &state, const MTPDepthCostProfile &costs)
-        {
-            if (window.verifier_runs > UINT32_MAX || window.zero_accepts > UINT32_MAX ||
-                window.full_accepts > UINT32_MAX || window.accepted_draft_tokens > UINT32_MAX ||
-                window.verifier_runs > UINT32_MAX - window.accepted_draft_tokens)
-                throw std::invalid_argument("MTP verified-progress window exceeds its controller capacity");
-            MTPRejectedVerifiedComparison rejected;
-            if (state.phase == MTPReversibleProposalPhase::RejectedComparison)
-                rejected = {.kind = MTPRejectedVerifiedComparisonKind::RejectedTarget,
-                    .target_depth = state.reference_depth, .reference_runs = state.reference_runs,
-                    .reference_verified_progress = state.reference_verified_progress};
-            const auto proposal = selectMTPSurvivalDepthProposal(
-                {.scope = MTPPrefixEvidenceScope::NonStoppedUnclippedVerifiedState,
-                 .depth = static_cast<uint32_t>(depth),
-                 .runs = static_cast<uint32_t>(window.verifier_runs),
-                 .accepted = window.accepted_draft_tokens,
-                 .zero = static_cast<uint32_t>(window.zero_accepts),
-                 .full = static_cast<uint32_t>(window.full_accepts)},
-                static_cast<uint32_t>(config.min_depth), static_cast<uint32_t>(config.max_depth),
-                costs, rejected);
-            if (!proposal.valid())
-                throw std::invalid_argument("invalid measured MTP survival-score proposal");
-            return proposal;
-        }
-
-        /**
-         * @brief Return the first generated rule that matches this window.
-         *
-         * Rules are ordered by the generator.  They are intentionally advisory:
-         * callers still clamp to request bounds and can ignore the match when
-         * the dynamic policy is disabled.
-         */
-        std::optional<MTPGeneratedDepthPolicyMatch> matchGeneratedDepthPolicy(
-            const MTPDepthPolicyConfig &config,
-            MTPVerifyMode verify_mode,
-            int current_depth,
-            const MTPDepthWindow &window)
-        {
-            const auto match = matchMTPLearnedDepthPolicy(
-                {.enabled = config.use_generated_policy && config.mode == MTPDepthPolicyMode::Dynamic,
-                 .backend = config.backend, .model_class = config.model_class,
-                 .verify_mode = verify_mode, .scope = config.scope},
-                current_depth,
-                {.attempted = window.attempted_draft_tokens,
-                 .accepted = window.accepted_draft_tokens, .runs = window.verifier_runs,
-                 .zero_accepts = window.zero_accepts, .full_accepts = window.full_accepts});
-            if (!match.matched)
-                return std::nullopt;
-            return MTPGeneratedDepthPolicyMatch{
-                .target_depth = std::clamp(current_depth + match.depth_delta,
-                                          config.min_depth, config.max_depth),
-                .reason = match.depth_delta > 0 ? MTPDepthDecisionReason::GeneratedPolicyPromote
-                    : match.depth_delta < 0 ? MTPDepthDecisionReason::GeneratedPolicyDemote
-                                           : MTPDepthDecisionReason::GeneratedPolicyHold};
-        }
-
-        /**
-         * @brief Return the explicit measured warm start for this request class.
-         *
-         * A depth-four hold on one prompt does not make depth four a better
-         * starting point than depth three across the training workload. The
-         * trainer owns that separate economic decision. Do not infer it from
-         * the deepest transition row. Explicit caller bounds still apply; an
-         * untrained domain uses the ordinary portable controller initialization.
+         * @brief Return the explicit Dynamic MTP 2.0 warm start for this request class.
          * @return The measured startup depth, or -1 if no bounded choice exists.
          */
         int resolveGeneratedInitialDepth(
@@ -137,11 +36,11 @@ namespace llaminar2
             {
                 return -1;
             }
-
-            return resolveMTPLearnedStartup(
-                {.enabled = true, .backend = config.backend, .model_class = config.model_class,
-                 .verify_mode = verify_mode, .scope = config.scope},
-                config.min_depth, config.max_depth);
+            const auto entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+                config.backend, config.model_class, verify_mode, config.scope);
+            if (!entry.valid || entry.initial_depth <= 0)
+                return -1;
+            return std::clamp(entry.initial_depth, config.min_depth, config.max_depth);
         }
 
         /** @brief Whether the live depth is the measured admission winner. */
@@ -318,22 +217,12 @@ namespace llaminar2
             }
         }
 
-        const auto cost_profile = resolveMTPDepthCostProfile(
-            {.enabled = config.mode == MTPDepthPolicyMode::Dynamic && config.use_generated_policy,
-             .backend = config.backend, .model_class = config.model_class,
-             .verify_mode = verify_mode_, .scope = config.scope});
-        if (cost_profile.active() && (config.min_depth <= 0 || config.max_depth > 15))
-            throw std::invalid_argument("measured MTP utility profile requires positive depth bounds within1..15");
         config_ = config;
-        cost_profile_ = cost_profile;
         current_depth_ = config_.initial_depth;
         steps_since_change_ = config_.cooldown_steps;
-        if (cost_profile_.active())
-            proposal_history_ = MTPProposalConfirmation{static_cast<uint32_t>(current_depth_),0};
-        else
-            proposal_history_ = LegacyProposalHistory{};
+        promotion_streak_ = 0;
+        generated_best_bad_streak_ = 0;
         window_ = {};
-        utility_state_ = {};
         last_decision_ = {};
         last_decision_.old_depth = current_depth_;
         last_decision_.new_depth = current_depth_;
@@ -342,6 +231,20 @@ namespace llaminar2
         rejected_depths_.assign(
             static_cast<size_t>(std::max(0, config_.max_depth) + 1),
             uint8_t{0});
+        mtp2_entry_idx_ = mtp2::selectGeneratedMTPDynamicPolicy2Index(
+            config_.backend, config_.model_class, verify_mode_,
+            config_.scope.verifier_width_policy, config_.scope.tp_width, config_.scope.pp_stages);
+        mtp2_policy_ = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+            config_.backend, config_.model_class, verify_mode_, config_.scope);
+        mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
+        mtp2_draft_conf_q15_.fill(0u);
+        mtp2_survival_ = 1.0f;
+        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+            ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
+            ? mtp2_policy_.prior_tokens : 4.0f;
+        mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
+        mtp2_issued_drafts_ = 0;
     }
 
     bool MTPDepthController::depthZeroProbeReady() const
@@ -362,18 +265,55 @@ namespace llaminar2
     {
         current_depth_ = config_.initial_depth;
         steps_since_change_ = config_.cooldown_steps;
-        if (cost_profile_.active())
-            proposal_history_ = MTPProposalConfirmation{static_cast<uint32_t>(current_depth_),0};
-        else
-            proposal_history_ = LegacyProposalHistory{};
+        promotion_streak_ = 0;
+        generated_best_bad_streak_ = 0;
         window_ = {};
-        utility_state_ = {};
         last_decision_ = {};
         last_decision_.old_depth = current_depth_;
         last_decision_.new_depth = current_depth_;
         last_decision_.recommended_depth = current_depth_;
         stats_ = {};
+        mtp2::MTPPrefixHistogram32B::clear(mtp2_prefix_hist_.data());
+        mtp2_draft_conf_q15_.fill(0u);
+        mtp2_survival_ = 1.0f;
+        mtp2_lambda_ = (mtp2_policy_.valid && mtp2_policy_.initial_lambda_tok_per_us > 0.0f)
+            ? mtp2_policy_.initial_lambda_tok_per_us : 0.00025f;
+        mtp2_ema_l_ = (mtp2_policy_.valid && mtp2_policy_.prior_tokens > 0.0f)
+            ? mtp2_policy_.prior_tokens : 4.0f;
+        mtp2_ema_t_ = mtp2::mtp2DivRn(mtp2_ema_l_, mtp2_lambda_);
+        mtp2_issued_drafts_ = 0;
         std::fill(rejected_depths_.begin(), rejected_depths_.end(), uint8_t{0});
+    }
+
+    void MTPDepthController::beginDraftTransaction() noexcept
+    {
+        mtp2_survival_ = 1.0f;
+        mtp2_issued_drafts_ = 0;
+        mtp2_draft_conf_q15_.fill(0u);
+    }
+
+    bool MTPDepthController::afterDraftHop(int draft_slot, float confidence_q) noexcept
+    {
+        if (draft_slot < 0 || draft_slot >= static_cast<int>(mtp2::kMaxDraftDepth))
+            return false;
+        mtp2_draft_conf_q15_[static_cast<size_t>(draft_slot)] =
+            mtp2::packConfidenceQ15(confidence_q);
+        if (config_.mode != MTPDepthPolicyMode::Dynamic ||
+            config_.min_depth == 0 ||
+            !config_.use_generated_policy ||
+            !mtp2_policy_.valid)
+            return true;
+        if (draft_slot == 0)
+            mtp2_survival_ = 1.0f;
+        const uint32_t issued = static_cast<uint32_t>(draft_slot + 1);
+        const uint32_t min_d = static_cast<uint32_t>(std::max(1, config_.min_depth));
+        const uint32_t max_d = static_cast<uint32_t>(std::max(1, config_.max_depth));
+        const float calibrated_p = mtp2_policy_.valid
+            ? mtp2_policy_.pav.lookup(confidence_q)
+            : std::clamp(confidence_q, 0.0f, 1.0f);
+        mtp2_issued_drafts_ = static_cast<int>(issued);
+        return mtp2::afterDraftHop(
+            issued, min_d, max_d, calibrated_p, mtp2_lambda_, mtp2_policy_.cuts, mtp2_survival_);
     }
 
     bool MTPDepthController::depthRejected(int depth) const
@@ -402,25 +342,10 @@ namespace llaminar2
 
     bool MTPDepthController::windowReady() const
     {
-        // A pending experiment completes at its admitted minimum, before any
-        // ordinary parent matcher, full-window cadence or cooldown is consulted.
-        if (cost_profile_.active() && utility_state_.phase == MTPReversibleProposalPhase::ProbePending)
-            return window_.verifier_runs >= static_cast<uint64_t>(config_.min_samples);
         const uint64_t required = static_cast<uint64_t>(
             std::max(config_.window_size, config_.min_samples));
         if (window_.verifier_runs >= required)
             return true;
-
-        if (cost_profile_.active())
-        {
-            // Pending was handled above. A supported/unresolved proposal may
-            // use the existing minimum window, while holds retain the full
-            // configured window. No generated hold can hide a priced action.
-            return steps_since_change_ >= config_.cooldown_steps &&
-                window_.verifier_runs >= static_cast<uint64_t>(config_.min_samples) &&
-                survivalProposal(config_, current_depth_, window_, utility_state_, cost_profile_).kind !=
-                    MTPSurvivalProposalKind::Hold;
-        }
 
         if (config_.mode == MTPDepthPolicyMode::Fixed ||
             steps_since_change_ < config_.cooldown_steps ||
@@ -438,21 +363,6 @@ namespace llaminar2
 
         if (window_.verifier_runs < static_cast<uint64_t>(config_.min_samples))
             return false;
-
-        if (auto generated = matchGeneratedDepthPolicy(
-                config_,
-                verify_mode_,
-                current_depth_,
-                window_))
-        {
-            /*
-             * Generated promote/demote rows may evaluate after the smaller
-             * min-sample window.  Generated hold rows are guardrails: they
-             * suppress an eager handwritten demotion once a window is otherwise
-             * ready, but they must not reset healthy evidence early.
-             */
-            return generated->target_depth != current_depth_;
-        }
 
         const bool perfect_probe =
             current_depth_ < config_.max_depth &&
@@ -475,12 +385,6 @@ namespace llaminar2
         if (isGeneratedBestDepth(config_, verify_mode_, current_depth_) &&
             window_.verifier_runs < static_cast<uint64_t>(config_.window_size))
         {
-            /*
-             * The generated startup lane is selected from complete training
-             * requests. Do not let one small noisy window evict it;
-             * wait for the ordinary full window unless the partial window is
-             * completely unproductive.
-             */
             return zero_accept_rate >= 1.0;
         }
 
@@ -529,52 +433,11 @@ namespace llaminar2
             return decision;
         }
 
-        if (cost_profile_.active())
-        {
-            const auto proposal = survivalProposal(config_, current_depth_, window_, utility_state_, cost_profile_);
-            decision.recommended_depth = static_cast<int>(proposal.target_depth);
-            decision.new_depth = decision.recommended_depth;
-            decision.changed = decision.new_depth != current_depth_;
-            decision.reason = proposal.kind == MTPSurvivalProposalKind::SupportedProbe
-                ? MTPDepthDecisionReason::SurvivalSupportedProbe
-                : proposal.kind == MTPSurvivalProposalKind::UnresolvedProbe
-                    ? MTPDepthDecisionReason::SurvivalUnresolvedProbe
-                    : MTPDepthDecisionReason::SurvivalHold;
-            return decision;
-        }
-
         int proposed_depth = current_depth_;
-        /*
-         * Low acceptance can shrink deeper drafts down to depth 1, but depth 0
-         * is a qualitatively different bypass mode.  Enter it only on the
-         * dedicated zero-acceptance signal so a noisy stochastic window does
-         * not throw away the cheap depth-1 probe that keeps the controller
-         * connected to MTP speedup opportunities.
-         */
         const bool perfect_accept_window =
             window_.verifier_runs > 0 &&
             window_.full_accepts == window_.verifier_runs &&
             window_.zero_accepts == 0;
-
-        if (auto generated = matchGeneratedDepthPolicy(
-                config_,
-                verify_mode_,
-                current_depth_,
-                window_))
-        {
-            decision.reason = generated->reason;
-            decision.recommended_depth = generated->target_depth;
-            if (config_.mode == MTPDepthPolicyMode::Observe)
-            {
-                decision.observe_recommendation =
-                    generated->target_depth != current_depth_;
-                decision.new_depth = current_depth_;
-                return decision;
-            }
-            decision.new_depth = generated->target_depth;
-            decision.changed = generated->target_depth != current_depth_;
-            return decision;
-        }
 
         const bool zero_accept_demote =
             current_depth_ > config_.min_depth &&
@@ -592,7 +455,7 @@ namespace llaminar2
             isGeneratedBestDepth(config_, verify_mode_, current_depth_) &&
             (zero_accept_demote || low_accept_demote) &&
             decision.zero_accept_rate < catastrophic_zero_accept_rate &&
-            std::get<LegacyProposalHistory>(proposal_history_).generated_best_bad_streak == 0;
+            generated_best_bad_streak_ == 0;
 
         if (generated_best_depth_grace)
         {
@@ -679,7 +542,7 @@ namespace llaminar2
                 decision.reason = MTPDepthDecisionReason::Hold;
             }
             else if ((perfect_accept_window && !next_depth_was_rejected) ||
-                     std::get<LegacyProposalHistory>(proposal_history_).promotion_streak + 1 >= config_.promote_consecutive_windows)
+                     promotion_streak_ + 1 >= config_.promote_consecutive_windows)
             {
                 proposed_depth = current_depth_ + 1;
                 decision.reason = MTPDepthDecisionReason::PromoteFullAcceptRate;
@@ -694,16 +557,7 @@ namespace llaminar2
                  current_depth_ < config_.max_depth &&
                  decision.acceptance_rate >= config_.promote_full_accept_rate)
         {
-            /*
-             * Depth 1 is the cheapest useful speculative lane.  Climbing from
-             * it is intentionally stricter than "not bad enough to demote":
-             * a deeper probe pays extra sidecar and verifier work, so require
-             * the same promotion threshold that governs ordinary depth growth.
-             * Operators can still lower promote_full_accept_rate to explore
-             * noisier stochastic/code prompts, while the default sticks near
-             * fixed d1 unless depth 1 is essentially perfect.
-             */
-            if (std::get<LegacyProposalHistory>(proposal_history_).promotion_streak + 1 >= config_.promote_consecutive_windows)
+            if (promotion_streak_ + 1 >= config_.promote_consecutive_windows)
             {
                 proposed_depth = current_depth_ + 1;
                 decision.reason = MTPDepthDecisionReason::PromoteFullAcceptRate;
@@ -737,34 +591,12 @@ namespace llaminar2
         MTPDepthDecision decision;
         decision.old_depth = current_depth_;
         decision.new_depth = current_depth_;
-        decision.recommended_depth = cost_profile_.active() &&
-                std::holds_alternative<MTPProposalConfirmation>(proposal_history_)
-            ? static_cast<int>(std::get<MTPProposalConfirmation>(proposal_history_).target_depth)
-            : current_depth_;
-
-        if (cost_profile_.active())
-        {
-            const auto *confirmation = std::get_if<MTPProposalConfirmation>(&proposal_history_);
-            if (!confirmation || !validMTPProposalConfirmation(*confirmation,
-                    static_cast<uint32_t>(current_depth_),static_cast<uint32_t>(config_.min_depth),
-                    static_cast<uint32_t>(config_.max_depth),
-                    static_cast<uint32_t>(config_.promote_consecutive_windows),
-                    utility_state_.phase == MTPReversibleProposalPhase::ProbePending))
-                throw std::invalid_argument("invalid measured MTP proposal confirmation before observation");
-        }
-
-        if (cost_profile_.active() && (!observation.newly_emitted_tokens ||
-            *observation.newly_emitted_tokens == 0 ||
-            *observation.newly_emitted_tokens > static_cast<uint32_t>(current_depth_ + 1) ||
-            observation.accepted_speculative_prefix < 0 || observation.accepted_speculative_prefix > current_depth_))
-            throw std::invalid_argument("measured MTP utility requires actual positive emitted progress and valid prefix");
+        decision.recommended_depth = current_depth_;
 
         if (observation.publication && (!observation.publication->valid() ||
             !observation.newly_emitted_tokens || observation.publication->newlyEmittedTokens() !=
                 *observation.newly_emitted_tokens))
             throw std::invalid_argument("MTP observation disagrees with its actual committed publication");
-        if (cost_profile_.active() && !observation.publication)
-            throw std::invalid_argument("measured MTP requires an actual committed publication witness");
 
         if (config_.mode == MTPDepthPolicyMode::Fixed)
         {
@@ -802,27 +634,122 @@ namespace llaminar2
                 static_cast<uint32_t>(accepted_prefix + 1))
             throw std::invalid_argument("MTP verified progress violates its eligible prefix contract");
 
-        const bool utility_pending = cost_profile_.active() &&
-            utility_state_.phase == MTPReversibleProposalPhase::ProbePending;
-        if (cost_profile_.active())
+        // Track 105 & 106 unified update: record 32B prefix histogram & EMA(L)/EMA(T).
+        const int mtp2_played = (mtp2_issued_drafts_ > 0 && mtp2_issued_drafts_ <= config_.max_depth)
+            ? mtp2_issued_drafts_ : effective_depth;
+        mtp2::MTPPrefixHistogram32B::record(
+            mtp2_prefix_hist_.data(), static_cast<uint32_t>(accepted_prefix));
+        if (mtp2_entry_idx_ >= 0)
         {
-            if (!observation.newly_emitted_tokens ||
-                observation.effective_depth != current_depth_ || observation.requested_depth != current_depth_ ||
-                window_.verifier_runs >= UINT32_MAX ||
-                steps_since_change_ == std::numeric_limits<int>::max())
-                throw std::invalid_argument("measured MTP utility requires actual bounded emitted progress/current-depth observation");
-            auto next = utility_state_;
-            const auto appended = appendMTPReversibleProposalEmission(
-                {.mode = MTPReversibleProposalMode::Dynamic,
-                 .minimum_depth = static_cast<uint32_t>(config_.min_depth),
-                 .maximum_depth = static_cast<uint32_t>(config_.max_depth),
-                 .minimum_samples = static_cast<uint32_t>(config_.min_samples)}, next,
-                {.executed_depth = static_cast<uint32_t>(current_depth_),
-                 .window_runs = static_cast<uint32_t>(window_.verifier_runs + 1),
-                 .newly_emitted_tokens = *observation.newly_emitted_tokens, .eligible = true});
-            if (!appended.valid())
-                throw std::invalid_argument("invalid/overflowing measured MTP utility observation");
-            utility_state_ = next;
+            const float cost_us = mtp2::lookupGeneratedMTP2TransactionCostUs(
+                mtp2_entry_idx_, static_cast<uint32_t>(mtp2_played));
+            if (cost_us > 0.0f)
+            {
+                const float eta = mtp2::lookupGeneratedMTP2EmaEta(mtp2_entry_idx_);
+                const float next_lam = mtp2::updateRenewalRateEMA(
+                    mtp2_ema_l_, mtp2_ema_t_,
+                    static_cast<float>(accepted_prefix + 1),
+                    cost_us, eta);
+                if (next_lam > 0.0f)
+                    mtp2_lambda_ = next_lam;
+            }
+        }
+        const int active_mtp2_issued = mtp2_issued_drafts_;
+        mtp2_survival_ = 1.0f;
+        mtp2_issued_drafts_ = 0;
+
+        if (config_.mode == MTPDepthPolicyMode::Dynamic &&
+            config_.min_depth > 0 &&
+            config_.use_generated_policy &&
+            mtp2_policy_.valid &&
+            active_mtp2_issued > 0)
+        {
+            ++window_.verifier_runs;
+            window_.attempted_draft_tokens += static_cast<uint64_t>(mtp2_played);
+            window_.accepted_draft_tokens += static_cast<uint64_t>(accepted_prefix);
+            window_.rejected_draft_tokens += static_cast<uint64_t>(mtp2_played - accepted_prefix);
+            window_.accepted_prefix_sum += static_cast<uint64_t>(accepted_prefix);
+            if (accepted_prefix == 0) ++window_.zero_accepts;
+            if (accepted_prefix == mtp2_played) ++window_.full_accepts;
+            if (observation.rollback) ++window_.rollbacks;
+            ++stats_.windows;
+            decision.evaluated = true;
+            decision.old_depth = current_depth_;
+            decision.new_depth = config_.max_depth;
+            decision.recommended_depth = mtp2_played;
+            decision.changed = decision.new_depth != decision.old_depth;
+            decision.reason = MTPDepthDecisionReason::Hold;
+            decision.window = window_;
+            window_ = {};
+            current_depth_ = config_.max_depth;
+            last_decision_ = decision;
+            return decision;
+        }
+
+        if (config_.mode == MTPDepthPolicyMode::Dynamic &&
+            config_.min_depth > 0 &&
+            config_.use_generated_policy && mtp2_policy_.valid && mtp2_policy_.ledger.valid())
+        {
+            ++window_.verifier_runs;
+            window_.attempted_draft_tokens += static_cast<uint64_t>(effective_depth);
+            window_.accepted_draft_tokens += static_cast<uint64_t>(accepted_prefix);
+            window_.rejected_draft_tokens += static_cast<uint64_t>(effective_depth - accepted_prefix);
+            window_.accepted_prefix_sum += static_cast<uint64_t>(accepted_prefix);
+            if (accepted_prefix == 0) ++window_.zero_accepts;
+            if (accepted_prefix == effective_depth) ++window_.full_accepts;
+            if (observation.rollback) ++window_.rollbacks;
+            ++steps_since_change_;
+
+            const int base_cadence = config_.min_samples > 0
+                ? config_.min_samples
+                : (config_.window_size > 0 ? config_.window_size : 4);
+            const int max_cadence = std::max(config_.window_size, config_.min_samples);
+            const int cadence = (max_cadence > 0 && base_cadence > max_cadence)
+                ? max_cadence
+                : base_cadence;
+            const uint64_t eval_cadence = static_cast<uint64_t>(cadence);
+            if (window_.verifier_runs < eval_cadence)
+            {
+                decision.reason = MTPDepthDecisionReason::WindowNotReady;
+                decision.window = window_;
+                last_decision_ = decision;
+                return decision;
+            }
+            const int min_d = std::max(1, config_.min_depth);
+            const int max_d = std::max(min_d, config_.max_depth);
+            const uint32_t next_u = mtp2::selectNextDepthFromHistogram32B(
+                mtp2_prefix_hist_.data(),
+                static_cast<uint32_t>(current_depth_),
+                static_cast<uint32_t>(min_d),
+                static_cast<uint32_t>(max_d),
+                [this](uint32_t d) noexcept -> float {
+                    return mtp2_policy_.ledger.transactionTimeUs(d);
+                });
+            const int next_depth = static_cast<int>(next_u);
+            decision = windowDecision();
+            decision.recommended_depth = next_depth;
+            decision.new_depth = next_depth;
+            decision.changed = next_depth != current_depth_;
+            decision.reason = next_depth > current_depth_
+                ? MTPDepthDecisionReason::GeneratedPolicyPromote
+                : (next_depth < current_depth_
+                       ? MTPDepthDecisionReason::GeneratedPolicyDemote
+                       : MTPDepthDecisionReason::GeneratedPolicyHold);
+            ++stats_.windows;
+            if (decision.changed)
+            {
+                ++stats_.updates;
+                if (decision.new_depth > decision.old_depth)
+                    ++stats_.promotions;
+                else
+                    ++stats_.demotions;
+                current_depth_ = decision.new_depth;
+                steps_since_change_ = 0;
+            }
+            window_ = {};
+            mtp2::MTPPrefixHistogram32B::decayHalf(mtp2_prefix_hist_.data());
+            last_decision_ = decision;
+            return decision;
         }
 
         ++window_.verifier_runs;
@@ -846,123 +773,50 @@ namespace llaminar2
             return decision;
         }
 
-        decision = utility_pending ? windowDecision() : evaluateWindow();
+        decision = evaluateWindow();
         ++stats_.windows;
-        // Parent heuristics keep their own history only when actually evaluated.
-        // A pending comparison must not manufacture a second parent observation.
-        if (!utility_pending && !cost_profile_.active())
+        if (decision.observe_recommendation)
         {
-            if (decision.observe_recommendation)
-            {
-                ++stats_.observe_recommendations;
-            }
-            if (decision.reason == MTPDepthDecisionReason::PromotionHysteresisActive)
-            {
-                ++std::get<LegacyProposalHistory>(proposal_history_).promotion_streak;
-            }
-            else if (decision.reason == MTPDepthDecisionReason::PromoteFullAcceptRate ||
-                     decision.reason == MTPDepthDecisionReason::DemoteZeroAcceptRate ||
-                     decision.reason == MTPDepthDecisionReason::DemoteLowAcceptanceRate ||
-                     decision.reason == MTPDepthDecisionReason::GeneratedPolicyPromote ||
-                     decision.reason == MTPDepthDecisionReason::GeneratedPolicyDemote ||
-                     decision.reason == MTPDepthDecisionReason::GeneratedPolicyHold ||
-                     decision.reason == MTPDepthDecisionReason::GeneratedBestDepthGraceWindow ||
-                     decision.reason == MTPDepthDecisionReason::ProbeHigherBeforeDemote ||
-                     decision.reason == MTPDepthDecisionReason::Hold)
-            {
-                std::get<LegacyProposalHistory>(proposal_history_).promotion_streak = 0;
-            }
-            if (decision.evaluated)
-            {
-                if (decision.reason == MTPDepthDecisionReason::GeneratedBestDepthGraceWindow)
-                    ++std::get<LegacyProposalHistory>(proposal_history_).generated_best_bad_streak;
-                else
-                    std::get<LegacyProposalHistory>(proposal_history_).generated_best_bad_streak = 0;
-            }
-            if (config_.mode == MTPDepthPolicyMode::Dynamic)
-            {
-                if (decision.reason == MTPDepthDecisionReason::DemoteZeroAcceptRate ||
-                    decision.reason == MTPDepthDecisionReason::DemoteLowAcceptanceRate ||
-                    decision.reason == MTPDepthDecisionReason::GeneratedPolicyDemote ||
-                    decision.reason == MTPDepthDecisionReason::ProbeHigherBeforeDemote)
-                {
-                    setDepthRejected(decision.old_depth, true);
-                }
-                /*
-                 * Generated promotions are explicit trained retests.  Ordinary
-                 * fallback promotion no longer targets rejected depths, so this is
-                 * normally a no-op for it.  ProbeHigherBeforeDemote is different:
-                 * it is a diagnostic jump taken from a bad intermediate window.
-                 * Do not clear a previously rejected destination depth merely
-                 * because we are probing upward; otherwise the controller can
-                 * churn back into an expensive bad depth.
-                 */
-                if (decision.changed &&
-                    decision.new_depth > decision.old_depth &&
-                    (decision.reason == MTPDepthDecisionReason::PromoteFullAcceptRate ||
-                     decision.reason == MTPDepthDecisionReason::GeneratedPolicyPromote))
-                {
-                    setDepthRejected(decision.new_depth, false);
-                }
-            }
+            ++stats_.observe_recommendations;
         }
-        if (cost_profile_.active())
+        if (decision.reason == MTPDepthDecisionReason::PromotionHysteresisActive)
         {
-            if (window_.accepted_draft_tokens > UINT32_MAX ||
-                window_.verifier_runs > UINT32_MAX - window_.accepted_draft_tokens)
-                throw std::invalid_argument("MTP verified progress exceeds comparison capacity");
-            auto &confirmation = std::get<MTPProposalConfirmation>(proposal_history_);
-            auto next_confirmation = MTPProposalConfirmation{static_cast<uint32_t>(current_depth_),0};
-            bool awaiting_confirmation = false;
-            if (!utility_pending)
-            {
-                const auto confirmed = confirmMTPSurvivalProposal(confirmation,
-                    static_cast<uint32_t>(current_depth_),static_cast<uint32_t>(config_.min_depth),
-                    static_cast<uint32_t>(config_.max_depth),
-                    static_cast<uint32_t>(config_.promote_consecutive_windows),
-                    static_cast<uint32_t>(decision.recommended_depth));
-                if (!confirmed.valid())
-                    throw std::invalid_argument("invalid completed MTP proposal confirmation");
-                next_confirmation = confirmed.next;
-                awaiting_confirmation = confirmed.action == MTPProposalConfirmationAction::AwaitingConfirmation;
-            }
-            const auto gate = decideMTPReversibleProposalGate(
-                {.mode = MTPReversibleProposalMode::Dynamic,
-                 .minimum_depth = static_cast<uint32_t>(config_.min_depth),
-                 .maximum_depth = static_cast<uint32_t>(config_.max_depth),
-                 .minimum_samples = static_cast<uint32_t>(config_.min_samples)}, utility_state_,
-                {.executed_depth = static_cast<uint32_t>(current_depth_),
-                 .window_runs = static_cast<uint32_t>(window_.verifier_runs), .eligible = true,
-                 .proposal_origin = utility_pending ? MTPDepthProposalOrigin::Unevaluated
-                                                    : awaiting_confirmation ? MTPDepthProposalOrigin::Hold : proposalOrigin(decision),
-                 .parent_target = static_cast<uint32_t>(awaiting_confirmation ? current_depth_ : decision.recommended_depth),
-                 .verified_progress = {.states = static_cast<uint32_t>(
-                     window_.verifier_runs + window_.accepted_draft_tokens)}}, cost_profile_);
-            if (!gate.valid() || !gate.consume_window)
-                throw std::invalid_argument("invalid measured MTP utility decision/window ownership");
-            decision.new_depth = static_cast<int>(gate.next_depth);
-            if (awaiting_confirmation)
-            {
-                confirmation = next_confirmation;
-                decision.reason = MTPDepthDecisionReason::SurvivalAwaitingConfirmation;
-            }
+            ++promotion_streak_;
+        }
+        else if (decision.reason == MTPDepthDecisionReason::PromoteFullAcceptRate ||
+                 decision.reason == MTPDepthDecisionReason::DemoteZeroAcceptRate ||
+                 decision.reason == MTPDepthDecisionReason::DemoteLowAcceptanceRate ||
+                 decision.reason == MTPDepthDecisionReason::GeneratedPolicyPromote ||
+                 decision.reason == MTPDepthDecisionReason::GeneratedPolicyDemote ||
+                 decision.reason == MTPDepthDecisionReason::GeneratedPolicyHold ||
+                 decision.reason == MTPDepthDecisionReason::GeneratedBestDepthGraceWindow ||
+                 decision.reason == MTPDepthDecisionReason::ProbeHigherBeforeDemote ||
+                 decision.reason == MTPDepthDecisionReason::Hold)
+        {
+            promotion_streak_ = 0;
+        }
+        if (decision.evaluated)
+        {
+            if (decision.reason == MTPDepthDecisionReason::GeneratedBestDepthGraceWindow)
+                ++generated_best_bad_streak_;
             else
+                generated_best_bad_streak_ = 0;
+        }
+        if (config_.mode == MTPDepthPolicyMode::Dynamic)
+        {
+            if (decision.reason == MTPDepthDecisionReason::DemoteZeroAcceptRate ||
+                decision.reason == MTPDepthDecisionReason::DemoteLowAcceptanceRate ||
+                decision.reason == MTPDepthDecisionReason::GeneratedPolicyDemote ||
+                decision.reason == MTPDepthDecisionReason::ProbeHigherBeforeDemote)
             {
-                confirmation = MTPProposalConfirmation{gate.next_depth,0};
-                decision.recommended_depth = decision.new_depth;
+                setDepthRejected(decision.old_depth, true);
             }
-            decision.changed = decision.new_depth != decision.old_depth;
-            switch (gate.action)
+            if (decision.changed &&
+                decision.new_depth > decision.old_depth &&
+                (decision.reason == MTPDepthDecisionReason::PromoteFullAcceptRate ||
+                 decision.reason == MTPDepthDecisionReason::GeneratedPolicyPromote))
             {
-            case MTPReversibleProposalAction::ProbeStarted:
-                ++stats_.utility_probes; decision.reason = MTPDepthDecisionReason::UtilityProbeStarted; break;
-            case MTPReversibleProposalAction::ProbeKept:
-                ++stats_.utility_keeps; decision.reason = MTPDepthDecisionReason::UtilityProbeKept; break;
-            case MTPReversibleProposalAction::ProbeReturned:
-                ++stats_.utility_returns; decision.reason = MTPDepthDecisionReason::UtilityProbeReturned; break;
-            case MTPReversibleProposalAction::RejectedTargetBlocked:
-                decision.reason = MTPDepthDecisionReason::UtilityRejectedComparisonHold; break;
-            default: break;
+                setDepthRejected(decision.new_depth, false);
             }
         }
         if (decision.changed)

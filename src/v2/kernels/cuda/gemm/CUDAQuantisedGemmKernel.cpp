@@ -51,6 +51,7 @@
 #include "kernels/common/NativeEmbeddingIQTables.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "CUDAQuantisedGemmKernel.h"
+#include "kernels/cuda/gemm/CUDALMHeadShadowScreen.h"
 #include "kernels/common/HCDownProjectionInput.h"
 #include "kernels/common/HCBranchNormSingleQ8Publication.h"
 #include "kernels/common/GPUQ8ResidualNative.h"
@@ -213,6 +214,24 @@ namespace llaminar2
                 int sm_count,
                 int *uses_ordered_reducer,
                 int *k_partitions);
+
+            int cudaNativeQuantisedGemv_m1_fused_shard_local_argmax_fp32(
+                const int8_t *d_A_int8,
+                const uint8_t *d_payload,
+                ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
+                const float *d_scales_A,
+                int N,
+                int K,
+                int vocab_offset,
+                uint8_t codebook_id,
+                uint8_t arithmetic_policy_codebook_id,
+                float *partial_vals,
+                int32_t *partial_idxs,
+                int partial_capacity,
+                uint32_t *completion_counter,
+                float *out_pairs,
+                int cuda_device_id,
+                void *raw_stream);
 
             bool cudaNativeQuantisedInitIQGridTables_tuned();
 
@@ -898,6 +917,7 @@ namespace llaminar2
                 case 16:
                 case 17:
                 case 19:
+                case kNativeQuantisedQ2_0Codebook:
                     return true;
                 default:
                     return false;
@@ -1166,7 +1186,8 @@ namespace llaminar2
                                  wt == TensorType::IQ3_S ||
                                  wt == TensorType::IQ1_S ||
                                  wt == TensorType::IQ1_M ||
-                                 wt == TensorType::MXFP4);
+                                 wt == TensorType::MXFP4 ||
+                                 wt == TensorType::Q2_0);
 
             if (!is_quantized)
             {
@@ -2198,8 +2219,29 @@ namespace llaminar2
 
             const int rows = std::max(1, std::min(m, 4));
             const int k_groups = (k + 31) / 32;
+            int required_partitions = k_groups;
+            if (impl_ && (k % 32) == 0 && cuda_device_id_ >= 0)
+            {
+                const auto &inventory = cudaHardwareMetadata();
+                if (static_cast<size_t>(cuda_device_id_) < inventory.size())
+                {
+                    const uint8_t policy_codebook = impl_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                        : impl_->native_codebook_id;
+                    int uses_ordered_reducer = 1;
+                    int planned_k_partitions = k_groups;
+                    if (cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                            policy_codebook, n, k, inventory.at(cuda_device_id_).sm_count,
+                            &uses_ordered_reducer, &planned_k_partitions))
+                    {
+                        required_partitions = uses_ordered_reducer == 0
+                            ? 0
+                            : std::max(1, std::min(k_groups, planned_k_partitions));
+                    }
+                }
+            }
             const size_t required_bytes =
-                static_cast<size_t>(k_groups) * static_cast<size_t>(rows) *
+                static_cast<size_t>(required_partitions) * static_cast<size_t>(rows) *
                 static_cast<size_t>(n) * sizeof(float);
             if (required_bytes == 0)
                 return;
@@ -2845,6 +2887,8 @@ namespace llaminar2
                     size_t arena_bytes = 0;
                     int stream_index = 0;
                     size_t required_bytes = 0;
+                    size_t desired_bytes = 0;
+                    size_t granted_bytes = 0;
                     size_t offset_bytes = 0;
                 };
 
@@ -2914,10 +2958,11 @@ namespace llaminar2
                         const int scratch_rows =
                             nativeQuantisedPersistentVerifierWorkspaceRows(
                                 m, binding.n, k);
-                        plan.required_bytes =
+                        const size_t bytes_per_row =
                             static_cast<size_t>(k_partitions) *
-                            static_cast<size_t>(scratch_rows) *
                             static_cast<size_t>(binding.n) * sizeof(float);
+                        plan.required_bytes =
+                            static_cast<size_t>(scratch_rows) * bytes_per_row;
 
                         const char *arena_name =
                             plan.stream_index == 0
@@ -2933,6 +2978,20 @@ namespace llaminar2
                             complete_plan = false;
                             break;
                         }
+
+                        // Large-M decode-equivalent shifted prefill (e.g. M=512,
+                        // TP=2 K/V width N=256) may use an ordered KPAR schedule
+                        // whose persistent workspace arena already holds far more
+                        // than the 16-row minimum. Request up to full-M bytes so
+                        // available arena headroom avoids fragmenting the captured
+                        // graph into dozens of tiny KPAR/reduce tiles.
+                        const size_t full_m_bytes =
+                            (bytes_per_row > 0 &&
+                             static_cast<size_t>(m) <= arena_bytes / bytes_per_row)
+                                ? static_cast<size_t>(m) * bytes_per_row
+                                : arena_bytes;
+                        const size_t desired_bytes =
+                            std::max(plan.required_bytes, full_m_bytes);
 
                         auto slot = std::find_if(
                             scratch_slots.begin(),
@@ -2950,6 +3009,8 @@ namespace llaminar2
                                 arena_bytes,
                                 plan.stream_index,
                                 plan.required_bytes,
+                                desired_bytes,
+                                plan.required_bytes,
                                 0});
                             plan.slot_index = scratch_slots.size() - 1;
                         }
@@ -2958,6 +3019,10 @@ namespace llaminar2
                             slot->required_bytes = std::max(
                                 slot->required_bytes,
                                 plan.required_bytes);
+                            slot->desired_bytes = std::max(
+                                slot->desired_bytes,
+                                desired_bytes);
+                            slot->granted_bytes = slot->required_bytes;
                             plan.slot_index = static_cast<size_t>(
                                 std::distance(scratch_slots.begin(), slot));
                         }
@@ -3000,6 +3065,129 @@ namespace llaminar2
                             "is missing or undersized; the workspace family "
                             "must declare every side-stream KPAR slice before "
                             "capture");
+                    }
+
+                    // Expand slots within each pre-bound physical arena up to
+                    // their full-M desired_bytes without allocating any extra
+                    // memory or violating alignment/non-overlap invariants.
+                    std::vector<void *> visited_arenas;
+                    for (size_t si = 0; si < scratch_slots.size(); ++si)
+                    {
+                        void *const arena = scratch_slots[si].arena;
+                        if (std::find(visited_arenas.begin(),
+                                      visited_arenas.end(),
+                                      arena) != visited_arenas.end())
+                            continue;
+                        visited_arenas.push_back(arena);
+
+                        std::vector<size_t> arena_slots;
+                        for (size_t sj = si; sj < scratch_slots.size(); ++sj)
+                            if (scratch_slots[sj].arena == arena)
+                                arena_slots.push_back(sj);
+
+                        const size_t arena_bytes =
+                            scratch_slots[arena_slots.front()].arena_bytes;
+                        bool any_expand = false;
+                        for (size_t idx : arena_slots)
+                            if (scratch_slots[idx].desired_bytes >
+                                scratch_slots[idx].required_bytes)
+                                any_expand = true;
+                        if (!any_expand)
+                            continue;
+
+                        size_t sim_cursor = 0;
+                        bool desired_fits = true;
+                        for (size_t pos = 0; pos < arena_slots.size(); ++pos)
+                        {
+                            const auto &s = scratch_slots[arena_slots[pos]];
+                            if (pos > 0)
+                                sim_cursor =
+                                    (sim_cursor + kScratchAlignment - 1) &
+                                    ~(kScratchAlignment - 1);
+                            if (sim_cursor > arena_bytes ||
+                                s.desired_bytes > arena_bytes - sim_cursor)
+                            {
+                                desired_fits = false;
+                                break;
+                            }
+                            sim_cursor += s.desired_bytes;
+                        }
+
+                        if (desired_fits)
+                        {
+                            for (size_t idx : arena_slots)
+                                scratch_slots[idx].granted_bytes =
+                                    scratch_slots[idx].desired_bytes;
+                        }
+                        else if (arena_slots.size() == 1)
+                        {
+                            auto &s = scratch_slots[arena_slots.front()];
+                            s.granted_bytes =
+                                std::min(s.desired_bytes, arena_bytes);
+                        }
+                        else
+                        {
+                            const auto &last_slot =
+                                scratch_slots[arena_slots.back()];
+                            size_t slack =
+                                arena_bytes -
+                                (last_slot.offset_bytes +
+                                 last_slot.required_bytes);
+                            while (slack >= kScratchAlignment)
+                            {
+                                std::vector<size_t> needy_positions;
+                                for (size_t pos = 0; pos < arena_slots.size();
+                                     ++pos)
+                                {
+                                    const auto &s =
+                                        scratch_slots[arena_slots[pos]];
+                                    if (s.granted_bytes < s.desired_bytes)
+                                        needy_positions.push_back(pos);
+                                }
+                                if (needy_positions.empty())
+                                    break;
+                                size_t share =
+                                    (slack / needy_positions.size()) &
+                                    ~(kScratchAlignment - 1);
+                                if (share == 0)
+                                    share = slack & ~(kScratchAlignment - 1);
+                                size_t granted_round = 0;
+                                for (size_t pos : needy_positions)
+                                {
+                                    auto &s = scratch_slots[arena_slots[pos]];
+                                    size_t add = std::min(
+                                        s.desired_bytes - s.granted_bytes,
+                                        std::min(share, slack));
+                                    if (pos + 1 < arena_slots.size())
+                                        add &= ~(kScratchAlignment - 1);
+                                    if (add == 0)
+                                        continue;
+                                    s.granted_bytes += add;
+                                    slack -= add;
+                                    granted_round += add;
+                                }
+                                if (granted_round == 0)
+                                    break;
+                            }
+                        }
+
+                        size_t cursor = 0;
+                        for (size_t pos = 0; pos < arena_slots.size(); ++pos)
+                        {
+                            auto &s = scratch_slots[arena_slots[pos]];
+                            if (pos > 0)
+                                cursor = (cursor + kScratchAlignment - 1) &
+                                         ~(kScratchAlignment - 1);
+                            if (cursor > arena_bytes ||
+                                s.granted_bytes > arena_bytes - cursor)
+                            {
+                                throw std::logic_error(
+                                    "[GroupedVerifier] Expanded KPAR scratch "
+                                    "layout overflowed physical arena");
+                            }
+                            s.offset_bytes = cursor;
+                            cursor += s.granted_bytes;
+                        }
                     }
                     verifier_schedule =
                         GroupedVerifierProjectionSchedule::
@@ -3083,7 +3271,7 @@ namespace llaminar2
                             cudaGemvContext_bindWorkspace(
                                 binding.kernel->impl_->gemv_ctx,
                                 slice,
-                                slot.required_bytes);
+                                slot.granted_bytes);
                         }
                         if (!launch_projection(
                                 pi,
@@ -4452,6 +4640,431 @@ namespace llaminar2
             return true;
         }
 
+        CUDAQuantisedGemmKernel::FusedShardLocalArgmaxStatus
+        CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax(
+            const TensorBase *hidden_states,
+            TensorBase *pairs_output,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            float *partial_vals_device,
+            int32_t *partial_idxs_device,
+            int partial_capacity,
+            uint32_t *completion_counter_device,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Requires an explicit non-null CUDA stream");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (ws && ws != workspace_)
+                workspace_ = ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (ws && ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !pairs_output ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                activation_row_offset < 0 || vocab_offset < 0 ||
+                !partial_vals_device || !partial_idxs_device ||
+                partial_capacity < 1 || !completion_counter_device)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Invalid arguments");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            if (hidden_states->native_type() != TensorType::FP32 ||
+                pairs_output->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Requires FP32 hidden and pairs tensors");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (hidden_states->size_bytes() < need_input_bytes || pairs_output->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Tensor storage smaller than declared geometry");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (bias != nullptr ||
+                countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                (impl_->native_codebook_id != 8u && impl_->native_codebook_id != 19u) ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k) ||
+                n < 32768 || k < 2048 || (k & 31) != 0)
+            {
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+            }
+
+            validateWorkspace();
+            auto *d_A_int8 = static_cast<int8_t *>(workspace_->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+            auto *d_scales_A_blockwise =
+                static_cast<float *>(workspace_->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+            if (!d_A_int8 || !d_scales_A_blockwise)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Missing workspace QUANT_A / SCALES_A_BLOCKWISE");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(hidden_states), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(pairs_output, target_device, execution_stream);
+
+            const float *d_input = static_cast<const float *>(hidden_states->gpu_data_ptr());
+            float *d_pairs = static_cast<float *>(pairs_output->gpu_data_ptr());
+            if (!d_input || !d_pairs)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Missing device storage for hidden or pairs tensor");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+            if (activation_row_offset > 0)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!cudaQuantGemm_quantizeActivationsBlockwiseScoped(
+                    d_input, d_A_int8, d_scales_A_blockwise, 1, k,
+                    cuda_device_id_, execution_stream))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Activation quantization failed");
+                return FusedShardLocalArgmaxStatus::Error;
+            }
+
+            const uint8_t arithmetic_policy_codebook_id =
+                impl_->native_source_identity.present
+                    ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                    : impl_->native_codebook_id;
+            const int launch_rc = cudaNativeQuantisedGemv_m1_fused_shard_local_argmax_fp32(
+                d_A_int8,
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                d_scales_A_blockwise,
+                n,
+                k,
+                vocab_offset,
+                impl_->native_codebook_id,
+                arithmetic_policy_codebook_id,
+                partial_vals_device,
+                partial_idxs_device,
+                partial_capacity,
+                completion_counter_device,
+                d_pairs,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*pairs_output, cuda_device_id_, execution_stream);
+                return FusedShardLocalArgmaxStatus::FusedLaunched;
+            }
+            if (launch_rc == 0)
+                return FusedShardLocalArgmaxStatus::GeneralRequired;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::multiply_m1_fused_shard_local_argmax] Fused Q6_K/Q8_0 argmax launch failed");
+            return FusedShardLocalArgmaxStatus::Error;
+        }
+
+        uint8_t CUDAQuantisedGemmKernel::nativeCodebookId() const noexcept
+        {
+            return impl_ ? impl_->native_codebook_id : 0u;
+        }
+
+        std::optional<LMHeadShadowSourceDescriptor>
+        CUDAQuantisedGemmKernel::queryLMHeadShadowSource()
+        {
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                N_ == 0 || K_ == 0 ||
+                N_ > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+                K_ > static_cast<size_t>(std::numeric_limits<int>::max()))
+            {
+                return std::nullopt;
+            }
+
+            const auto planes = impl_->nativeMetadataPlanes();
+            LMHeadShadowSourceDescriptor desc{};
+            desc.N = static_cast<int>(N_);
+            desc.K = static_cast<int>(K_);
+            desc.native_codebook_id = impl_->native_codebook_id;
+            desc.arithmetic_policy_codebook_id =
+                impl_->native_source_identity.present
+                    ? canonicalDeviceVnniCodebookId(impl_->native_source_identity.codebook_id)
+                    : impl_->native_codebook_id;
+            desc.native_metadata_layout = impl_->native_metadata_layout;
+            desc.native_meta_coded = planes.coded();
+            desc.superblock_phase = planes.superblock_phase;
+            desc.code_bit_shift = planes.code_bit_shift;
+            desc.bm_native_pay = impl_->d_weights_native_quantised;
+            desc.bm_native_pri = planes.primary;
+            desc.bm_native_sec = static_cast<const std::uint16_t *>(planes.secondary);
+
+            if (desc.native_codebook_id == kLMHeadShadowCodebookQ6_K && !planes.secondary)
+                return std::nullopt;
+            if (!desc.eligible() || !canUseNativeQuantisedBlockwise(impl_.get(), 1, desc.K))
+                return std::nullopt;
+            return desc;
+        }
+
+        bool CUDAQuantisedGemmKernel::buildLMHeadShadowWeights(
+            const LMHeadShadowMutableDeviceView &dst_view,
+            void *stream)
+        {
+            if (!stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Requires an explicit non-null CUDA stream");
+                return false;
+            }
+            ensureWeightsConverted();
+            if (!impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Missing prepared NativeQuantised weights");
+                return false;
+            }
+            if (!dst_view.asConstView().valid() ||
+                static_cast<size_t>(dst_view.N) != N_ ||
+                static_cast<size_t>(dst_view.K) != K_ ||
+                dst_view.native_codebook_id != impl_->native_codebook_id)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::buildLMHeadShadowWeights] Destination shadow view mismatches kernel geometry/codebook");
+                return false;
+            }
+            return cudaLMHeadShadow_buildWeights(
+                impl_->d_weights_native_quantised,
+                impl_->nativeMetadataPlanes(),
+                dst_view,
+                cuda_device_id_,
+                stream);
+        }
+
+        LMHeadShadowLaunchStatus CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed(
+            const TensorBase *hidden_states,
+            TensorBase *seed_pair_out,
+            int n,
+            int k,
+            int activation_row_offset,
+            int vocab_offset,
+            const TensorBase *bias,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Requires an explicit non-null CUDA stream");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            DeviceWorkspaceManager *active_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (active_ws && active_ws != workspace_)
+                workspace_ = active_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (active_ws && active_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (active_ws && active_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!hidden_states || !seed_pair_out ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                activation_row_offset < 0 || vocab_offset < 0 ||
+                !shadow.valid() || !ws.valid())
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (hidden_states->native_type() != TensorType::FP32 ||
+                seed_pair_out->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Requires FP32 hidden and seed_pair tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_input_bytes =
+                (static_cast<size_t>(activation_row_offset) + 1u) * static_cast<size_t>(k) * sizeof(float);
+            if (hidden_states->size_bytes() < need_input_bytes ||
+                seed_pair_out->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Tensor storage smaller than declared geometry");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (bias != nullptr ||
+                countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                shadow.N != n || shadow.K != k ||
+                shadow.native_codebook_id != impl_->native_codebook_id ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k))
+            {
+                return LMHeadShadowLaunchStatus::Ineligible;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(hidden_states), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(seed_pair_out, target_device, execution_stream);
+
+            const float *d_input = static_cast<const float *>(hidden_states->gpu_data_ptr());
+            float *d_seed_pair = static_cast<float *>(seed_pair_out->gpu_data_ptr());
+            if (!d_input || !d_seed_pair)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Missing device storage for hidden or seed pair");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (activation_row_offset > 0)
+                d_input += static_cast<size_t>(activation_row_offset) * static_cast<size_t>(k);
+
+            if (!cudaQuantGemm_quantizeActivationsBlockwiseScoped(
+                    d_input, ws.d_A_int8, ws.d_scales_A_blockwise, 1, k,
+                    cuda_device_id_, execution_stream))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Activation quantization failed");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const int launch_rc = cudaLMHeadShadow_pass1AndSeed1(
+                ws.d_A_int8,
+                ws.d_scales_A_blockwise,
+                shadow,
+                ws,
+                vocab_offset,
+                d_seed_pair,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*seed_pair_out, cuda_device_id_, execution_stream);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            if (launch_rc == 0)
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowScreenAndSeed] Pass 1 / Seed 1 launch failed");
+            return LMHeadShadowLaunchStatus::Error;
+        }
+
+        LMHeadShadowLaunchStatus CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine(
+            const TensorBase *gathered_seed_pairs,
+            TensorBase *final_pair_out,
+            int n,
+            int k,
+            int seed_participants,
+            int gather_offset_floats,
+            int vocab_offset,
+            const LMHeadShadowDeviceView &shadow,
+            const LMHeadShadowLaunchWorkspace &ws,
+            DeviceWorkspaceManager *workspace)
+        {
+            void *execution_stream = gpu_stream_;
+            if (!execution_stream)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Requires an explicit non-null CUDA stream");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            DeviceWorkspaceManager *active_ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (active_ws && active_ws != workspace_)
+                workspace_ = active_ws;
+            auto restore_workspace = [&](void *)
+            {
+                if (active_ws && active_ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (active_ws && active_ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            if (!gathered_seed_pairs || !final_pair_out ||
+                n <= 0 || k <= 0 ||
+                static_cast<size_t>(n) != N_ || static_cast<size_t>(k) != K_ ||
+                seed_participants < 1 || gather_offset_floats < 0 || vocab_offset < 0 ||
+                !shadow.valid() || !ws.valid())
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Invalid arguments");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            if (gathered_seed_pairs->native_type() != TensorType::FP32 ||
+                final_pair_out->native_type() != TensorType::FP32)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Requires FP32 seed/output tensors");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+            const size_t need_seed_bytes =
+                (static_cast<size_t>(gather_offset_floats) +
+                 2u * static_cast<size_t>(seed_participants)) *
+                sizeof(float);
+            if (gathered_seed_pairs->size_bytes() < need_seed_bytes ||
+                final_pair_out->size_bytes() < 2u * sizeof(float))
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Tensor storage smaller than declared geometry");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            ensureWeightsConverted();
+            if (countedVerifierRows(1) ||
+                explicitSmallMVerifierScopeActive() ||
+                !impl_ || !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales ||
+                shadow.N != n || shadow.K != k ||
+                shadow.native_codebook_id != impl_->native_codebook_id ||
+                !canUseNativeQuantisedBlockwise(impl_.get(), 1, k))
+            {
+                return LMHeadShadowLaunchStatus::Ineligible;
+            }
+
+            const DeviceId target_device = DeviceId::cuda(cuda_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(gathered_seed_pairs), target_device, execution_stream);
+            TransferEngine::requireDeviceOutput(final_pair_out, target_device, execution_stream);
+
+            const float *d_gathered_seeds = static_cast<const float *>(gathered_seed_pairs->gpu_data_ptr());
+            float *d_final_pair = static_cast<float *>(final_pair_out->gpu_data_ptr());
+            if (!d_gathered_seeds || !d_final_pair)
+            {
+                LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Missing device storage for seed/output pair");
+                return LMHeadShadowLaunchStatus::Error;
+            }
+
+            const int launch_rc = cudaLMHeadShadow_compactAndRefine(
+                ws.d_A_int8,
+                ws.d_scales_A_blockwise,
+                d_gathered_seeds,
+                seed_participants,
+                gather_offset_floats,
+                shadow,
+                ws,
+                vocab_offset,
+                d_final_pair,
+                cuda_device_id_,
+                execution_stream);
+            if (launch_rc == 1)
+            {
+                publishCUDATensorWrite(*final_pair_out, cuda_device_id_, execution_stream);
+                return LMHeadShadowLaunchStatus::Launched;
+            }
+            if (launch_rc == 0)
+                return LMHeadShadowLaunchStatus::Ineligible;
+
+            LOG_ERROR("[CUDAQuantisedGemmKernel::launchLMHeadShadowCompactAndRefine] Compact / Pass 2 launch failed");
+            return LMHeadShadowLaunchStatus::Error;
+        }
+
         bool CUDAQuantisedGemmKernel::multiply_fp32_to_fp32(
             const float *d_A, float *d_C,
             int m, int n, int k,
@@ -4839,7 +5452,71 @@ namespace llaminar2
             std::optional<quantized_gemm_workspace::NativeCodebooks> native;
             if (has_native_codebook)
                 native = {native_codebook_id, native_arithmetic_policy_codebook_id};
+            if ((packed_ || (weights_converted_ && impl_ && impl_->d_weights_native_quantised)) &&
+                cuda_device_id_ >= 0)
+            {
+                const auto hardware = NativeQuantisedWorkspaceHardware::checked(
+                    cuda_device_id_, cudaHardwareMetadata().at(cuda_device_id_).sm_count);
+                return quantized_gemm_workspace::projectionRequirements(m, n, k, hardware, native);
+            }
             return quantized_gemm_workspace::projectionRequirements(m, n, k, cuda_device_id_, native);
+        }
+
+        WorkspaceRequirements CUDAQuantisedGemmKernel::getSingleProjectionWorkspaceRequirements(
+            int m, int n, int k) const
+        {
+            if (n == 0) n = static_cast<int>(N_);
+            if (k == 0) k = static_cast<int>(K_);
+            bool has_native_codebook = false;
+            uint8_t native_codebook_id = 0;
+            uint8_t native_arithmetic_policy_codebook_id = 0;
+            if (packed_)
+            {
+                native_codebook_id = packed_->native_codebook_id;
+                native_arithmetic_policy_codebook_id =
+                    packed_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(
+                              packed_->native_source_identity.codebook_id)
+                        : native_codebook_id;
+                has_native_codebook = true;
+            }
+            else if (weights_converted_ && impl_ && impl_->d_weights_native_quantised)
+            {
+                native_codebook_id = impl_->native_codebook_id;
+                native_arithmetic_policy_codebook_id =
+                    impl_->native_source_identity.present
+                        ? canonicalDeviceVnniCodebookId(
+                              impl_->native_source_identity.codebook_id)
+                        : native_codebook_id;
+                has_native_codebook = true;
+            }
+            else if (weights_)
+            {
+                if (const auto *unpackable = dynamic_cast<const IINT8Unpackable *>(weights_))
+                {
+                    if (const auto *info = unpackable->vnniFormatInfo())
+                    {
+                        native_codebook_id = canonicalDeviceVnniCodebookId(*info);
+                        native_arithmetic_policy_codebook_id =
+                            canonicalDeviceVnniCodebookId(info->codebook_id);
+                        has_native_codebook = true;
+                    }
+                }
+            }
+
+            std::optional<quantized_gemm_workspace::NativeCodebooks> native;
+            if (has_native_codebook)
+                native = {native_codebook_id, native_arithmetic_policy_codebook_id};
+            if ((packed_ || (weights_converted_ && impl_ && impl_->d_weights_native_quantised)) &&
+                cuda_device_id_ >= 0)
+            {
+                const auto hardware = NativeQuantisedWorkspaceHardware::checked(
+                    cuda_device_id_, cudaHardwareMetadata().at(cuda_device_id_).sm_count);
+                return quantized_gemm_workspace::projectionRequirements(
+                    m, n, k, hardware, native, /*allow_concurrent_prefill=*/false);
+            }
+            return quantized_gemm_workspace::projectionRequirements(
+                m, n, k, cuda_device_id_, native, /*allow_concurrent_prefill=*/false);
         }
 
         void CUDAQuantisedGemmKernel::appendFusedProjectionWorkspaceRequirements(
@@ -4852,7 +5529,8 @@ namespace llaminar2
         static WorkspaceRequirements projectionRequirementsForHardwareBinding(
             int m, int n, int k, int device_ordinal,
             std::optional<quantized_gemm_workspace::NativeCodebooks> native,
-            std::optional<NativeQuantisedWorkspaceHardware> hardware)
+            std::optional<NativeQuantisedWorkspaceHardware> hardware,
+            bool allow_concurrent_prefill = true)
         {
             if (m <= 0 || n <= 0 || k <= 0 || device_ordinal < 0 ||
                 m > std::numeric_limits<int>::max() - 127 || k > std::numeric_limits<int>::max() - 31)
@@ -4873,8 +5551,9 @@ namespace llaminar2
             // NativeQuantised owns its ordered FP32 reduction and needs one INT32 chunk.
             constexpr size_t partial_chunk_blocks = 1;
             size_t acc_int32_bytes = static_cast<size_t>(workspace_m) * n * partial_chunk_blocks * sizeof(int32_t);
-            size_t concurrent_prefill_acc_bytes =
-                static_cast<size_t>(kCudaConcurrentPrefillExtraAccumulatorSlots) * acc_int32_bytes;
+            size_t concurrent_prefill_acc_bytes = allow_concurrent_prefill
+                ? static_cast<size_t>(kCudaConcurrentPrefillExtraAccumulatorSlots) * acc_int32_bytes
+                : 0u;
 
             reqs.buffers.push_back({GemmWorkspaceBuffers::QUANT_A, quant_a_bytes, 256, true});
             reqs.buffers.push_back({GemmWorkspaceBuffers::SCALES_A, scales_a_bytes, 256, true});
@@ -4884,11 +5563,14 @@ namespace llaminar2
                 256,
                 true,
                 WorkspaceExecutionRegime::PrefillOnly});
-            reqs.buffers.push_back({GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32,
-                                    concurrent_prefill_acc_bytes,
-                                    256,
-                                    true,
-                                    WorkspaceExecutionRegime::PrefillOnly});
+            if (allow_concurrent_prefill)
+            {
+                reqs.buffers.push_back({GemmWorkspaceBuffers::CUDA_CONCURRENT_PREFILL_ACC_INT32,
+                                        concurrent_prefill_acc_bytes,
+                                        256,
+                                        true,
+                                        WorkspaceExecutionRegime::PrefillOnly});
+            }
 
             // Blockwise activation quantization scales: one float per 32-element block
             size_t num_blocks_per_row = static_cast<size_t>((k + 31) / 32);
@@ -4905,7 +5587,10 @@ namespace llaminar2
             // FP32 output workspace for mapped memory redirect
             // When output is host-mapped (e.g., logits), scattered GPU writes go over PCIe.
             // This buffer provides an HBM target; we bulk-DMA to mapped memory after.
-            size_t temp_c_fp32_bytes = static_cast<size_t>(workspace_m) * n * sizeof(float);
+            // Standalone projections (!allow_concurrent_prefill) and wide vocabulary heads
+            // guard edge tiles to m*n elements, avoiding 128-row padding blowup.
+            size_t temp_c_fp32_bytes =
+                static_cast<size_t>((!allow_concurrent_prefill || n >= 65536) ? m : workspace_m) * n * sizeof(float);
             reqs.buffers.push_back({GemmWorkspaceBuffers::TEMP_C_FP32, temp_c_fp32_bytes, 256, true});
 
             const bool has_native_codebook = native.has_value();
@@ -4922,8 +5607,9 @@ namespace llaminar2
                         n,
                         k,
                         device_ordinal, hardware);
-                const size_t prefill_scratch_slots =
-                    concurrentPrefillScratchSlotsForM(m);
+                const size_t prefill_scratch_slots = allow_concurrent_prefill
+                    ? concurrentPrefillScratchSlotsForM(m)
+                    : 1ULL;
 
                 if (prefill_bounds.canonical_kpart_partials_bytes > 0)
                 {
@@ -4968,8 +5654,50 @@ namespace llaminar2
             if (gemv_workspace_m > 0)
             {
                 const int k_groups = (k + 31) / 32;
-                const size_t kpar_bytes =
+                size_t kpar_bytes =
                     static_cast<size_t>(k_groups) * static_cast<size_t>(gemv_workspace_m) * n * sizeof(float);
+                if (hardware.has_value() && native.has_value() && (k % 32) == 0 &&
+                    (!allow_concurrent_prefill || n >= 65536))
+                {
+                    if (const auto observed = hardware->observedSMCount(); observed && *observed > 0)
+                    {
+                        int uses_ordered_reducer = 1;
+                        int planned_k_partitions = k_groups;
+                        if (cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+                                native->arithmetic,
+                                n,
+                                k,
+                                *observed,
+                                &uses_ordered_reducer,
+                                &planned_k_partitions))
+                        {
+                            if (uses_ordered_reducer == 0)
+                            {
+                                // Direct/wide canonical M=1 policies have kb=1, but grouped
+                                // TensorCoreMma16 two-phase verifiers (e.g., IndependentCount or
+                                // smaller-K LM heads) still stage one K-partition across verifier
+                                // rows before ordered reduction. Size to exact 1 * planned_rows * N.
+                                const int planned_rows = std::min(m, kDefaultNativeQuantisedVerifierRowCapacity);
+                                const size_t planned_bytes =
+                                    static_cast<size_t>(std::max(1, planned_rows)) *
+                                    static_cast<size_t>(n) * sizeof(float);
+                                kpar_bytes = std::min(kpar_bytes, planned_bytes);
+                            }
+                            else if (planned_k_partitions > 0 && planned_k_partitions < k_groups)
+                            {
+                                // Canonical KPAR schedules use exact planned_k_partitions (e.g.
+                                // P=2 for TP-sharded LM head N=124160, not k_groups=80). Size to
+                                // the exact runtime partition count across verifier rows.
+                                const int planned_rows = std::min(m, kDefaultNativeQuantisedVerifierRowCapacity);
+                                const size_t planned_bytes =
+                                    static_cast<size_t>(planned_k_partitions) *
+                                    static_cast<size_t>(planned_rows) *
+                                    static_cast<size_t>(n) * sizeof(float);
+                                kpar_bytes = std::min(kpar_bytes, planned_bytes);
+                            }
+                        }
+                    }
+                }
                 reqs.buffers.push_back({
                     GemmWorkspaceBuffers::GEMV_KPAR_PARTIALS,
                     kpar_bytes,
@@ -4991,16 +5719,19 @@ namespace llaminar2
         }
 
         WorkspaceRequirements quantized_gemm_workspace::projectionRequirements(
-            int m, int n, int k, int device_ordinal, std::optional<NativeCodebooks> native)
+            int m, int n, int k, int device_ordinal, std::optional<NativeCodebooks> native,
+            bool allow_concurrent_prefill)
         {
-            return projectionRequirementsForHardwareBinding(m, n, k, device_ordinal, native, std::nullopt);
+            return projectionRequirementsForHardwareBinding(
+                m, n, k, device_ordinal, native, std::nullopt, allow_concurrent_prefill);
         }
 
         WorkspaceRequirements quantized_gemm_workspace::projectionRequirements(
             int m, int n, int k, const NativeQuantisedWorkspaceHardware &hardware,
-            std::optional<NativeCodebooks> native)
+            std::optional<NativeCodebooks> native, bool allow_concurrent_prefill)
         {
-            return projectionRequirementsForHardwareBinding(m, n, k, hardware.deviceOrdinal(), native, hardware);
+            return projectionRequirementsForHardwareBinding(
+                m, n, k, hardware.deviceOrdinal(), native, hardware, allow_concurrent_prefill);
         }
 
         void quantized_gemm_workspace::appendFusedProjectionRequirements(

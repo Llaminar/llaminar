@@ -38,6 +38,7 @@ public:
         int layer, cacheLayer, sequence, contextTokens;
         Qwen4ExpFloatBinding pooledKeys, partialKeys;
         std::optional<SparseVerifierStorage> verifier; ///< Dedicated original state/candidates through terminal retirement.
+        std::optional<Qwen4ExpIntBinding> pooledKeysQ8; ///< Optional ROCm Phase 2A 136 B/pool screening sidecar (>16K contexts).
     };
     /** @brief Dedicated intentional verifier evidence, excluded from ordinary reset/archive state. */
     struct PLEVerifierStorage

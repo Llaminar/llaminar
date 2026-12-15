@@ -100,6 +100,8 @@ namespace
          [] { return TestTensorFactory::createQ8_KRandom({2, 256}); }},
         {"MXFP4", kNativeQuantisedMXFP4Codebook, 16, false, false, false,
          [] { return TestTensorFactory::createMXFP4Random({2, 256}); }},
+        {"Q2_0", kNativeQuantisedQ2_0Codebook, 8, false, false, false,
+         [] { return TestTensorFactory::createQ2_0Random({2, 256}); }},
     };
 }
 
@@ -285,7 +287,7 @@ TEST(Test__NativeQuantisedFormatInfo, CompactMultiScaleRetainsNativePayloadAndEv
 
 TEST(Test__NativeQuantisedFormatInfo, SourceIdentitiesAreExhaustiveUniqueAndCanonical)
 {
-    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 22u);
+    ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), 23u);
     ASSERT_EQ(native_quantised_formats::kAllSourceFormats.size(), kExpectations.size());
 
     for (size_t i = 0; i < native_quantised_formats::kAllSourceFormats.size(); ++i)
@@ -466,7 +468,7 @@ TEST(Test__NativeQuantisedFormatInfo, DescriptorValidationAuthenticatesMetadataL
             descriptor(cb, static_cast<std::uint8_t>(coded | 0x40u), true, false)));
     }
     // Non-codable physical codebooks reject a coded layout even with complete planes.
-    for (const std::uint8_t cb : {0, 4, 6, 19, 23, 25})
+    for (const std::uint8_t cb : {0, 4, 6, 19, 23, 25, 26})
     {
         SCOPED_TRACE(int(cb));
         EXPECT_FALSE(NativeQuantisedDescriptorValidation::publishable(descriptor(cb, 0x80u, true, false)));
@@ -568,6 +570,12 @@ TEST(Test__NativeQuantisedFormatInfo, IQ4XSSourceTupleMappingAndCapacityAreExact
     EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(4, 24));
     EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(24, 4));
     EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(24, 5));
+    EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(13, 15));  // IQ2_S / IQ2_XXS (e.g. UD-IQ1_S layer 18)
+    EXPECT_TRUE(areNativeQuantisedGateUpCodebooksCompatible(15, 13));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(13, 14));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(15, 14));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(13, 5));
+    EXPECT_FALSE(areNativeQuantisedGateUpCodebooksCompatible(15, 19));
     EXPECT_EQ(preparedEncodingForSource(xs), CPUNativeQuantisedEncoding::NibbleLUTSourceScale);
     EXPECT_EQ(preparedEncodingForSource(nl), CPUNativeQuantisedEncoding::NibbleLUT);
     const auto xs_geometry = preparedBlockGeometry(preparedEncodingForSource(xs), xs.is_asymmetric, xs.codebook_id, 8);
@@ -590,4 +598,79 @@ TEST(Test__NativeQuantisedFormatInfo, IQ4XSSourceTupleMappingAndCapacityAreExact
     ASSERT_TRUE(addNativeQuantisedExecutionFormat(envelope, 24, {4, true, true}, true));
     EXPECT_EQ(envelope.execution_codebook_mask, uint32_t{1} << 24);
     EXPECT_EQ(envelope.policy_codebook_mask, uint32_t{1} << 4);
+}
+
+/** @brief Verify Q2_0 (GGML type 42, codebook 26) exact block layout, dequantization, and VNNI packing. */
+TEST(Test__NativeQuantisedFormatInfo, Q2_0ExactDequantAndVnniPackMatchesReference)
+{
+    static_assert(sizeof(Q2_0Block) == 18u);
+    static_assert(Q2_0Block::BLOCK_SIZE == 64u);
+    const auto &info = native_quantised_formats::Q2_0;
+    EXPECT_EQ(info.codebook_id, kNativeQuantisedQ2_0Codebook);
+    EXPECT_EQ(info.payload_bytes, 8);
+    EXPECT_FALSE(info.is_asymmetric);
+    EXPECT_FALSE(info.is_superblock);
+    EXPECT_EQ(nativeQuantisedSourceBlockElements(info), 64u);
+    EXPECT_EQ(nativeQuantisedPreparedCutElements(info), 32u);
+    for (const auto &entry : native_quantised_formats::kAllSourceFormats)
+    {
+        if (entry.metadata->codebook_id == kNativeQuantisedQ2_0Codebook)
+            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata), 32u);
+        else
+            EXPECT_EQ(nativeQuantisedPreparedCutElements(*entry.metadata),
+                      nativeQuantisedSourceBlockElements(*entry.metadata));
+    }
+
+    // Exhaustively check all 256 byte values (all 4^4 2-bit tuples) across both halves of a 64-element block.
+    std::vector<uint8_t> raw(4u * sizeof(Q2_0Block));
+    auto *blocks = reinterpret_cast<Q2_0Block *>(raw.data());
+    for (int b = 0; b < 4; ++b)
+    {
+        blocks[b].d = fp32_to_fp16(0.25f * static_cast<float>(b + 1));
+        for (int j = 0; j < 16; ++j)
+            blocks[b].qs[j] = static_cast<uint8_t>((b * 64 + j * 4 + (j & 3)) & 0xFF);
+    }
+
+    auto tensor = std::make_unique<Q2_0Tensor>(std::vector<size_t>{1, 256}, raw);
+    std::vector<float> fp32(256, 0.0f);
+    tensor->to_fp32(fp32.data());
+
+    for (int b = 0; b < 4; ++b)
+    {
+        const float d = fp16_to_fp32(blocks[b].d);
+        for (int j = 0; j < 64; ++j)
+        {
+            const uint8_t q = (blocks[b].qs[j / 4] >> ((j % 4) * 2)) & 0x03u;
+            const float expected = static_cast<float>(static_cast<int>(q) - 1) * d;
+            EXPECT_FLOAT_EQ(fp32[b * 64 + j], expected) << "block=" << b << " j=" << j;
+        }
+    }
+
+    std::array<uint8_t, 8 * 8> payload{};
+    std::array<uint16_t, 8> scales{};
+    VnniPackContext ctx{
+        .raw_bytes = nullptr, .N = 1, .K = 256,
+        .blocks_per_row = 8, .payload_bytes = 8,
+        .payload_array = payload.data(), .scales_array = scales.data(),
+        .mins_array = nullptr, .emins_array = nullptr,
+    };
+    for (int blk = 0; blk < 8; ++blk)
+        tensor->packVnniBlock(ctx, 0, 0, blk);
+
+    for (int blk = 0; blk < 8; ++blk)
+    {
+        const int src_blk = blk / 2;
+        const int half = blk & 1;
+        EXPECT_EQ(scales[blk], blocks[src_blk].d);
+        EXPECT_EQ(std::memcmp(payload.data() + blk * 8, blocks[src_blk].qs + half * 8, 8), 0);
+        std::array<int8_t, 32> decoded{};
+        cpu::native_quantised::decode_native_block(
+            kNativeQuantisedQ2_0Codebook, payload.data() + blk * 8, decoded.data());
+        for (int i = 0; i < 32; ++i)
+        {
+            const int j = half * 32 + i;
+            const int expected_q = static_cast<int>((blocks[src_blk].qs[j / 4] >> ((j % 4) * 2)) & 0x03u) - 1;
+            EXPECT_EQ(decoded[i], expected_q) << "blk=" << blk << " i=" << i;
+        }
+    }
 }

@@ -119,6 +119,7 @@ namespace llaminar2::cpu::native_quantised
         case 20: return 36;  // Q8_1Block
         case 21: return sizeof(Q8_KBlock); // Original FP32-scale Q8_K source block
         case kNativeQuantisedMXFP4Codebook: return sizeof(MXFP4Block); // E8M0 + 16 code bytes
+        case kNativeQuantisedQ2_0Codebook: return sizeof(Q2_0Block);   // FP16 d + 16 code bytes (64 elems)
         default: return 0;
         }
     }
@@ -140,7 +141,8 @@ namespace llaminar2::cpu::native_quantised
         if(n<=0 || k<=0 || k>std::numeric_limits<int>::max()-31)
             throw std::invalid_argument("Immediate native pack requires representable positive source geometry");
         const auto groups=(size_t(k)+31)/32;
-        const auto native_groups=(groups+(format.is_superblock?7:0))/(format.is_superblock?8:1);
+        const auto group_blocks=nativeQuantisedSourceBlockElements(format)/32u;
+        const auto native_groups=(groups+group_blocks-1)/group_blocks;
         return resolveNativeWeightLoadStaging({NativePackGroupScratch::checked(format).bytes,0,0,
             std::min(size_t(n),size_t{64})*native_groups},placement,configuredNativeWeightLoadStagingBudgetBytes());
     }

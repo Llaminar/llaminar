@@ -94,7 +94,7 @@ namespace llaminar2::cpu::native_quantised
          * never IQ4_NL's grid, although both are sixteen-entry signed tables.
          * Prepared MXFP4 stores the native E8M0 scale bytes.
          */
-        enum class NibbleMap { Centered, Unsigned, NonLinear, MXFP4 };
+        enum class NibbleMap { Centered, Unsigned, NonLinear, MXFP4, Q2_0 };
         using ScaleWords = CPUNativeQuantisedScaleEncoding;
 
         /** @brief Whether this nibble map uses E8M0 scales. */
@@ -172,6 +172,7 @@ namespace llaminar2::cpu::native_quantised
                 break;
             case Encoding::NibbleLUT:
                 implemented = weights.codebook_id == 0 || weights.codebook_id == 4 || weights.codebook_id == 5 ||
+                    weights.codebook_id == kNativeQuantisedQ2_0Codebook ||
                     (weights.codebook_id == kNativeQuantisedMXFP4Codebook &&
                      weights.scaleEncoding() == ScaleWords::E8M0);
                 break;
@@ -393,6 +394,8 @@ namespace llaminar2::cpu::native_quantised
                     if (weights_.scaleEncoding() != ScaleWords::E8M0)
                         break;
                     return dispatchRows<Ops, Policy, Encoding::NibbleLUT, NibbleMap::MXFP4, false, Strips>();
+                case kNativeQuantisedQ2_0Codebook:
+                    return dispatchRows<Ops, Policy, Encoding::NibbleLUT, NibbleMap::Q2_0, false, Strips>();
                 }
                 break;
             case Encoding::CompactMultiScale:
@@ -499,6 +502,22 @@ namespace llaminar2::cpu::native_quantised
                 return vsubq_s8(vreinterpretq_s8_u8(index), vdupq_n_s8(8));
             else
                 return vreinterpretq_s8_u8(index);
+        }
+
+        /** @brief Decode one 4-element K group for four columns of 2-bit packed Q2_0 ({-1, 0, +1, +2}). */
+        static int8x16_t q2_0Group(const std::uint8_t *unit, int column, int group) noexcept
+        {
+            const std::uint8_t *base = unit + (group / 4) * 256 + column * 4 + (group % 4);
+            alignas(16) std::int8_t out[16];
+            for (int c = 0; c < 4; ++c)
+            {
+                const std::uint8_t b = base[c * 4];
+                out[c * 4 + 0] = static_cast<std::int8_t>((b & 3u) - 1);
+                out[c * 4 + 1] = static_cast<std::int8_t>(((b >> 2) & 3u) - 1);
+                out[c * 4 + 2] = static_cast<std::int8_t>(((b >> 4) & 3u) - 1);
+                out[c * 4 + 3] = static_cast<std::int8_t>(((b >> 6) & 3u) - 1);
+            }
+            return vld1q_s8(out);
         }
 
         /** @brief Add one shared signed-byte weight vector to every independent row dot.
@@ -1179,6 +1198,13 @@ namespace llaminar2::cpu::native_quantised
                     consumePair<Ops>(first[0], second[0], block, group, low01, low23, low);
                     consumePair<Ops>(first[1], second[1], block, group + 4, low01, low23, low);
                 }
+            }
+            else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
+            {
+#pragma GCC unroll 4
+                for (int group = 0; group < 8; group += 2)
+                    consumePair<Ops>(q2_0Group(unit, column, group), q2_0Group(unit, column, group + 1),
+                        block, group, low01, low23, low);
             }
             else if constexpr (Physical == Encoding::NibbleLUT || Physical == Encoding::NibbleLUTSourceScale ||
                                Physical == Encoding::Q4KSuperblockCoded)
@@ -1897,7 +1923,9 @@ namespace llaminar2::cpu::native_quantised
 #pragma clang loop unroll(disable)
                                 for (int group = 0; group < 8; ++group)
                                 {
-                                    if constexpr (nibble)
+                                    if constexpr (nibble && Map == NibbleMap::Q2_0)
+                                        consume<Ops>(q2_0Group(unit, strip, group), block, group, low);
+                                    else if constexpr (nibble)
                                     {
                                         const auto raw = vld1q_u8(unit + (group % 4) * 256 + strip * 4);
                                         const auto index = group < 4 ? vandq_u8(raw, vdupq_n_u8(15)) : vshrq_n_u8(raw, 4);
@@ -1936,6 +1964,12 @@ namespace llaminar2::cpu::native_quantised
                                     consume<Ops>(nibbles<Map>(vandq_u8(raw, vdupq_n_u8(15))), block, group, low);
                                     consume<Ops>(nibbles<Map>(vshrq_n_u8(raw, 4)), block, group + 4, low);
                                 }
+                            }
+                            else if constexpr (nibble && Map == NibbleMap::Q2_0)
+                            {
+#pragma GCC unroll 8
+                                for (int group = 0; group < 8; ++group)
+                                    consume<Ops>(q2_0Group(unit, strip, group), block, group, low);
                             }
                             else if constexpr (nibble)
                             {
@@ -2198,6 +2232,20 @@ namespace llaminar2::cpu::native_quantised
                                     low[row][strip] = Ops::template dotLane<Group + 4>(low[row][strip], std::bit_cast<I>(weights[1]), blocks[row]);
                                 }
                             });
+                    }
+                    else if constexpr (nibble && Map == NibbleMap::Q2_0)
+                    {
+                        const auto blocks = activationBlocks<Ops>(block);
+                        forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+#pragma GCC unroll 4
+                            for (int strip = 0; strip < S; ++strip)
+                            {
+                                const auto weights = std::bit_cast<I>(q2_0Group(unit, column0 + 4 * strip, Group));
+#pragma GCC unroll 4
+                                for (std::size_t row = 0; row < Rows; ++row)
+                                    low[row][strip] = Ops::template dotLane<Group>(low[row][strip], weights, blocks[row]);
+                            }
+                        });
                     }
                     else if constexpr (nibble)
                     {

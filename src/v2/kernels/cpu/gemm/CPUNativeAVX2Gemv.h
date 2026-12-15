@@ -31,6 +31,7 @@
 #include "CPUNativeQuantisedQ6Kernels.h"
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
+#include "CPUNativeQuantisedOutputVector.h"
 #include "VNNIEmulation.h"
 #include "tensors/BlockStructures.h"
 #include "tensors/SIMDHelpers.h"
@@ -64,7 +65,7 @@ namespace llaminar2::cpu::native_quantised
      */
     inline constexpr int nibbleWeightBias(uint8_t codebook) noexcept
     {
-        return codebook == 5 ? 0 : codebook == 0 ? 8 : 128;
+        return codebook == 5 ? 0 : codebook == 0 ? 8 : codebook == kNativeQuantisedQ2_0Codebook ? 1 : 128;
     }
 
     /** @return Four signed activation bytes, in native dot order. */
@@ -89,7 +90,7 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /** @brief Integer domain of an admitted AVX2 nibble codebook. */
-    enum class NibbleDotAVX2 { Linear, SmallLUT, SignedLUT };
+    enum class NibbleDotAVX2 { Linear, SmallLUT, SignedLUT, Q2_0 };
 
     /** @brief Select the AVX2 dot from the immutable source codebook.
      * @param codebook Original codebook retained in admitted nibble weights.
@@ -107,8 +108,22 @@ namespace llaminar2::cpu::native_quantised
             return NibbleDotAVX2::SmallLUT;
         case native_quantised_formats::IQ4_NL.codebook_id:
             return NibbleDotAVX2::SignedLUT;
+        case kNativeQuantisedQ2_0Codebook:
+            return NibbleDotAVX2::Q2_0;
         }
         throw std::invalid_argument("NativeQuantised AVX2 nibble dot requires a nibble codebook");
+    }
+
+    /** @brief Unpack byte @p sub (0..3) of each 32-bit lane into 4 unsigned 2-bit Q2_0 codes [0..3]. */
+    inline __m256i unpackQ2_0SubgroupAVX2(__m256i raw, int sub) noexcept
+    {
+        const __m256i b = _mm256_and_si256(
+            sub == 0 ? raw : _mm256_srli_epi32(raw, sub * 8), _mm256_set1_epi32(0xFF));
+        const __m256i q0 = _mm256_and_si256(b, _mm256_set1_epi32(0x03));
+        const __m256i q1 = _mm256_and_si256(_mm256_slli_epi32(b, 6), _mm256_set1_epi32(0x0300));
+        const __m256i q2 = _mm256_and_si256(_mm256_slli_epi32(b, 12), _mm256_set1_epi32(0x030000));
+        const __m256i q3 = _mm256_and_si256(_mm256_slli_epi32(b, 18), _mm256_set1_epi32(0x03000000));
+        return _mm256_or_si256(_mm256_or_si256(q0, q1), _mm256_or_si256(q2, q3));
     }
 
     /**
@@ -145,7 +160,7 @@ namespace llaminar2::cpu::native_quantised
     template <NibbleDotAVX2 Domain>
     inline __m256i finishNibbleDotAVX2(__m256i low, __m256i high) noexcept
     {
-        if constexpr (Domain == NibbleDotAVX2::Linear)
+        if constexpr (Domain == NibbleDotAVX2::Linear || Domain == NibbleDotAVX2::Q2_0)
             return _mm256_madd_epi16(_mm256_add_epi16(low, high), _mm256_set1_epi16(1));
         if constexpr (Domain == NibbleDotAVX2::SmallLUT)
         {
@@ -176,6 +191,8 @@ namespace llaminar2::cpu::native_quantised
     {
         if constexpr (Domain == NibbleDotAVX2::Linear)
             return codebook == native_quantised_formats::Q4_0.codebook_id ? 8 : 0;
+        if constexpr (Domain == NibbleDotAVX2::Q2_0)
+            return 1;
         if constexpr (Domain == NibbleDotAVX2::SmallLUT)
             return 12;
         return 0;
@@ -301,6 +318,7 @@ namespace llaminar2::cpu::native_quantised
         switch (nibbleDotAVX2(codebook_id))
         {
         case NibbleDotAVX2::Linear:
+        case NibbleDotAVX2::Q2_0:
             return _mm256_setzero_si256();
         case NibbleDotAVX2::SmallLUT:
             return _mm256_add_epi8(isa::build_decode_lut_avx2(avx2_luts::MXFP4_DECODE_LUT),
@@ -412,23 +430,40 @@ namespace llaminar2::cpu::native_quantised
             const Q8_1Block &activation = A_q8[kb];
             __m256i dot_low = _mm256_setzero_si256();
             __m256i dot_high = _mm256_setzero_si256();
+            if constexpr (Domain == NibbleDotAVX2::Q2_0)
+            {
+                const __m256i raw0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(unit + 0 * 256 + z * 64 + byte_offset));
+                const __m256i raw1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i *>(unit + 1 * 256 + z * 64 + byte_offset));
+                for (int sub = 0; sub < 4; ++sub)
+                {
+                    dot_low = dotNibbleAVX2<Domain>(dot_low, unpackQ2_0SubgroupAVX2(raw0, sub),
+                        _mm256_set1_epi32(nativeActivationWord(activation, sub * 4)));
+                    dot_high = dotNibbleAVX2<Domain>(dot_high, unpackQ2_0SubgroupAVX2(raw1, sub),
+                        _mm256_set1_epi32(nativeActivationWord(activation, sub * 4 + 16)));
+                }
+            }
+            else
+            {
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-            for (int group = 0; group < 4; ++group)
-            {
-                const uint8_t *base =
-                    unit + group * 256 + z * 64 + byte_offset;
-                const __m256i raw = _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i *>(base));
-                const __m256i low = decodeNibbleAVX2<Domain>(
-                    _mm256_and_si256(raw, mask_0F), decode_lut);
-                const __m256i high = decodeNibbleAVX2<Domain>(
-                    _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0F), decode_lut);
-                dot_low = dotNibbleAVX2<Domain>(dot_low, low, _mm256_set1_epi32(nativeActivationWord(activation, group * 4)));
-                dot_high = dotNibbleAVX2<Domain>(dot_high, high, _mm256_set1_epi32(nativeActivationWord(activation, group * 4 + 16)));
+                for (int group = 0; group < 4; ++group)
+                {
+                    const uint8_t *base =
+                        unit + group * 256 + z * 64 + byte_offset;
+                    const __m256i raw = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(base));
+                    const __m256i low = decodeNibbleAVX2<Domain>(
+                        _mm256_and_si256(raw, mask_0F), decode_lut);
+                    const __m256i high = decodeNibbleAVX2<Domain>(
+                        _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0F), decode_lut);
+                    dot_low = dotNibbleAVX2<Domain>(dot_low, low, _mm256_set1_epi32(nativeActivationWord(activation, group * 4)));
+                    dot_high = dotNibbleAVX2<Domain>(dot_high, high, _mm256_set1_epi32(nativeActivationWord(activation, group * 4 + 16)));
+                }
             }
 
             const __m256i corrected = _mm256_sub_epi32(
@@ -480,6 +515,8 @@ namespace llaminar2::cpu::native_quantised
             return accumulateNibbleSegmentAVX2Impl<NibbleDotAVX2::SmallLUT>(packed, A_q8, chunk, kb_start, kb_end, decode_lut, segment, accumulator);
         case NibbleDotAVX2::SignedLUT:
             return accumulateNibbleSegmentAVX2Impl<NibbleDotAVX2::SignedLUT>(packed, A_q8, chunk, kb_start, kb_end, decode_lut, segment, accumulator);
+        case NibbleDotAVX2::Q2_0:
+            return accumulateNibbleSegmentAVX2Impl<NibbleDotAVX2::Q2_0>(packed, A_q8, chunk, kb_start, kb_end, decode_lut, segment, accumulator);
         }
         throw std::logic_error("Invalid NativeQuantised AVX2 nibble dot domain");
     }
@@ -491,6 +528,7 @@ namespace llaminar2::cpu::native_quantised
      *        use this mode to materialize cache boundaries without changing
      *        the serial per-K-block reduction tree.
      */
+    template<bool Bounded = false>
     inline void gemv_avx2_chunk_native(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8,
@@ -499,15 +537,15 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m256i decode_lut,
-        bool accumulate = false)
+        bool accumulate = false,
+        int columns = 64)
     {
-        for (int segment = 0; segment < 8; ++segment)
+        for (int segment = 0; segment < (Bounded ? (columns + 7) / 8 : 8); ++segment)
         {
-            const __m256 initial = accumulate
-                ? _mm256_loadu_ps(C + segment * 8)
-                : _mm256_setzero_ps();
-            _mm256_storeu_ps(
-                C + segment * 8,
+            const __m256 initial = readProjectionOutputVector<Bounded, 8, __m256>(
+                C, columns, segment * 8, accumulate);
+            publishProjectionOutputVector<Bounded, 8>(
+                C, columns, segment * 8,
                 accumulateNibbleSegmentAVX2(
                     packed,
                     A_q8,
@@ -535,6 +573,7 @@ namespace llaminar2::cpu::native_quantised
      *        forwarded to native Q6 as well as the signed Q8 path so every
      *        prepared encoding has identical tile-boundary semantics.
      */
+    template<bool Bounded = false>
     inline void gemv_avx2_chunk_non_nibble(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8,
@@ -542,8 +581,23 @@ namespace llaminar2::cpu::native_quantised
         int chunk,
         int kb_start,
         int kb_end,
-        bool accumulate = false)
+        bool accumulate = false,
+        int columns = 64)
     {
+        if constexpr (Bounded)
+        {
+            if (columns < 64)
+            {
+                alignas(32) float tmp[64]{};
+                if (accumulate)
+                    std::memcpy(tmp, C, static_cast<size_t>(columns) * sizeof(float));
+                gemv_avx2_chunk_non_nibble<false>(
+                    packed, A_q8, tmp, chunk, kb_start, kb_end, accumulate, 64);
+                std::memcpy(C, tmp, static_cast<size_t>(columns) * sizeof(float));
+                return;
+            }
+        }
+        (void)columns;
         if (packed.encoding == CPUNativeQuantisedEncoding::Q5NativeSingleScale)
             return q5::dispatch<8>(packed, std::array{A_q8}, std::array{C},
                 chunk, kb_start, kb_end, accumulate);
@@ -705,25 +759,44 @@ namespace llaminar2::cpu::native_quantised
                 __m256i dot1_low = _mm256_setzero_si256();
                 __m256i dot1_high = _mm256_setzero_si256();
 
+                if constexpr (Domain == NibbleDotAVX2::Q2_0)
+                {
+                    const __m256i raw0 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(unit + 0 * 256 + z * 64 + byte_offset));
+                    const __m256i raw1 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i *>(unit + 1 * 256 + z * 64 + byte_offset));
+                    for (int sub = 0; sub < 4; ++sub)
+                    {
+                        const __m256i w0 = unpackQ2_0SubgroupAVX2(raw0, sub);
+                        const __m256i w1 = unpackQ2_0SubgroupAVX2(raw1, sub);
+                        dot0_low = dotNibbleAVX2<Domain>(dot0_low, w0, _mm256_set1_epi32(nativeActivationWord(a0, sub * 4)));
+                        dot1_low = dotNibbleAVX2<Domain>(dot1_low, w0, _mm256_set1_epi32(nativeActivationWord(a1, sub * 4)));
+                        dot0_high = dotNibbleAVX2<Domain>(dot0_high, w1, _mm256_set1_epi32(nativeActivationWord(a0, sub * 4 + 16)));
+                        dot1_high = dotNibbleAVX2<Domain>(dot1_high, w1, _mm256_set1_epi32(nativeActivationWord(a1, sub * 4 + 16)));
+                    }
+                }
+                else
+                {
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #elif defined(__GNUC__)
 #pragma GCC unroll 1
 #endif
-                for (int group = 0; group < 4; ++group)
-                {
-                    const uint8_t *base =
-                        unit + group * 256 + z * 64 + byte_offset;
-                    const __m256i raw = _mm256_loadu_si256(
-                        reinterpret_cast<const __m256i *>(base));
-                    const __m256i low = decodeNibbleAVX2<Domain>(
-                        _mm256_and_si256(raw, mask_0F), decode_lut);
-                    const __m256i high = decodeNibbleAVX2<Domain>(
-                        _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0F), decode_lut);
-                    dot0_low = dotNibbleAVX2<Domain>(dot0_low, low, _mm256_set1_epi32(nativeActivationWord(a0, group * 4)));
-                    dot1_low = dotNibbleAVX2<Domain>(dot1_low, low, _mm256_set1_epi32(nativeActivationWord(a1, group * 4)));
-                    dot0_high = dotNibbleAVX2<Domain>(dot0_high, high, _mm256_set1_epi32(nativeActivationWord(a0, group * 4 + 16)));
-                    dot1_high = dotNibbleAVX2<Domain>(dot1_high, high, _mm256_set1_epi32(nativeActivationWord(a1, group * 4 + 16)));
+                    for (int group = 0; group < 4; ++group)
+                    {
+                        const uint8_t *base =
+                            unit + group * 256 + z * 64 + byte_offset;
+                        const __m256i raw = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i *>(base));
+                        const __m256i low = decodeNibbleAVX2<Domain>(
+                            _mm256_and_si256(raw, mask_0F), decode_lut);
+                        const __m256i high = decodeNibbleAVX2<Domain>(
+                            _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_0F), decode_lut);
+                        dot0_low = dotNibbleAVX2<Domain>(dot0_low, low, _mm256_set1_epi32(nativeActivationWord(a0, group * 4)));
+                        dot1_low = dotNibbleAVX2<Domain>(dot1_low, low, _mm256_set1_epi32(nativeActivationWord(a1, group * 4)));
+                        dot0_high = dotNibbleAVX2<Domain>(dot0_high, high, _mm256_set1_epi32(nativeActivationWord(a0, group * 4 + 16)));
+                        dot1_high = dotNibbleAVX2<Domain>(dot1_high, high, _mm256_set1_epi32(nativeActivationWord(a1, group * 4 + 16)));
+                    }
                 }
 
                 const __m256i corrected0 = _mm256_sub_epi32(
@@ -775,6 +848,8 @@ namespace llaminar2::cpu::native_quantised
             return accumulateTwoRowsNibbleSegmentAVX2Impl<NibbleDotAVX2::SmallLUT>(packed, A_q8_row0, A_q8_row1, chunk, kb_start, kb_end, decode_lut, segment, fp0, fp1);
         case NibbleDotAVX2::SignedLUT:
             return accumulateTwoRowsNibbleSegmentAVX2Impl<NibbleDotAVX2::SignedLUT>(packed, A_q8_row0, A_q8_row1, chunk, kb_start, kb_end, decode_lut, segment, fp0, fp1);
+        case NibbleDotAVX2::Q2_0:
+            return accumulateTwoRowsNibbleSegmentAVX2Impl<NibbleDotAVX2::Q2_0>(packed, A_q8_row0, A_q8_row1, chunk, kb_start, kb_end, decode_lut, segment, fp0, fp1);
         }
         throw std::logic_error("Invalid NativeQuantised AVX2 nibble dot domain");
     }
@@ -788,6 +863,7 @@ namespace llaminar2::cpu::native_quantised
      * into those row chains so the saturation-safe emulation fits the sixteen-
      * register AVX2 ABI without hot-loop spills.
      */
+    template<bool Bounded = false>
     inline void gemm_2row_native_chunk_avx2(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8_row0,
@@ -798,16 +874,15 @@ namespace llaminar2::cpu::native_quantised
         int kb_start,
         int kb_end,
         const __m256i decode_lut,
-        bool accumulate)
+        bool accumulate,
+        int columns = 64)
     {
-        for (int segment = 0; segment < 8; ++segment)
+        for (int segment = 0; segment < (Bounded ? (columns + 7) / 8 : 8); ++segment)
         {
-            __m256 fp0 = accumulate
-                ? _mm256_loadu_ps(C_row0 + segment * 8)
-                : _mm256_setzero_ps();
-            __m256 fp1 = accumulate
-                ? _mm256_loadu_ps(C_row1 + segment * 8)
-                : _mm256_setzero_ps();
+            __m256 fp0 = readProjectionOutputVector<Bounded, 8, __m256>(
+                C_row0, columns, segment * 8, accumulate);
+            __m256 fp1 = readProjectionOutputVector<Bounded, 8, __m256>(
+                C_row1, columns, segment * 8, accumulate);
             accumulateTwoRowsNibbleSegmentAVX2(
                 packed,
                 A_q8_row0,
@@ -819,8 +894,22 @@ namespace llaminar2::cpu::native_quantised
                 segment,
                 fp0,
                 fp1);
-            _mm256_storeu_ps(C_row0 + segment * 8, fp0);
-            _mm256_storeu_ps(C_row1 + segment * 8, fp1);
+            publishProjectionOutputVector<Bounded, 8>(C_row0, columns, segment * 8, fp0);
+            publishProjectionOutputVector<Bounded, 8>(C_row1, columns, segment * 8, fp1);
+        }
+    }
+
+    /** @brief Store a terminal FP32 vector into its live output columns. */
+    inline void storeNativeQuantisedLiveAVX2(float *destination, int columns, int offset, __m256 value)
+    {
+        const int live = columns - offset;
+        if (live >= 8)
+            _mm256_storeu_ps(destination + offset, value);
+        else if (live > 0)
+        {
+            const auto mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(live),
+                _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+            _mm256_maskstore_ps(destination + offset, mask, value);
         }
     }
 
@@ -833,7 +922,7 @@ namespace llaminar2::cpu::native_quantised
      *         (Q5 single-scale and signed-Q8 programs only; compact multi-scale
      *         and native Q6 encodings throw before any write).
      */
-    template<bool SumPairs=false>
+    template<bool SumPairs=false, bool Bounded=false>
     inline void gemm_2row_non_nibble_chunk_avx2(
         const CPUNativeQuantisedPackedWeights &packed,
         const Q8_1Block *A_q8_row0,
@@ -843,8 +932,10 @@ namespace llaminar2::cpu::native_quantised
         int chunk,
         int kb_start,
         int kb_end,
-        bool accumulate)
+        bool accumulate,
+        int columns = 64)
     {
+        (void)columns;
         // A paired publication (row0 + row1 into C_row0, C_row1 untouched)
         // exists only in the Q5 single-scale and signed-Q8 programs. Compact
         // multi-scale and native Q6 tiles publish each row; they fail closed
@@ -941,6 +1032,115 @@ namespace llaminar2::cpu::native_quantised
         }
     }
 
+    /** @brief Execute one 16-column sub-chunk (`z` in `[0, 3]`) of a single-row Q8_0 tile on AVX2. */
+    inline void gemv_avx2_subchunk_q8(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *A_q8,
+        float *C,
+        int chunk,
+        int z,
+        int kb_start,
+        int kb_end) noexcept
+    {
+        const int chunk_cols = std::min(64, packed.N - chunk * 64);
+        for (int half = 0; half < 2; ++half)
+        {
+            const int segment = z * 2 + half;
+            const int byte_offset = half * 32;
+            __m256 fp = _mm256_setzero_ps();
+            for (int kb = kb_start; kb < kb_end; ++kb)
+            {
+                const Q8_1Block &a = A_q8[kb];
+                __m256i dot_even = _mm256_setzero_si256();
+                __m256i dot_odd = _mm256_setzero_si256();
+                for (int group = 0; group < 8; group += 2)
+                {
+                    const __m256i w_even = _mm256_load_si256(
+                        reinterpret_cast<const __m256i *>(packed.interleavedB(chunk, kb, group, z) + byte_offset));
+                    const __m256i w_odd = _mm256_load_si256(
+                        reinterpret_cast<const __m256i *>(packed.interleavedB(chunk, kb, group + 1, z) + byte_offset));
+                    dot_even = dotSignedQ8WeightsAVX2(dot_even, w_even, a, group * 4);
+                    dot_odd = dotSignedQ8WeightsAVX2(dot_odd, w_odd, a, (group + 1) * 4);
+                }
+                const __m256i corrected = _mm256_sub_epi32(_mm256_add_epi32(dot_even, dot_odd), q8WeightBiasAVX2(a));
+                const __m256 w_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                fp = accumulateSingleScaleBlockAVX2(fp, corrected, w_scale,
+                    nativeQuantisedFP16ScaleToFP32(a.d), packed.numerical_policy);
+            }
+            storeNativeQuantisedLiveAVX2(C, chunk_cols, segment * 8, fp);
+        }
+    }
+
+    /** @brief Execute one 32-column half-chunk (`half` in `{0, 1}`) of a single-row Q8_0 tile on AVX2. */
+    inline void gemv_avx2_halfchunk_q8(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *A_q8,
+        float *C,
+        int chunk,
+        int half,
+        int kb_start,
+        int kb_end) noexcept
+    {
+        gemv_avx2_subchunk_q8(packed, A_q8, C, chunk, half * 2, kb_start, kb_end);
+        gemv_avx2_subchunk_q8(packed, A_q8, C, chunk, half * 2 + 1, kb_start, kb_end);
+    }
+
+    /** @brief Execute one 16-column sub-chunk (`z` in `[0, 3]`) of a two-row Q8_0 tile on AVX2. */
+    template <bool SumPairs = false>
+    inline void gemm_2row_q8_subchunk_avx2(
+        const CPUNativeQuantisedPackedWeights &packed,
+        const Q8_1Block *A_q8_row0,
+        const Q8_1Block *A_q8_row1,
+        float *C_row0,
+        float *C_row1,
+        int chunk,
+        int z,
+        int kb_start,
+        int kb_end,
+        bool accumulate) noexcept
+    {
+        const int chunk_cols = std::min(64, packed.N - chunk * 64);
+        for (int half = 0; half < 2; ++half)
+        {
+            const int segment = z * 2 + half;
+            const int byte_offset = half * 32;
+            __m256 fp0 = accumulate ? _mm256_loadu_ps(C_row0 + segment * 8) : _mm256_setzero_ps();
+            __m256 fp1 = (accumulate && !SumPairs) ? _mm256_loadu_ps(C_row1 + segment * 8) : _mm256_setzero_ps();
+            for (int kb = kb_start; kb < kb_end; ++kb)
+            {
+                const Q8_1Block &a0 = A_q8_row0[kb];
+                const Q8_1Block &a1 = A_q8_row1[kb];
+                __m256i dot0_even = _mm256_setzero_si256(), dot0_odd = _mm256_setzero_si256();
+                __m256i dot1_even = _mm256_setzero_si256(), dot1_odd = _mm256_setzero_si256();
+                for (int group = 0; group < 8; group += 2)
+                {
+                    const __m256i w_even = _mm256_load_si256(
+                        reinterpret_cast<const __m256i *>(packed.interleavedB(chunk, kb, group, z) + byte_offset));
+                    const __m256i w_odd = _mm256_load_si256(
+                        reinterpret_cast<const __m256i *>(packed.interleavedB(chunk, kb, group + 1, z) + byte_offset));
+                    dot0_even = dotSignedQ8WeightsAVX2(dot0_even, w_even, a0, group * 4);
+                    dot1_even = dotSignedQ8WeightsAVX2(dot1_even, w_even, a1, group * 4);
+                    dot0_odd = dotSignedQ8WeightsAVX2(dot0_odd, w_odd, a0, (group + 1) * 4);
+                    dot1_odd = dotSignedQ8WeightsAVX2(dot1_odd, w_odd, a1, (group + 1) * 4);
+                }
+                const __m256i c0 = _mm256_sub_epi32(_mm256_add_epi32(dot0_even, dot0_odd), q8WeightBiasAVX2(a0));
+                const __m256i c1 = _mm256_sub_epi32(_mm256_add_epi32(dot1_even, dot1_odd), q8WeightBiasAVX2(a1));
+                const __m256 w_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                fp0 = accumulateSingleScaleBlockAVX2(fp0, c0, w_scale,
+                    nativeQuantisedFP16ScaleToFP32(a0.d), packed.numerical_policy);
+                fp1 = accumulateSingleScaleBlockAVX2(fp1, c1, w_scale,
+                    nativeQuantisedFP16ScaleToFP32(a1.d), packed.numerical_policy);
+            }
+            if constexpr (SumPairs)
+                storeNativeQuantisedLiveAVX2(C_row0, chunk_cols, segment * 8, _mm256_add_ps(fp0, fp1));
+            else
+            {
+                storeNativeQuantisedLiveAVX2(C_row0, chunk_cols, segment * 8, fp0);
+                storeNativeQuantisedLiveAVX2(C_row1, chunk_cols, segment * 8, fp1);
+            }
+        }
+    }
+
     /**
      * @brief Fold one 64-column AVX2 K partition in device order.
      *
@@ -953,21 +1153,20 @@ namespace llaminar2::cpu::native_quantised
      * @param partial Newly completed 64-column partition.
      * @param first_partition Whether @p partial initializes the reduction.
      */
+    template <bool Bounded = false>
     inline void foldOrderedAVX2Partition(
         float *destination,
         const float *partial,
-        bool first_partition)
+        bool first_partition,
+        int columns = 64)
     {
-        for (int segment = 0; segment < 8; ++segment)
+        for (int segment = 0; segment < (Bounded ? (columns + 7) / 8 : 8); ++segment)
         {
             const __m256 value = _mm256_load_ps(partial + segment * 8);
-            _mm256_storeu_ps(
-                destination + segment * 8,
-                first_partition
-                    ? value
-                    : addOrderedAVX2(
-                          _mm256_loadu_ps(destination + segment * 8),
-                          value));
+            const int offset = segment * 8;
+            const auto sum = first_partition ? value : addOrderedAVX2(
+                readProjectionOutputVector<Bounded, 8, __m256>(destination, columns, offset, true), value);
+            publishProjectionOutputVector<Bounded, 8>(destination, columns, offset, sum);
         }
     }
 

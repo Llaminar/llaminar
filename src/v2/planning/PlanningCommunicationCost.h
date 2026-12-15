@@ -179,6 +179,19 @@ namespace llaminar2
             std::span<const DeviceId> devices, size_t payload_bytes) const;
 
         /**
+         * @brief Price an overlapping concurrent transfer phase using directed P2P routing + shared fabric cuts (Track 88).
+         * @param discovery_rank Original observer owning every GPU endpoint and its peer matrix.
+         * @param edges Concurrent directed transfers in one overlapping communication phase.
+         * @param segments Optional full-path PCIe link segment table (retaining equal-speed & faster uplinks).
+         * @param host_ddr_bytes_per_second Optional observed socket DDR bandwidth for host-staged detours.
+         * @return `max(worst_isolated_edge_seconds, shared_fabric_cut_seconds)` without double-billing.
+         */
+        PlanningCommunicationPrediction physicalPhaseFloor(int discovery_rank,
+            std::span<const PlanningPCIeDirectedTransfer> edges,
+            std::span<const PlanningPCIeLinkSegment> segments = {},
+            std::optional<double> host_ddr_bytes_per_second = std::nullopt) const;
+
+        /**
          * @brief Price one complete ordered host-MPI request/reply, including one control RTT.
          * @param request Positive exact outbound/return bytes and discovery endpoint order.
          * @return Positive prediction with physical locality and protocol limitations in its evidence.

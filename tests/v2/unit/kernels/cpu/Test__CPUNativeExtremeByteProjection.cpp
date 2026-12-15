@@ -111,6 +111,23 @@ namespace
             w.e = 118 + (d % 5);
             std::memset(w.qs, pos ? 0x77 : 0xff, sizeof(w.qs));
         });
+        if (&format == &Q2_0)
+        {
+            constexpr int per_row = (kK + Q2_0Block::BLOCK_SIZE - 1) / Q2_0Block::BLOCK_SIZE;
+            std::vector<std::uint8_t> raw(kN * per_row * sizeof(Q2_0Block));
+            for (int n = 0; n < kN; ++n)
+                for (int b = 0; b < per_row; ++b)
+                {
+                    Q2_0Block block{};
+                    block.d = static_cast<std::uint16_t>(0x1d35 + 13 * n + 17 * b);
+                    const bool pos0 = (n + 2 * b) % 2 != 0;
+                    const bool pos1 = (n + 2 * b + 1) % 2 != 0;
+                    std::memset(block.qs, pos0 ? 0xff : 0x00, 8);
+                    std::memset(block.qs + 8, pos1 ? 0xff : 0x00, 8);
+                    std::memcpy(raw.data() + (n * per_row + b) * sizeof(Q2_0Block), &block, sizeof(Q2_0Block));
+                }
+            return std::make_unique<Q2_0Tensor>(std::vector<std::size_t>{kN, kK}, raw);
+        }
         if (&format == &Q4_K) return ggufSource<Q4_KTensor, Q4_KBlock>(kAffine);
         if (&format == &Q5_K) return ggufSource<Q5_KTensor, Q5_KBlock>([&](auto &w, bool pos, auto d) {
             kAffine(w, pos, d);
@@ -242,6 +259,7 @@ namespace
         if (&format == &IQ3_XXS) return {-62, 62};
         if (&format == &IQ1_S || &format == &IQ1_M) return {-1, 1};
         if (&format == &MXFP4) return {-12, 12};
+        if (&format == &Q2_0) return {-1, 2};
         throw std::invalid_argument("No signed dot endpoints for this source format");
     }
 
@@ -370,7 +388,7 @@ namespace
     /** @test Every live output must match a scalar int64-dot codec oracle; dirty row/N padding must survive. */
     TEST(CPUNativeExtremeByteProjection, AllCataloguedFormatsMatchScalarCodec)
     {
-        ASSERT_EQ(formats::kAllSourceFormats.size(), 22u);
+        ASSERT_EQ(formats::kAllSourceFormats.size(), 23u);
         for (const auto policy : {Policy::BackendNative, Policy::GPUAlignedExpert})
         {
             SCOPED_TRACE(static_cast<int>(policy));

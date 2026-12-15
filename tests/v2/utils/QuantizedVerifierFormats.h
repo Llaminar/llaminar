@@ -125,6 +125,9 @@ namespace llaminar2::test
             {"MXFP4", TensorType::MXFP4, kNativeQuantisedMXFP4Codebook, false, kNativeQuantisedMXFP4Codebook,
              [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createMXFP4Random(shape, seed); }},
+            {"Q2_0", TensorType::Q2_0, kNativeQuantisedQ2_0Codebook, false, kNativeQuantisedQ2_0Codebook,
+             [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
+             { return TestTensorFactory::createQ2_0Random(shape, seed); }},
         };
         return formats;
     }
