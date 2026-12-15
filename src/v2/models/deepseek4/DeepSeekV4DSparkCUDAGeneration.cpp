@@ -113,6 +113,12 @@ void DeepSeekV4DSparkCUDAGeneration::appendWorkspaceParticipants(std::vector<Wor
 void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDeviceContext &context,
     IWorkerGPUContext &worker, void *stream, IBackend &backend)
 {
+#ifndef HAVE_CUDA
+    // The device-controlled members are CUDA kernels; a build without CUDA
+    // has no such participant to admit, so reaching this is a planning defect.
+    (void)executor; (void)context; (void)worker; (void)stream; (void)backend;
+    throw std::logic_error("DeepSeek-V4 DSpark CUDA generation requires a CUDA-enabled build");
+#else
     require(stream_ && stream == stream_ && !parent_ && children_.empty() && executor.arena() == &arena_ &&
         context.deviceId() == device_, "capture requires the built members, original stream and arena");
     const auto &m = sidecar_->manifest();
@@ -262,6 +268,7 @@ void DeepSeekV4DSparkCUDAGeneration::prepare(DeviceGraphExecutor &executor, IDev
     if (!parent->instantiate() || !parent->hasExecutable())
         throw std::runtime_error("DeepSeek-V4 DSpark CUDA generation parent did not instantiate");
     parent_ = std::move(parent);
+#endif
 }
 
 void DeepSeekV4DSparkCUDAGeneration::admit(DSparkCUDAGenerationRequest request)
