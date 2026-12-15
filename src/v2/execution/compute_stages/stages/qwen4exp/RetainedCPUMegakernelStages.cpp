@@ -353,6 +353,7 @@ namespace
             active_q8 = local_q8;
         }
         const ISALevel isa = activeISALevel();
+#if defined(__AVX2__)
         if (isa >= ISALevel::AVX2)
         {
             // For 1..8 symmetric Q8_0 full-K projections where 64-column chunks leave tail
@@ -475,6 +476,23 @@ namespace
                 active_q8, descs, partials, num_descs);
             return;
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (isa >= ISALevel::NEON)
+        {
+            if (num_descs == 1 && descs[0].bias == nullptr &&
+                (descs[0].policy_n == 0 || descs[0].policy_n == descs[0].N))
+            {
+                cpu::native_quantised::gemv_native_quantised_preq(
+                    *descs[0].packed, active_q8, descs[0].output, partials);
+                return;
+            }
+            cpu::native_quantised::gemv_native_quantised_fused_preq(
+                active_q8, descs, partials, num_descs);
+            return;
+        }
+#else
+        (void)isa;
+#endif
 
         // Scalar ISA fallback: exact ordered K-partition scalar reference across all 18 codebooks.
         const int workers = std::max(1, omp_get_num_threads());
@@ -1320,6 +1338,7 @@ namespace
             //      zero-barrier staggered thread-local partial reduce + ResidualDown + TwoTermQ8 ->
             //      noipa contiguous 64-col hc_up, followed by fused ResidualRead + post_quant).
             bool fused_middle_done = false;
+#if defined(__AVX2__)
             constexpr int kMaxFusedLowRank = 512;
             if (fuse_norm_q8 && isa >= ISALevel::AVX2 &&
                 up_.isTwoTermQ8Native() && up_params_.hc_residual_down &&
@@ -1533,6 +1552,7 @@ namespace
                     }
                 }
             }
+#endif
 
             if (!fused_middle_done)
             {

@@ -321,20 +321,6 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /**
-     * @brief Return whether a serial-M1 geometry owns independent K partials.
-     *
-     * `computeTileConfig()` uses both zero and one to describe a full-K
-     * launch, depending on which geometry probe produced the configuration.
-     * Treating only one of those values as full-K previously disabled the
-     * layer-global fused scheduler for ordinary production decode shapes.
-     * Keep this predicate as the sole interpretation of that legacy integer.
-     */
-    inline bool nativeQuantisedUsesKPartitions(int k_tiles)
-    {
-        return k_tiles > 1;
-    }
-
-    /**
      * @brief Resolve the serial-row reduction tree for one prepared matrix.
      *
      * Backend-native matrices retain the cache/topology-derived CPU schedule.

@@ -577,6 +577,18 @@ namespace llaminar2::cpu::native_quantised
      * @return Unchanged serial tile configuration including its ordered K tree.
      * @throws std::invalid_argument For incomplete geometry or unsupported arithmetic identity.
      */
+    /**
+     * @brief Decide whether a tile configuration splits K across partial buffers.
+     *
+     * `computeTileConfig()` uses both zero and one to describe a full-K
+     * launch, depending on which geometry probe produced the configuration.
+     * Keep this predicate as the sole interpretation across x86 and ARM64.
+     */
+    inline bool nativeQuantisedUsesKPartitions(int k_tiles) noexcept
+    {
+        return k_tiles > 1;
+    }
+
     inline NativeQuantisedTileConfig serialTileConfigForPreparedProjection(
         const NativeQuantisedPreparedFootprint &footprint, std::uint8_t codebook,
         CPUProjectionNumericalPolicy numerical_policy, int policy_n, int k,
