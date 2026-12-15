@@ -3095,9 +3095,6 @@ TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjection
     EXPECT_EQ(exact_empty, moe + floating);
 
     const std::vector<int> fused_columns(2 * profile.expert_used_count, profile.expert_feed_forward_length);
-    WorkspaceRequirements fused_prefill;
-    cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_prefill, 4096, fused_columns, 4096);
-    EXPECT_EQ(fused_prefill.total_bytes_with_alignment(), 117440512u);
     // Quote the real retained width without initializing a CUDA context.
     auto prefill = geometry;
     prefill.resident_graph_rows = 4096;
@@ -3108,8 +3105,11 @@ TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjection
     generic_decode.routed_projection_workspace = prefill.routed_projection_workspace;
     const size_t generic_with_anchor = WorkspaceMemoryEstimator::estimate(profile, generic_decode);
     profile.tensors.back().name = "blk.0.ffn_up_exps.weight";
-    EXPECT_EQ(generic_prefill, WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill) +
-        fused_prefill.total_bytes_with_alignment());
+    // The Gate anchor's fused Gate/Up scatter is a compact-decode owner
+    // (it overlays the larger prefill regime, matching WorkspaceAllocator),
+    // so the 4096-row prefill quote is the same with or without the anchor;
+    // the anchor's cost is proven on the decode quote below.
+    EXPECT_EQ(generic_prefill, WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill));
     WorkspaceRequirements fused_decode;
     cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_decode, 1, fused_columns, 4096);
     EXPECT_GT(fused_decode.total_bytes_with_alignment(), 0u);

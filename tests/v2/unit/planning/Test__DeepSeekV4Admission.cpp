@@ -74,6 +74,45 @@ TEST(DeepSeekV4Admission, SparseSpreadIdentitySeparatesAdmittedExtents)
 
 using namespace llaminar2;
 
+#if defined(HAVE_CUDA) && defined(__linux__)
+#include "backends/cuda/CUDAHardwareMetadata.h"
+
+namespace llaminar2
+{
+    /**
+     * @brief Recorded sm_80 inventory for device-free CUDA graph admission.
+     *
+     * CUDA DeepSeek-V4 graph construction reads the admitted physical facts
+     * (prefill arithmetic roster and prefix fingerprint). Unit tests never
+     * admit a device, so this binary supplies five recorded A100-class cards,
+     * enough for the widest participant roster below. The arena and topology
+     * facts checked here do not depend on the architecture; sm_80 keeps the
+     * weightless graphs off the Hopper split-ingress identity, which hashes
+     * loaded source types and is covered by the Hopper replays.
+     */
+    const CUDAHardwareInventory &cudaHardwareMetadata()
+    {
+        static const CUDAHardwareInventory inventory([] {
+            std::vector<CUDADeviceHardware> cards;
+            for (int ordinal = 0; ordinal < 5; ++ordinal)
+                cards.push_back(CUDADeviceHardware{
+                    .ordinal = ordinal, .name = "Recorded A100",
+                    .pci_address = "0000:0" + std::to_string(ordinal + 1) + ":00.0",
+                    .uuid = {static_cast<std::uint8_t>(ordinal + 1)}, .pci_domain = 0,
+                    .pci_bus = ordinal + 1, .pci_device = 0, .sm_major = 8, .sm_minor = 0,
+                    .sm_count = 108, .native_warp_width = 32, .maximum_threads_per_block = 1024,
+                    .maximum_threads_per_sm = 2048, .maximum_blocks_per_sm = 32,
+                    .registers_per_block = 65536, .registers_per_sm = 65536,
+                    .shared_memory_per_block = 49152, .shared_memory_optin_per_block = 166912,
+                    .shared_memory_per_sm = 167936, .total_memory = 80ull << 30,
+                    .maximum_grid_y = 65535});
+            return cards;
+        }());
+        return inventory;
+    }
+}
+#endif
+
 namespace
 {
 /** @brief Release DeepSeek-V4-Flash geometry (43 layers: 21 CSA, 20 HCA). */
@@ -198,7 +237,26 @@ TEST(DeepSeekV4Admission, ArenaRegistersNoInheritedRootsTheGraphNeverBinds)
 /** @test The native FP32 contract retains the graph fence, not context-wide FP16 conversion. */
 TEST(DeepSeekV4Admission, NativeFP32DenseTPDoesNotOwnFP16Scratch)
 {
-    const auto profile = deepSeekV4Profile();
+    // A complete original source roster: a Hopper-split build quotes the
+    // ingress and Wo banks from the source types of every layer.
+    auto directory = test::deepSeekV4MetadataFixture(512, {64, 16, 128, 32, 8, 32, 2, 64, 256});
+    // The planner admits the token-id hash routing table only in its
+    // original GGUF integer storage (same 4-byte width as the fixture's F32).
+    for (auto &tensor : directory.tensors)
+        if (tensor.name.ends_with("ffn_gate_tid2eid.weight")) tensor.type = GGUFTensorType::I32;
+    // The shared fixture omits the indexer compressor gate; the Hopper
+    // ingress quote binds it on every ratio-4 layer, shaped like its KV peer.
+    const auto sources = directory.tensors;
+    for (const auto &tensor : sources)
+        if (tensor.name.ends_with(".indexer_compressor_kv.weight"))
+        {
+            auto gate = tensor;
+            gate.name.replace(gate.name.size() - std::string_view("kv.weight").size(),
+                              std::string_view("kv.weight").size(), "gate.weight");
+            directory.tensors.push_back(std::move(gate));
+        }
+    const auto profile = ModelMemoryProfile::fromGGUF(directory);
+    ASSERT_TRUE(profile.deepseek_v4);
     const std::vector<DeviceId> devices{DeviceId::cuda(0), DeviceId::cuda(1)};
     const auto assignment = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
         .bindParticipants(devices, profile.d_ff, profile.vocab_size);
