@@ -228,6 +228,59 @@ class CompileShardTests(unittest.TestCase):
         self.assertIn("add_dependencies(llaminar2_core llaminar2_jinja_templates)", cmake_txt)
         self.assertNotIn('target_sources(llaminar2_core PRIVATE "${QWEN35_JINJA_HDR}")', cmake_txt)
 
+    def test_integration_plus_release_shard_command_and_configure_flags(self):
+        args = driver_mod.parse_args([
+            "--cpu-isa", "AVX512",
+            "--build-type", "Integration+Release",
+            "--cmake-targets", "v2_unit_gate v2_production_test_preflight_gate",
+            "--kind", "rocm",
+            "--shard-index", "2",
+            "--shard-count", "3",
+            "--output", "/tmp/out",
+        ])
+        cmd = driver_mod.build_command(args, "c" * 40, ["--build-context", "toolchain=oci-layout:///tmp/t"], "nonce2")
+        self.assertIn("LLAMINAR_BUILD_TYPE=Integration+Release", cmd)
+        self.assertIn("LLAMINAR_BUILD_DIR=build_v2_integration", cmd)
+        self.assertIn("LLAMINAR_CMAKE_TARGETS=v2_unit_gate v2_production_test_preflight_gate", cmd)
+
+        shard_df = (ROOT / "scripts/ci/Dockerfile.shard").read_text(encoding="utf-8")
+        self.assertIn("Integration:ON|Integration+Release:ON) bash /tmp/install-rocm-test-deps.sh", shard_df)
+
+        captured_cmds: list[list[str]] = []
+        from unittest.mock import patch
+
+        def fake_check_output(cmd, **kwargs):
+            if cmd[0] == "bash":
+                return "gfx906;gfx1100"
+            return "/usr/local/bin/ninja"
+
+        def fake_run(cmd, **kwargs):
+            captured_cmds.append(cmd)
+
+        ns = shard_mod.parse_args([
+            "--build-dir", "build_v2_integration",
+            "--source-dir", "src/v2",
+            "--build-type", "Integration",
+            "--cpu-isa", "AVX2",
+            "--enable-cuda", "ON",
+            "--enable-rocm", "ON",
+            "--kind", "cpp",
+            "--shard-index", "0",
+            "--shard-count", "4",
+            "--export-dir", "/tmp/export",
+        ])
+        with patch.object(shard_mod.subprocess, "check_output", side_effect=fake_check_output), \
+             patch.object(shard_mod.subprocess, "run", side_effect=fake_run):
+            shard_mod.configure_release_build(ns, build_type="Integration", build_dir="build_v2_integration")
+            shard_mod.configure_release_build(ns, build_type="Release", build_dir="build_v2_release")
+        integ_cmd, rel_cmd = captured_cmds
+        self.assertIn("-DCMAKE_BUILD_TYPE=Integration", integ_cmd)
+        self.assertIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", integ_cmd)
+        self.assertNotIn("-DLLAMINAR_BUILD_TESTS=OFF", integ_cmd)
+        self.assertIn("-DCMAKE_BUILD_TYPE=Release", rel_cmd)
+        self.assertNotIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", rel_cmd)
+        self.assertIn("-DLLAMINAR_BUILD_TESTS=OFF", rel_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

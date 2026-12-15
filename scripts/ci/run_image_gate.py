@@ -17,6 +17,7 @@ image a certified release artifact.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 import json
 import os
@@ -104,7 +105,19 @@ def remote_image_id(tag: str) -> str | None:
     return identity
 
 
-def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
+def _run_pr_scope(
+    images: dict,
+    directory: Path,
+    scope: PRTestScope,
+    *,
+    shard_index: int = 0,
+    shard_count: int = 1,
+    backends_override: str | None = None,
+    prefix_override: str | None = None,
+    extra_pr_args: tuple[str, ...] = (),
+    expected_lanes: tuple[str, ...] | None = None,
+    expect_report: bool = True,
+) -> dict:
     """Run one container with exactly its declared CPU or GPU ownership.
 
     The test runner already contains its immutable model-free executable inventory
@@ -118,7 +131,8 @@ def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
     if not (len(image_revision) == 40 and
             all(c in "0123456789abcdef" for c in image_revision)):
         image_revision = ""
-    prefix = "pr-tests" if scope is PRTestScope.HOST else "pr-tests/gpu"
+    prefix = prefix_override or ("pr-tests" if scope is PRTestScope.HOST else "pr-tests/gpu")
+    backends = backends_override or scope.backends
     name = "llaminar-" + prefix.replace("/", "-") + "-" + uuid.uuid4().hex
     command = ["python3", "scripts/ci/run_pr_tests.py",
                "--build-dir", "build_v2_integration",
@@ -126,12 +140,24 @@ def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
                "--output", f"/ci-results/{prefix}"]
     if scope is PRTestScope.GPU:
         command += ["--scope", scope.value]
+    elif shard_count > 1:
+        command += ["--shard-index", str(shard_index), "--shard-count", str(shard_count)]
+    command += list(extra_pr_args)
     # Unit and host never see device nodes. The later GPU scope requires both
     # vendors through the same Docker device/group authority as production.
     # Death tests intentionally trap in subprocesses. A core dump for each trap
     # can exhaust the replay deadline on hosts with a crash-reporting service.
+    # Mount a writable tmpfs on CTest's Testing/ directory and give each
+    # container an isolated writable HOME under /ci-results so a cloud-built
+    # test-runner image executes cleanly across runners with different host UIDs
+    # and across concurrent single-vendor GPU containers.
+    home_rel = f"{prefix}-home"
+    (directory / home_rel).mkdir(parents=True, exist_ok=True)
     launch = ["docker", "run", "--rm", "--name", name, "--ulimit", "core=0:0",
-              *docker_paths.device_args(image, scope.backends, user=f"{os.getuid()}:{os.getgid()}"),
+              "--tmpfs", "/src/build_v2_integration/Testing:rw,mode=1777",
+              "-e", f"HOME=/ci-results/{home_rel}",
+              "-e", "PYTHONDONTWRITEBYTECODE=1",
+              *docker_paths.device_args(image, backends, user=f"{os.getuid()}:{os.getgid()}"),
               *(part for group in os.getgroups() for part in ("--group-add", str(group))),
               *docker_paths.mounts([(directory, "/ci-results", False)]),
               *(["-e", f"LLAMINAR_IMAGE_REVISION={image_revision}"]
@@ -143,19 +169,228 @@ def _run_pr_scope(images: dict, directory: Path, scope: PRTestScope) -> dict:
     finally:
         subprocess.run(["docker", "rm", "-f", name], check=False, timeout=30,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not expect_report:
+        return {}
     report_path = directory / prefix / "pr-tests.json"
     report = json.loads(report_path.read_text())
+    lanes_expected = expected_lanes if expected_lanes is not None else scope.lanes
     if (report.get("scope") != scope.value or report.get("complete") is not True
             or report.get("return_code") != 0
-            or set(report.get("lanes", {})) != set(scope.lanes)):
+            or set(report.get("lanes", {})) != set(lanes_expected)):
         raise ValueError(f"PR {scope.value} receipt is incomplete or unsuccessful")
     for lane in report["lanes"].values():
         tests = lane.get("tests", [])
         if (lane.get("complete") is not True or lane.get("return_code") != 0
-                or (not tests and scope is PRTestScope.HOST) or lane.get("test_count") != len(tests)
+                or (not tests and (scope is PRTestScope.GPU or shard_count == 1))
+                or lane.get("test_count") != len(tests)
                 or len(set(tests)) != len(tests)):
             raise ValueError(f"PR {scope.value} lane is incomplete or unsuccessful")
     return report
+
+
+def run_parallel_gpu_preflight(images: dict, directory: Path) -> dict:
+    """Observe CUDA+ROCm qualification once, run CUDA || ROCm in parallel, then exclusive."""
+    obs_prefix = "pr-tests/gpu/observe"
+    _run_pr_scope(
+        images,
+        directory,
+        PRTestScope.GPU,
+        backends_override="CUDA+ROCm",
+        prefix_override=obs_prefix,
+        extra_pr_args=("--observe-only",),
+        expect_report=False,
+    )
+    qual_container_path = f"/ci-results/{obs_prefix}/qualification.json"
+    qual_host_path = directory / obs_prefix / "qualification.json"
+    frozen = json.loads(qual_host_path.read_text(encoding="utf-8"))
+    qualification = frozen["qualification"]
+    validate_preflight_qualification(qualification.get("registered"), qualification)
+    skips_src = directory / obs_prefix / "hardware-skips.xml"
+    if skips_src.is_file():
+        (directory / "pr-tests/gpu/hardware-skips.xml").write_bytes(skips_src.read_bytes())
+
+    def _run_vendor(lane: str, backend: str) -> tuple[str, dict | None, BaseException | None]:
+        try:
+            rep = _run_pr_scope(
+                images,
+                directory,
+                PRTestScope.GPU,
+                backends_override=backend,
+                prefix_override=f"pr-tests/gpu/{lane}",
+                extra_pr_args=("--qualification-file", qual_container_path, "--gpu-lanes", lane),
+                expected_lanes=(lane,),
+            )
+            return lane, rep, None
+        except BaseException as exc:
+            return lane, None, exc
+
+    # Run CUDA (NVIDIA) and ROCm (AMD) single-vendor preflight containers concurrently.
+    results: dict[str, dict] = {}
+    errors: list[BaseException] = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(_run_vendor, "cuda", "CUDA"),
+            pool.submit(_run_vendor, "rocm", "ROCm"),
+        ]
+        for fut in futures:
+            lane, rep, err = fut.result()
+            if err is not None:
+                errors.append(err)
+            elif rep is not None:
+                results[lane] = rep["lanes"][lane]
+
+    # Run exclusive/mixed-vendor tests only after both single-vendor containers retired.
+    _, exc_rep, exc_err = _run_vendor("exclusive", "CUDA+ROCm")
+    if exc_err is not None:
+        errors.append(exc_err)
+    elif exc_rep is not None:
+        results["exclusive"] = exc_rep["lanes"]["exclusive"]
+
+    merged = {
+        "schema": 1,
+        "scope": PRTestScope.GPU.value,
+        "parallel_gpu_vendors": True,
+        "complete": not errors and set(results) == set(PRTestScope.GPU.lanes),
+        "return_code": 0 if not errors else 8,
+        "qualification": qualification,
+        "lanes": results,
+    }
+    write_json(directory / "pr-tests/gpu/pr-tests.json", merged)
+    if errors:
+        raise errors[0]
+    return merged
+
+
+def pull_and_authenticate_staged_test_runner(
+    registry_ref: str,
+    source: dict,
+    isa: str,
+    directory: Path,
+) -> dict:
+    """Pull a cloud-staged PR test-runner by immutable digest and prove source/ISA labels."""
+    if not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", registry_ref):
+        raise ValueError(f"staged PR test-runner must be a digest-pinned reference: {registry_ref!r}")
+    run(["docker", "pull", registry_ref], directory / "pull-test-runner.log")
+    identity = image_identity(registry_ref)
+    require_image(identity, source, isa, ImageRole.TEST_RUNNER,
+                  test_inventory=TestRunnerInventory.MODEL_FREE)
+    return {ImageRole.TEST_RUNNER.value: identity}
+
+
+def aggregate_pr_shards(
+    shards_root: Path,
+    source: dict,
+    isa: str,
+    gpu_coverage: PRGPUCoverage,
+    expected_host_shards: int,
+    output: Path,
+) -> dict:
+    """Verify exact disjoint completeness across fanned-out host shards and optional GPU preflight."""
+    if expected_host_shards <= 0:
+        raise ValueError("expected_host_shards must be positive")
+    unit_tests: list[str] = []
+    host_tests: list[str] = []
+    expected_image_id: str | None = None
+    expected_totals: dict | None = None
+    shard_digests: dict[str, str] = {}
+
+    for idx in range(expected_host_shards):
+        gate_path = shards_root / f"host-shard-{idx}" / "image-gate.json"
+        if not gate_path.is_file():
+            raise ValueError(f"missing PR host shard receipt: {gate_path}")
+        gate_doc = json.loads(gate_path.read_text(encoding="utf-8"))
+        variant = (gate_doc.get("variants") or {}).get(isa)
+        if (gate_doc.get("schema") != 1 or gate_doc.get("source") != source
+                or gate_doc.get("complete") is not True or not isinstance(variant, dict)):
+            raise ValueError(f"invalid or mismatched PR host shard {idx} gate receipt")
+        img_id = variant.get("test_runner_image")
+        if not isinstance(img_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", img_id):
+            raise ValueError(f"host shard {idx} missing immutable test-runner image ID")
+        if expected_image_id is None:
+            expected_image_id = img_id
+        elif expected_image_id != img_id:
+            raise ValueError(f"host shard {idx} used a different test-runner image ID")
+        pr_path = shards_root / f"host-shard-{idx}" / isa.lower() / "pr-tests" / "pr-tests.json"
+        pr_doc = json.loads(pr_path.read_text(encoding="utf-8"))
+        if (pr_doc.get("scope") != PRTestScope.HOST.value or pr_doc.get("complete") is not True
+                or pr_doc.get("return_code") != 0):
+            raise ValueError(f"host shard {idx} did not complete cleanly")
+        if expected_host_shards > 1:
+            if pr_doc.get("shard") != {"index": idx, "count": expected_host_shards}:
+                raise ValueError(f"host shard {idx} metadata mismatch: {pr_doc.get('shard')!r}")
+            totals = pr_doc.get("total_inventory")
+            if expected_totals is None:
+                expected_totals = totals
+            elif expected_totals != totals:
+                raise ValueError(f"host shard {idx} total_inventory disagreed with shard 0")
+        for lane_name, acc in (("unit", unit_tests), ("host", host_tests)):
+            lane = (pr_doc.get("lanes") or {}).get(lane_name)
+            if (not isinstance(lane, dict) or lane.get("complete") is not True
+                    or lane.get("return_code") != 0):
+                raise ValueError(f"host shard {idx} {lane_name} lane failed or incomplete")
+            tests = lane.get("tests") or []
+            if lane.get("test_count") != len(tests):
+                raise ValueError(f"host shard {idx} {lane_name} count mismatch")
+            acc.extend(tests)
+        shard_digests[f"host-shard-{idx}"] = digest(pr_doc)
+
+    if len(set(unit_tests)) != len(unit_tests) or len(set(host_tests)) != len(host_tests):
+        raise ValueError("PR host shards contain duplicate test executions")
+    if not unit_tests or not host_tests:
+        raise ValueError("aggregated PR host shards have empty Unit or host inventory")
+    if expected_totals is not None:
+        if len(unit_tests) != expected_totals.get("unit") or len(host_tests) != expected_totals.get("host"):
+            raise ValueError("aggregated PR host shards do not match complete CTest inventory totals")
+
+    lanes: dict[str, dict] = {
+        "unit": {"complete": True, "return_code": 0, "tests": sorted(unit_tests), "test_count": len(unit_tests)},
+        "host": {"complete": True, "return_code": 0, "tests": sorted(host_tests), "test_count": len(host_tests)},
+    }
+    qualification = None
+    if gpu_coverage is PRGPUCoverage.CUDA_ROCM:
+        gpu_gate_path = shards_root / "gpu" / "image-gate.json"
+        if not gpu_gate_path.is_file():
+            raise ValueError(f"missing PR GPU preflight gate receipt: {gpu_gate_path}")
+        gpu_gate = json.loads(gpu_gate_path.read_text(encoding="utf-8"))
+        gpu_variant = (gpu_gate.get("variants") or {}).get(isa)
+        if (gpu_gate.get("schema") != 1 or gpu_gate.get("source") != source
+                or gpu_gate.get("complete") is not True or not isinstance(gpu_variant, dict)
+                or gpu_variant.get("test_runner_image") != expected_image_id):
+            raise ValueError("PR GPU preflight receipt source or image ID disagrees with host shards")
+        gpu_pr = json.loads((shards_root / "gpu" / isa.lower() / "pr-tests/gpu/pr-tests.json").read_text(encoding="utf-8"))
+        if (gpu_pr.get("scope") != PRTestScope.GPU.value or gpu_pr.get("complete") is not True
+                or gpu_pr.get("return_code") != 0
+                or set(gpu_pr.get("lanes", {})) != set(PRTestScope.GPU.lanes)):
+            raise ValueError("PR GPU preflight lanes are incomplete or unsuccessful")
+        qualification = gpu_pr.get("qualification")
+        if not isinstance(qualification, dict):
+            raise ValueError("PR GPU preflight missing hardware qualification")
+        validate_preflight_qualification(qualification.get("registered"), qualification)
+        gpu_executed: list[str] = []
+        for gpu_lane in PRTestScope.GPU.lanes:
+            entry = gpu_pr["lanes"][gpu_lane]
+            if entry.get("complete") is not True or entry.get("return_code") != 0:
+                raise ValueError(f"PR GPU lane {gpu_lane} failed")
+            lanes[gpu_lane] = entry
+            gpu_executed.extend(entry.get("tests") or [])
+        if sorted(host_tests + gpu_executed) != sorted(qualification["selected"]):
+            raise ValueError("aggregated PR host + GPU receipts do not cover exact hardware-qualified preflight")
+        shard_digests["hardware-preflight"] = digest(gpu_pr)
+
+    validation = {
+        "schema": 1,
+        "scope": gpu_coverage.validation,
+        "complete": True,
+        "return_code": 0,
+        "test_runner_image": expected_image_id,
+        "expected_host_shards": expected_host_shards,
+        "lanes": lanes,
+        "scope_digests": shard_digests,
+    }
+    if qualification is not None:
+        validation["qualification"] = qualification
+    write_json(output / "pr-validation.json", validation)
+    return validation
 
 
 def run_pr_tests(images: dict, directory: Path,
@@ -284,14 +519,30 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
                              help="push both runtime images after both local builds succeed")
     publication.add_argument("--stage", action="store_true",
                              help="push one runtime image to its staging tag for CI publication")
+    publication.add_argument("--stage-test-runner", action="store_true",
+                             help="build and push one model-free PR test-runner image to its staging tag")
     publication.add_argument("--publish-staged", type=Path,
                              help="publish a pair from the two CI staging receipt directories")
+    publication.add_argument("--test-staged-image",
+                             help="pull and execute PR tests from a digest-pinned staged test-runner")
+    publication.add_argument("--aggregate-pr-shards", type=Path,
+                             help="verify disjoint union across fanned-out PR host shard and GPU receipts")
     parser.add_argument("--cpu-isa", choices=SHIPPING_ISAS, action="append", dest="cpu_isas",
                         help="explicit local diagnostic ISA subset; publication requires both")
     parser.add_argument("--pr-gpus", type=PRGPUCoverage,
                         choices=[coverage.value for coverage in PRGPUCoverage],
                         default=None,
                         help="PR accelerator coverage (AVX2-only test jobs default to CUDA+ROCm)")
+    parser.add_argument("--pr-scope", choices=("host", "gpu", "all"), default="all",
+                        help="with --test-staged-image: run host shard, GPU preflight, or both")
+    parser.add_argument("--shard-index", type=int, default=0,
+                        help="with --test-staged-image --pr-scope host: zero-based shard index")
+    parser.add_argument("--shard-count", type=int, default=1,
+                        help="with --test-staged-image --pr-scope host: total shard count")
+    parser.add_argument("--parallel-gpu-vendors", action="store_true",
+                        help="run CUDA and ROCm hardware preflight containers concurrently before exclusive")
+    parser.add_argument("--expected-host-shards", type=int, default=1,
+                        help="with --aggregate-pr-shards: required host shard count")
     args = parser.parse_args(argv)
     requested = args.cpu_isas or list(SHIPPING_ISAS)
     if len(set(requested)) != len(requested):
@@ -300,6 +551,7 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     if args.pr_gpus is None:
         # The protected reusable workflow selects one ISA per runner.
         args.pr_gpus = (PRGPUCoverage.CUDA_ROCM if args.cpu_isas == ["AVX2"] and not args.build_only
+                        and not args.stage_test_runner and args.pr_scope != "host"
                         else PRGPUCoverage.NONE)
     if args.publish and (not args.image or set(args.cpu_isas) != set(SHIPPING_ISAS)):
         parser.error("--publish requires --image and both AVX512 and AVX2 gates")
@@ -307,10 +559,18 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--publish requires --build-only; PR validation never publishes")
     if args.stage and (not args.build_only or not args.image or len(args.cpu_isas) != 1):
         parser.error("--stage requires --build-only, --image and one explicit --cpu-isa")
+    if args.stage_test_runner and (args.build_only or not args.image or len(args.cpu_isas) != 1):
+        parser.error("--stage-test-runner requires --image, one --cpu-isa, and omits --build-only")
+    if args.test_staged_image and (args.build_only or len(args.cpu_isas) != 1):
+        parser.error("--test-staged-image requires one explicit --cpu-isa without --build-only")
+    if args.aggregate_pr_shards and (args.build_only or len(args.cpu_isas) != 1):
+        parser.error("--aggregate-pr-shards requires one explicit --cpu-isa without --build-only")
     if args.publish_staged and (args.build_only or not args.image or set(args.cpu_isas) != set(SHIPPING_ISAS)):
         parser.error("--publish-staged requires --image and both ISA receipts without a build")
-    if (args.build_only or args.publish_staged) and args.pr_gpus is not PRGPUCoverage.NONE:
+    if (args.build_only or args.publish_staged or args.stage_test_runner) and args.pr_gpus is not PRGPUCoverage.NONE:
         parser.error("--pr-gpus requires a PR validation run")
+    if args.shard_count <= 0 or not (0 <= args.shard_index < args.shard_count):
+        parser.error("invalid --shard-index / --shard-count")
     args.output = args.output.resolve()
     return args
 
@@ -318,20 +578,56 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Finish both admitted ISA transactions before publishing either runtime."""
     args = parse_arguments(argv)
-    if not args.build_only and not args.publish_staged:
+    needs_native_cpu = (
+        not args.build_only
+        and not args.publish_staged
+        and not args.stage_test_runner
+        and not args.aggregate_pr_shards
+    )
+    if needs_native_cpu:
         for isa in args.cpu_isas:
             require_host_cpu_isa(isa)
     if args.output.exists():
         raise ValueError("image gate output already exists; preserve prior evidence and choose a new directory")
     args.output.mkdir(parents=True)
     source = source_identity()
+    validation_label = (
+        "build-only" if args.build_only or args.publish_staged
+        else "pr-stage-test-runner" if args.stage_test_runner
+        else args.pr_gpus.validation
+    )
     receipt = {"schema": 1, "source": source, "complete": False, "published": False,
                "variants": {}, "image": args.image,
-               "validation": "build-only" if args.build_only or args.publish_staged else args.pr_gpus.validation}
+               "validation": validation_label}
     write_json(args.output / "image-gate.json", receipt)
     if args.publish_staged:
         receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output)
         receipt["complete"] = receipt["published"] = True
+        write_json(args.output / "image-gate.json", receipt)
+        return 0
+    if args.aggregate_pr_shards:
+        isa = args.cpu_isas[0]
+        agg = aggregate_pr_shards(
+            args.aggregate_pr_shards,
+            source,
+            isa,
+            args.pr_gpus,
+            args.expected_host_shards,
+            args.output,
+        )
+        variant = {
+            "test_runner_image": agg["test_runner_image"],
+            "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+            "pr_tests_digest": digest(agg),
+            "unit_test_count": agg["lanes"]["unit"]["test_count"],
+            "host_test_count": agg["lanes"]["host"]["test_count"],
+        }
+        if args.pr_gpus is PRGPUCoverage.CUDA_ROCM:
+            variant["gpu_test_counts"] = {
+                lane: agg["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes
+            }
+        receipt["variants"][isa] = variant
+        receipt["complete"] = True
         write_json(args.output / "image-gate.json", receipt)
         return 0
     for isa in args.cpu_isas:
@@ -348,6 +644,59 @@ def main(argv: list[str] | None = None) -> int:
             variant = {"runtime_image": images[ImageRole.RUNTIME.value]["id"]}
             if args.stage:
                 variant["staged_manifest"] = stage_runtime(variant["runtime_image"], isa, args.image, directory)
+        elif args.stage_test_runner:
+            images = build(build_args, source, directory,
+                           roles=(ImageRole.TEST_RUNNER,),
+                           test_inventory=TestRunnerInventory.MODEL_FREE)
+            require_image(images[ImageRole.TEST_RUNNER.value], source, isa, ImageRole.TEST_RUNNER,
+                          test_inventory=TestRunnerInventory.MODEL_FREE)
+            test_id = images[ImageRole.TEST_RUNNER.value]["id"]
+            manifest = stage_runtime(test_id, isa, args.image, directory)
+            repo_base = args.image.rsplit(":", 1)[0]
+            variant = {
+                "test_runner_image": test_id,
+                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "staged_manifest": manifest,
+                "staged_ref": f"{repo_base}@{manifest}",
+            }
+        elif args.test_staged_image:
+            images = pull_and_authenticate_staged_test_runner(args.test_staged_image, source, isa, directory)
+            test_id = images[ImageRole.TEST_RUNNER.value]["id"]
+            variant = {
+                "test_runner_image": test_id,
+                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "staged_ref": args.test_staged_image,
+            }
+            if args.pr_scope == "host":
+                host_rep = _run_pr_scope(
+                    images, directory, PRTestScope.HOST,
+                    shard_index=args.shard_index, shard_count=args.shard_count,
+                )
+                variant.update(
+                    pr_tests_digest=digest(host_rep),
+                    unit_test_count=host_rep["lanes"]["unit"]["test_count"],
+                    host_test_count=host_rep["lanes"]["host"]["test_count"],
+                )
+                if args.shard_count > 1:
+                    variant["shard"] = {"index": args.shard_index, "count": args.shard_count}
+            elif args.pr_scope == "gpu":
+                gpu_rep = (run_parallel_gpu_preflight(images, directory) if args.parallel_gpu_vendors
+                           else _run_pr_scope(images, directory, PRTestScope.GPU))
+                variant.update(
+                    pr_tests_digest=digest(gpu_rep),
+                    gpu_test_counts={lane: gpu_rep["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes},
+                )
+            else:
+                pr_tests = run_pr_tests(images, directory, args.pr_gpus)
+                variant.update(
+                    pr_tests_digest=digest(pr_tests),
+                    unit_test_count=pr_tests["lanes"]["unit"]["test_count"],
+                    host_test_count=pr_tests["lanes"]["host"]["test_count"],
+                )
+                if args.pr_gpus is PRGPUCoverage.CUDA_ROCM:
+                    variant["gpu_test_counts"] = {
+                        lane: pr_tests["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes
+                    }
         else:
             images = build(build_args, source, directory,
                            roles=(ImageRole.TEST_RUNNER,),

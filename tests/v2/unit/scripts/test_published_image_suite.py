@@ -1252,7 +1252,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertEqual(jobs["promote"]["needs"], ["source", "certify"])
         self.assertEqual(jobs["documentation"]["needs"], ["promote"])
         self.assertEqual(jobs["readme"]["needs"], ["source", "promote"])
-        self.assertEqual(jobs["certify"]["runs-on"], ["llaminar-xeon-host"])
+        self.assertEqual(jobs["certify"]["runs-on"], ["llaminar-xeon"])
         self.assertEqual(jobs["certify"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
         text = (ROOT / ".github/workflows/release-certification.yml").read_text()
         self.assertIn("scripts/ci/release_source.py", text)

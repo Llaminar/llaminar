@@ -9,7 +9,7 @@ build-only AVX512, AVX2, and ARM64 runtime images (`master`, `master-avx2`,
 pushing an RC tag (`YYYY-MM-DD.N-rc.M` or `vX.Y.Z-rc.M`) on a protected `master`
 commit. It qualifies the already-published immutable GHCR `AVX512` runtime image
 in parallel across `4xMI50` (`UD-Q4_K_XL`, ROCm TP=4) and `2xRTX 3090`
-(`UD-IQ1_M`, CUDA TP=2) on `llaminar-xeon-host` for full-vocabulary PyTorch/HF
+(`UD-IQ1_M`, CUDA TP=2) on `llaminar-xeon` for full-vocabulary PyTorch/HF
 KLD panels, production benchmarks, and 5-phase OpenCode stress, then tags all
 three vetted GHCR images (`<tag>`, `<tag>-avx2`, `<tag>-arm64`), publishes the
 full GitHub release (`<tag>`), deploys public docs, and untags the RC.
@@ -83,14 +83,20 @@ It shares the canonical CUDA/NCCL installer and serves on DGX Spark with
 the NVIDIA Container Toolkit. GPU execution requires a separate hardware
 qualification. The pinned ROCm SDK remains on the x86-64 images.
 
-Separate self-hosted runners build AVX2 and AVX512 full-backend
-`model-free` test images in parallel. Each image executes complete device-free
-`Unit` plus the
-production-preflight `host` lane. The canonical production scheduler owns
-host selection. That container receives no GPU devices or model mounts.
-AVX2 then runs the complete hardware-qualified production preflight inventory
-in a separate container exposing both GPUs. This includes the CUDA, ROCm and
-exclusive lanes, mixed vendors and multi-rank fixtures. Maximum-context
+GitHub-hosted `ubuntu-24.04` runners fan out `Integration+Release` object
+compilation across parallel shards (`cuda:4, rocm:3, cpp:4`) for both `AVX2`
+and `AVX512` and assemble/stage digest-pinned `model-free` `test-runner` images
+to GHCR (with zero local compilation on any test runner). From those staged
+images, four parallel `ubuntu-24.04` runners execute disjoint shards of the
+device-free `AVX2` `Unit` plus production-preflight `host` lane (with no GPU
+devices or model mounts), while `llaminar-develop-avx2` pulls the staged `AVX2`
+image for parallel single-vendor `CUDA || ROCm` hardware preflight followed by
+the `exclusive`/mixed-vendor lane, and pulls the staged `AVX512` image for
+complete native `AVX512` `Unit + host` verification (using its Tiger Lake
+AVX512-VNNI host CPU). A cloud aggregator then verifies exact disjoint
+completeness across all four `AVX2` host shards and the GPU preflight lanes
+against the identical immutable `test-runner` image digest and emits the
+required `PR / Unit + hardware preflight (AVX2)` check. Maximum-context
 allocation is priced independently for dense and MoE models with MTP on and
 off. The shared runner uses observed free bytes on the original GPU. Dedicated
 production preflight uses its total capacity and requires capable cards to be
@@ -589,7 +595,7 @@ Pushing an RC tag triggers `.github/workflows/release-certification.yml`
    to wait for exact `ci.yml` publication of the commit's `AVX512`, `AVX2`, and
    `ARM64` GHCR images.
 2. **Parallel QFN Xeon certification (`certify`)** runs `run_rc_qfn_certification.py certify`
-   on `llaminar-xeon-host` (serialized via `llaminar-xeon-gpu-gate`) against the
+   on `llaminar-xeon` (serialized via `llaminar-xeon-gpu-gate`) against the
    exact immutable `AVX512` GHCR digest while authenticating all three published
    image manifests (`images.json`). Two parallel worker threads exercise disjoint
    hardware simultaneously:

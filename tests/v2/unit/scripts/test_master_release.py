@@ -88,7 +88,7 @@ class MasterReleaseTests(unittest.TestCase):
         jobs = workflow['jobs']
         self.assertEqual(set(jobs), {'source', 'certify', 'promote', 'documentation', 'readme'})
         self.assertEqual(jobs['certify']['needs'], ['source'])
-        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon-host'])
+        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon'])
         self.assertEqual(jobs['certify']['concurrency']['group'], 'llaminar-xeon-gpu-gate')
         self.assertEqual(jobs['promote']['needs'], ['source', 'certify'])
         self.assertEqual(jobs['documentation']['needs'], ['promote'])
