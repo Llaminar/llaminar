@@ -56,7 +56,7 @@ collectives, learned-MTP admission, DSpark pairing and the backends it is admitt
 image prompts and the diagnostic arithmetic switches. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
 DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
-ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.cuda` for CUDA DSpark). Automatic
+ROCm lane, `prompt_images.rocm` for a ROCm vision tower; `dspark.cuda` is already on). Automatic
 planning never substitutes another backend for an unimplemented one: naming it in `--only-backends`,
 `--prefer-backend` or `--auto-device-counts` fails with the model's message, excluded endpoints are logged, and
 planning fails when nothing else remains.
