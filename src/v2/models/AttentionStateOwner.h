@@ -5,15 +5,15 @@
  * Most architectures keep attention K/V in the canonical KV cache. DeepSeek-V4
  * keeps its raw window, compressor state and compressed/indexer pools in
  * model-owned arena banks; its canonical cache carries only the sequence
- * frontier (every layer is a `model_state` hybrid layer). This single
- * authority drives cache construction (DeviceGraphOrchestrator), prefix-cache
+ * frontier (every layer is a `model_state` hybrid layer). The owner is
+ * declared once in ModelCapabilities (modelCapabilitiesOf) and drives cache
+ * construction (DeviceGraphOrchestrator), prefix-cache
  * archive selection (model banks are archived by the model's auxiliary state)
  * and graph configuration, so no consumer branches on model names.
  */
 #pragma once
 
 #include <cstdint>
-#include <string_view>
 
 namespace llaminar2
 {
@@ -24,12 +24,4 @@ enum class AttentionStateOwner : std::uint8_t
     ModelBanks, ///< Model arena banks; the cache owns only the sequence frontier.
 };
 
-/**
- * @brief The one architecture -> ownership mapping.
- * @param architecture GGUF `general.architecture`.
- */
-constexpr AttentionStateOwner attentionStateOwnerOf(std::string_view architecture) noexcept
-{
-    return architecture == "deepseek4" ? AttentionStateOwner::ModelBanks : AttentionStateOwner::KVCache;
-}
 } // namespace llaminar2

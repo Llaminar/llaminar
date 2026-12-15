@@ -12,6 +12,7 @@
 
 #include "../models/deepseek4/DeepSeekV4DeviceVisionTower.h"
 #include "../models/deepseek4/DeepSeekV4PromptImages.h"
+#include "../models/ModelCapabilities.h"
 #include "../planning/PhysicalMemoryAuthority.h"
 #include "../planning/PlanningModelMetadata.h"
 #include "../utils/Logger.h"
@@ -28,9 +29,10 @@ std::shared_ptr<const multimodal::IPromptImageEncoder> createPromptImageEncoder(
     // Metadata only: no weight payload of the text model is touched.
     const auto metadata = readPlanningModelMetadata(model_path);
     const auto &profile = metadata.memoryProfile();
-    if (profile.architecture != "deepseek4")
-        throw std::invalid_argument("--mmproj is implemented for DeepSeek-V4 vision checkpoints only, not " +
-                                    profile.architecture);
+    const auto caps = modelCapabilitiesOf(profile.architecture);
+    // Admission (ExecutionPlanBuilder) rejects this first; kept as the owner's guard.
+    if (!caps.prompt_images.admits(continuation.type))
+        throw std::invalid_argument(std::string(caps.prompt_images_message));
     if (!profile.deepseek_v4 || profile.deepseek_v4->image_bank_rows == 0)
         throw std::invalid_argument("--mmproj requires a DeepSeek-V4 vision checkpoint (exp_probs_b_vl on every layer)");
     const auto placement = deepseek4::selectVisionTowerPlacement(continuation);

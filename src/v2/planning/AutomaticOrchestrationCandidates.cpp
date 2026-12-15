@@ -20,6 +20,7 @@
  */
 #include "planning/AutomaticOrchestrationCandidates.h"
 #include "config/GDNHeadAssignment.h"
+#include "models/ModelCapabilities.h"
 #include "config/TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
 #include "execution/moe/MoEProjectionArenaGeometry.h"
@@ -27,6 +28,7 @@
 #include "planning/PlanningModelMetadata.h"
 #include "planning/PlanningForwardWeightWork.h"
 #include "planning/RankHardwareOwnership.h"
+#include "utils/Logger.h"
 #include <algorithm>
 #include <map>
 #include <numeric>
@@ -716,11 +718,13 @@ namespace llaminar2
          * @brief Build observed CPU pools and homogeneous rank-local GPU subsets.
          * @param inventory Authenticated discovery records.
          * @param policy Hard backend constraints; no performance hints.
+         * @param compute Backends the model declares for its compute roles.
          * @return Pools retaining physical identity and exact discovery ownership.
          * @throws std::invalid_argument for missing/duplicate physical endpoint identity.
          */
         std::vector<Pool> endpointPools(const ClusterInventory &inventory,
-                                      const AutomaticOrchestrationRequest &policy)
+                                      const AutomaticOrchestrationRequest &policy,
+                                      const ModelBackendSupport &compute)
         {
             std::vector<Pool> pools;
             const bool needs_domains = policy.allows(OrchestrationStrategy::TensorParallel) ||
@@ -730,7 +734,7 @@ namespace llaminar2
             for (const auto &rank : inventory.ranks)
             {
                 if (rank.hostname.empty()) throw std::invalid_argument("Automatic planning requires observed hostnames");
-                if (policy.allows(DeviceType::CPU))
+                if (policy.allows(DeviceType::CPU) && compute.cpu)
                 {
                     std::set<int> numa_nodes;
                     if (rank.cpu.numa_node >= 0) numa_nodes.insert(rank.cpu.numa_node);
@@ -751,7 +755,7 @@ namespace llaminar2
                 }
                 for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
                 {
-                    if (!policy.allows(backend)) continue;
+                    if (!policy.allows(backend) || !compute.admits(backend)) continue;
                     Pool devices;
                     std::set<int> ordinals;
                     std::set<std::string> uuids;
@@ -1000,7 +1004,31 @@ namespace llaminar2
                     publish({strategy, std::move(membership), std::move(tp_config)});
             }
         };
-        const auto pools = endpointPools(inventory, *policy);
+        const auto caps = modelCapabilitiesOf(model.memoryProfile().architecture);
+        // A backend the model does not implement is never replaced by another
+        // one. Naming it in a hard constraint or preference is an error, and
+        // excluded observed endpoints fail planning when nothing else remains.
+        const auto &options = policy->options();
+        const auto names = [&](DeviceType backend) {
+            return (options.only_backends && std::ranges::find(*options.only_backends, backend) != options.only_backends->end()) ||
+                options.prefer_backend == backend ||
+                (options.device_counts && std::ranges::any_of(*options.device_counts,
+                    [&](const auto &count) { return count.backend == backend; }));
+        };
+        for (const auto backend : {DeviceType::CPU, DeviceType::CUDA, DeviceType::ROCm})
+            if (!caps.compute.admits(backend) && names(backend))
+                throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        std::size_t excluded_endpoints = 0;
+        for (const auto &rank : inventory.ranks)
+        {
+            excluded_endpoints += policy->allows(DeviceType::CPU) && !caps.compute.cpu;
+            for (const auto &gpu : rank.gpus)
+                excluded_endpoints += policy->allows(gpu.type) && !caps.compute.admits(gpu.type) && rankOwnsGPUDevice(rank, gpu);
+        }
+        if (excluded_endpoints > 0)
+            LOG_INFO("[Planning] " << model.memoryProfile().architecture << ": " << excluded_endpoints
+                     << " observed compute endpoint(s) excluded (" << caps.unsupported_backend_message << ")");
+        const auto pools = endpointPools(inventory, *policy, caps.compute);
         for (const auto &pool : pools)
         {
             const auto strategy = pool.size() == 1 ? OrchestrationStrategy::SingleDevice : OrchestrationStrategy::TensorParallel;
@@ -1049,10 +1077,10 @@ namespace llaminar2
         const bool routed_model = model.memoryProfile().expert_count > 0;
         // The installed resolver lowers each MoE PP stage into its own typed
         // expert authority. Parent PP remains declarative and owns no overlay.
-        // DeepSeek-V4 has no pipeline-stage graph; validation rejects every
-        // stage split, so automatic search must never propose one.
+        // A model without a pipeline-stage graph (capability record) is
+        // rejected by validation for every split; never propose one.
         const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel) &&
-            !model.memoryProfile().deepseek_v4;
+            caps.pipeline_parallel;
         const bool overlays =
             routed_model &&
             policy->allows(OrchestrationStrategy::ExpertOverlay);
@@ -1344,6 +1372,8 @@ namespace llaminar2
         };
         visitDeeper(visitDeeper);
         rejectUnsliceableExactRequest();
+        if (!emitted && excluded_endpoints > 0)
+            throw std::invalid_argument(std::string(caps.unsupported_backend_message));
     }
 
     namespace

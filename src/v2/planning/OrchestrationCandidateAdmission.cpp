@@ -151,6 +151,7 @@ namespace llaminar2
         if (!preparation) { local_preparation.emplace(loader,model,policy.weight_load); preparation=&*local_preparation; }
         preparation->requireOriginal(loader,model,policy.weight_load);
         resolveMTPStartupPolicy(candidate.config, profile);
+        resolveModelCollectiveStartupPolicy(candidate.config, profile);
         // Direct callers of candidate admission must obey the same learned-
         // predictor contract as automatic startup, before publishing a BOM.
         if (retainsMTPGraphCapacity(candidate.config.mtp))

@@ -24,6 +24,7 @@
 #include "OrchestrationConfig.h"
 #include "TensorParallelConfig.h"
 #include "planning/TensorParallelSourceDeclaration.h"
+#include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4TopologySupport.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
@@ -155,7 +156,7 @@ namespace llaminar2
             // =====================================================================
 
             validateCPULayers(config, model, result);
-            validateDeepSeekV4Capabilities(config, model, result);
+            validateModelCapabilities(config, model, result);
 
             // Overlay normalization retires simple selectors after installing
             // its named domain. A scalar selector therefore does not mean the
@@ -215,29 +216,30 @@ namespace llaminar2
 
     private:
         /**
-         * @brief Reject runtime features the DeepSeek-V4 graph does not implement yet.
+         * @brief Reject runtime features the model's capability record does not declare.
          *
-         * The prefix cache archives DeepSeek-V4's model-owned attention banks
-         * through DeepSeekV4AuxiliaryState. Dense TP requires the original
-         * complete native CUDA text continuation; ordinary single-continuation
-         * ExpertOverlay remains independent. Learned MTP and PP are not admitted;
-         * a DSpark sidecar is admitted only on one CPU continuation (planning).
+         * Learned MTP and pipeline splits are admitted only where the record
+         * says so. A model with the original-CUDA-domain dense TP contract
+         * (DeepSeek-V4) admits multi-participant dense owners only as its
+         * complete native CUDA text continuation, one request and FP32
+         * collectives; ordinary single-continuation ExpertOverlay remains
+         * independent. DSpark pairing is admitted in planning.
          *
          * The scalar degrees alone are not sufficient: a MoE request's simple
          * TP selectors are retired when its single-domain ExpertOverlay is
          * installed (tp_degree becomes 1), before this validation runs. See
-         * DeepSeekV4TopologySupport.h for the contract.
+         * DeepSeekV4TopologySupport.h for that contract.
          */
-        static void validateDeepSeekV4Capabilities(
+        static void validateModelCapabilities(
             const OrchestrationConfig &config,
             const IModelContext &model,
             TPPPValidationResult &result)
         {
-            if (model.architecture() != "deepseek4")
-                return;
-            if (config.mtp.enabled)
-                result.addError("DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation only");
-            if (denseOwnerParticipantCount(config) > 1)
+            const auto caps = modelCapabilitiesOf(model.architecture());
+            if (config.mtp.enabled && !caps.learned_mtp)
+                result.addError(std::string(caps.learned_mtp_message));
+            if (caps.dense_tensor_parallel == ModelDenseTensorParallel::OriginalDomainFP32 &&
+                denseOwnerParticipantCount(config) > 1)
             {
                 try
                 {
@@ -255,7 +257,7 @@ namespace llaminar2
                         // --mmproj is admitted: rank admission seals rooted image
                         // publication from the original continuation member.
                         if (config.batch_size != 1 || config.tp_allreduce_precision_override != "fp32")
-                            throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and explicit FP32 collective precision");
+                            throw std::invalid_argument("DeepSeek-V4 dense TP requires one request and FP32 collective precision");
                     }
                 }
                 catch (const std::invalid_argument &error)
@@ -263,8 +265,8 @@ namespace llaminar2
                     result.addError(error.what());
                 }
             }
-            if (config.pp_degree > 1 || config.pp_stage_definitions.size() > 1)
-                result.addError(deepseek4::kPipelineParallelUnimplemented);
+            if (!caps.pipeline_parallel && (config.pp_degree > 1 || config.pp_stage_definitions.size() > 1))
+                result.addError(std::string(caps.pipeline_parallel_message));
         }
 
         /**
@@ -315,7 +317,9 @@ namespace llaminar2
         {
             try
             {
-                if (model.architecture() == "deepseek4" && config.moe_routed_expert_plan && model.ggufDirectory())
+                if (modelCapabilitiesOf(model.architecture()).dense_tensor_parallel ==
+                        ModelDenseTensorParallel::OriginalDomainFP32 &&
+                    config.moe_routed_expert_plan && model.ggufDirectory())
                 {
                     const DeepSeekV4Config exact(*model.ggufDirectory());
                     const auto geometry = DeepSeekV4MemoryGeometry::fromConfig(exact);

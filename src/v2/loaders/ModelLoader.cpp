@@ -25,6 +25,7 @@
 #include "PredictorQ4_0Repack.h"
 #include "PreparedWeightRepresentationContract.h"
 #include "WeightIdentity.h"
+#include "models/ModelCapabilities.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
 #include "utils/Sha256.h"
@@ -948,7 +949,7 @@ namespace llaminar2
             throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
         if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
             throw std::invalid_argument("Unknown shared predictor materialization policy");
-        const bool block_dspark = model_.architecture == "deepseek4";
+        const bool block_dspark = modelCapabilitiesOf(model_.architecture).predictor_pairing == ModelPredictorPairing::DSparkBlock;
         auto candidate = std::make_unique<ModelLoader>(factory_);
         // Disabled DSpark authenticates metadata and keeps the file identity, not a payload mapping.
         candidate->setUseMmap(use_mmap_ && (!block_dspark || materialization == SharedPredictorMaterialization::Active));

@@ -14,6 +14,7 @@
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../qwen4exp/Qwen4ExpGraphConfigBuilder.h"
 #include "../deepseek4/DeepSeekV4GraphConfigBuilder.h"
+#include "../ModelCapabilities.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -48,7 +49,7 @@ namespace llaminar2
         }
         if (model_type == "qwen4exp")
             return std::make_unique<Qwen4ExpGraphConfigBuilder>();
-        if (model_type == "deepseek4")
+        if (model_type == kDeepSeekV4Architecture)
             return std::make_unique<DeepSeekV4GraphConfigBuilder>();
         return nullptr;
     }

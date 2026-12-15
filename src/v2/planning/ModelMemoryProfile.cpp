@@ -13,6 +13,7 @@
 #include "kernels/common/SparseQueryExecutionProgram.h"
 #include "../models/qwen4exp/Qwen4ExpConfig.h"
 #include "../models/deepseek4/DeepSeekV4Config.h"
+#include "../models/ModelCapabilities.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "../models/qwen4exp/Qwen4ExpPublishedGeometry.h"
 #include <array>
@@ -468,7 +469,7 @@ namespace llaminar2
         }
         else
         {
-            if (model.architecture == "deepseek4")
+            if (modelCapabilitiesOf(model.architecture).memory_geometry == ModelMemoryGeometry::DeepSeekV4)
                 profile.deepseek_v4 = DeepSeekV4MemoryGeometry::fromConfig(DeepSeekV4Config(model));
             profile.n_layers = static_cast<int>(model.block_count);
             profile.d_model = static_cast<int>(model.embedding_length);

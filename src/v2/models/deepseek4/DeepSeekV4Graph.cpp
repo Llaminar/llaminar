@@ -710,6 +710,14 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
     // orchestrator's inference state, so the hosted lane's CUDA participant and
     // every TP participant resolve against their own device. The CPU hosted
     // participant is not CUDA and emits nothing.
+    // Durable terminal payload identity: the terminal head mix is the op whose
+    // arithmetic produces the archived FINAL_NORM/LM_HEAD row (via
+    // hc_head_mixes). The graph owner froze the family contract in config
+    // (never keyed on any single bucket M); hash it so RAM/SSD terminal
+    // hidden/logits archived under a different contract are never restored.
+    // Field order does not enter the runtime hash.
+    if (config_.default_device.is_cuda())
+        appendDeepSeekV4HeadMixArithmeticFingerprintField(material.runtime, config_.deepseek4_head_mix_arithmetic);
     if (config_.default_device.is_cuda() && config_.deepseek_v4)
     {
         // S3: the hook only gathers facts; the pure header function composes

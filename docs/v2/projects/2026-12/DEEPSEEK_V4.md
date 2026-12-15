@@ -41,13 +41,35 @@ builds tiny random checkpoints that carry every structural feature, and
 | One CPU participant (`--device cpu:0`) | Supported. |
 | One CUDA participant (`--device cuda:N`) | Supported. |
 | ExpertOverlay: one dense continuation (CPU or CUDA) plus routed-expert tiers on GPUs and/or CPU, static or dynamic residency | Supported. Expert-only tiers may span any number of participants, for example two NUMA endpoints. |
-| Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, `fp32` collective precision, no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
+| Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
-| ROCm | Rejected: `DeepSeek V4: ROCm unimplemented` (graph and vision tower). ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
+| ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
 | `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation only`. |
 | DSpark sidecar (`--mtp-model`) | CPU: sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA: the draft, verifier and speculative-bank components are built and covered by replay tests but unqualified; serving rejects a CUDA DSpark placement at admission. |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
+
+Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
+(`modelCapabilitiesOf()`), never from the architecture name: attention-state owner, chat-template source,
+planning geometry, compute backends (the ROCm flag), pipeline support, the dense TP contract with FP32
+collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on, the continuation backends with
+image prompts and the diagnostic arithmetic switches. The dense TP contract is backend-neutral: its FP32
+sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
+DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
+ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.cuda` for CUDA DSpark). Automatic
+planning never substitutes another backend for an unimplemented one: naming it in `--only-backends`,
+`--prefer-backend` or `--auto-device-counts` fails with the model's message, excluded endpoints are logged, and
+planning fails when nothing else remains.
+
+Two-GPU dense TP on one rank (both GPUs on the rank's NUMA node):
+
+```bash
+llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf --no-mtp \
+  --expert-tier "main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded" \
+  --moe-continuation-dense-policy tensor-parallel --moe-residency-maintenance off
+```
+
+Automatic planning proposes single-continuation placements only; dense TP must be authored as above.
 
 The topology contract is `src/v2/models/deepseek4/DeepSeekV4TopologySupport.h` and
 `DeepSeekV4DenseCUDADomain.h`; `TPPPValidator` applies it to the canonical ExpertOverlay membership (a MoE
@@ -232,6 +254,11 @@ The two-H100 TP2 lane is covered in the prefill and accuracy notes.
 
 ## Open items
 
+- Separate graph: `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
+  in `QwenGraphBase*.cpp` and `Qwen35MoEGraph*.cpp`, the DSpark committed-Q8 projection in
+  `CUDANativeQuantisedPrefillShard7.cu` and the builder dispatch in `QwenStandardGraphConfigBuilder.cpp` move
+  with a standalone DeepSeek-V4 graph, which consumes `ModelCapabilities` unchanged.
+- Automatic planning does not yet propose dense TP.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark serving
   (components tested, admission and runner wiring pending a byte-equivalence replay against serial decode),
   multi-rank image requests and an eight-image GPU-tower workspace.

@@ -76,6 +76,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+#include "models/ModelCapabilities.h"
 
 using namespace llaminar2;
 using json = nlohmann::json;
@@ -1001,7 +1002,7 @@ int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &out
     if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("DeepSeek-V4 runtime did not admit its model");
     auto context = std::move(std::get<AppContext>(startup));
     if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
-        context.runner->architecture() != "deepseek4" || context.runner->vocabSize() != vocabulary)
+        context.runner->architecture() != kDeepSeekV4Architecture || context.runner->vocabSize() != vocabulary)
         throw std::runtime_error("DeepSeek-V4 observer lost its one-rank full-vocabulary authority");
     auto &runner = *context.runner;
     runner.setSkipLogitsGatherDecode(false);
@@ -1010,7 +1011,7 @@ int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &out
     json result = {{"schema", "llaminar.deepseek4-frozen-observation.v1"},
         {"cases", json::array()}, {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
     accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
-        if (owner.context->architecture() != "deepseek4" || !std::filesystem::equivalent(model, owner.context->path()))
+        if (owner.context->architecture() != kDeepSeekV4Architecture || !std::filesystem::equivalent(model, owner.context->path()))
             throw std::runtime_error("DeepSeek-V4 prepared source changed");
         result["actual_rank_plan"] = runner.executionPlan().toString();
         result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
@@ -1386,7 +1387,7 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
     if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("Chunk invariance runtime did not admit its model");
     auto context = std::move(std::get<AppContext>(startup));
     if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
-        context.runner->architecture() != "deepseek4" || context.runner->vocabSize() != vocabulary ||
+        context.runner->architecture() != kDeepSeekV4Architecture || context.runner->vocabSize() != vocabulary ||
         !context.tokenizer)
         throw std::runtime_error("Chunk invariance lost its one-rank full-vocabulary tokenizer authority");
     auto &runner = *context.runner;
@@ -1421,7 +1422,7 @@ json runChunkInvarianceObserver(const json &workload, const std::filesystem::pat
     std::string primary_device;
     std::vector<PerfStatRecord> records;
     accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
-        if (owner.context->architecture() != "deepseek4" || !std::filesystem::equivalent(model, owner.context->path()))
+        if (owner.context->architecture() != kDeepSeekV4Architecture || !std::filesystem::equivalent(model, owner.context->path()))
             throw std::runtime_error("Chunk invariance prepared source changed");
         result["actual_rank_plan"] = runner.executionPlan().toString();
         result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();

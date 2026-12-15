@@ -12,6 +12,7 @@
 #include <optional>
 #include <cstdlib>
 #include <string_view>
+#include "models/ModelCapabilities.h"
 
 namespace llaminar2::deepseek4 {
 /** @brief Private, process-fixed diagnostic opt-in, shared by planning and loading. */
@@ -22,7 +23,8 @@ namespace llaminar2::deepseek4 {
 /** @brief Resolve the same participant policy for BOM, loading and execution. */
 [[nodiscard]] inline SharedArithmetic resolveSharedArithmetic(DeviceId device, std::string_view architecture)
 {
-    if (!device.is_cuda() || architecture != "deepseek4" || !sharedFP8DiagnosticRequested())
+    if (!device.is_cuda() || modelCapabilitiesOf(architecture).diagnostic_arithmetic != ModelDiagnosticArithmetic::DeepSeekV4 ||
+        !sharedFP8DiagnosticRequested())
         return SharedArithmetic::Original;
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);

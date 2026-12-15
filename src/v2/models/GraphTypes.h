@@ -157,7 +157,7 @@ namespace llaminar2
         /** @return Whether the residual stream is a widened multi-branch trunk. */
         [[nodiscard]] bool usesResidualTrunk() const noexcept { return flash_next || deepseek_v4; }
 
-        /// Owner of every layer's attention state (attentionStateOwnerOf). ModelBanks
+        /// Owner of every layer's attention state (ModelCapabilities::attention_state). ModelBanks
         /// builds a frontier-only canonical cache of `model_state` layers.
         AttentionStateOwner attention_state_owner = AttentionStateOwner::KVCache;
 

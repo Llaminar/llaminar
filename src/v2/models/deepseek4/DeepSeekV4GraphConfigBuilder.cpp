@@ -6,6 +6,7 @@
 #include "DeepSeekV4Config.h"
 #include "DeepSeekV4TopologySupport.h"
 #include "../GraphTypes.h"
+#include "../ModelCapabilities.h"
 #include "../../interfaces/IModelContext.h"
 #include "../../loaders/IModelLoader.h"
 #include "../../loaders/ModelLoader.h"
@@ -45,7 +46,7 @@ void DeepSeekV4GraphConfigBuilder::populateFromDirectory(const GGUFModel &model,
     config.layer_types.assign(static_cast<std::size_t>(layers), "full_attention");
     // Attention state lives in the DeepSeek-V4 arena banks; the canonical cache
     // owns only the sequence frontier (model_state layers).
-    config.attention_state_owner = attentionStateOwnerOf(model.architecture);
+    config.attention_state_owner = modelCapabilitiesOf(model.architecture).attention_state;
     config.layer_head_dim.assign(static_cast<std::size_t>(layers), exact->headDim());
     config.moe.num_experts = exact->experts();
     config.moe.top_k = exact->expertsUsed();

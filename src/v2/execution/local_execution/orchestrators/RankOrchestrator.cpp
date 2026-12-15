@@ -3,6 +3,7 @@
  * @brief RankOrchestrator construction, lifecycle, and rank_orchestrator_detail helpers.
  */
 #include "RankOrchestratorInternal.h"
+#include "models/ModelCapabilities.h"
 
 namespace llaminar2
 {
@@ -937,7 +938,8 @@ namespace llaminar2
                 std::shared_ptr<TensorParallelConfig> tp_config;
                 if (dense_tp_enabled)
                 {
-                    if (model_ctx_->architecture() == "deepseek4")
+                    if (modelCapabilitiesOf(model_ctx_->architecture()).dense_tensor_parallel ==
+                        ModelDenseTensorParallel::OriginalDomainFP32)
                     {
                         const auto &retained = config_.retained_local_tp_assignment;
                         if (!retained || retained->worldSize() != static_cast<int>(devices.size()) ||
@@ -969,7 +971,8 @@ namespace llaminar2
                                 *tp_ctx_, n_heads, n_kv_heads, d_ff, vocab_size));
                 }
 
-                if (tp_config && model_ctx_->architecture() != "deepseek4" &&
+                if (tp_config && modelCapabilitiesOf(model_ctx_->architecture()).dense_tensor_parallel ==
+                        ModelDenseTensorParallel::Generic &&
                     usesNativeSharedExpertTP(config_.moe_routed_expert_plan.get()))
                 {
                     // The sealed loader owns both selected source directories
@@ -1078,11 +1081,14 @@ namespace llaminar2
         // =====================================================================
         {
             const size_t hidden_size = model_ctx_->embeddingLength();
-            // DeepSeek-V4 dense TP admission authenticates native CUDA FP32
-            // transport before this communicator is constructed. Never reserve
-            // a conversion image for that graph's full context.
+            // A model whose dense TP requires FP32 collectives was admitted with
+            // native FP32 transport over its GPU collective (NCCL or RCCL)
+            // before this communicator is constructed. Never reserve a
+            // conversion image for that graph's full context.
             const auto wire = [&] {
-                if (model_ctx_->architecture() != "deepseek4" || tp_ctx_->backend() != CollectiveBackendType::NCCL)
+                if (!modelCapabilitiesOf(model_ctx_->architecture()).requiresFP32DenseCollectives() ||
+                    (tp_ctx_->backend() != CollectiveBackendType::NCCL &&
+                     tp_ctx_->backend() != CollectiveBackendType::RCCL))
                     return LocalTPWireContract::IncludesFP16Conversion;
                 if (config_.tp_allreduce_precision_override != "fp32")
                     throw std::invalid_argument("DeepSeek-V4 dense TP requires its admitted FP32 transport contract");

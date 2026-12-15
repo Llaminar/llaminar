@@ -8,6 +8,7 @@
  * alias, shape heuristic or network access participates in model admission.
  */
 #include "ModelGenerationPolicy.h"
+#include "ModelCapabilities.h"
 #include "../loaders/IModelLoader.h"
 #include "../utils/Tokenizer.h"
 #include "qwen/qwen35/Qwen35ChatTemplate.generated.h"
@@ -144,7 +145,7 @@ namespace llaminar2
         // encoder; converter-embedded Jinja ports differ between exporters and
         // in JSON spelling. Thinking defaults on and generation_config.json
         // (temperature 1.0, top_p 1.0) equals the standard SamplingParams.
-        if (architecture == "deepseek4")
+        if (modelCapabilitiesOf(architecture).chat_template == ModelChatTemplateSource::DeepSeekV4Native)
         {
             result.template_source_ = TemplateSource::DeepSeekV4Native;
             return result;

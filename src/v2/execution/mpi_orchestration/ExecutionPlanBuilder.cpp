@@ -30,6 +30,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include "models/ModelCapabilities.h"
 
 namespace llaminar2
 {
@@ -508,20 +509,46 @@ namespace llaminar2
                 plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
         }
 
-        if (model_config.name == "deepseek4")
+        const auto caps = modelCapabilitiesOf(model_config.name);
+        // Every compute role, routed expert tiers included, must run on a
+        // backend the model declares. Checked here, before any weight loads.
+        const auto any_device = [&](const auto &predicate) {
+            const bool planned = std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                return predicate(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_stage_tp_info, [&](const auto &stage) {
+                        return std::ranges::any_of(stage.devices, predicate);
+                    }) || std::ranges::any_of(plan.my_domains, [&](const auto &domain) {
+                        return std::ranges::any_of(domain.devices, predicate);
+                    });
+            });
+            return planned || (config.moe_routed_expert_plan &&
+                std::ranges::any_of(config.moe_routed_expert_plan->domains, [&](const auto &domain) {
+                    return std::ranges::any_of(domain.participants, predicate);
+                }));
+        };
+        if (caps.compute != ModelBackendSupport{} && any_device([&](const GlobalDeviceAddress &device) {
+                return !caps.compute.admits(device.device_type);
+            }))
+            throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        // The vision tower runs on the dense continuation; expert-only tiers
+        // never execute it. Reject an unsupported continuation backend here,
+        // before the tower or any weight loads.
+        if (!config.mmproj_path.empty() &&
+            std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                const auto unsupported = [&](const GlobalDeviceAddress &device) {
+                    return !caps.prompt_images.admits(device.device_type);
+                };
+                return unsupported(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, unsupported) ||
+                    std::ranges::any_of(plan.local_pp_devices, unsupported);
+            }))
+            throw std::invalid_argument(std::string(caps.prompt_images_message));
+
+        if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
         {
             using deepseek4::FastArithmeticTopology;
-            const auto cpu = [](const GlobalDeviceAddress &device) {
+            const bool includes_cpu = any_device([](const GlobalDeviceAddress &device) {
                 return device.device_type == DeviceType::CPU;
-            };
-            const bool includes_cpu = std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
-                return cpu(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, cpu) ||
-                    std::ranges::any_of(plan.local_pp_devices, cpu) ||
-                    std::ranges::any_of(plan.local_pp_stage_tp_info, [&](const auto &stage) {
-                        return std::ranges::any_of(stage.devices, cpu);
-                    }) || std::ranges::any_of(plan.my_domains, [&](const auto &domain) {
-                        return std::ranges::any_of(domain.devices, cpu);
-                    });
             });
             deepseek4::requireFastArithmeticTopology(includes_cpu
                 ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);

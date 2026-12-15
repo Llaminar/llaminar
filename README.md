@@ -540,7 +540,8 @@ examples use dynamic MTP and FP16 KV-cache storage. Multi-device MoE examples
 also enable dynamic expert movement, so busy experts can move between devices
 as demand changes. Model activations remain FP32. Native GPU TP sums default
 to FP16 transport for dense and MoE models, including decode rows. Use
-`--tp-allreduce-precision fp32` for an explicit FP32 policy. Graph-declared
+`--tp-allreduce-precision fp32` for an explicit FP32 policy. DeepSeek-V4 declares
+FP32 TP sums itself and rejects any other explicit precision. Graph-declared
 lossless assembly and canonical rank-order folds keep their FP32 contracts.
 
 The commands ask auto to use a particular device count and strategy. The

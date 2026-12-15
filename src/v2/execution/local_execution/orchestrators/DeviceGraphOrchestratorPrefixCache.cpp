@@ -4465,22 +4465,9 @@ namespace llaminar2
             debugEnv().gemm.cuda_moe_router_prefill);
         if (config.flash_next)
             appendQwen4ExpArithmeticFingerprintFields(material.runtime, config.qfn_hc_up_activation, config.qfn_gdn_output_activation, config.qfn_fa_output_activation, config.qfn_gdn_qkv_activation, config.attention_phase_schedule);
-        if (graph_builder_->architectureName() == "deepseek4" && state_.device_id.is_cuda())
-        {
-            // The prefill-arithmetic fields are emitted by the graph
-            // builder hook (DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial)
-            // from the SAME family predicates and role rule functions the
-            // selector sites consume; the old constant strings are removed.
-            // Durable terminal payload identity: the terminal head mix is the
-            // op whose arithmetic produces the archived FINAL_NORM/LM_HEAD row
-            // (via hc_head_mixes). The graph owner froze the family contract
-            // in config (never keyed on any single bucket M); hash it here so
-            // RAM/SSD terminal hidden/logits archived under a different
-            // contract are never restored. The value is the typed policy's
-            // stable name, not a re-derived heuristic.
-            appendDeepSeekV4HeadMixArithmeticFingerprintField(
-                material.runtime, config.deepseek4_head_mix_arithmetic);
-        }
+        // Model-specific arithmetic identity (for example DeepSeek-V4's
+        // prefill families and terminal head mix) is appended by the graph
+        // builder hook below, never by an architecture check here.
         material.topology = {
             {"first_layer_index", std::to_string(prefix_layout_.first_layer_index)},
             {"total_layers", std::to_string(prefix_layout_.total_layers)},

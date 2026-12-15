@@ -26,6 +26,7 @@
 #include "../execution/local_execution/graph/SchemaFactoryRegistry.h"
 
 #include <mutex>
+#include "ModelCapabilities.h"
 
 namespace llaminar2
 {
@@ -37,12 +38,12 @@ namespace llaminar2
         // =================================================================
         // Routed MoE layers lower through the inherited Qwen35MoEGraph FFN
         // builder, so CUDA admission prices the same arrival declaration.
-        GraphBuilderRegistry::registerFactory("deepseek4",
+        GraphBuilderRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                               [](const GraphConfig &cfg, std::shared_ptr<IMPIContext> mpi)
                                               {
                                                   return std::make_shared<DeepSeekV4Graph>(cfg, std::move(mpi));
                                               }, &DeviceMoEArrivalForwardDeclaration::declare);
-        SchemaFactoryRegistry::registerFactory("deepseek4",
+        SchemaFactoryRegistry::registerFactory(std::string(kDeepSeekV4Architecture),
                                                []()
                                                { return std::make_unique<DeepSeekV4SchemaFactory>(); });
 

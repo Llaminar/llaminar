@@ -21,6 +21,7 @@
 #include "execution/moe/MoEExpertShardCohort.h"
 #include "loaders/ModelLoader.h"
 #include "models/deepseek4/DeepSeekV4DSparkManifest.h"
+#include "models/ModelCapabilities.h"
 #include "loaders/WeightIdentity.h"
 #include "loaders/NativeWeightLoadStaging.h"
 #include "tensors/NativeWeightSourceRange.h"
@@ -40,6 +41,12 @@ namespace llaminar2
         constexpr size_t kDescriptorHeaderBytes = 8;
         constexpr size_t kPairDigestBytes = 64;
         constexpr size_t kPairHeaderBytes = 16 + kPairDigestBytes;
+
+        /** @brief Whether the target architecture pairs a separate predictor as a DSpark block drafter. */
+        bool pairsDSparkBlock(const ModelMemoryProfile &profile)
+        {
+            return modelCapabilitiesOf(profile.architecture).predictor_pairing == ModelPredictorPairing::DSparkBlock;
+        }
 
         /** @brief Project capabilities from the original authenticated source, never guessed from weight names. */
         DSparkPlanningPair describeDSparkPair(const ModelLoader &loader)
@@ -215,7 +222,7 @@ namespace llaminar2
     {
         auto pair = describeDSparkPair(loader);
         auto profile = ModelMemoryProfile::fromGGUF(loader.getModel());
-        if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || !pair.validForTarget(profile.max_seq_len))
+        if (!pairsDSparkBlock(profile) || profile.mtp_layer_count != 0 || !pair.validForTarget(profile.max_seq_len))
             throw std::invalid_argument("DSpark planning source is not an unchanged DeepSeek-V4 target and bounded draft");
         const int layers = profile.mainLayerCount();
         PlanningModelMetadata metadata(std::move(profile), layers);
@@ -267,7 +274,7 @@ namespace llaminar2
             DSparkPlanningPair pair{readU32(bytes, start), readU32(bytes, start + 4), readU32(bytes, start + 8),
                 readU32(bytes, start + 12), std::string(bytes.begin() + start + 16, bytes.begin() + header)};
             const auto &profile = metadata.memoryProfile();
-            if (profile.architecture != "deepseek4" || profile.mtp_layer_count != 0 || metadata.mainLayerCount() != profile.mainLayerCount() ||
+            if (!pairsDSparkBlock(profile) || profile.mtp_layer_count != 0 || metadata.mainLayerCount() != profile.mainLayerCount() ||
                 !pair.validForTarget(profile.max_seq_len))
                 throw std::runtime_error("Planning DSpark descriptor has invalid source geometry or identity");
             metadata.dspark_pair_.emplace(std::move(pair));
