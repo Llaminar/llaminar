@@ -192,7 +192,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         // `--mtp-model` file. Flip a backend once that redesign is qualified.
         caps.dspark = {.cpu = false, .cuda = false, .rocm = false};
         caps.dspark_message = "DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will "
-                              "load from the main GGUF in a follow-up";
+                              "load from the main GGUF (see issue #94)";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};

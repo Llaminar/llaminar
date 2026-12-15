@@ -45,7 +45,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
 | `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported`. |
-| DSpark (`--mtp-model`) | Implemented but **not admitted** on any backend, pending a redesign: rejected at rank planning, before weights load, with `DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will load from the main GGUF in a follow-up` (also with `--no-mtp`). The official checkpoint stores the DSpark drafter under its own `mtp.*` namespace (vLLM and SGLang load target and draft from one checkpoint); the separate draft GGUF used so far is a converter artefact. The CPU and CUDA DSpark code, its model-free replays and the CUDA tiny-pair tests (which construct the runner directly) are retained; `DeepSeekV4DSparkPlanning.PublicPairIsRejectedOnEveryBackend` (preflight, device-free) pins the rejection. |
+| DSpark (`--mtp-model`) | Implemented but **not admitted** on any backend, pending a redesign: rejected at rank planning, before weights load, with `DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will load from the main GGUF (see issue #94)` (also with `--no-mtp`). Redesign: [#94](https://github.com/Llaminar/llaminar/issues/94). The official checkpoint stores the DSpark drafter under its own `mtp.*` namespace (vLLM and SGLang load target and draft from one checkpoint); the separate draft GGUF used so far is a converter artefact. The CPU and CUDA DSpark code, its model-free replays and the CUDA tiny-pair tests (which construct the runner directly) are retained; `DeepSeekV4DSparkPlanning.PublicPairIsRejectedOnEveryBackend` (preflight, device-free) pins the rejection. |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
@@ -291,16 +291,16 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
 
 ## Open items
 
-- DSpark admission: load the drafter from the main GGUF's `mtp.*` layers (as vLLM/SGLang do), then
+- DSpark admission ([#94](https://github.com/Llaminar/llaminar/issues/94)): load the drafter from the main GGUF's `mtp.*` layers (as vLLM/SGLang do), then
   re-admit DSpark per backend in `ModelCapabilities` and re-register the public CPU DSpark suites
   (`Test__DeepSeekV4CPUExactTargetForward` paired runners, `Test__DeepSeekV4DSparkRealCPUPublic`).
-- CUDA DSpark controller replay: a model-free preflight replay of the recorded transactions (proposal ids,
+- CUDA DSpark controller replay (with #94): a model-free preflight replay of the recorded transactions (proposal ids,
   verifier rows, accept counts, committed tokens and bank state, then reset) through the CUDA
   accept/commit/bank-publication path. The window API used by the real-model test runs the captured
   parent including its forward graphs, so no seam drives the controller alone yet. The observable record
   (5 transactions, 7 accepted rows, tokens, logs) was taken on H100 on 2026-12-15 and is retained on the
   measuring host.
-- Separate graph: `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
+- Separate graph (the DSpark parts move with #94): `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
   in `QwenGraphBase*.cpp` and `Qwen35MoEGraph*.cpp`, the DSpark committed-Q8 projection in
   `CUDANativeQuantisedPrefillShard7.cu` and the builder dispatch in `QwenStandardGraphConfigBuilder.cpp` move
   with a standalone DeepSeek-V4 graph, which consumes `ModelCapabilities` unchanged.
