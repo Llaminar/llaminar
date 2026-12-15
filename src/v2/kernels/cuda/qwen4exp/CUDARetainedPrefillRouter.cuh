@@ -445,15 +445,24 @@ namespace llaminar2::cuda::retained_prefill
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                         : "=r"(alo[0]), "=r"(alo[1]), "=r"(alo[2]), "=r"(alo[3])
                         : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_alo[cur][row_a0 + mf * 16][swz_a]))));
+                    // Interleave nf=0,1 across ahi*bhi -> alo*bhi -> ahi*blo (0 RAW MMA stall, exact 0-ULP order per acc!).
 #pragma unroll
                     for (int nf = 0; nf < 2; ++nf)
                     {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[mf][nf][0]), "+f"(acc[mf][nf][1]), "+f"(acc[mf][nf][2]), "+f"(acc[mf][nf][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(bhi[nf][0]), "r"(bhi[nf][1]));
+                    }
+#pragma unroll
+                    for (int nf = 0; nf < 2; ++nf)
+                    {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[mf][nf][0]), "+f"(acc[mf][nf][1]), "+f"(acc[mf][nf][2]), "+f"(acc[mf][nf][3])
                             : "r"(alo[0]), "r"(alo[1]), "r"(alo[2]), "r"(alo[3]), "r"(bhi[nf][0]), "r"(bhi[nf][1]));
+                    }
+#pragma unroll
+                    for (int nf = 0; nf < 2; ++nf)
+                    {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                             : "+f"(acc[mf][nf][0]), "+f"(acc[mf][nf][1]), "+f"(acc[mf][nf][2]), "+f"(acc[mf][nf][3])
                             : "r"(ahi[0]), "r"(ahi[1]), "r"(ahi[2]), "r"(ahi[3]), "r"(blo[nf][0]), "r"(blo[nf][1]));

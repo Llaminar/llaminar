@@ -2239,7 +2239,7 @@ namespace llaminar2::cuda::retained_prefill
                         const uint8_t *p = w9_base + (s * 8 + local_col) * 9;
                         const uint32_t b_sub = p[my_sub], ex = p[4], b_sg = p[5 + my_sub];
                         const uint32_t my_idx = b_sub | (((ex >> (2 * my_sub)) & 3u) << 8);
-                        const uint32_t my_w = s_lut32[my_idx] | prefill_iq2_sign_selectors(b_sg);
+                        const uint32_t my_w = s_lut32[my_idx] | s_sgn32[b_sg];
                         const uint32_t cd_pk = static_cast<uint32_t>(reinterpret_cast<const uint16_t *>(w9_base + 360)[s * 4 + group]);
                         const uint32_t ot_w = ptxShflBfly32(my_w, 1);
                         const uint32_t bA = ptxPrmtB32(kPos, kNeg, ptxPrmtB32(my_w, ot_w, half_b ? 0x0076u : 0x0010u));
@@ -2251,18 +2251,22 @@ namespace llaminar2::cuda::retained_prefill
                         const float2 d01_8 = *reinterpret_cast<const float2 *>(&get_d32()[mat_w][wcol_base + s * 8 + c0_g]);
                         const float d0_8 = d01_8.x;
                         const float d1_8 = d01_8.y;
-                        int32_t dlo0[4] = {0, 0, 0, 0}, dhi0[4] = {0, 0, 0, 0};
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
-                            : "+r"(dlo0[0]), "+r"(dlo0[1]), "+r"(dlo0[2]), "+r"(dlo0[3]) : "r"(af0[0]), "r"(af0[1]), "r"(bA));
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
-                            : "+r"(dhi0[0]), "+r"(dhi0[1]), "+r"(dhi0[2]), "+r"(dhi0[3]) : "r"(af0[2]), "r"(af0[3]), "r"(bB));
+                        int32_t dlo0[4], dhi0[4];
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};"
+                            : "=r"(dlo0[0]), "=r"(dlo0[1]), "=r"(dlo0[2]), "=r"(dlo0[3])
+                            : "r"(af0[0]), "r"(af0[1]), "r"(bA), "r"(0), "r"(0), "r"(0), "r"(0));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};"
+                            : "=r"(dhi0[0]), "=r"(dhi0[1]), "=r"(dhi0[2]), "=r"(dhi0[3])
+                            : "r"(af0[2]), "r"(af0[3]), "r"(bB), "r"(0), "r"(0), "r"(0), "r"(0));
                         if constexpr (kDualRow)
                         {
-                            int32_t dlo1[4] = {0, 0, 0, 0}, dhi1[4] = {0, 0, 0, 0};
-                            asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
-                                : "+r"(dlo1[0]), "+r"(dlo1[1]), "+r"(dlo1[2]), "+r"(dlo1[3]) : "r"(af1[0]), "r"(af1[1]), "r"(bA));
-                            asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
-                                : "+r"(dhi1[0]), "+r"(dhi1[1]), "+r"(dhi1[2]), "+r"(dhi1[3]) : "r"(af1[2]), "r"(af1[3]), "r"(bB));
+                            int32_t dlo1[4], dhi1[4];
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};"
+                                : "=r"(dlo1[0]), "=r"(dlo1[1]), "=r"(dlo1[2]), "=r"(dlo1[3])
+                                : "r"(af1[0]), "r"(af1[1]), "r"(bA), "r"(0), "r"(0), "r"(0), "r"(0));
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%7,%8,%9,%10};"
+                                : "=r"(dhi1[0]), "=r"(dhi1[1]), "=r"(dhi1[2]), "=r"(dhi1[3])
+                                : "r"(af1[2]), "r"(af1[3]), "r"(bB), "r"(0), "r"(0), "r"(0), "r"(0));
                             acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dlo0[0] * o0_lo + dhi0[0] * o0_hi, d0_8, sa00));
                             acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dlo0[1] * o1_lo + dhi0[1] * o1_hi, d1_8, sa00));
                             acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dlo0[2] * o0_lo + dhi0[2] * o0_hi, d0_8, sa01));
@@ -2772,12 +2776,17 @@ namespace llaminar2::cuda::retained_prefill
                     }
                     else
                     {
+                        // Double-buffered warp-private s_w9[2][8][100] (6,400 B <= 7,040 B below kLut9BOff) for IQ2_S (13):
+                        // eliminates trailing ptxWarpSync() per K-block (-80 warp barriers/tile, 0-ULP!).
+                        constexpr bool kDblW9 = (kCb == 13);
+                        static_assert(!kDblW9 || (10624u + 2u * 3200u <= kLut9BOff));
 #pragma unroll 1
                         for (int kk = 0; kk < nk; ++kk)
                         {
                             const int blk = iter * 4 + kk;
+                            const std::size_t w9_stg_off = 10624u + (kDblW9 ? (static_cast<std::size_t>(blk & 1) * 3200u) : 0u);
                             {
-                                uint32_t *s_w9 = reinterpret_cast<uint32_t *>(raw_s() + 10624u) + warp * 100;
+                                uint32_t *s_w9 = reinterpret_cast<uint32_t *>(raw_s() + w9_stg_off) + warp * 100;
                                 if ((w_flags & 2u) != 0u)
                                 {
                                     if constexpr (kUseFast64)
@@ -2853,10 +2862,13 @@ namespace llaminar2::cuda::retained_prefill
                                 }
                             }
                             ptxWarpSync();
-                            const uint8_t *w9_base = raw_s() + 10624u + warp * 400;
+                            const uint8_t *w9_base = raw_s() + w9_stg_off + warp * 400;
+                            const uint8_t *p0 = w9_base + local_col * 9;
                             const uint32_t *s_lut32 = reinterpret_cast<const uint32_t *>(raw_s() + kLut9BOff);
                             const uint32_t *s_sgn32 = reinterpret_cast<const uint32_t *>(raw_s() + kSgn9BOff);
                             const int my_sub = half_b ? ((group >> 1) + 2) : (group >> 1);
+                            const uint32_t pmA = half_b ? 0x0076u : 0x0010u;
+                            const uint32_t pmB = half_b ? 0x0032u : 0x0054u;
                             uint32_t af0[4], af1[4];
                             {
                                 const int row_ld = lane & 15;
@@ -2874,10 +2886,15 @@ namespace llaminar2::cuda::retained_prefill
                             const float sa00 = get_ssa()[cur][kk][local_col], sa01 = get_ssa()[cur][kk][local_col + 8];
                             const float sa10 = kDualRow ? get_ssa()[cur][kk][16 + local_col] : 0.0f;
                             const float sa11 = kDualRow ? get_ssa()[cur][kk][24 + local_col] : 0.0f;
+                            auto odd_nib_ptx = [](uint32_t shifted) __attribute__((always_inline)) -> int32_t {
+                                uint32_t r;
+                                asm("lop3.b32 %0, %1, 0x1e, 1, 0xea;" : "=r"(r) : "r"(shifted));
+                                return static_cast<int32_t>(r);
+                            };
 #pragma unroll
                             for (int s = 0; s < 5; ++s)
                             {
-                                const uint8_t *p = w9_base + (s * 8 + local_col) * 9;
+                                const uint8_t *p = p0 + s * 72;
                                 const uint32_t b_sub = static_cast<uint32_t>(p[my_sub]);
                                 const uint32_t ex    = static_cast<uint32_t>(p[4]);
                                 const uint32_t b_sg  = static_cast<uint32_t>(p[5 + my_sub]);
@@ -2910,19 +2927,20 @@ namespace llaminar2::cuda::retained_prefill
                                     cd_pk = static_cast<uint32_t>(reinterpret_cast<const uint16_t *>(w9_base + 360)[s * 4 + group]);
                                 }
                                 const uint32_t ot_w = ptxShflBfly32(my_w, 1);
-                                const uint32_t bA = __byte_perm(kPos, kNeg, __byte_perm(my_w, ot_w, half_b ? 0x0076u : 0x0010u));
-                                const uint32_t bB = __byte_perm(kPos, kNeg, __byte_perm(my_w, ot_w, half_b ? 0x0032u : 0x0054u));
-                                const int32_t o0_lo = static_cast<int32_t>(((cd_pk & 0xfu) << 1) | 1u);
-                                const int32_t o0_hi = static_cast<int32_t>((((cd_pk >> 4) & 0xfu) << 1) | 1u);
-                                const int32_t o1_lo = static_cast<int32_t>((((cd_pk >> 8) & 0xfu) << 1) | 1u);
-                                const int32_t o1_hi = static_cast<int32_t>((((cd_pk >> 12) & 0xfu) << 1) | 1u);
+                                const uint32_t bA = ptxPrmtB32(kPos, kNeg, ptxPrmtB32(my_w, ot_w, pmA));
+                                const uint32_t bB = ptxPrmtB32(kPos, kNeg, ptxPrmtB32(my_w, ot_w, pmB));
+                                const int32_t o0_lo = odd_nib_ptx(cd_pk << 1);
+                                const int32_t o0_hi = odd_nib_ptx(cd_pk >> 3);
+                                const int32_t o1_lo = odd_nib_ptx(cd_pk >> 7);
+                                const int32_t o1_hi = odd_nib_ptx(cd_pk >> 11);
                                 int32_t dlo0[4] = {0, 0, 0, 0}, dhi0[4] = {0, 0, 0, 0};
                                 asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                     : "+r"(dlo0[0]), "+r"(dlo0[1]), "+r"(dlo0[2]), "+r"(dlo0[3]) : "r"(af0[0]), "r"(af0[1]), "r"(bA));
                                 asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
                                     : "+r"(dhi0[0]), "+r"(dhi0[1]), "+r"(dhi0[2]), "+r"(dhi0[3]) : "r"(af0[2]), "r"(af0[3]), "r"(bB));
-                                const float d0_8 = get_d32()[mat_w][wcol_base + s * 8 + c0];
-                                const float d1_8 = get_d32()[mat_w][wcol_base + s * 8 + c0 + 1];
+                                const float2 d01 = *reinterpret_cast<const float2 *>(&get_d32()[mat_w][wcol_base + s * 8 + c0]);
+                                const float d0_8 = d01.x;
+                                const float d1_8 = d01.y;
                                 acc0[s][0] = device_fp32_contract::add(acc0[s][0], device_native_quantised_contract::singleScaleBlock(dlo0[0] * o0_lo + dhi0[0] * o0_hi, d0_8, sa00));
                                 acc0[s][1] = device_fp32_contract::add(acc0[s][1], device_native_quantised_contract::singleScaleBlock(dlo0[1] * o1_lo + dhi0[1] * o1_hi, d1_8, sa00));
                                 acc0[s][2] = device_fp32_contract::add(acc0[s][2], device_native_quantised_contract::singleScaleBlock(dlo0[2] * o0_lo + dhi0[2] * o0_hi, d0_8, sa01));
@@ -2940,7 +2958,8 @@ namespace llaminar2::cuda::retained_prefill
                                     acc1[s][3] = device_fp32_contract::add(acc1[s][3], device_native_quantised_contract::singleScaleBlock(dlo1[3] * o1_lo + dhi1[3] * o1_hi, d1_8, sa11));
                                 }
                             }
-                            ptxWarpSync();
+                            if constexpr (!kDblW9)
+                                ptxWarpSync();
                         }
                     }
                     if ((iter + 1) * 4 < static_cast<int>(static_cast<const volatile PrefillImmaArgs &>(sh.args).w_blocks_per_row))
@@ -3150,9 +3169,15 @@ namespace llaminar2::cuda::retained_prefill
                         else if (tn + 1 < static_cast<volatile int *>(sh.loop_state)[1])
                             ld_w(col_base + 256, 0, rv_nxt, sp_nxt);
                     }
-                    const uint32_t rv_lo = static_cast<uint32_t>(rv0);
-                    const uint32_t rv_hi = static_cast<uint32_t>(rv0 >> 32);
-                    const uint32_t sp_cur = sp0;
+                    // 2-stage warp-private SMEM broadcast (`s_w[2][8][32]` + `s_ws[2][8][16]` = 6,144 B at 11,648..17,792 << 21,760):
+                    // eliminates 12 MIO SHFL.IDX/blk and converts fp16 scales ONCE per 16 lanes (-8x H2F)!
+                    auto *s_wq  = reinterpret_cast<uint64_t (*)[8][32]>(raw + 11648u);
+                    auto *s_wsp = reinterpret_cast<float2   (*)[8][16]>(raw + 15744u);
+                    const int sw_st = blk & 1;
+                    s_wq[sw_st][warp][lane] = rv0;
+                    if (lane < 16)
+                        s_wsp[sw_st][warp][lane] = __half22float2(*reinterpret_cast<const __half2 *>(&sp0));
+                    ptxWarpSync();
                     uint32_t af0[4], af1[4];
                     asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
                         : "=r"(af0[0]), "=r"(af0[1]), "=r"(af0[2]), "=r"(af0[3])
@@ -3164,18 +3189,17 @@ namespace llaminar2::cuda::retained_prefill
                             : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(&s_a[lb][16 + row_ld][swz_ld]))));
                     }
                     const float sa00 = s_sa[lb][r0], sa01 = s_sa[lb][r1];
+                    const uint32_t byte_sel = 0x4440u | static_cast<uint32_t>(group);
 
 #pragma unroll
                     for (int s = 0; s < 4; ++s)
                     {
-                        const uint32_t wlo = ptxShflIdx32(rv_lo, s * 8 + local_col);
-                        const uint32_t whi = ptxShflIdx32(rv_hi, s * 8 + local_col);
-                        const uint32_t sp  = ptxShflIdx32(sp_cur, s * 4 + group);
+                        const uint2 rv_s = *reinterpret_cast<const uint2 *>(&s_wq[sw_st][warp][s * 8 + local_col]);
+                        const float2 w01 = s_wsp[sw_st][warp][s * 4 + group];
                         const uint32_t bf[2] = {
-                            s_lut[(wlo >> (group * 8)) & 0xffu],
-                            s_lut[(whi >> (group * 8)) & 0xffu]
+                            s_lut[__byte_perm(rv_s.x, 0u, byte_sel)],
+                            s_lut[__byte_perm(rv_s.y, 0u, byte_sel)]
                         };
-                        const float2 w01 = __half22float2(*reinterpret_cast<const __half2 *>(&sp));
                         int32_t d0[4] = {0, 0, 0, 0};
                         int32_t d1[4] = {0, 0, 0, 0};
                         mma_m16n8k32_s8(d0, af0, bf);
@@ -3823,6 +3847,7 @@ namespace llaminar2::cuda::retained_prefill
         const int8_t *__restrict__ A_codes = reinterpret_cast<const int8_t *>(rdWarpPtr(reinterpret_cast<const void *const volatile &>(wt.A_codes)));
         const float *__restrict__ A_scales = reinterpret_cast<const float *>(rdWarpPtr(reinterpret_cast<const void *const volatile &>(wt.A_scales)));
         const uint32_t *s_lut10 = reinterpret_cast<const uint32_t *>(sh.raw + 17664u);
+        const uint32_t *s_sgn8  = reinterpret_cast<const uint32_t *>(sh.raw + 21760u);
 
         auto ld9 = [](const uint32_t *p, uint32_t &q0, uint32_t &q1, uint32_t &q2) __attribute__((always_inline)) {
             asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(q0) : "l"(p + 0));
@@ -3891,7 +3916,7 @@ namespace llaminar2::cuda::retained_prefill
                 for (int sub = 0; sub < 4; ++sub)
                 {
                     const uint32_t idx = ((b03 >> (sub * 8)) & 0xffu) | (((ex >> (2 * sub)) & 3u) << 8);
-                    const uint32_t sel = s_lut10[idx] | prefill_iq2_sign_selectors(sg[sub]);
+                    const uint32_t sel = s_lut10[idx] | s_sgn8[sg[sub]];
                     out[sub * 2 + 0] = __byte_perm(kPos, kNeg, sel);
                     out[sub * 2 + 1] = __byte_perm(kPos, kNeg, sel >> 16);
                 }

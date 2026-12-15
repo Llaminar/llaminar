@@ -662,10 +662,11 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                 grid_sync();
                 if (inv.shared_gate_inp != nullptr)
                 {
-                    // Overlap SharedGateDotOnly on idle trailing CTAs behind FP16/BF16 Router (128 active CTAs @ M=512)!
+                    // Overlap SharedGateDotOnly on idle trailing CTAs behind FP16/BF16/FP32 Router (128 active CTAs @ M=512)!
                     const bool overlap_sg = !kCompat &&
                         (inv.router_weights.encoding == WeightEncoding::FP16 ||
-                         inv.router_weights.encoding == WeightEncoding::BF16) &&
+                         inv.router_weights.encoding == WeightEncoding::BF16 ||
+                         inv.router_weights.encoding == WeightEncoding::FP32) &&
                         live_rows >= 256 && live_rows <= 512 && inv.num_experts >= 32 && inv.num_experts <= 512 &&
                         ((inv.hidden & 31) == 0) && num_ctas >= 160 &&
                         ((reinterpret_cast<std::uintptr_t>(inv.hc_mixed_out) & 15u) == 0u) &&
@@ -2373,7 +2374,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                         const auto *counters = reinterpret_cast<const std::uint32_t *>(sptr(15));
                         const int n_cta_act  = static_cast<int>(counters[3]);
                         const int n_w32_exp  = static_cast<int>(counters[0]) - n_cta_act;
-                        const int strips_per_exp = (inv.hidden + 255) >> 8;
+                        const int strips_per_exp = (inv.hidden + 63) >> 6;
                         auto &ctx = *reinterpret_cast<Phase8bCtx *>(sh.moe.raw + 16384u);
                         ctx.n_cta_act      = n_cta_act;
                         ctx.strips_per_exp = strips_per_exp;
@@ -2407,7 +2408,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                             const DeviceNativeQuantisedMatrixDesc d_desc = rt_experts ? rt_experts[eid].down : inv.direct_down_descs[eid];
                             const int Fr = inv.routed_intermediate;
                             const int blocks = Fr >> 5;
-                            retained_prefill::warp32RoutedDownQ20Dp4a<4, 256>(
+                            retained_prefill::warp32RoutedDownQ20Dp4a<4, 64>(
                                 sh.moe,
                                 reinterpret_cast<const uint64_t *>(d_desc.payload),
                                 static_cast<const uint16_t *>(d_desc.scales),
@@ -2417,7 +2418,7 @@ namespace llaminar2::cuda::retained_prefill_hc_ffn
                                 inv.route_partials,
                                 pw_b,
                                 cnt,
-                                strip * 256,
+                                strip * 64,
                                 inv.top_k,
                                 inv.hidden,
                                 blocks);
