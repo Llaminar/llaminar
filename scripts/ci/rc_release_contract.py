@@ -31,9 +31,17 @@ RC_OPENCODE_REPORT_SCHEMA = "llaminar.rc-qfn-opencode-report.v1"
 README_RELEASE_BEGIN = "<!-- latest-release:begin -->"
 README_RELEASE_END = "<!-- latest-release:end -->"
 
-# Canonical QFN final-logit KLD limits matching tests/v2/integration/parity/FinalLogitMeanKLContract.h.
+# Canonical QFN final-logit KLD limits matching:
+# - tests/v2/integration/parity/FinalLogitMeanKLContract.h (phase mean KL budgets)
+# - tests/v2/integration/parity/qwen4exp/policies/cpu-mmap-hc-up-two-term-epoch-row-kl-1p2.json
+#   (per-row outlier ceilings and top-1/top-5 agreement floors on qfn_accuracy_prompts.json)
 QFN_KLD_PREFILL_MAX_NATS = 0.05
 QFN_KLD_DECODE_MAX_NATS = 0.10
+QFN_KLD_PREFILL_ROW_MAX_NATS = 1.0
+QFN_KLD_DECODE_ROW_MAX_NATS = 1.2
+QFN_KLD_MIN_TOP5_OVERLAP = 0.80
+QFN_KLD_PREFILL_MIN_TOP1 = 0.75
+QFN_KLD_DECODE_MIN_TOP1 = 0.875
 
 # Canonical production benchmark workload matching scripts/ci/run_model_parity_benchmarks.py.
 RC_BENCHMARK_WORKLOAD: dict[str, Any] = {
@@ -306,9 +314,8 @@ def validate_kld_report(report: Mapping[str, Any], lane_id: str, revision: str, 
             or report.get("lane_id") != lane_id
             or report.get("source_revision") != revision
             or report.get("runtime_image") != image_id
-            or report.get("complete") is not True
-            or report.get("passed") is not True):
-        raise ValueError(f"KLD report failed or mismatched for {lane_id}")
+            or report.get("complete") is not True):
+        raise ValueError(f"KLD report incomplete or mismatched for {lane_id}")
     proofs = report.get("proofs")
     required_proofs = (
         "source_authenticated",
@@ -318,22 +325,35 @@ def validate_kld_report(report: Mapping[str, Any], lane_id: str, revision: str, 
         "reset_byte_equal",
     )
     if not isinstance(proofs, Mapping) or any(proofs.get(key) is not True for key in required_proofs):
-        raise ValueError(f"KLD report omitted mandatory native proofs for {lane_id}")
+        raise ValueError(f"KLD report omitted mandatory native proofs for {lane_id}: {proofs!r}")
     summary = report.get("summary")
     if not isinstance(summary, Mapping):
         raise ValueError(f"KLD report missing phase summary for {lane_id}")
-    for phase, limit in (("prefill", QFN_KLD_PREFILL_MAX_NATS), ("decode", QFN_KLD_DECODE_MAX_NATS)):
+    phase_limits = (
+        ("prefill", QFN_KLD_PREFILL_MAX_NATS, QFN_KLD_PREFILL_ROW_MAX_NATS, QFN_KLD_PREFILL_MIN_TOP1),
+        ("decode", QFN_KLD_DECODE_MAX_NATS, QFN_KLD_DECODE_ROW_MAX_NATS, QFN_KLD_DECODE_MIN_TOP1),
+    )
+    for phase, mean_limit, row_limit, min_top1 in phase_limits:
         row = summary.get(phase)
         if not isinstance(row, Mapping):
             raise ValueError(f"KLD summary missing {phase} phase for {lane_id}")
         count = row.get("rows")
         mean_kl = row.get("mean_kl_nats")
         max_kl = row.get("max_kl_nats")
+        top1 = row.get("top1_agreement")
+        top5 = row.get("mean_top5_overlap")
         if (type(count) is not int or count <= 0
                 or type(mean_kl) not in (int, float) or not math.isfinite(mean_kl) or mean_kl < 0
                 or type(max_kl) not in (int, float) or not math.isfinite(max_kl) or max_kl < 0
-                or max_kl >= limit):
-            raise ValueError(f"KLD {phase} exceeded limit or invalid for {lane_id}: {row!r}")
+                or type(top1) not in (int, float) or not math.isfinite(top1)
+                or type(top5) not in (int, float) or not math.isfinite(top5)
+                or mean_kl >= mean_limit
+                or max_kl > row_limit
+                or top1 < min_top1
+                or top5 < QFN_KLD_MIN_TOP5_OVERLAP):
+            raise ValueError(f"KLD {phase} exceeded canonical QFN limit for {lane_id}: {row!r}")
+    if report.get("passed") is not True:
+        raise ValueError(f"KLD report failed for {lane_id}: summary={summary!r} proofs={proofs!r}")
 
 
 def validate_benchmark_report(report: Mapping[str, Any], lane_id: str, revision: str, image_id: str) -> None:

@@ -291,12 +291,13 @@ def run_lane_kld(
         (kld_dir, str(kld_dir), False),
     ])
 
-    # 1. Derive the exact production auto-planned TP config for this lane.
+    # 1. Derive the exact production auto-planned TP config for this lane on its own NUMA node.
+    cpuset_args = [f"--cpuset-cpus={lane.numa_cpus}"]
     plan_file = kld_dir / "kld-plan.json"
     _run_logged(
         [
             "docker", "run", "--rm", "--name", f"llaminar-rc-kld-plan-{lane.lane_id}-{uuid.uuid4().hex[:10]}",
-            *devices, *env_args, *mounts,
+            *cpuset_args, *devices, *env_args, *mounts,
             runtime_image,
             "plan", "-m", str(model_path), *lane.kld_plan_args, "-o", str(plan_file),
         ],
@@ -310,7 +311,7 @@ def run_lane_kld(
     described_raw = subprocess.check_output(
         [
             "docker", "run", "--rm", "--name", f"llaminar-rc-kld-desc-{lane.lane_id}-{uuid.uuid4().hex[:10]}",
-            *devices, *env_args, *mounts,
+            *cpuset_args, *devices, *env_args, *mounts,
             "--entrypoint", "/usr/local/bin/llaminar_model_kld_canary",
             runtime_image, "--describe-config", "--", *engine_argv,
         ],
@@ -359,7 +360,8 @@ def run_lane_kld(
         _run_logged(
             [
                 "docker", "run", "--rm", "--name", f"llaminar-rc-kld-run-{lane.lane_id}-{uuid.uuid4().hex[:10]}",
-                *devices, *env_args, *mounts,
+                *cpuset_args, *devices, *env_args, *mounts,
+                "--env", "OMP_NUM_THREADS=28",
                 "--env", "LLAMINAR_PERF_STATS_DOMAINS=forward_graph,sampling,moe_overlay,moe_canonical_publication",
                 "--env", f"LLAMINAR_PERF_STATS_JSON={obs_dir}/perf_stats.json",
                 "--entrypoint", "/usr/local/bin/llaminar_model_kld_canary",
@@ -469,27 +471,47 @@ def execute_score_kld_inner(args: argparse.Namespace) -> int:
 
     summary = {}
     summary_rows = []
-    for phase, limit in (("prefill", contract.QFN_KLD_PREFILL_MAX_NATS), ("decode", contract.QFN_KLD_DECODE_MAX_NATS)):
+    phase_limits = (
+        ("prefill", contract.QFN_KLD_PREFILL_MAX_NATS, contract.QFN_KLD_PREFILL_ROW_MAX_NATS, contract.QFN_KLD_PREFILL_MIN_TOP1),
+        ("decode", contract.QFN_KLD_DECODE_MAX_NATS, contract.QFN_KLD_DECODE_ROW_MAX_NATS, contract.QFN_KLD_DECODE_MIN_TOP1),
+    )
+    for phase, mean_limit, row_limit, min_top1 in phase_limits:
         items = phase_buckets[phase]
         mean_kl = math.fsum(r["kl_nats"] for r in items) / len(items)
         max_kl = max(r["kl_nats"] for r in items)
         top1_rate = math.fsum(r["top1_same"] for r in items) / len(items)
         mean_top5 = math.fsum(r["top5_overlap"] for r in items) / len(items)
         mean_tv = math.fsum(r["total_variation"] for r in items) / len(items)
-        passed_phase = all(r["kl_nats"] < limit for r in items)
+        passed_phase = (
+            mean_kl < mean_limit
+            and max_kl <= row_limit
+            and top1_rate >= min_top1
+            and mean_top5 >= contract.QFN_KLD_MIN_TOP5_OVERLAP
+        )
         summary[phase] = {
             "rows": len(items),
             "mean_kl_nats": mean_kl,
             "max_kl_nats": max_kl,
-            "limit_kl_nats": limit,
+            "limit_kl_nats": mean_limit,
+            "row_limit_kl_nats": row_limit,
             "top1_agreement": top1_rate,
             "mean_top5_overlap": mean_top5,
             "mean_total_variation": mean_tv,
             "passed": passed_phase,
         }
         summary_rows.append({"lane_id": lane.lane_id, "quant": lane.quant_name, "phase": phase, **summary[phase]})
+        worst = sorted(items, key=lambda r: r["kl_nats"], reverse=True)[:3]
+        worst_desc = ", ".join(f"{r['history']}[{r['decode_offset']}]={r['kl_nats']:.6f}" for r in worst)
+        print(
+            f"[rc-cert][{lane.lane_id}] KLD {phase}: rows={len(items)} mean={mean_kl:.6f} (<{mean_limit}) "
+            f"max={max_kl:.6f} (<={row_limit}) top1={top1_rate:.3f} (>={min_top1}) "
+            f"top5={mean_top5:.3f} (>={contract.QFN_KLD_MIN_TOP5_OVERLAP}) tv={mean_tv:.5f} "
+            f"passed={passed_phase} worst=[{worst_desc}]",
+            flush=True,
+        )
 
     proofs = obs.get("proofs") or {}
+    print(f"[rc-cert][{lane.lane_id}] KLD proofs: {proofs}", flush=True)
     all_proofs_ok = all(
         proofs.get(k) is True
         for k in (
@@ -565,7 +587,7 @@ def run_lane_benchmark(
     ])
     cmd = [
         "docker", "run", "--rm", "--name", f"llaminar-rc-bench-{lane.lane_id}-{uuid.uuid4().hex[:10]}",
-        *devices, *env_args, *mounts,
+        f"--cpuset-cpus={lane.numa_cpus}", *devices, *env_args, *mounts,
         "--env", f"LLAMINAR_BENCHMARK_ITERATIONS={workload['measurement_iterations']}",
         "--env", f"LLAMINAR_BENCHMARK_WARMUP_ITERATIONS={workload['warmup_iterations']}",
         runtime_image,

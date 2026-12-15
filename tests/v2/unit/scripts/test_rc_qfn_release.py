@@ -323,6 +323,30 @@ class RCQFNReleaseContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "AVX512, AVX2, and ARM64"):
             contract.validate_image_triad(missing, "Llaminar/llaminar", rev, tree)
 
+    def test_kld_validator_enforces_canonical_qfn_mean_row_and_agreement_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, triad, _, lanes = _synthetic_proof_bundle(Path(tmp))
+            avx512_id = triad["images"]["AVX512"]["id"]
+            base = deepcopy(lanes["2x3090"]["kld"])
+            # Single routing near-tie row above 0.10 but <= 1.2 with mean < 0.10 passes canonical QFN policy.
+            near_tie = deepcopy(base)
+            near_tie["summary"]["decode"]["mean_kl_nats"] = 0.012
+            near_tie["summary"]["decode"]["max_kl_nats"] = 0.35
+            contract.validate_kld_report(near_tie, "2x3090", "a" * 40, avx512_id)
+            # Exceeding mean budget, row ceiling, or top-1/top-5 floor must fail closed.
+            for mutate in (
+                lambda r: r["summary"]["prefill"].update(mean_kl_nats=0.05),
+                lambda r: r["summary"]["decode"].update(mean_kl_nats=0.10),
+                lambda r: r["summary"]["prefill"].update(max_kl_nats=1.01),
+                lambda r: r["summary"]["decode"].update(max_kl_nats=1.21),
+                lambda r: r["summary"]["decode"].update(top1_agreement=0.80),
+                lambda r: r["summary"]["prefill"].update(mean_top5_overlap=0.79),
+            ):
+                bad = deepcopy(base)
+                mutate(bad)
+                with self.assertRaisesRegex(ValueError, "canonical QFN limit"):
+                    contract.validate_kld_report(bad, "2x3090", "a" * 40, avx512_id)
+
     def test_certificate_and_lane_validators_reject_tampering_and_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -378,10 +402,10 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                     lanes=bad_kld,
                 )
 
-            # Exceeding KLD prefill threshold must fail.
+            # Exceeding KLD prefill mean threshold must fail.
             bad_kl = deepcopy(lanes)
-            bad_kl["2x3090"]["kld"]["summary"]["prefill"]["max_kl_nats"] = contract.QFN_KLD_PREFILL_MAX_NATS
-            with self.assertRaisesRegex(ValueError, "exceeded limit"):
+            bad_kl["2x3090"]["kld"]["summary"]["prefill"]["mean_kl_nats"] = contract.QFN_KLD_PREFILL_MAX_NATS
+            with self.assertRaisesRegex(ValueError, "exceeded canonical QFN limit"):
                 contract.validate_rc_certificate(
                     cert,
                     repository="Llaminar/llaminar",
