@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import fnmatch
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -22,6 +24,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
+
+
+HIP_TEXT_AUDIT_OUT_ENV = "LLAMINAR_GPU_TEXT_GUARD_HIP_AUDIT_OUT"
+DISABLE_RECEIPT_CACHE_ENV = "LLAMINAR_DISABLE_GUARD_RECEIPT_CACHE"
+RECEIPT_SCHEMA = 1
 
 
 ELF_MAGIC = b"\x7fELF"
@@ -646,6 +654,143 @@ def parse_bool_flag(raw: str) -> bool:
     raise TextGuardError(f"invalid boolean flag value: {raw!r}")
 
 
+def _file_sha256(path: Path) -> str:
+    """Hash one compiled object file strictly by its final on-disk bytes."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _is_wrapped_spill_guard(command: list[str]) -> bool:
+    return (
+        len(command) >= 3
+        and Path(command[1]).name == "gpu_spill_guard.py"
+        and "--" in command[2:]
+    )
+
+
+def _receipt_cache_root(command: list[str]) -> Path | None:
+    """Return the content-addressed receipt directory inside CCACHE_DIR when active."""
+    if os.environ.get(DISABLE_RECEIPT_CACHE_ENV) == "1":
+        return None
+    unwrapped = _unwrap_compiler_argv(command)
+    if not any(Path(argument).name == "ccache" for argument in unwrapped):
+        return None
+    ccache_dir = os.environ.get("CCACHE_DIR", "").strip()
+    if not ccache_dir:
+        return None
+    base = Path(ccache_dir)
+    if not base.is_dir():
+        return None
+    return base / "llaminar-guard-receipts" / "v1"
+
+
+def _text_receipt_key(
+    language: str,
+    config: str,
+    policy_id: str,
+    obj_sha256: str,
+    budget: TextBudget,
+) -> str:
+    """Bind text/private-memory certification to object bytes, policy, and resolved budget."""
+    payload = (
+        f"gpu-text-v1\0{language}\0{config}\0{policy_id}\0{obj_sha256}\0"
+        f"{budget.max_text_bytes}\0{budget.warn_text_bytes}\0"
+        f"{int(budget.forbid_private_memory)}"
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _load_text_receipt(root: Path, key: str) -> list[str] | None:
+    """Return certified advisories on exact receipt hit, else None (fail closed)."""
+    path = root / key[:2] / f"{key}.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("kind") != "gpu-text"
+        or data.get("key") != key
+    ):
+        return None
+    advisories = data.get("advisories")
+    if not isinstance(advisories, list) or any(not isinstance(item, str) for item in advisories):
+        return None
+    return advisories
+
+
+def _store_text_receipt(root: Path, key: str, advisories: list[str]) -> None:
+    """Atomically persist one certified text-budget receipt without failing read-only caches."""
+    shard = root / key[:2]
+    target = shard / f"{key}.json"
+    tmp = shard / f".{key}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    payload = json.dumps(
+        {"schema": RECEIPT_SCHEMA, "kind": "gpu-text", "key": key, "advisories": advisories},
+        sort_keys=True,
+    ) + "\n"
+    try:
+        shard.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _load_shared_hip_metrics(
+    handoff_path: Path,
+    expected_sha256: str,
+    expected_tool_bin: Path,
+) -> list[KernelTextMetrics] | None:
+    """Read single-pass HIP metrics produced by inner gpu_spill_guard.py when authentic."""
+    try:
+        if not handoff_path.is_file() or handoff_path.is_symlink():
+            return None
+        data = json.loads(handoff_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("output_sha256") != expected_sha256
+        or data.get("tool_bin") != str(expected_tool_bin)
+        or not isinstance(data.get("metrics"), list)
+    ):
+        return None
+    metrics: list[KernelTextMetrics] = []
+    for item in data["metrics"]:
+        if not isinstance(item, dict):
+            return None
+        arch = item.get("architecture")
+        name = item.get("name")
+        text_bytes = item.get("text_bytes")
+        private_bytes = item.get("private_bytes")
+        is_kernel = item.get("is_kernel")
+        if (
+            not isinstance(arch, str)
+            or not isinstance(name, str)
+            or type(text_bytes) is not int
+            or type(private_bytes) is not int
+            or type(is_kernel) is not bool
+            or text_bytes <= 0
+            or private_bytes < 0
+        ):
+            return None
+        metrics.append(KernelTextMetrics(
+            architecture=arch,
+            name=name,
+            text_bytes=text_bytes,
+            private_bytes=private_bytes,
+            is_kernel=is_kernel,
+        ))
+    return metrics
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the wrapped compiler/guard chain, then certify compiled kernel .text size."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -675,21 +820,54 @@ def main(argv: list[str] | None = None) -> int:
             warn_override=args.warn_kernel_text_bytes,
             forbid_private_override=parse_bool_flag(args.forbid_private_memory),
         )
-        result = subprocess.run(command, check=False)
-        if result.returncode:
-            output.unlink(missing_ok=True)
-            return result.returncode
-        if args.config != "Debug":
-            if args.language == "hip":
-                metrics = audit_rocm_object(output, args.tool_bin)
+        use_hip_handoff = (
+            args.config != "Debug"
+            and args.language == "hip"
+            and _is_wrapped_spill_guard(command)
+        )
+        with tempfile.TemporaryDirectory(prefix="llaminar-text-handoff-") as handoff_dir:
+            handoff_path = Path(handoff_dir) / "hip-audit.json" if use_hip_handoff else None
+            if handoff_path is not None:
+                child_env = dict(os.environ)
+                child_env[HIP_TEXT_AUDIT_OUT_ENV] = str(handoff_path)
+                result = subprocess.run(command, check=False, env=child_env)
             else:
-                metrics = audit_cuda_object(
-                    output,
-                    args.tool_bin,
-                    inspect_private=budget.forbid_private_memory,
-                )
-            for advisory in audit_kernel_text(metrics, budget):
-                print(f"GPU text guard: {advisory}", file=sys.stderr)
+                result = subprocess.run(command, check=False)
+            if result.returncode:
+                output.unlink(missing_ok=True)
+                return result.returncode
+            if args.config != "Debug":
+                receipt_root = _receipt_cache_root(command)
+                obj_sha256: str | None = None
+                receipt_key: str | None = None
+                cached_advisories: list[str] | None = None
+                if receipt_root is not None or (handoff_path is not None and handoff_path.is_file()):
+                    obj_sha256 = _file_sha256(output)
+                if receipt_root is not None and obj_sha256 is not None:
+                    receipt_key = _text_receipt_key(
+                        args.language, args.config, args.policy_id, obj_sha256, budget
+                    )
+                    cached_advisories = _load_text_receipt(receipt_root, receipt_key)
+                if cached_advisories is not None:
+                    advisories = cached_advisories
+                else:
+                    metrics: list[KernelTextMetrics] | None = None
+                    if handoff_path is not None and obj_sha256 is not None:
+                        metrics = _load_shared_hip_metrics(handoff_path, obj_sha256, args.tool_bin)
+                    if metrics is None:
+                        if args.language == "hip":
+                            metrics = audit_rocm_object(output, args.tool_bin)
+                        else:
+                            metrics = audit_cuda_object(
+                                output,
+                                args.tool_bin,
+                                inspect_private=budget.forbid_private_memory,
+                            )
+                    advisories = audit_kernel_text(metrics, budget)
+                    if receipt_root is not None and receipt_key is not None:
+                        _store_text_receipt(receipt_root, receipt_key, advisories)
+                for advisory in advisories:
+                    print(f"GPU text guard: {advisory}", file=sys.stderr)
         return 0
     except (OSError, ValueError, KeyError, TypeError, TextGuardError) as error:
         print(f"GPU text guard: {output or 'compiler'}: {error}", file=sys.stderr)

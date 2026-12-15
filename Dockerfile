@@ -437,6 +437,8 @@ ARG LLAMINAR_ENABLE_ROCM
 # Runtime-only cloud builds omit Integration without invalidating the shared
 # compiler/SDK dependency layers. Test companions always compile Integration.
 ARG LLAMINAR_SKIP_INTEGRATION
+ARG LLAMINAR_CCACHE_MAXSIZE=""
+ARG LLAMINAR_BUILD_JOBS=""
 
 # The full production pipeline needs matrix executables for typed E2E discovery.
 # The develop image gate is intentionally model-free, so it selects the smaller
@@ -527,6 +529,13 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
         export CCACHE_MAXSIZE=5G; \
         arm64_cmake_args="-DUSE_ONNX_HEURISTIC=OFF"; \
     fi; \
+    if [ -n "${LLAMINAR_CCACHE_MAXSIZE}" ]; then \
+        export CCACHE_MAXSIZE="${LLAMINAR_CCACHE_MAXSIZE}"; \
+    fi; \
+    release_build_jobs=""; \
+    if [ -n "${LLAMINAR_BUILD_JOBS}" ]; then \
+        release_build_jobs="${LLAMINAR_BUILD_JOBS}"; \
+    fi; \
     rocm_gpu_targets="$(bash scripts/docker/rocm-image-targets.sh "${ROCM_RUNTIME_GPU_TARGETS}")" || exit 1; \
     RCCL_CMAKE_ARGS=""; \
     if [ "${LLAMINAR_ENABLE_ROCM}" = "ON" ]; then \
@@ -544,8 +553,10 @@ RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \
         -DCMAKE_CUDA_ARCHITECTURES="${LLAMINAR_CUDA_ARCHS}" \
         -DCMAKE_HIP_ARCHITECTURES="${rocm_gpu_targets}" \
         ${RCCL_CMAKE_ARGS} ${arm64_cmake_args} \
- && echo "==> [release] cmake build --target llaminar2 (parallel)" \
- && cmake --build build_v2_release --parallel --target llaminar2 \
+ && echo "==> [release] cmake build --target llaminar2 (parallel${release_build_jobs:+: ${release_build_jobs} jobs})" \
+ && cmake --build build_v2_release --parallel ${release_build_jobs} --target llaminar2 \
+ && echo "==> [release] ccache stats" \
+ && ccache -s \
  && echo "==> [release] strip --strip-debug on executables/.a/.so (parallel, $(nproc) jobs)" \
  && { find build_v2_release \
           \( -type f -executable -o -name '*.a' -o -name '*.so' -o -name '*.so.*' \) \

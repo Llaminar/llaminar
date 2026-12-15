@@ -698,7 +698,8 @@ class ImageGateTests(unittest.TestCase):
         self.assertEqual(cold_build["with"], {"cpu-isa": "${{ inputs.cpu-isa }}"})
         self.assertEqual(cold_build["if"], "steps.lookup.outputs.cache-hit != 'true'")
         first_lookup, ready = [step for step in prepare_steps if step.get("uses") == "actions/cache/restore@v5"]
-        restore, = [step for step in steps if step.get("uses") == "actions/cache/restore@v5"]
+        restore, ccache_restore = [step for step in steps if step.get("uses") == "actions/cache/restore@v5"]
+        ccache_save, = [step for step in steps if step.get("uses") == "actions/cache/save@v5"]
         handoff = {"key": "${{ steps.toolchain-cache.outputs.key }}",
                    "path": "${{ steps.toolchain-cache.outputs.path }}"}
         self.assertEqual(first_lookup["with"], {**handoff, "lookup-only": "true"})
@@ -706,17 +707,38 @@ class ImageGateTests(unittest.TestCase):
         self.assertLess(prepare_steps.index(first_lookup), prepare_steps.index(cold_build))
         self.assertLess(prepare_steps.index(cold_build), prepare_steps.index(ready))
         self.assertEqual(restore["with"], {**handoff, "fail-on-cache-miss": "true"})
+        self.assertEqual(ccache_restore["with"], {
+            "path": "${{ steps.ccache-key.outputs.path }}",
+            "key": "${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}",
+            "restore-keys": "${{ steps.ccache-key.outputs.prefix }}",
+        })
+        self.assertEqual(ccache_save["with"], {
+            "path": "${{ steps.ccache-key.outputs.path }}",
+            "key": "${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}",
+        })
         verify = next(step for step in steps if "toolchain_cache.py verify" in step.get("run", ""))
+        seed_ccache = next(step for step in steps if "transfer_buildkit_ccache.sh restore" in step.get("run", ""))
         staging = next(step for step in steps if "--stage" in step.get("run", ""))
+        export_ccache = next(step for step in steps if "transfer_buildkit_ccache.sh save" in step.get("run", ""))
         self.assertLess(steps.index(restore), steps.index(verify))
-        self.assertLess(steps.index(verify), steps.index(staging))
+        self.assertLess(steps.index(verify), steps.index(ccache_restore))
+        self.assertLess(steps.index(ccache_restore), steps.index(seed_ccache))
+        self.assertLess(steps.index(seed_ccache), steps.index(staging))
+        self.assertLess(steps.index(staging), steps.index(export_ccache))
+        self.assertLess(steps.index(export_ccache), steps.index(ccache_save))
         self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
         self.assertIn("exec python3 scripts/ci/run_image_gate.py", staging["run"])
         self.assertIn("--build-only", staging["run"])
         self.assertEqual(staging["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "read-write")
+        self.assertEqual(staging["env"]["LLAMINAR_DOCKER_CCACHE_MAXSIZE"], "4G")
         self.assertIn(':build-cache-master"', staging["run"])
         self.assertIn('--cpu-isa "$CPU_ISA"', staging["run"])
         self.assertIn("kernel.core_pattern=/proc/llaminar-core-disabled", reusable_path.read_text())
+        arm64_steps = policy["jobs"]["master-arm64"]["steps"]
+        self.assertTrue(any("kernel.core_pattern=/proc/llaminar-core-disabled" in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("transfer_arm64_ccache.sh restore" in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("transfer_arm64_ccache.sh save" in step.get("run", "") for step in arm64_steps))
+        self.assertTrue(any("LLAMINAR_BUILD_JOBS=2" in step.get("run", "") for step in arm64_steps))
         publisher = policy["jobs"]["publish"]
         self.assertEqual(publisher["runs-on"], "ubuntu-24.04")
         self.assertEqual(publisher["needs"], "master-images")

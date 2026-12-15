@@ -118,11 +118,40 @@ jobs:
           python3 scripts/ci/toolchain_cache.py verify \
             --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
           printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Prepare compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          CPU_ISA: ${{ inputs.cpu-isa }}
+          TOOLCHAIN_KEY: ${{ steps.toolchain-cache.outputs.key }}
+        run: |
+          set -euo pipefail
+          source_tree=$(git rev-parse HEAD^{tree})
+          test -n "$TOOLCHAIN_KEY"
+          test -n "$source_tree"
+          printf 'prefix=llaminar-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
+            "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
       - name: Build and stage the Release runtime
+        id: build-runtime
         shell: bash
         env:
           CPU_ISA: ${{ inputs.cpu-isa }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: read-write
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 4G
         run: |
           set -euo pipefail
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
@@ -132,6 +161,23 @@ jobs:
             --output parity-results/image-gate \
             --image "ghcr.io/${GITHUB_REPOSITORY,,}:master" \
             --stage
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        # Persist compiled objects and guard receipts even after a failed build
+        # so the next master push starts warm instead of recompiling cold.
+        if: ${{ !cancelled() && steps.build-runtime.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh save "$CCACHE_PATH"
+      - name: Save compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}
       - name: Retain the staged runtime receipt
         uses: actions/upload-artifact@v4
         with:
