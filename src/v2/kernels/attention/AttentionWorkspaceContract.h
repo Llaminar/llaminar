@@ -36,6 +36,8 @@ namespace llaminar2::attention_workspace
     inline constexpr const char *kKeyTemporaryFP32 = "attn_k_tmp_fp32";
     /** Stable FP32 value-conversion buffer name. */
     inline constexpr const char *kValueTemporaryFP32 = "attn_v_tmp_fp32";
+    /** Stable ROCm single-launch split-decode completion counter buffer name. */
+    inline constexpr const char *kSplitDoneCounters = "attn_split_done_counters";
 
     /** Maximum split-decode partition count supported by CUDA and ROCm. */
     inline constexpr int kMaximumDecodeSplits = 32;
@@ -104,6 +106,7 @@ namespace llaminar2::attention_workspace
         std::size_t partial_l_floor_bytes = 0u; ///< Prefill-policy floor.
         bool include_device_params = true; ///< Kernel consumes replay params.
         bool include_fp32_kv_conversion = true; ///< Kernel converts K/V itself.
+        bool include_split_done_counters = false; ///< ROCm FlashDecode LBR split-done counters.
     };
 
     /**
@@ -248,6 +251,20 @@ namespace llaminar2::attention_workspace
                 kKeyTemporaryFP32, conversion_bytes, 256u, true);
             result.buffers.emplace_back(
                 kValueTemporaryFP32, conversion_bytes, 256u, true);
+        }
+        if (geometry.include_split_done_counters)
+        {
+            const std::size_t split_done_counter_bytes = checkedProduct(
+                std::max<std::size_t>(1u, compact_heads),
+                sizeof(std::uint32_t),
+                "split-done counters");
+            result.buffers.emplace_back(
+                kSplitDoneCounters,
+                split_done_counter_bytes,
+                64u,
+                true,
+                WorkspaceExecutionRegime::Any,
+                WorkspaceContentLifetime::SerialGraphFamily);
         }
         return result;
     }

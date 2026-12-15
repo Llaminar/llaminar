@@ -1418,7 +1418,19 @@ namespace llaminar2
     {
         if (!state_.device_id.is_gpu())
             return true;
-        const auto &depth_policy = request.depth_policy;
+        auto depth_policy = request.depth_policy;
+        // Mid-transaction per-hop stopping (Track 106) mutates CurrentDraftDepth
+        // between draft slots inside a single CUDA NativeConditionalGraph parent.
+        // Hosted ticket-selected branches (multi-stage pipelines and hosted
+        // ExpertOverlay) execute fixed per-transaction branch widths without
+        // per-slot conditional IF nodes, so per-hop stopping is strictly disabled
+        // whenever execution is not NativeConditionalGraph.
+        if (depth_policy.enable_per_hop_stopping &&
+            deviceGenerationExecutionPolicy(DeviceGenerationLoopTopology::DynamicDepth) !=
+                DeviceGenerationExecutionPolicy::NativeConditionalGraph)
+        {
+            depth_policy.enable_per_hop_stopping = false;
+        }
         if (mtp_depth_transaction_trace_dev_ &&
             (!sampling_math::validMTPDepthTransactionTraceAdmission(request.kind, request.request_count,
                 request.max_new_tokens) || depth_policy.isOrdinary() || depth_policy.isForwardOnly()))
@@ -1674,6 +1686,7 @@ namespace llaminar2
         device_generation_storage_.active_request_count =
             request.request_count;
         active_device_generation_admission_ = request;
+        active_device_generation_admission_->depth_policy = depth_policy;
         const bool bind_prompt_suffix =
             speculative && request.request_count == 1 && mtp_prompt_suffix_dev_ != nullptr;
         const uint32_t *const ticket_suffix_active_device =

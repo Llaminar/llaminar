@@ -2943,19 +2943,10 @@ namespace llaminar2
                 .decode_splits = fa2_policy::kMaximumROCmGQADecodeSplits,
                 .include_device_params = true,
                 .include_fp32_kv_conversion = true,
+                .include_split_done_counters = true,
             };
             WorkspaceRequirements reqs =
                 attention_workspace::requirements(geometry);
-            const size_t split_done_counter_bytes =
-                std::max<size_t>(1u, static_cast<size_t>(batch_size) * static_cast<size_t>(n_heads)) *
-                sizeof(unsigned);
-            reqs.buffers.emplace_back(
-                AttentionWorkspaceBuffers::SPLIT_DONE_COUNTERS,
-                split_done_counter_bytes,
-                64u,
-                /*required=*/true,
-                WorkspaceExecutionRegime::Any,
-                WorkspaceContentLifetime::SerialGraphFamily);
             const auto *partial_output =
                 reqs.find(AttentionWorkspaceBuffers::PARTIAL_OUTPUT);
             const auto *partial_m =

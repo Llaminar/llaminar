@@ -1763,11 +1763,12 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
   const unsigned up_cols=4u*up_n;
   const unsigned up_tasks=up_groups*up_cols;
 
-  if(__builtin_expect(compact_active_row,1)) {
-   if(bid<4u) {
-    if(a.injection.weights&&a.injection.rows.activeRows()!=0)
-     prefixCompactInjection256(a,arena);
-   } else {
+  if(bid<4u) {
+   // Injection owns its own independent row authority (a.injection.rows), matching
+   // the non-compact path even when norm.extent.liveRows == 0.
+   if(a.injection.weights&&a.injection.rows.activeRows()!=0)
+    prefixCompactInjection256(a,arena);
+  } else if(__builtin_expect(compact_active_row,1)) {
    // Wave-rebalanced overlap on 56 HC_Up CTAs (45..46 cols/CTA -> <=1840 tasks, 100% 4-burst!):
    // - Waves 0..5 own Pass 3 of PairUp (t=pair+1536) and hit ld_pair at cycle 0.
    // - Waves 6..8 (disjoint from Pass 3 and publication) load L2-hot norm.output -> lds_nv BEFORE ld_pair.
@@ -1983,7 +1984,6 @@ __device__ __forceinline__ void fullNativeHCFFNPrefix(const FullNativeHCFFNPrefi
     mixed=fmaf(sg2,n2,mixed);
     mixed=fmaf(sg3,n3,mixed);
     prefixAsGlobal(a.mixed)[up_first+ch]=mixed*0.25f;
-   }
    }
   }
   const unsigned w2_id=prefixWaveUniform(tid>>6);

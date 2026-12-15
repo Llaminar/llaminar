@@ -40,6 +40,7 @@ class FullEpochNumericalPair final {
  std::vector<DeviceMoEExpertDescriptor> acquired_;
  std::array<std::vector<DeviceNativeQuantisedMatrixDesc>,3> published_;
  const void* full_function_=nullptr;
+ const void* compact_function_=nullptr;
  std::array<std::size_t,Planes> widths_;
  DeviceMoEOverlayEpochStatus status_{};int32_t observed_count_=-1;std::array<uint32_t,2> acquired_header_{};
  unsigned member_=0;
@@ -250,7 +251,8 @@ public:
    terminal_event_=getBackendFor(device_)->createEvent(device_.ordinal);require(terminal_event_,"epoch inference boundary event owner");
    context_=IDeviceContext::create(device_,1);
    const auto& bank=initial_->bank->layerForModelLayer(0);
-   full_function_=fullProductionHCFunction(bank,shared,store,device_,0,retained()&&!hasDescriptorReader());
+   compact_function_=nullptr;
+   full_function_=fullProductionHCFunction(bank,shared,store,device_,0,retained()&&!hasDescriptorReader(),nullptr,&compact_function_);
    for(unsigned side=0;side<2;++side) {
     auto& p=prefix_[side];const unsigned H=shape.hidden,K=4*H;
     p.residual=fullProductionHCFloat(K,device_,stream_);p.previous=fullProductionHCFloat(H,device_,stream_);
@@ -345,14 +347,21 @@ private:
     auto& l=*lane_[side];auto& p=prefix_[side];
     require(capture_[side]->instantiate(),"instantiate original retained epoch graph");++captures_built_;
     if(side) {
+     const void* active_function=full_function_;
      if(retained()) {
       std::vector<GPUGraphKernelNodeInfo> nodes;std::string error;
       require(capture_[side]->inspectKernelNodes(nodes,&error),"inspect retained fast source epoch graph: "+error);
-      const auto fast_count=std::count_if(nodes.begin(),nodes.end(),[&](const auto& node){
-       return node.function_identity==reinterpret_cast<std::uintptr_t>(full_function_);});
+      const auto is_canonical_fast=[&](const auto& node){
+       return node.function_identity==reinterpret_cast<std::uintptr_t>(full_function_) ||
+              (compact_function_ && node.function_identity==reinterpret_cast<std::uintptr_t>(compact_function_));};
+      const auto fast_count=std::count_if(nodes.begin(),nodes.end(),is_canonical_fast);
       require(fast_count==1&&nodes.size()>=3,"actual canonical fast full HC/FFN kernel and original native epoch boundaries");
+      const auto matched=std::find_if(nodes.begin(),nodes.end(),is_canonical_fast);
+      if(matched!=nodes.end() && compact_function_ &&
+         matched->function_identity==reinterpret_cast<std::uintptr_t>(compact_function_))
+       active_function=compact_function_;
      }
-     requireFullProductionHCBinding(*capture_[side],full_function_,p,l);
+     requireFullProductionHCBinding(*capture_[side],active_function,p,l);
     }
  }
  /** @brief Retire partial construction and normal state through the same original worker authority. */

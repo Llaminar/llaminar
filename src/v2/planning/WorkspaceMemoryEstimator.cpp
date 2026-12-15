@@ -2250,6 +2250,7 @@ WorkspaceRequirements exactAttentionMemberRequirements(
                // later precision choice cannot invalidate physical capacity.
                .include_device_params = true,
                .include_fp32_kv_conversion = true,
+               .include_split_done_counters = geometry.device.is_rocm(),
            });
 }
 
@@ -2696,9 +2697,11 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
     }
 
-    // Account for LMHeadStage's SerialGraphFamily control & ROCm mapped-output
-    // redirect scratch (LMHeadStage.cpp:1232-1263) whenever this participant owns
-    // a terminal vocabulary projection (quantized or floating).
+    // Account for LMHeadStage's SerialGraphFamily argmax-completion counter
+    // (LMHeadStage.cpp:1254-1262) whenever this participant owns a terminal
+    // vocabulary projection (quantized or floating). Production GPU arena
+    // logits are device-resident (never mapped), so ROCM_FP32_MAPPED_REDIRECT
+    // is not charged here.
     if (geometry.device.is_gpu() && weightScopeOwnsTerminal(geometry.weight_components))
     {
         const bool has_terminal_projection = std::any_of(
@@ -2718,34 +2721,11 @@ size_t WorkspaceMemoryEstimator::estimate(
                 true,
                 WorkspaceExecutionRegime::Any,
                 WorkspaceContentLifetime::SerialGraphFamily);
-            if (geometry.device.is_rocm() && profile.vocab_size > 0)
-            {
-                // Mapped FP32 logits redirect is used for compact single-row
-                // (or MTP-target) decode outputs, never for diagnostic all-row
-                // prefill dumps.
-                const int effective_m = std::max(1, geometry.mtp_target_query_rows);
-                const size_t local_vocab =
-                    geometry.mtp_terminal_logits_layout ==
-                            MTPTerminalLogitsLayout::FullVocabularyPerParticipant
-                        ? static_cast<size_t>(profile.vocab_size)
-                        : shardColumns(static_cast<size_t>(profile.vocab_size),
-                                       geometry.total_shards);
-                const size_t redirect_bytes = checkedMultiply(
-                    checkedMultiply(static_cast<size_t>(effective_m), local_vocab,
-                                    "ROCm LMHead mapped redirect elements"),
-                    sizeof(float),
-                    "ROCm LMHead mapped redirect bytes");
-                lm_head_control.buffers.emplace_back(
-                    GemmWorkspaceBuffers::ROCM_FP32_MAPPED_REDIRECT,
-                    redirect_bytes,
-                    256,
-                    true);
-            }
             // Reserve rounded-up 256B alignment headroom matching linear arena packing.
             const size_t aligned_lm_head_bytes =
                 (lm_head_control.total_bytes_with_alignment() + 255u) & ~size_t{255u};
             bytes = checkedAdd(
-                bytes, aligned_lm_head_bytes, "LMHead control and mapped-redirect workspace");
+                bytes, aligned_lm_head_bytes, "LMHead argmax-completion control workspace");
         }
     }
 

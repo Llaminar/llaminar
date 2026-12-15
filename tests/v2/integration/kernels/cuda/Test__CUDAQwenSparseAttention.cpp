@@ -5,6 +5,7 @@
  * The common conformance fixture exercises production launch entrypoints; the
  * explicit backend mappings preserve native stream and graph types.
  */
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/KVHadamardQ81Contract.h"
 #include "kernels/cuda/attention/CUDAQwenSparseAttention.h"
 #include "kernels/qwen4exp/QwenSparseBoundedSelection.h"
@@ -582,6 +583,7 @@ TEST(CUDAQwenSparseAttention, FP16Virtual33G12BitExactReplay)
  */
 TEST(CUDAQwenSparseAttention, FP16PrefillFA2Sparse1RowTCNoCutoffAndReplay)
 {
+    llaminar2::initializeCUDAHardwareMetadata();
     using observation115::Inputs;
 
     // 1) Exact -41 cold-tile witness (`0x1ee6a405`), extreme `-1000` cold tile, and exact tie tile.
